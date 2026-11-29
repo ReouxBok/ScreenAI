@@ -50,6 +50,8 @@ export type IntakeRoutingGmail = Readonly<{
   findSent(mailboxEmail: string, rfcMessageId: string, signal: AbortSignal): Promise<string | null>;
   /** Removes INBOX from the thread (idempotent), then reads it back: true when no message of the thread is still in INBOX. */
   archive(mailboxEmail: string, gmailThreadId: string, signal: AbortSignal): Promise<boolean>;
+  /** The qualified message only. Other messages in Gmail can still be unknown to Studio. */
+  archiveMessage?(mailboxEmail: string, gmailMessageId: string, signal: AbortSignal): Promise<boolean>;
 }>;
 export type IntakeRoutingDeps = Readonly<{
   env: () => Record<string, string | undefined>;
@@ -129,7 +131,12 @@ async function routeOwned(messageId: string, deps: IntakeRoutingDeps, signal: Ab
   if (fresh.action === "archive") {
     try { await deps.authority(); } catch (error) { return { retry: codeOf(error) }; }
     let archived: boolean;
-    try { archived = await deps.gmail.archive(live.source.mailboxEmail, live.source.gmailThreadId, signal); }
+    try {
+      if (live.facts.zeroToValidate && !deps.gmail.archiveMessage) return failed("SAV_INTAKE_ROUTING_MESSAGE_ARCHIVE_REQUIRED", false);
+      archived = live.facts.zeroToValidate
+        ? await deps.gmail.archiveMessage!(live.source.mailboxEmail, live.source.gmailMessageId, signal)
+        : await deps.gmail.archive(live.source.mailboxEmail, live.source.gmailThreadId, signal);
+    }
     catch (error) { return failed(codeOf(error), false); }
     return archived ? final("confirmed", { action: "archive", class: fresh.class }) : failed("SAV_INTAKE_ROUTING_ARCHIVE_UNCONFIRMED", false);
   }
@@ -140,6 +147,17 @@ async function routeOwned(messageId: string, deps: IntakeRoutingDeps, signal: Ab
   // Too large or otherwise unbuildable: the mail stays on the human path, nothing is sent.
   try { forward = buildIntakeRoutingForward(fresh, live.source, original); } catch (error) { return final("not_applied", { reason: codeOf(error) }); }
   try { await deps.authority(); } catch (error) { return { retry: codeOf(error) }; }
+  if (live.facts.zeroToValidate) {
+    let latest: IntakeRoutingLiveFacts | null;
+    try { latest = await deps.readFacts(messageId); } catch (error) { return failed(codeOf(error), false); }
+    if (!latest || !latest.facts.zeroToValidate || latest.stored?.mode !== "live" || latest.stored.action !== "forward"
+      || latest.source.gmailMessageId !== live.source.gmailMessageId || latest.source.gmailThreadId !== live.source.gmailThreadId)
+      return final("not_applied", { reason: "decision_changed" });
+    const decision = decideIntakeRouting(latest.facts);
+    if (decision.action !== "forward" || decision.recipient !== fresh.recipient || decision.class !== fresh.class
+      || latest.stored.recipient !== fresh.recipient || latest.stored.class !== fresh.class)
+      return final("not_applied", { reason: decision.reason ?? "decision_changed" });
+  }
   // Recorded BEFORE the send: a crash after it can only lead to a read-back, never to a second mail.
   if (!await deps.store.record(messageId, "forward_dispatched", { revision: SAV_INTAKE_ROUTING_REVISION, class: fresh.class, recipient: forward.recipient, rfcMessageId: forward.rfcMessageId }))
     return { skipped: "busy" };

@@ -144,6 +144,7 @@ export function createSavIntakeSimpleReaders(options: {
   attachments?: { prepared: SavPreparedAttachments; onRead: (observations: SavAttachmentObservation[]) => void };
   provenance?: Provenance; onTrace?: (trace: IntakeModelTrace) => void;
   /** SAV-92: tickets already tied to the dossier (thread ticket, human choice) whose history is bounded last. */
+  threadTicketId?: string | null;
   historyPriorityTicketIds?: readonly (string | null | undefined)[];
   /** Accepted judgement summary for the team handoff (rationale, missing, per-ticket reasons). */
   onJudgement?: (judgement: { rationale: string; missing: SimpleOutput["missing"]; identity: SimpleOutput["identity"]; tickets: SimpleOutput["tickets"] }) => void;
@@ -153,6 +154,7 @@ export function createSavIntakeSimpleReaders(options: {
   routing?: boolean;
   /** SAV-139: `SAV_INTAKE_SAFE_ARCHIVE=on` with routing only. Adds the phishing class and the customer-signal judgement to the routing field and guideline. */
   routingSafeArchive?: boolean;
+  zeroToValidate?: boolean;
   /** SAV-139 phase 3: `SAV_INTAKE_CITATION_REPAIR=on`. The one repair call of a refused citation names the failed check. */
   citationRepair?: boolean;
   /** SAV-139 phase 3: `SAV_INTAKE_BOUNDED_CONVERSATION=on`. Only the newest messages of a long thread are sent. */
@@ -181,6 +183,7 @@ export function createSavIntakeSimpleReaders(options: {
         ...(context.linked.some(l => l.contactId === c.id) ? { linkedFrom: context.linked.find(l => l.contactId === c.id)!.fromContactId } : {}) })),
       // SAV-92: bounded, explicit history per ticket (history-budget.ts); every ticket is still shown.
       tickets: boundIntakeTicketHistories(context.tickets, options.historyPriorityTicketIds).map(({ ticket, history, historyOmitted }) => ({ sourceId: `ticket-${ticket.id}`, historySourceId: `history-${ticket.id}`, ticketId: ticket.id,
+        ...(options.threadTicketId !== undefined ? { isThreadTicket: ticket.id === options.threadTicketId } : {}),
         contactIds: ticket.contactIds, stage: ticket.stage, createdAt: ticket.createdAt, closedAt: ticket.closedAt, subject: ticket.subject, content: ticket.content, history: historyText(history),
         ...(historyOmitted ? { historyNotice: intakeHistoryNotice(historyOmitted) } : {}) })),
       ...(visual ? { images: visual.selected.map(({ observation: o }) => ({ sourceId: o.sourceId, fileHash: o.fileHash })), imageInputs: visual.uniqueImages.map(savVisualMediaInput),
@@ -298,7 +301,9 @@ export function createSavIntakeSimpleReaders(options: {
     },
     assessIssues: async (input, signal): Promise<IssueAssessment> => {
       const ticketIds = input.tickets.map(t => t.ticket.id);
-      const output = covered(ticketIds) ? first!.output
+      const addedSensitive = options.zeroToValidate && input.requests.some(request => request.id.startsWith("triage-sensitive")
+        && !first?.output.requests.some(initial => initial.id === request.id && initial.kind === request.kind));
+      const output = covered(ticketIds) && !addedSensitive ? first!.output
         : await focused(input.message, { contacts: first?.context.contacts ?? [], linked: first?.context.linked ?? [], tickets: [...input.tickets] }, signal, input.requests, input.requestContext);
       const present = new Set(input.evidence.map(e => e.id));
       const blocked = missingIndispensable(output) || Boolean(first && missingIndispensable(first.output));

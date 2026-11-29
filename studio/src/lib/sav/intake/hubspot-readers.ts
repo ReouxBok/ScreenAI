@@ -58,6 +58,7 @@ export function isSavIntakeHubspotRead(path: string, method: string): boolean {
 
 export function createSavIntakeHubspotReaders(options: {
   network: typeof fetch; now?: () => Date; onRead?: (trace: IntakeReadTrace) => void;
+  includeContactCreatedAt?: boolean; includeFailureCode?: boolean;
   maxPages?: number; maxNetworkRequests?: number; bodylessHistory?: boolean;
 }): SavIntakeCrmReaders {
   const now = options.now ?? (() => new Date());
@@ -89,7 +90,7 @@ export function createSavIntakeHubspotReaders(options: {
       const reason = error instanceof ReadFault ? error.code : error instanceof SavCrmReadError ? error.diagnostic.code : error instanceof Error && /^HUBSPOT_HTTP_\d{3}$/.test(error.message) ? error.message : "read_unavailable";
       options.onRead?.({ operation, status, reason, observedAt, requests: requests - before, ...(error instanceof SavCrmReadError ? { transport: error.diagnostic } : {}) });
       // An incomplete response never becomes an empty successful search.
-      return { status, data: empty, observedAt };
+      return { status, data: empty, observedAt, ...(options.includeFailureCode ? { failureCode: reason } : {}) };
     }
   }
   async function pages(path: string, signal: AbortSignal, body?: Record<string, unknown>) {
@@ -118,7 +119,7 @@ export function createSavIntakeHubspotReaders(options: {
   function contact(row: RecordRow): IntakeContact {
     if (row.archived) throw new ReadFault("partial", "archived_contact");
     if (!Object.hasOwn(row.properties, "email") || !Object.hasOwn(row.properties, "hs_additional_emails")) throw new ReadFault("partial", "aliases_unavailable");
-    return intakeContactSchema.parse({ id: row.id, emails: unique([row.properties.email ?? "", ...(row.properties.hs_additional_emails ?? "").split(";")].map(address).filter(Boolean)).sort() });
+    return intakeContactSchema.parse({ id: row.id, ...(options.includeContactCreatedAt ? { createdAt: iso(row.createdAt) } : {}), emails: unique([row.properties.email ?? "", ...(row.properties.hs_additional_emails ?? "").split(";")].map(address).filter(Boolean)).sort() });
   }
   async function batch(type: "tickets" | "notes" | "emails", ids: string[], properties: readonly string[], signal: AbortSignal) {
     const selected = unique(ids).sort(); if (!selected.length) return [];

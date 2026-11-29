@@ -17,6 +17,6 @@ export function encodeSimpleWireFixture(value: unknown, refs: SimpleWireReferenc
     j: list(out.tickets, t => ({ t: ref("tickets", t.ticketId), r: t.relation, w: t.why, e: references("sources", t.sourceIds) })),
     x: list(out.missing, m => ({ k: m.kind, w: m.why })),
     w: out.rationale,
-    ...Object.fromEntries(["images", "imageRequirements", "unreadAttachmentRequirements"].filter(key => Object.hasOwn(out, key)).map(key => [key, out[key]])),
+    ...Object.fromEntries(["images", "imageRequirements", "unreadAttachmentRequirements", "routing"].filter(key => Object.hasOwn(out, key)).map(key => [key, out[key]])),
   };
 }

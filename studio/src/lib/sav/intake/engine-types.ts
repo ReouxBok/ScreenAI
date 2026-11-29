@@ -22,7 +22,7 @@ export const intakeMessageSchema = z.object({
   unreadAttachments: z.array(z.object({ sourceId: ref, reason: savAttachmentReasonSchema }).strict()).min(1).max(20).optional(),
 }).strict();
 export type IntakeMessage = z.infer<typeof intakeMessageSchema>;
-export const intakeContactSchema = z.object({ id, emails: z.array(z.email()).min(1).max(50) }).strict();
+export const intakeContactSchema = z.object({ id, emails: z.array(z.email()).min(1).max(50), createdAt: z.iso.datetime().optional() }).strict();
 export type IntakeContact = z.infer<typeof intakeContactSchema>;
 export const intakeAssociationSchema = z.object({
   fromContactId: id, toContactId: id, typeId: z.number().int().nonnegative(),
@@ -40,7 +40,7 @@ export const intakeHistorySchema = z.array(z.object({
   id: ref, kind: z.enum(["note", "email", "stage"]), text: z.string().max(100_000), at: z.iso.datetime(),
 }).strict()).max(100);
 export type IntakeHistory = z.infer<typeof intakeHistorySchema>;
-export type ReadResult<T> = { status: "complete" | "partial" | "failed"; data: T; observedAt: string; reconstructedAsOf?: string };
+export type ReadResult<T> = { status: "complete" | "partial" | "failed"; data: T; observedAt: string; reconstructedAsOf?: string; failureCode?: string };
 export const messageAnalysisSchema = z.object({
   messageId: z.uuid(),
   nature: z.enum(["request", "newsletter", "information", "indeterminate"]).optional(),
@@ -67,7 +67,7 @@ export const issueAssessmentSchema = z.object({
   investigationComplete: z.boolean(),
   tickets: z.array(z.object({
     ticketId: id, relation: z.enum(["same", "different", "partial", "unknown"]),
-    requestIds: z.array(ref).max(15), evidenceIds: z.array(ref).min(1).max(100),
+    requestIds: z.array(ref).max(16), evidenceIds: z.array(ref).min(1).max(100),
   }).strict()).max(20),
 }).strict();
 export type IssueAssessment = z.infer<typeof issueAssessmentSchema>;
@@ -109,6 +109,7 @@ export type EnginePolicy = {
   toValidate?: import("./to-validate-rules").SavIntakeToValidatePolicy;
 };
 export type IntakeAdapters = {
+  verifyAcknowledgementCase?(signal: AbortSignal): Promise<import("./ack-ticket-store").IntakeAcknowledgementCase | null>;
   analyseMessage(input: { message: IntakeMessage; conversation: readonly IntakeMessage[]; identificationContinuation?: EngineInput["identificationContinuation"] }, signal: AbortSignal): Promise<MessageAnalysis>;
   findContactsByEmail(email: string, signal: AbortSignal): Promise<ReadResult<IntakeContact[]>>;
   directAssociations(contactId: string, signal: AbortSignal): Promise<ReadResult<IntakeAssociation[]>>;
@@ -154,13 +155,14 @@ export type IntakePlan = {
   candidateTicketIds?: string[];
   // Provider-independent creation intent. The future writer must reuse the existing
   // savSupportTicketProperties mapper; this is not a HubSpot POST payload.
-  newTicket?: { contactId: string; title: string; description: string; requestIds: string[];
+  newTicket?: { contactId: string | null; title: string; description: string; requestIds: string[];
     pipeline: "support"; stage: "new"; source: "email"; owner: "leave_unassigned" };
   originalThreadId: string; originalRecipientEmails: string[];
   referenceMode: EngineInput["mode"];
   readCalls: number;
   /** SAV-128: what became of an acknowledgement given `acknowledgementTicket` (outside the fingerprint; shown by the console). */
   acknowledgementTicket?: import("./ack-ticket").SavAckTicketOutcome;
+  acknowledgementV2?: import("./ack-ticket-store").IntakeAcknowledgementCase;
   /** SAV-139: HubSpot answer for the sender, read only when V1 saw no classifiable request and a switch needs it (outside the fingerprint). */
   senderContact?: import("./to-validate-rules").SavIntakeSenderContact;
   effects: "not_connected";

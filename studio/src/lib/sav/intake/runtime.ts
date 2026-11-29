@@ -9,7 +9,7 @@ import { createIntakeModelDispatcher } from "./model-dispatch";
 import { prepareIntakeAttachments, intakeInputWithAttachments, finishIntakeAttachmentRead } from "./attachments";
 import { intakeMessageHistorical, intakeLaunchMatches, parkLaunchedIntakeMessage } from "./launch-boundary";
 import { recordAcceptedIntakeSemantics,reuseAcceptedIntakeSemantics,SAV_INTAKE_SEMANTIC_RECORD_REVISION } from "./semantic-records";
-import { newReadRecovery, recoverableIntakeReads, intakeReadRetryable, DEFAULT_INTAKE_READ_RECOVERY } from "./read-recovery";
+import { newReadRecovery, recoverableIntakeReads, intakeReadRetryable, intakeCrmTransientFailure, DEFAULT_INTAKE_READ_RECOVERY } from "./read-recovery";
 import { publicIntakeSchemaIssues } from "./schema-diagnostics";
 import type { EngineInput, MessageAnalysis } from "./engine-types";
 import type { IntakeReadTrace } from "./hubspot-readers";
@@ -19,7 +19,7 @@ import { intakeAutomationAdapters } from "./automated-message";
 import { SAV_INTAKE_NOISE_RESOURCE, savIntakeNoiseLogLine } from "./noise-filter";
 import { evaluateIntakeNoise } from "./noise-filter-runtime";
 import { decideIntakeRouting, intakeRoutingModelFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingLogLine } from "./routing-rules";
-import { savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeToValidatePolicy } from "./to-validate-rules";
+import { savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import type { IntakeLease } from "./runtime-store";
 import { intakeCrmEvidenceFingerprint, recordIntakeCrmReads } from "./crm-evidence-fingerprint";
 import { intakeResumeHoldReason, intakeResumeProof, newIntakeResumeObservation, observeIntakeReads } from "./resume-progress";
@@ -37,7 +37,7 @@ import { observeSavOther, readSavOtherConfiguration } from "../other-observation
 import { assertSavIntakeObservation, savIntakeRuntimeConfig, SAV_INTAKE_RUNTIME_REVISION,
   type IntakeRuntimeConfig, type IntakeRuntimePayload } from "./runtime-contract";
 import { assertSavIntakeLease, catchupSavIntake, checkpointSavIntakeRun, claimSavIntakeRun, enqueueSavIntakeMessage, failSavIntakeRun,
-  pendingSavIntakeRuns, readSavIntakeBudget, reconcileConfinedIntakeUsage, reserveSavIntakeCall, saveSavIntakeResult, intakeTransientRetries, scheduleSavIntakeTransientRetry } from "./runtime-store";
+  pendingSavIntakeRuns, readSavIntakeBudget, reconcileConfinedIntakeUsage, reserveSavIntakeCall, saveSavIntakeResult, intakeTransientRetries, intakeCrmTransientRetries, SAV_INTAKE_CRM_RETRY_DELAYS, scheduleSavIntakeTransientRetry } from "./runtime-store";
 
 /** Enqueue only: ingestion never invokes CRM/model or marks a mail processed. */
 export async function enqueueConfiguredSavIntake(messageId: string) {
@@ -176,7 +176,8 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
       if (next !== lease.input) { lease.input = next; payload.input = lease.input; }
       await writeCheckpoint();
     }
-    const crm = createSavIntakeHubspotReaders({ onRead: trace => { if(trace.status!=="complete")readFailure=trace;traces.push(trace); checkpoint(); }, network: async (url, init) => {
+    const crm = createSavIntakeHubspotReaders({ includeContactCreatedAt: savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()),
+      includeFailureCode: savIntakeZeroToValidateEnabled(env()), onRead: trace => { if(trace.status!=="complete")readFailure=trace;traces.push(trace); checkpoint(); }, network: async (url, init) => {
       await live();
       const signal = AbortSignal.any([controller.signal, ...(init?.signal ? [init.signal] : [])]);
       return network(url, { ...init, signal, redirect: "error", headers: { ...Object.fromEntries(new Headers(init?.headers)), Authorization: `Bearer ${env().HUBSPOT_ACCESS_TOKEN}` } });
@@ -196,7 +197,9 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     // SAV-92: the ticket of the Gmail thread (or a person's choice) keeps the larger history share.
     const historyPriorityTicketIds = [lease.threadTicketId, lease.input.humanResolution?.ticketId];
     const semanticReader = simple ? createSavIntakeSimpleReaders({ model: config.model, call, crm: reads, policy: config.policy, provenance: lease.provenance, historyPriorityTicketIds,
-      ...(config.routing ? { routing: true, ...(savIntakeSafeArchiveEnabled(env()) ? { routingSafeArchive: true } : {}) } : {}),
+      ...(savIntakeThreadAlwaysLinkEnabled(env()) ? { threadTicketId: lease.threadTicketId ?? null } : {}),
+      zeroToValidate: savIntakeZeroToValidateEnabled(env()),
+      ...(config.routing || savIntakeZeroToValidateEnabled(env()) ? { routing: true, ...(savIntakeSafeArchiveEnabled(env()) || savIntakeZeroToValidateEnabled(env()) ? { routingSafeArchive: true } : {}) } : {}),
       ...(savIntakeCitationRepairEnabled(env()) ? { citationRepair: true } : {}), ...(savIntakeBoundedConversationEnabled(env()) ? { boundedConversation: true } : {}),
       ...(attachments?.complete ? { attachments: { prepared: attachments.prepared, onRead: observations => {
         attachments.state.read = { ...attachments.state.read, observations, state: "complete", completedAt: new Date().toISOString() };
@@ -210,7 +213,7 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
       attachments.state.read = { ...attachments.state.read, observations, state: "complete", completedAt: new Date().toISOString() };
       payload.attachments = attachments.state;
       checkpoint();
-    } } } : {}), ...(savAckClosureEnabled(env()) ? { ackClosure: true } : {}), ...(config.routing ? { routing: true, ...(savIntakeSafeArchiveEnabled(env()) ? { routingSafeArchive: true } : {}) } : {}),
+    } } } : {}), ...(savAckClosureEnabled(env()) ? { ackClosure: true } : {}), ...(config.routing || savIntakeZeroToValidateEnabled(env()) ? { routing: true, ...(savIntakeSafeArchiveEnabled(env()) || savIntakeZeroToValidateEnabled(env()) ? { routingSafeArchive: true } : {}) } : {}),
       ...(savIntakeCitationRepairEnabled(env()) ? { citationRepair: true } : {}), model: config.model, call, provenance: lease.provenance, onValidatedEvidence: evidence => captureRequestQuotes(payload, evidence), onTrace: trace => {
       semanticFailureReason = trace.errorCode ?? undefined;
       if (trace.budgetLimit) readerBudgetLimit = trace.budgetLimit;
@@ -228,9 +231,15 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
       { threadId: lease.input.message.threadId, threadTicketId: lease.threadTicketId }, env()).catch(() => undefined);
     // SAV-139: the « À valider » switches and the thread facts they need (absent with every switch off: today's engine).
     const toValidateSwitches = savIntakeToValidatePolicy(env());
-    const toValidate = toValidateSwitches && savIntakeToValidatePolicy(env(), { threadTicketId: lease.threadTicketId,
-      threadV2Case: toValidateSwitches.threadAck ? await (await import("./ack-ticket-store")).intakeThreadV2CaseFact({ threadId: lease.input.message.threadId, threadTicketId: lease.threadTicketId }) : false });
-    payload.plan = await withSavAiBudget(() => planSavIntake(lease.input, { ...reads, ...semantic }, { ...otherPolicy, ...(quotedMailboxReply ? { quotedMailboxReply: true as const } : {}), ...(quotedTeamReply ? { quotedTeamReply: true as const } : {}),
+    const zeroToValidate = toValidateSwitches?.zeroToValidate === true;
+    const crmRetriesExhausted = zeroToValidate && await intakeCrmTransientRetries(lease.run.messageId) >= SAV_INTAKE_CRM_RETRY_DELAYS.length;
+    const toValidateFacts = toValidateSwitches && savIntakeToValidatePolicy(env(), { threadTicketId: lease.threadTicketId,
+      ...(zeroToValidate ? { deliveryReport: savIntakeDeliveryReport(payload.noise, lease.run.messageId), sourceSubject: lease.provenance.get(lease.run.messageId)?.subject ?? undefined } : {}),
+      threadV2Case: (toValidateSwitches.threadAck || toValidateSwitches.threadAlwaysLink || toValidateSwitches.zeroToValidate) ? await (await import("./ack-ticket-store")).intakeThreadV2CaseFact({ threadId: lease.input.message.threadId, threadTicketId: lease.threadTicketId }) : false });
+    const toValidate = crmRetriesExhausted ? { ...toValidateFacts, crmRetriesExhausted: true as const } : toValidateFacts;
+    const verifyAcknowledgementCase = toValidate?.threadV2Case && (toValidate.threadAlwaysLink || zeroToValidate)
+      ? async (signal: AbortSignal) => (await import("./ack-ticket-store")).verifyIntakeAcknowledgementCase(lease.input.message, reads, signal) : undefined;
+    payload.plan = await withSavAiBudget(() => planSavIntake(lease.input, { ...reads, ...semantic, verifyAcknowledgementCase }, { ...otherPolicy, ...(quotedMailboxReply ? { quotedMailboxReply: true as const } : {}), ...(quotedTeamReply ? { quotedTeamReply: true as const } : {}),
       ...(acknowledgementTicket ? { acknowledgementTicket } : {}), ...(toValidate ? { toValidate } : {}) },
       // SAV-92: CRM reads keep 10 s each; the model gets the whole shared AI allowance, exactly like the comparison campaign.
       { timeoutMs: 10_000, modelTimeoutMs: SAV_INTAKE_ANALYSIS_TIMING.modelMs }, () => new Date()));
@@ -247,7 +256,10 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     budgetLimit();
     finishIntakeAttachmentRead(payload.attachments,attachmentFailureReason(payload.reason,dispatcher.uncertain));
     const state = payload.plan.decision.disposition.kind === "collect_context" && payload.plan.progress.kind !== "human_choice" ? "waiting" : "observed";
-    if (state==="waiting" && readFailure && intakeReadRetryable(readFailure.reason) && payload.semantics?.records.some(r=>r.method==="analyseMessage")) {
+    const crmTransient = zeroToValidate && !crmRetriesExhausted && state === "waiting" && readFailure && intakeCrmTransientFailure(readFailure.reason)
+      && payload.plan.decision.disposition.kind === "collect_context"
+      && payload.plan.decision.disposition.reasons.some(reason => ["contact_lookup_failed", "contact_lookup_incomplete", "association_incomplete", "ticket_search_incomplete", "history_incomplete"].includes(reason));
+    if (!crmTransient && state==="waiting" && readFailure && intakeReadRetryable(readFailure.reason) && payload.semantics?.records.some(r=>r.method==="analyseMessage")) {
       const recovery=payload.readRecovery!, limits=config.readRecovery??DEFAULT_INTAKE_READ_RECOVERY;
       recovery.operation=readFailure.operation;recovery.code=readFailure.reason!;
       recovery.retryAt=new Date(Date.now()+limits.delayMs*2**recovery.attempts).toISOString();
@@ -255,17 +267,20 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     } else if(lease.recoveringRead) {payload.readRecovery!.state=state==="waiting"?"invalidated":"complete";payload.readRecovery!.cache=[];}
     else delete payload.readRecovery;
     // The wait ends on an incomplete CRM read that the read-recovery path does not own (it keeps its own bounded retries and never needs this): remember what was read, so a resume can tell whether the CRM moved.
-    if (state === "waiting" && readFailure && !payload.readRecovery) {
+    if (state === "waiting" && readFailure && !payload.readRecovery && !crmTransient) {
       const proof = intakeResumeProof(observation, { configHash: config.configHash, sourceHash: lease.sourceHash, incomplete: readFailure.reason ?? readFailure.operation });
       if (proof) payload.resumeProof = proof;
     }
     // V1 routing (23/11). Off: nothing computed. Shadow and live: the decision is stored on the run and logged; it never changes this analysis. Only the
     // live effect (`routing-store.ts`, after the projection) may forward or archive, and it re-reads every fact first.
-    if (config.routing) routeIntakeAnalysis(payload, lease, config.routing, state, Boolean(quotedMailboxReply || quotedTeamReply), savIntakeSafeArchiveEnabled(env()));
+    if (config.routing) routeIntakeAnalysis(payload, lease, config.routing, state, Boolean(quotedMailboxReply || quotedTeamReply),
+      savIntakeSafeArchiveEnabled(env()) || zeroToValidate, zeroToValidate,
+      Boolean(quotedMailboxReply || toValidate?.threadV2Case || lease.input.conversation.data.some(message => message.direction === "outbound")));
     await saveSavIntakeResult(lease, config, payload, state);
     if (payload.routing) await (await import("./routing-store")).recordIntakeRoutingDecision(payload.routing).catch(() => undefined);
     // A provider outage is retried automatically at a durable due time, not left to wait.
-    const transientRetry = state === "waiting" && !dispatcher.uncertain && payload.readRecovery?.state !== "scheduled" && intakeTransientFailure(payload.reason)
+    const transientRetry = crmTransient && !dispatcher.uncertain ? await scheduleSavIntakeTransientRetry(runId, readFailure!.reason!, new Date(), "crm")
+      : state === "waiting" && !dispatcher.uncertain && payload.readRecovery?.state !== "scheduled" && intakeTransientFailure(payload.reason)
       ? await scheduleSavIntakeTransientRetry(runId, payload.reason!) : null;
     if(payload.readRecovery?.state==="scheduled")await (await import("./read-recovery-wake")).requestReadRecoveryWake(runId,{env:env(),start:deps.startReadRecovery});
     const retryFormat = state === "waiting" && lease.run.attempts === 1 && attachments?.complete
@@ -336,17 +351,17 @@ export async function reconcileSavIntakeRuntime(options: { deadlineMs?: number }
 
 /** V1 routing (23/11): the decision of this analysed mail, stored on the run and logged (codes, class and team recipient only). Pure apart from the log
  * line; never throws (a failure only leaves the routing absent, i.e. today's path). */
-function routeIntakeAnalysis(payload: IntakeRuntimePayload, lease: Pick<IntakeLease, "run" | "input" | "threadTicketId" | "provenance">, mode: "shadow" | "live", state: "observed" | "waiting", quotedReply: boolean, safeArchiveOn = false) {
+function routeIntakeAnalysis(payload: IntakeRuntimePayload, lease: Pick<IntakeLease, "run" | "input" | "threadTicketId" | "provenance">, mode: "shadow" | "live", state: "observed" | "waiting", quotedReply: boolean, safeArchiveOn = false, zeroToValidate = false, supportReply = false) {
   try {
     const messageId = lease.run.messageId, input = lease.input;
     const model = intakeRoutingModelFromSemantics(payload.semantics, messageId);
     // SAV-139: server-checked safe-archive facts, only with `SAV_INTAKE_SAFE_ARCHIVE=on` (absent: today's rule).
     const safeArchive = safeArchiveOn ? savIntakeSafeArchiveFacts({ plan: payload.plan, message: { ...input.message, subject: lease.provenance.get(messageId)?.subject ?? null }, routing: model,
       deliveryReport: savIntakeDeliveryReport(payload.noise, messageId) }) : null;
-    const decision = decideIntakeRouting({ messageId, analysisWaiting: state !== "observed", ...(safeArchive ? { safeArchive } : {}),
+    const decision = decideIntakeRouting({ messageId, analysisWaiting: state !== "observed", ...(safeArchive ? { safeArchive } : {}), ...(zeroToValidate ? { zeroToValidate: true } : {}),
       model, plan: intakeRoutingPlanFacts(payload.plan),
       thread: { conversationLength: input.conversation.status === "complete" ? input.conversation.data.length : Number.POSITIVE_INFINITY,
-        ticketId: lease.threadTicketId ?? null, quotedReply,
+        ticketId: lease.threadTicketId ?? null, quotedReply, ...(zeroToValidate ? { supportReply } : {}),
         humanContext: Boolean(input.message.operatorInformation || input.humanResolution || input.priorRequestReview || lease.run.humanChoiceCiphertext) } });
     payload.routing = { ...decision, mode, performed: false };
     console.info(savIntakeRoutingLogLine(mode, decision));

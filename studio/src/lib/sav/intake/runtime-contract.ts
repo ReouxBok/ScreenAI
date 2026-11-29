@@ -12,7 +12,7 @@ import { savAckClosureEnabled } from "./ack-closure-rules";
 import { SAV_ACK_CLOSURE_REVISION } from "./ack-closure-guidelines";
 import { SAV_INTAKE_ROUTING_REVISION, savIntakeRoutingMode } from "./routing-rules";
 import { SAV_INTAKE_BOUNDED_CONVERSATION_REVISION, SAV_INTAKE_CITATION_REPAIR_REVISION, SAV_INTAKE_SAFE_ARCHIVE_REVISION, savIntakeBoundedConversationEnabled,
-  savIntakeCitationRepairEnabled, savIntakeSafeArchiveEnabled } from "./to-validate-rules";
+  savIntakeCitationRepairEnabled, savIntakeSafeArchiveEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 
 export const SAV_INTAKE_RUNTIME_REVISION = "sav-intake-runtime-2026-10-21.v1";
 export const intakeRuntimeHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -70,6 +70,8 @@ export function intakeRuntimeConfigurationHash(p: z.infer<typeof savIntakeRuntim
     // SAV-95: the closure guideline changes the understanding prompt, so `SAV_ACK_CLOSE=on` is a new launch configuration; off keeps the previous hash.
     ...(savAckClosureEnabled(env) ? { ackClosure: SAV_ACK_CLOSURE_REVISION } : {}),
     // V1 routing: shadow and live add the routing guideline to the understanding prompt (a new launch configuration); off keeps the previous hash.
+    ...(savIntakeThreadAlwaysLinkEnabled(env) ? { threadAlwaysLink: true } : {}),
+    ...(savIntakeZeroToValidateEnabled(env) ? { zeroToValidate: true } : {}),
     ...(savIntakeRoutingMode(env) !== "off" ? { routing: SAV_INTAKE_ROUTING_REVISION } : {}),
     // SAV-139: the safe-archive guideline changes the understanding prompt, only with routing on; off keeps the previous hash.
     ...(savIntakeRoutingMode(env) !== "off" && savIntakeSafeArchiveEnabled(env) ? { routingSafeArchive: SAV_INTAKE_SAFE_ARCHIVE_REVISION } : {}),
@@ -137,4 +139,9 @@ export type IntakeRuntimePayload = {
 };
 export function assertSavIntakeObservation(plan: IntakePlan) {
   if (plan.effects !== "not_connected" || plan.steps.some(step => step.status !== "not_dispatched")) throw Error("SAV_INTAKE_RUNTIME_EFFECT_REJECTED");
+  const disposition = plan.decision.disposition;
+  const noteHash = disposition.kind === "sender_ticket" ? disposition.renderedNoteHash : disposition.kind === "ticket" ? disposition.triageNoteHash : undefined;
+  if (noteHash && (!plan.noteText || createHash("sha256").update(plan.noteText).digest("base64url") !== noteHash))
+    throw Error("SAV_INTAKE_TRIAGE_NOTE_INVALID");
+  if (disposition.kind === "sender_ticket" && plan.newTicket?.contactId !== null) throw Error("SAV_INTAKE_SENDER_TICKET_INVALID");
 }

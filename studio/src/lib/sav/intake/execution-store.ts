@@ -5,12 +5,12 @@ import { intakeConsoleInstalled } from "./console-capability";
 import { intakeRunConfigurationBound, intakeHumanRefused } from "./human-binding";
 import { createHash, randomUUID } from "node:crypto";
 import {canAccessSav} from "../access";
-import {executionPolicySchema} from "./execution-policy";
+import {executionPolicySchema, intakeExecutionConfig, readIntakeExecutionAuthority} from "./execution-policy";
 import { and, desc, eq, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { staffUsers,savMailboxes,savIntakeHumanEvents,savIntakeExecutionPolicies,savActions, savThreads, savMessages, savIntakeRuns, savSyncState, savIntakeExecutions, savIntakeEffects, savIntakeEffectJournal, savIntakeOccupations, savIntakeExecutionBudget, savIntakeIdentityEpisodes, savIntakeEffectRevisions } from "@/db/schema";
 import { encryptSavPayload, decryptSavPayload } from "../crypto";
-import { intakeRuntimeHash, assertSavIntakeObservation } from "./runtime-contract";
+import { intakeRuntimeHash, assertSavIntakeObservation, savIntakeRuntimeConfig } from "./runtime-contract";
 import { readSavIntakeCurrent, savIntakeSourceSnapshot, intakeSourceMatches, intakeRecordedSourceHash } from "./runtime-store";
 import { savIntakeDecisionSchema } from "./contract";
 import { savIntakePlanFingerprint } from "./engine";
@@ -161,7 +161,7 @@ export async function admitIntakeExecution(runId: string, options: ExecutionOpti
     // Expired observations keep their dates. Before any mutation the writer makes
     // a full authoritative CRM/Gmail/source revalidation of the unchanged facts.
     const plan = current.payload.plan;
-    if (!plan || !["ticket", "request_identification"].includes(plan.decision.disposition.kind))
+    if (!plan || !["ticket", "sender_ticket", "request_identification"].includes(plan.decision.disposition.kind))
         return null;
     if (plan.decision.disposition.kind === "request_identification"
         && (current.payload.input as {humanResolution?:{suppressOutbound?:boolean}} | undefined)?.humanResolution?.suppressOutbound) return null;
@@ -367,7 +367,7 @@ export async function expandExecutionScope(lease: ExecutionLease, keys: string[]
         }).where(eq(savIntakeExecutions.id, lease.row.id));
     });
 }
-export async function activeExecutionEffects(id: string, tx: Pick<ReturnType<typeof requireDb>, "select"> = requireDb()) {
+export async function activeExecutionEffects(id: string, tx: Pick<ReturnType<typeof requireDb>, "select"> = requireDb(), forUpdate = false) {
     const installed = await intakeConsoleInstalled(tx);
     if (!installed) {
       const proof = await tx.select({ id: savIntakeRuns.id }).from(savIntakeRuns).innerJoin(savIntakeExecutions, eq(savIntakeExecutions.runId, savIntakeRuns.id))
@@ -375,9 +375,45 @@ export async function activeExecutionEffects(id: string, tx: Pick<ReturnType<typ
       if (proof.length) return fault("CONSOLE_MIGRATION_REQUIRED");
     }
     const active = installed ? sql`not exists (select 1 from sav.intake_effect_revisions r where r.effect_id=${savIntakeEffects.id} and not r.active)` : undefined;
-    return tx.select().from(savIntakeEffects).where(and(eq(savIntakeEffects.executionId, id), active)).orderBy(savIntakeEffects.createdAt, savIntakeEffects.id);
+    const effects = tx.select().from(savIntakeEffects)
+        .where(and(eq(savIntakeEffects.executionId, id), sql`${savIntakeEffects.businessKey} not like 'retired:%'`, active))
+        .orderBy(savIntakeEffects.createdAt, savIntakeEffects.id);
+    return forUpdate ? effects.for("update") : effects;
 }
 export async function getExecutionEffects(id: string) { return activeExecutionEffects(id); }
+const ticketEffectKinds = ["ticket_create", "note_create", "note_associate", "email_create", "email_associate", "stage_new"];
+function neverDispatchedTicketEffect(effect: Effect) {
+    return ticketEffectKinds.includes(effect.kind) && effect.state === "planned" && !effect.dispatchedAt && !effect.dispatchToken
+        && !effect.ackCiphertext && !effect.confirmedAt && !effect.verificationCiphertext && !effect.reconcileAttempts && !effect.nextReconcileAt;
+}
+
+// Keep the effect row and its audit references. Its former key becomes available only
+// in the same locked transaction that archives the never-dispatched intent.
+async function retireTicketEffects(tx: ExecutionTx, executionId: string, effects: Effect[], reason: "sender_fallback_ineligible" | "analysis_replaced", runId: string) {
+    if (!effects.every(neverDispatchedTicketEffect)) return fault("VERSION_INCOMPATIBLE");
+    for (const effect of effects) {
+        await executionJournal(tx, executionId, "undispatched_intent_retired", { reason, runId, businessKey: effect.businessKey,
+            intentHash: effect.intentHash, intent: decryptSavPayload(effect.intentCiphertext) }, effect.id);
+        await tx.update(savIntakeEffects).set({ businessKey: `retired:${effect.id}` }).where(eq(savIntakeEffects.id, effect.id));
+    }
+}
+
+export async function rejectUndispatchedSenderFallback(lease: ExecutionLease) {
+    const payload = await requireDb().transaction(async tx => {
+        const row = await assertExecutionLocal(tx, lease);
+        const effects = await activeExecutionEffects(row.id, tx, true);
+        if (effects.some(effect => !neverDispatchedTicketEffect(effect))) return null;
+        await retireTicketEffects(tx, row.id, effects, "sender_fallback_ineligible", lease.payload.lastRunId);
+        const next: ExecutionPayload = { ...lease.payload, senderFallbackRejected: true };
+        delete next.senderFallback;
+        await tx.update(savIntakeExecutions).set({ payloadCiphertext: encryptSavPayload(next) }).where(eq(savIntakeExecutions.id, row.id));
+        return next;
+    });
+    if (!payload) return false;
+    lease.payload = payload;
+    return true;
+}
+
 export async function ensureExecutionEffect(lease: ExecutionLease, intent: EffectIntent) {
     return requireDb().transaction(async (tx) => {
         await assertExecutionLocal(tx, lease);
@@ -410,7 +446,7 @@ export async function markEffectDispatched(lease: ExecutionLease, effect: Effect
         await assertExecutionLocal(tx, lease);
         const [row] = await tx.update(savIntakeEffects).set({
             state: "dispatched", dispatchToken: lease.token, dispatchedAt: new Date()
-        }).where(and(eq(savIntakeEffects.id, effect.id), eq(savIntakeEffects.state, "planned"))).returning();
+        }).where(and(eq(savIntakeEffects.id, effect.id), eq(savIntakeEffects.businessKey, effect.businessKey), eq(savIntakeEffects.state, "planned"))).returning();
         if (!row)
             return fault("RECONCILIATION_REQUIRED");
         await executionJournal(tx, lease.row.id, "dispatched", {
@@ -568,12 +604,19 @@ const crmRows = (executionId: SQL | string, kind: string) => sql`from sav.intake
 /** SQL twin of the schedule written by endExecutionPass, read from the durable journal so
  * it survives deployments: a waiting execution is due when no review is required, the
  * recheck bound is not reached and its delay elapsed, or when a newer run exists. */
-export function crmRecheckDueSql(executionId: SQL, messageId: SQL) {
+export function crmRecheckDueSql(executionId: SQL, messageId: SQL, rerunUndispatched = process.env.SAV_INTAKE_ZERO_TO_VALIDATE === "on") {
     const count = sql`(select count(*) ${crmRows(executionId, CRM_RECHECK_JOURNAL)})`, last = sql`(select max(c.created_at) ${crmRows(executionId, CRM_RECHECK_JOURNAL)})`;
     const lastCrm = sql`(select max(c.created_at) from sav.intake_effect_journal c where c.execution_id=${executionId} and c.kind in (${CRM_RECHECK_JOURNAL}, ${CRM_REVIEW_JOURNAL}))`;
+    const newerUndispatched = rerunUndispatched ? sql`or exists(select 1 from sav.intake_runs r
+        join sav.intake_executions e on e.id=${executionId}
+        where r.message_id=${messageId} and r.is_current and r.state='observed' and r.version>e.run_version
+          and not exists(select 1 from sav.intake_effects f where f.execution_id=e.id and f.business_key not like 'retired:%'
+            and (f.kind not in (${sql.join(ticketEffectKinds.map(kind => sql`${kind}`), sql`, `)}) or f.state<>'planned' or f.dispatched_at is not null or f.dispatch_token is not null
+              or f.ack_ciphertext is not null or f.confirmed_at is not null or f.verification_ciphertext is not null
+              or f.reconcile_attempts<>0 or f.next_reconcile_at is not null)))` : sql``;
     return sql`((not exists(select 1 ${crmRows(executionId, CRM_REVIEW_JOURNAL)}) and (${count}=0 or (${count}<${CRM_RECHECK_POLICY.maxRechecks}
         and ${last}<=now()-(interval '1 millisecond' * ${CRM_RECHECK_POLICY.baseDelayMs} * power(2, ${count}-1)))))
-        or exists(select 1 from sav.intake_runs r where r.message_id=${messageId} and r.is_current and r.created_at>${lastCrm}))`;
+        or exists(select 1 from sav.intake_runs r where r.message_id=${messageId} and r.is_current and r.created_at>${lastCrm}) ${newerUndispatched})`;
 }
 async function crmRecheckState(tx: ExecutionTx, lease: ExecutionLease, crm: CrmRecheckDecision, now: Date) {
     const [row] = await tx.select({ count: sql<number>`count(*)::int` }).from(savIntakeEffectJournal).where(and(eq(savIntakeEffectJournal.executionId, lease.row.id),
@@ -759,7 +802,28 @@ export async function adoptCurrentExecutionVersion(lease: ExecutionLease, option
     if (facts(current.payload.input) !== facts(lease.payload.input))
         return fault("VERSION_INCOMPATIBLE");
     const dispatched = effects.filter(e => e.state === "confirmed");
+    const zero = options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on";
+    const intentChanged = zero
+        && intakeRuntimeHash({ disposition: old.decision.disposition, ticket: old.newTicket, note: old.noteText })
+           !== intakeRuntimeHash({ disposition: next.decision.disposition, ticket: next.newTicket, note: next.noteText });
+    const replaceIntent = zero && !dispatched.length && (intentChanged || lease.payload.runtimeConfigHash !== options.runtime.configHash);
+    if (replaceIntent) {
+        const runtime = savIntakeRuntimeConfig(options.env()), config = intakeExecutionConfig(options.env());
+        if (!config || runtime?.configHash !== options.runtime.configHash || lease.row.policyId !== config.policyId
+            || lease.row.policyHash !== config.policyHash || lease.payload.authorityContinuityId || options.signal.aborted)
+            return fault("VERSION_INCOMPATIBLE");
+        const { policy } = await readIntakeExecutionAuthority(config);
+        assertSavIntakeObservation(next);
+        const d = savIntakeDecisionSchema.parse(next.decision).disposition;
+        if (policy.enginePolicyHash !== runtime.policyHash || policy.resourcesHash !== runtime.resourcesHash
+            || policy.mailboxId !== runtime.mailboxId || policy.budgetProfile !== runtime.budgetProfile
+            || policy.admission.kind === "qualification" && !policy.admission.runIds.includes(current.id)
+            || (d.kind !== "ticket" && d.kind !== "sender_ticket")
+            || next.decision.messageId !== current.messageId || savIntakePlanFingerprint(next) !== next.fingerprint
+            || d.requiredPermissions.some(permission => !policy.mutations.includes(permission))) return fault("VERSION_INCOMPATIBLE");
+    }
     if (dispatched.length) {
+        if (intentChanged && effects.some(effect => effect.state === "planned")) return fault("VERSION_INCOMPATIBLE");
         const a = old.decision.disposition, b = next.decision.disposition;
         const create = dispatched.find(e => e.kind === "ticket_create"), createdId = create?.ackCiphertext ? decryptSavPayload<EffectAck>(create.ackCiphertext).id : null;
         const target = a.kind === "ticket" ? (a.target.operation === "create" ? createdId : a.target.ticketId) : null;
@@ -768,13 +832,7 @@ export async function adoptCurrentExecutionVersion(lease: ExecutionLease, option
         // Keep the admitted operation and exact intents; the new interpretation is
         // a compatibility witness, never an instruction to create the ticket again.
     }
-    else {
-        lease.payload.plan = next;
-        lease.payload.input = current.payload.input;
-        delete lease.payload.baseline;
-        if (current.payload.crmEvidence) lease.payload.originalCrm = current.payload.crmEvidence; else delete lease.payload.originalCrm;
-    }
-    await requireDb().transaction(async (tx) => {
+    const adopted = await requireDb().transaction(async (tx) => {
         await admissionLock(tx);
         const [row] = await tx.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, lease.row.id)).for("update");
         const [thread] = await tx.select().from(savThreads).where(eq(savThreads.id, lease.row.threadId)).for("update");
@@ -782,17 +840,37 @@ export async function adoptCurrentExecutionVersion(lease: ExecutionLease, option
         const [run] = await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, current.id));
         if (row?.leaseToken !== lease.token || thread?.aiPaused || !m || executionMessageHash(m) !== lease.payload.local.messageHash || !run?.isCurrent || !intakeSourceMatches(await savIntakeSourceSnapshot(tx, m, new Date()), run.sourceHash) || run.humanChoiceCiphertext !== lease.payload.local.humanChoice)
             return fault("VERSION_INCOMPATIBLE");
-        const prior = lease.payload.lastRunId;
-        lease.payload.lastRunId = run.id;
-        lease.payload.acceptedFingerprint = next.fingerprint;
-        lease.payload.local.sourceHash = run.sourceHash;
-        await tx.update(savIntakeExecutions).set({
-            runId: run.id, runVersion: run.version, payloadCiphertext: encryptSavPayload(lease.payload)
-        }).where(eq(savIntakeExecutions.id, row.id));
+        const payload: ExecutionPayload = { ...lease.payload, lastRunId: run.id, acceptedFingerprint: next.fingerprint,
+            local: { ...lease.payload.local, sourceHash: run.sourceHash } };
+        if (replaceIntent) {
+            const locked = await activeExecutionEffects(row.id, tx, true);
+            if (run.payloadCiphertext !== current.payloadCiphertext || run.state !== "observed" || run.version <= row.runVersion
+                || !await intakeRunConfigurationBound(run, options.runtime, tx)) return fault("VERSION_INCOMPATIBLE");
+            await retireTicketEffects(tx, row.id, locked, "analysis_replaced", run.id);
+            delete payload.senderFallback;
+            delete payload.senderFallbackRejected;
+            delete payload.originalRequestTicket;
+            payload.runtimeConfigHash = options.runtime.configHash;
+        }
+        if (!dispatched.length) {
+            payload.plan = next;
+            payload.input = current.payload.input;
+            delete payload.baseline;
+            if (current.payload.crmEvidence) payload.originalCrm = current.payload.crmEvidence; else delete payload.originalCrm;
+        }
+        const d = payload.plan.decision.disposition;
+        const [updated] = await tx.update(savIntakeExecutions).set({
+            runId: run.id, runVersion: run.version, payloadCiphertext: encryptSavPayload(payload),
+            ...(replaceIntent ? { ticketId: d.kind === "ticket" && d.target.operation !== "create" ? d.target.ticketId : null } : {})
+        }).where(eq(savIntakeExecutions.id, row.id)).returning();
+        if (replaceIntent) await assertExecutionLocal(tx, { ...lease, row: updated, payload });
         await executionJournal(tx, row.id, "compatible_version_adopted", {
-            priorRunId: prior, runId: run.id, fingerprint: next.fingerprint, receipts: dispatched.map(e => e.id)
+            priorRunId: lease.payload.lastRunId, runId: run.id, fingerprint: next.fingerprint, receipts: dispatched.map(e => e.id)
         });
+        return { row: updated, payload };
     });
+    if (replaceIntent) lease.row = adopted.row;
+    lease.payload = adopted.payload;
 }
 /** A read-only recovery may finish after takeover. Once every departed effect
  * is known, fence the abandoned continuation and hand back only that scope. */

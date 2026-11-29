@@ -3,6 +3,7 @@ import { collectTicketCreationHistory, ticketCreationAssociations, ticketCreatio
 import { z } from "zod";
 import { createSavHubspotTransport } from "../hubspot-transport";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
+import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
 import { requestSavGmail, parseGmailMessage } from "../gmail";
 import { readSavGmailPermissions } from "../gmail-permissions";
@@ -11,7 +12,7 @@ import { qualifyCrmHistoryAdditions } from "./crm-continuation";
 import type { ExecutorAdapters, EffectAck, EffectIntent } from "./execution-types";
 const id = (s: string | undefined) => z.string().regex(/^\d{1,30}$/).parse(s);
 const object = (v: unknown) => z.object({
-    id: z.string(), properties: z.record(z.string(), z.string().nullable())
+    id: z.string(), archived: z.boolean().optional(), properties: z.record(z.string(), z.string().nullable())
 }).parse(v);
 const plain = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 export const renderIntakeNote = (text: string, marker: string) => `<p>${plain(text).replace(/\n/g, "<br>")}</p><p>[Studio intake: ${plain(marker)}]</p>`;
@@ -109,7 +110,7 @@ export function createIntakeExecutorAdapters(options: {
             body: JSON.stringify(body)
         } : {})
     }, status => `HUBSPOT_HTTP_${status}`);
-    const read = (type: "tickets" | "notes" | "emails", objectId: string, signal: AbortSignal) => hub<unknown>(`/crm/v3/objects/${type}/${id(objectId)}?properties=${type === "tickets" ? "subject,content,hs_pipeline,hs_pipeline_stage,hubspot_owner_id,createdate,source_type,hs_ticket_category" : type === "notes" ? "hs_note_body,hs_timestamp" : "hs_email_subject,hs_email_text,hs_email_headers,hs_timestamp,hs_email_direction,hs_email_from_email,hs_email_to_email"}`, "GET", signal).then(object);
+    const read = (type: "tickets" | "notes" | "emails", objectId: string, signal: AbortSignal, extraProperties = "") => hub<unknown>(`/crm/v3/objects/${type}/${id(objectId)}?properties=${type === "tickets" ? "subject,content,hs_pipeline,hs_pipeline_stage,hubspot_owner_id,createdate,source_type,hs_ticket_category" : type === "notes" ? "hs_note_body,hs_timestamp" : "hs_email_subject,hs_email_text,hs_email_headers,hs_timestamp,hs_email_direction,hs_email_from_email,hs_email_to_email"}${extraProperties}`, "GET", signal).then(object);
     /** Review F3: the ticket's owner history, read only. Its earliest entry, alone at that time, must be `ownerId`, set within
      * 5 s of `createdate`. A missing, malformed, truncated or ambiguous history proves nothing. */
     async function createdWithOwner(ticketId: string, ownerId: string, createdate: string, signal: AbortSignal) {
@@ -120,6 +121,11 @@ export function createIntakeExecutorAdapters(options: {
         if (entries.some(entry => !Number.isFinite(entry.at))) return false;
         const earliest = Math.min(...entries.map(entry => entry.at)), first = entries.filter(entry => entry.at === earliest);
         return first.length === 1 && first[0]!.value === ownerId && Math.abs(earliest - created) <= 5000;
+    }
+    async function ticketHasNoContacts(ticketId: string, signal: AbortSignal) {
+        const page = z.object({ results: z.array(z.unknown()), paging: z.unknown().optional() })
+            .parse(await hub(`/crm/v4/objects/tickets/${id(ticketId)}/associations/contacts?limit=1`, "GET", signal));
+        return page.results.length === 0 && !page.paging;
     }
     async function association(type: string, objectId: string, to: string, target: string, signal: AbortSignal) {
         let after: string | undefined;
@@ -196,6 +202,23 @@ export function createIntakeExecutorAdapters(options: {
         return matches.length === 1 ? matches[0] : null;
     }
     const adapters: ExecutorAdapters = {
+        async verifySenderFallback(ticketId, marker, receivedAt, signal) {
+            const ticket = await read("tickets", ticketId, signal, ",hs_last_closed_date,closed_date").catch(error => {
+                if (error instanceof Error && error.message === "HUBSPOT_HTTP_404") return null;
+                throw error;
+            });
+            if (!ticket || ticket.id !== ticketId || ticket.archived || ticket.properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId
+                || !ticket.properties.content?.includes(`[Studio intake: ${marker}]`)) return null;
+            const { stages } = SAV_HUBSPOT_SUPPORT, stage = ticket.properties.hs_pipeline_stage;
+            if (stage === stages.closed) {
+                const timestamp = (value: string) => /^\d{13}$/.test(value) ? Number(value) : Date.parse(value);
+                const closedAt = timestamp(ticket.properties.hs_last_closed_date || ticket.properties.closed_date || "");
+                const createdAt = timestamp(ticket.properties.createdate || "");
+                if (!(closedAt >= createdAt && closedAt <= receivedAt.getTime() && receivedAt.getTime() - closedAt <= 15 * 86_400_000)) return null;
+            } else if (stage !== stages.new && stage !== stages.awaitingContact && stage !== stages.awaitingTeam) return null;
+            if (!await ticketHasNoContacts(ticketId, signal)) return null;
+            return stage === stages.new ? "new" : "reopen_or_link";
+        },
         prepareTicketHistory: (contactId, signal) => collectTicketCreationHistory(id(contactId), (path, body) => hub(path, body === undefined ? "GET" : "POST", signal, body)),
         async v2OwnerAtCreation(input) {
             const current = env();
@@ -222,6 +245,7 @@ export function createIntakeExecutorAdapters(options: {
               &&exactMimeText(raw.payload)===expected.body&&Number.isFinite(at)&&Math.abs(at-Date.parse(expected.at))<=60_000&&at<=Date.now();
           }}),
         readCrm: (plan, input, config, signal) => collectExecutionCrm(plan, input, config, createSavIntakeHubspotReaders({
+            includeContactCreatedAt: savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()),
             network: authNetwork,
             onRead: trace => {
                 if (trace.status !== "complete") {
@@ -229,7 +253,8 @@ export function createIntakeExecutorAdapters(options: {
                     throw Error(`SAV_INTAKE_EXECUTION_CRM_READ_${reason}`);
                 }
             },
-        }), signal), scope: executionScopeKeys,
+        }), signal, (savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()))
+            && !plan.decision.evidence.some(evidence => evidence.id === "association-search")), scope: executionScopeKeys,
         gmailPermissions: options.gmailPermissions ?? (async (mailbox) => {
             const p = await readSavGmailPermissions();
             if (!p.ok || p.mailboxEmail !== mailbox || p.sendScopeGranted !== true)
@@ -262,10 +287,12 @@ export function createIntakeExecutorAdapters(options: {
             }
             let result: unknown;
             if (intent.kind === "ticket_create") {
-                const history = ticketCreationHistorySchema.parse(intent.ticketHistory);
-                if (history.contactId !== id(intent.contactId)) throw Error("SAV_TICKET_HISTORY_CONTACT_CHANGED");
+                if (intent.senderOnlyTicket && (intent.contactId || intent.ticketHistory || intent.properties?.hubspot_owner_id))
+                    throw Error("SAV_TICKET_SENDER_ONLY_INTENT_INVALID");
+                const history = intent.senderOnlyTicket ? null : ticketCreationHistorySchema.parse(intent.ticketHistory);
+                if (history && history.contactId !== id(intent.contactId)) throw Error("SAV_TICKET_HISTORY_CONTACT_CHANGED");
                 result = await hub("/crm/v3/objects/tickets", "POST", signal, {
-                    properties: intent.properties, associations: ticketCreationAssociations(history)
+                    properties: intent.properties, ...(history ? { associations: ticketCreationAssociations(history) } : {})
                 });
             }
             else if (intent.kind === "note_create")
@@ -404,7 +431,7 @@ export function createIntakeExecutorAdapters(options: {
             // HubSpot's history showing it was the ticket's FIRST owner, set at its creation (review F3). A person who took the
             // ticket since keeps it (nothing is written) and the relay then reads « a person »; an insufficient history stays uncertain.
             if (type === "tickets")
-                ok = ok && Object.hasOwn(row.properties, "hubspot_owner_id") && (createdOwner ? true : !row.properties.hubspot_owner_id) && await association("tickets", id(candidate), "contacts", id(intent.contactId), signal) && Boolean(row.properties.createdate) && Date.parse(row.properties.createdate!) >= dispatchedAt.getTime() - 5000;
+                ok = ok && Object.hasOwn(row.properties, "hubspot_owner_id") && (createdOwner ? true : !row.properties.hubspot_owner_id) && (intent.senderOnlyTicket ? await ticketHasNoContacts(candidate, signal) : await association("tickets", id(candidate), "contacts", id(intent.contactId), signal)) && Boolean(row.properties.createdate) && Date.parse(row.properties.createdate!) >= dispatchedAt.getTime() - 5000;
             if (type === "tickets" && ok && intent.ticketHistory)
                 ok = intent.ticketHistory.contactId === intent.contactId && await verifyTicketCreationHistory(candidate, intent.ticketHistory,
                     (path, body) => hub(path, body === undefined ? "GET" : "POST", signal, body));
@@ -413,7 +440,7 @@ export function createIntakeExecutorAdapters(options: {
             return {
                 confirmed: ok, attributed: ok, ack: {
                     id: candidate
-                }, ...(type === "tickets" && ok ? {
+                }, ...(type === "tickets" && ok && !intent.senderOnlyTicket ? {
                     observedTicket: {
                         id: row.id, contactIds: [id(intent.contactId)], stage: "new" as const, ownerId: createdOwner ? row.properties.hubspot_owner_id || null : null, subject: row.properties.subject!, content: row.properties.content!, createdAt: new Date(row.properties.createdate!).toISOString()
                     }

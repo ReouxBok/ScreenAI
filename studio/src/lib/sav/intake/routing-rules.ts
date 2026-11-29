@@ -68,6 +68,7 @@ export type SavIntakeRoutingFacts = Readonly<{
   messageId: string;
   /** The analysis ended waiting (technical wait or missing proofs): no routing on an unfinished analysis. */
   analysisWaiting?: boolean;
+  zeroToValidate?: boolean;
   model: SavIntakeRoutingAnalysis | null;
   /** V1's accepted plan for this very mail (decision classification, request kinds, disposition and progress kinds). Null: no plan. */
   plan: Readonly<{ classification: string; requestKinds: readonly string[]; disposition: string; progress: string }> | null;
@@ -79,6 +80,7 @@ export type SavIntakeRoutingFacts = Readonly<{
     humanContext: boolean;
     /** The mail quotes a mail of the mailbox or of a colleague: it continues an exchange. */
     quotedReply: boolean;
+    supportReply?: boolean;
     /** Live only (re-read right before the effect). */
     v2Case?: boolean; newerMessage?: boolean; handledExternally?: boolean;
   }>;
@@ -108,13 +110,13 @@ export function decideIntakeRouting(facts: SavIntakeRoutingFacts): SavIntakeRout
   const model = facts.model, plan = facts.plan, thread = facts.thread;
   const base = { revision: SAV_INTAKE_ROUTING_REVISION, messageId: facts.messageId, class: model?.class ?? null, confidence: model?.confidence ?? null } as const;
   const keep = (reason: string): SavIntakeRoutingDecision => ({ ...base, action: "keep", recipient: null, reason });
-  if (facts.analysisWaiting) return keep("analysis_waiting");
+  if (facts.analysisWaiting && !(facts.zeroToValidate && savIntakeSafeArchiveRefusal(facts) === null)) return keep("analysis_waiting");
   if (!plan) return keep("plan_missing");
   if (SENSITIVE.includes(plan.classification) || plan.requestKinds.some(kind => SENSITIVE.includes(kind))) return keep("sensitive_request");
   if (model && SENSITIVE.includes(model.class)) return keep("sensitive_request");
   if (plan.classification === "support" || plan.requestKinds.includes("support")) return keep("support_request");
   if (plan.classification === "mixed") return keep("mixed_request");
-  if (plan.disposition === "ticket" || plan.disposition === "request_identification") return keep("v1_ticket_path");
+  if (plan.disposition === "ticket" || plan.disposition === "sender_ticket" || plan.disposition === "request_identification") return keep("v1_ticket_path");
   // Review #347: V1 still collecting context (an unqualified Other, an unresolved scope) is never routed.
   // SAV-139: except a mail without any request that passes every server-checked safe-archive condition, and then only to the archive.
   const safeArchive = plan.disposition === "collect_context" ? savIntakeSafeArchiveRefusal(facts) : undefined;
@@ -123,17 +125,22 @@ export function decideIntakeRouting(facts: SavIntakeRoutingFacts): SavIntakeRout
   if (NEVER_ROUTED.includes(model.class)) return keep(`class_${model.class}`);
   // Review #347: the routing class must agree with V1's own plan; a disagreement stays human and is recorded to be measured.
   if (safeArchive === undefined && !intakeRoutingAgrees(model.class, plan)) return keep("routing_disagreement");
-  if (model.confidence !== "high") return keep(`confidence_${model.confidence}`);
+  const teamForward = facts.zeroToValidate && plan.disposition === "no_ticket" && plan.progress === "supervised_action"
+    && OUTSIDE_KINDS.includes(plan.classification) && Boolean(SAV_INTAKE_ROUTING_RECIPIENTS[model.class]);
+  if (model.confidence !== "high" && !(teamForward && model.confidence === "medium")) return keep(`confidence_${model.confidence}`);
   if (thread.ticketId) return keep("thread_ticket");
-  if (thread.conversationLength !== 1) return keep("thread_history");
+  if (thread.conversationLength !== 1 && !teamForward) return keep("thread_history");
   if (thread.humanContext) return keep("human_context");
-  if (thread.quotedReply) return keep("reply_to_team");
+  if (thread.supportReply || thread.quotedReply && (!teamForward || plan.classification === "commercial")) return keep("reply_to_team");
   if (thread.v2Case) return keep("v2_case");
   if (thread.newerMessage) return keep("newer_message");
   if (thread.handledExternally) return keep("handled_externally");
   const recipient = SAV_INTAKE_ROUTING_RECIPIENTS[model.class];
   if (recipient) return { ...base, action: "forward", recipient, reason: null };
-  if (SAV_INTAKE_ROUTING_ARCHIVED.includes(model.class)) return { ...base, action: "archive", recipient: null, reason: null };
+  if (SAV_INTAKE_ROUTING_ARCHIVED.includes(model.class)) {
+    if (facts.zeroToValidate && safeArchive !== null) return keep("safe_archive_customer_signal");
+    return { ...base, action: "archive", recipient: null, reason: null };
+  }
   return keep(`class_${model.class}`);
 }
 

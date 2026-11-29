@@ -36,19 +36,26 @@ function retainedAddress(plan: IntakePlan, input: unknown) {
         throw Error("SAV_INTAKE_EXECUTION_ADDRESS_PROOF_UNRESOLVED");
     return matches[0];
 }
-export async function collectExecutionCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, readers: Pick<IntakeAdapters, "findContactsByEmail" | "directAssociations" | "getContact" | "ticketsForContact" | "ticketHistory">, signal: AbortSignal): Promise<CrmSnapshot> {
+export async function collectExecutionCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, readers: Pick<IntakeAdapters, "findContactsByEmail" | "directAssociations" | "getContact" | "ticketsForContact" | "ticketHistory">, signal: AbortSignal, senderOnly = false): Promise<CrmSnapshot> {
+    const d = plan.decision.disposition;
+    if (d.kind === "sender_ticket") {
+        const address = z.email().parse((input as { message?: { fromEmail?: string } }).message?.fromEmail).toLowerCase();
+        if (plan.originalRecipientEmails.length !== 1 || plan.originalRecipientEmails[0].toLowerCase() !== address)
+            throw Error("SAV_INTAKE_EXECUTION_ADDRESS_PROOF_UNRESOLVED");
+        return { address, lookup: [], contacts: {}, associations: [], tickets: {}, histories: {} };
+    }
     const address = retainedAddress(plan, input), lookup = value(await readers.findContactsByEmail(address, signal));
     const snap: CrmSnapshot = {
-        address, lookup, contacts: {}, associations: [], tickets: {}, histories: {}
+        address, lookup: senderOnly ? lookup.filter(contact => contact.emails.some(email => email.trim().toLowerCase() === address)) : lookup,
+        contacts: {}, associations: [], tickets: {}, histories: {}
     };
-    const d = plan.decision.disposition;
     const primary = d.kind === "ticket" ? d.contactScope.primaryContactId : null;
-    if (primary) {
+    if (primary && !senderOnly) {
         snap.associations = value(await readers.directAssociations(primary, signal));
         if (snap.associations.some(a => a.fromContactId !== primary || !config.policy.admittedRelations.some(r => r.category === a.category && r.typeId === a.typeId)))
             throw Error("SAV_INTAKE_EXECUTION_ASSOCIATION_INCOMPLETE");
     }
-    const ids = [...new Set([...lookup.map(c => c.id), ...(d.kind === "ticket" ? d.contactScope.contacts.map(c => c.contactId) : []), ...snap.associations.map(a => a.toContactId)])].sort();
+    const ids = [...new Set([...snap.lookup.map(c => c.id), ...(d.kind === "ticket" ? d.contactScope.contacts.map(c => c.contactId) : []), ...snap.associations.map(a => a.toContactId)])].sort();
     if (ids.length > 20)
         throw Error("SAV_INTAKE_EXECUTION_CRM_READ_CONTACT_LIMIT");
     for (const id of ids) {

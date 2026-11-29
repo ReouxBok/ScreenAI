@@ -38,6 +38,8 @@ export type ExecutionPayload = {
     lastRunId: string;
     acceptedFingerprint: string;
     originalRequestTicket?: { messageId: string; address: string };
+    senderFallback?: { ticketId: string; sourceMessageId: string; stageNew?: boolean };
+    senderFallbackRejected?: true;
     effectsConfirmed?: boolean;
     concurrentHistoryHash?: string;
     completion?: { sourceHash: string; messageHash: string };
@@ -48,6 +50,7 @@ export type EffectIntent = {
     key: string;
     ticketId?: string;
     contactId?: string;
+    senderOnlyTicket?: true;
     objectId?: string;
     properties?: Record<string, string>;
     expectedProperties?: Record<string, string>;
@@ -82,6 +85,7 @@ export type EffectAck = {
     [key: string]: unknown;
 };
 export type ExecutorAdapters = {
+    verifySenderFallback?(ticketId: string, marker: string, receivedAt: Date, signal: AbortSignal): Promise<"new" | "reopen_or_link" | null>;
     prepareTicketHistory?(contactId: string, signal: AbortSignal): Promise<import("../ticket-creation-history").TicketCreationHistory>;
     qualifyAddedEmails?(baseline:CrmSnapshot,current:CrmSnapshot,source:import("./crm-continuation").ContinuationSourceEmail,signal:AbortSignal):Promise<import("./crm-continuation").QualifiedCrmEmail[]>;
     readCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, signal: AbortSignal): Promise<CrmSnapshot>;

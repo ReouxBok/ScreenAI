@@ -11,6 +11,7 @@ export type IntakeReadRecovery = { revision: "intake-read-recovery.v1"; configHa
   operation: string; code: string;
   cache: Array<{ method: string; key: string; resultHash: string; result: ReadResult<unknown> }> };
 export const intakeReadRetryable = (code: unknown) => typeof code === "string" && /^(?:HUBSPOT_HTTP_(?:429|502|503|504)|SAV_HUBSPOT_READ_(?:TIMEOUT|UNAVAILABLE))$/.test(code);
+export const intakeCrmTransientFailure = (code: unknown) => code === "HUBSPOT_HTTP_500" || intakeReadRetryable(code);
 const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const methods = ["findContactsByEmail", "directAssociations", "getContact", "ticketsForContact", "ticketHistory"] as const;
 const recoverySchema = z.object({ revision: z.literal("intake-read-recovery.v1"), configHash: z.string().regex(/^[a-f0-9]{64}$/), sourceHash: z.string().min(1).max(200),

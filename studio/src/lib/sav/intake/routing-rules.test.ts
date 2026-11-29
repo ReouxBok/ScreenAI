@@ -121,3 +121,23 @@ describe("records and display", () => {
     expect(publicIntakeRoutingDecision(null)).toBeNull();
   });
 });
+
+describe("SAV-164 routing", () => {
+  it.each(["lead_commercial", "partenariat", "investisseur"] as const)("allows medium-confidence %s on a non-support thread only", cls => {
+    const base = facts(cls, { thread: { conversationLength: 2, ticketId: null, humanContext: false, quotedReply: false } }, "medium");
+    expect(decideIntakeRouting(base)).toMatchObject({ action: "keep", reason: "confidence_medium" });
+    expect(decideIntakeRouting({ ...base, zeroToValidate: true })).toMatchObject({ action: "forward" });
+    expect(decideIntakeRouting({ ...base, zeroToValidate: true, thread: { ...base.thread, supportReply: true } }))
+      .toMatchObject({ action: "keep", reason: "reply_to_team" });
+  });
+
+  it("admits a verified delivery report from a waiting analysis only under the new switch", () => {
+    const base = facts("notification_auto", { analysisWaiting: true, plan: plan("other", [], "collect_context", "processing"),
+      safeArchive: { noRequest: true, deliveryReport: true, unreadAttachment: true, productMentionAddressOnly: true, productMention: true,
+        sender: "none", customerSignalAbsenceVerified: true } });
+    expect(decideIntakeRouting(base)).toMatchObject({ action: "keep", reason: "analysis_waiting" });
+    expect(decideIntakeRouting({ ...base, zeroToValidate: true })).toMatchObject({ action: "archive" });
+    expect(decideIntakeRouting({ ...base, zeroToValidate: true, safeArchive: { ...base.safeArchive!, sender: "known" } })).toMatchObject({ action: "keep" });
+    expect(decideIntakeRouting({ ...base, zeroToValidate: true, safeArchive: { ...base.safeArchive!, customerSignalAbsenceVerified: false } })).toMatchObject({ action: "keep" });
+  });
+});

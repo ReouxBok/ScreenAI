@@ -181,7 +181,16 @@ const ticket = z.object({
     openTicketIdsOnTargetContact: z.array(crmId).max(500),
   }).strict(),
   note: ticketNote.nullable(),
+  triageNoteHash: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
   learning: z.enum(["eligible_after_confirmed_effect", "excluded"]),
+  evidenceIds: refs,
+}).strict();
+
+const senderTicket = z.object({
+  kind: z.literal("sender_ticket"),
+  requestIds: refs,
+  renderedNoteHash: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  requiredPermissions: z.tuple([z.literal("create_ticket"), z.literal("associate_email"), z.literal("append_ticket_note")]),
   evidenceIds: refs,
 }).strict();
 
@@ -191,13 +200,14 @@ export const savIntakeDecisionSchema = z.object({
   messageId: z.uuid(), threadId: z.uuid(), latestInboundMessageId: z.uuid(),
   receivedAt: z.iso.datetime(),
   classification: savIntakeClassificationSchema,
+  // Triage can preserve one sensitive routing signal in addition to 15 detailed requests.
   requests: z.array(z.object({
     id: ref,
     kind: z.enum(["support", "finance", "cancellation", "partnership", "commercial", "investor", "other", "acknowledgement", "unknown"]),
     evidenceIds: refs,
-  }).strict()).max(15),
+  }).strict()).max(16),
   evidence: z.array(savIntakeEvidenceSchema).min(1).max(100),
-  disposition: z.discriminatedUnion("kind", [noTicket, needsContext, identification, ticket]),
+  disposition: z.discriminatedUnion("kind", [noTicket, needsContext, identification, ticket, senderTicket]),
 }).strict().superRefine((decision, ctx) => {
   const reject = (message: string) => ctx.addIssue({ code: "custom", message });
   const disposition = decision.disposition;
@@ -227,11 +237,13 @@ export const savIntakeDecisionSchema = z.object({
     && ["current_message", "automation_headers"].every(source => decision.evidence.some(e => e.source === source
       && e.sourceId === decision.messageId && disposition.evidenceIds.includes(e.id))) && decision.latestInboundMessageId === decision.messageId;
   if (disposition.kind === "no_ticket" && disposition.qualifiedInformation === "automated_noise" && !qualifiedNoise) reject("SAV_INTAKE_NOISE_EVIDENCE_REQUIRED");
-  const unresolved = !qualifiedReply && !qualifiedInformation && !qualifiedNoise && (!kinds.size || kinds.has("unknown"));
+  const triaged = disposition.kind === "sender_ticket" || disposition.kind === "ticket" && Boolean(disposition.triageNoteHash);
+  const unresolved = !triaged && !qualifiedReply && !qualifiedInformation && !qualifiedNoise && (!kinds.size || kinds.has("unknown"));
   let compatible: SavIntakeClassification[];
   if (qualifiedReply) compatible = ["acknowledgement"];
   else if (qualifiedInformation || qualifiedNoise) compatible = ["other"];
   else if (sensitiveKinds.length) compatible = sensitiveKinds;
+  else if (triaged) compatible = ["support"];
   else if (unresolved) compatible = ["unknown"];
   else if (kinds.has("support")) compatible = ["support"];
   else if (outsideKinds.length === 1) compatible = outsideKinds;
@@ -242,9 +254,15 @@ export const savIntakeDecisionSchema = z.object({
   const acknowledgementOnly = decision.classification === "acknowledgement" && kinds.size === 1 && kinds.has("acknowledgement");
   if (unresolved || compatible.includes("mixed")) {
     if (disposition.kind !== "collect_context" || !disposition.reasons.includes("classification_incomplete")) reject("SAV_INTAKE_CLASSIFICATION_CONTEXT_REQUIRED");
-  } else {
+  } else if (!triaged) {
     const ticketFamily = sensitive || kinds.has("support");
     if (ticketFamily ? disposition.kind === "no_ticket" : !["no_ticket", "collect_context", ...(acknowledgementOnly ? ["ticket"] : [])].includes(disposition.kind)) reject("SAV_INTAKE_REQUEST_DISPOSITION_MISMATCH");
+  }
+  if (disposition.kind === "sender_ticket") {
+    if (disposition.requestIds.length !== currentRequestIds.length || currentRequestIds.some(id => !disposition.requestIds.includes(id)))
+      reject("SAV_INTAKE_ALL_REQUESTS_ONE_TICKET_REQUIRED");
+    if (!decision.evidence.some(e => e.source === "current_message" && disposition.evidenceIds.includes(e.id)))
+      reject("SAV_INTAKE_CURRENT_EVIDENCE_REQUIRED");
   }
   if (disposition.kind === "ticket") {
     referenced.push(...disposition.sameIssueEvidenceIds, ...disposition.identity.evidenceIds, ...disposition.contactScope.contacts.flatMap(contact => contact.evidenceIds));
@@ -311,7 +329,7 @@ export const savIntakeDecisionSchema = z.object({
     const multipleOpenAfterAction = openIds.length + (target.operation === "link" ? 0 : 1) > 1;
     const returnsToNew = target.operation === "reopen" || target.operation === "link" && !target.alreadyNew;
     const warning = note?.kind === "existing_return_summary" || note?.kind === "acknowledgement_summary" ? note.warningPrefix?.resource : note?.warningResource;
-    if (multipleOpenAfterAction && !warning) reject("SAV_INTAKE_MULTI_TICKET_NOTE_REQUIRED");
+    if (multipleOpenAfterAction && !warning && !disposition.triageNoteHash) reject("SAV_INTAKE_MULTI_TICKET_NOTE_REQUIRED");
     if (!multipleOpenAfterAction && warning) reject("SAV_INTAKE_UNNECESSARY_WARNING");
     // SAV-128: the acknowledgement note is always written, and names the stage the link found.
     if (note?.kind === "acknowledgement_summary") {
@@ -319,10 +337,10 @@ export const savIntakeDecisionSchema = z.object({
     } else if (returnsToNew) {
       if (note?.kind !== "existing_return_summary" || note.previousState !== (target.operation === "reopen" ? "closed" : "open")) reject("SAV_INTAKE_RETURN_SUMMARY_REQUIRED");
     } else if (multipleOpenAfterAction) {
-      if (note?.kind !== "multi_ticket_warning_only") reject("SAV_INTAKE_MULTI_TICKET_NOTE_REQUIRED");
+      if (note?.kind !== "multi_ticket_warning_only" && !disposition.triageNoteHash) reject("SAV_INTAKE_MULTI_TICKET_NOTE_REQUIRED");
     } else if (note !== null) reject("SAV_INTAKE_UNNECESSARY_NOTE");
     const expectedPermissions: SavIntakeMutation[] = [target.operation === "create" ? "create_ticket" : "link_ticket", "associate_email"];
-    if (returnsToNew || multipleOpenAfterAction || note?.kind === "acknowledgement_summary") expectedPermissions.push("append_ticket_note");
+    if (returnsToNew || multipleOpenAfterAction || note?.kind === "acknowledgement_summary" || disposition.triageNoteHash) expectedPermissions.push("append_ticket_note");
     if (returnsToNew) expectedPermissions.push("set_ticket_new");
     if (expectedPermissions.some(permission => !permissions.includes(permission))
       || permissions.some(permission => !expectedPermissions.includes(permission))) reject("SAV_INTAKE_TICKET_PERMISSIONS_INVALID");

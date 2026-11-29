@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import { buildIntakeRoutingForward, INTAKE_ROUTING_MAX_ATTEMPTS, INTAKE_ROUTING_MAX_ORIGINAL_BYTES, intakeRoutingRfcMessageId, routeIntakeMessage, type IntakeRoutingDeps,
   type IntakeRoutingLiveFacts, type IntakeRoutingMetadata, type IntakeRoutingStep } from "./routing-effect";
 import { decideIntakeRouting, type SavIntakeRoutingClass, type SavIntakeRoutingFacts } from "./routing-rules";
+import { createIntakeRoutingGmail } from "./routing-store";
+import type { GmailRequest } from "./execution-adapters";
 
 const MID = "60000000-0000-4000-8000-000000000001";
 // The V1 plan that agrees with each class (review #347: no routing without agreement).
@@ -162,6 +164,32 @@ describe("review #347: the original attachments travel with the forward", () => 
 });
 
 describe("live archive", () => {
+  it("SAV-164 removes INBOX only from the qualified message, preserving a recent Gmail-only client reply", async () => {
+    const value = live("demarchage");
+    const facts: SavIntakeRoutingFacts = { ...value.facts, zeroToValidate: true,
+      plan: { classification: "other", requestKinds: [], disposition: "collect_context", progress: "processing" },
+      safeArchive: { noRequest: true, sender: "none", productMention: false, customerSignalAbsenceVerified: true } };
+    const b = bench({ ...value, facts, stored: { ...decideIntakeRouting(facts), mode: "live" } });
+    const labels = new Map([["abc123", ["INBOX", "UNREAD"]], ["abc124", ["INBOX", "UNREAD"]]]);
+    const calls: string[] = [];
+    const request: GmailRequest = async <T>(_mailbox: string, path: string, init?: RequestInit): Promise<T> => {
+      calls.push(path);
+      if (path === "messages/abc123/modify") {
+        expect(init?.method).toBe("POST");
+        expect(JSON.parse(String(init?.body))).toEqual({ removeLabelIds: ["INBOX"] });
+        labels.set("abc123", labels.get("abc123")!.filter(label => label !== "INBOX"));
+        return { id: "abc123" } as T;
+      }
+      if (path === "messages/abc123?format=minimal") return { id: "abc123", labelIds: labels.get("abc123") } as T;
+      throw Error("UNEXPECTED_GMAIL_CALL");
+    };
+    const deps = { ...b.deps, gmail: createIntakeRoutingGmail(request) };
+    expect(await routeIntakeMessage(MID, deps)).toEqual({ final: "confirmed" });
+    expect(calls).toEqual(["messages/abc123/modify", "messages/abc123?format=minimal"]);
+    expect(labels.get("abc123")).toEqual(["UNREAD"]);
+    expect(labels.get("abc124")).toEqual(["INBOX", "UNREAD"]);
+  });
+
   it.each(["demarchage", "notification_auto"] as const)("%s: INBOX removed and read back, no mail sent", async cls => {
     const b = bench(live(cls));
     expect(await b.run()).toEqual({ final: "confirmed" });

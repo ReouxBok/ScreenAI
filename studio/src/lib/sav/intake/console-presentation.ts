@@ -17,6 +17,7 @@ const statuses: Record<string, string> = {
   sensitive_team: "Dossier sensible : décision de l’équipe",
   // V1 routing (23/11, live only).
   routed_forwarded: "Transféré automatiquement à l’équipe", routed_archived: "Archivé automatiquement", routing_uncertain: "Transfert automatique à vérifier",
+  routing_not_applied: "Routage automatique abandonné",
 };
 const reasons: Array<[RegExp, string]> = [
   [/FORWARDED_ORIGIN_UNVERIFIED/, "Mail transféré sans instruction de l’expéditeur. Identifier la demande originale et vérifier son ticket dans HubSpot."],
@@ -247,15 +248,17 @@ export function intakeContextRequiredRoute(input: { disposition?: { kind: string
  * execution is shown obsolete: it sent nothing and nothing will be sent from it; the team decides on the current one. */
 export function intakeExecutionDecisionRoute(input: { progress: { state: string; confirmed: boolean; runId: string | null; version: number;
   crmRecheck?: { humanRequired: boolean } | null; crmDelta?: Parameters<typeof intakeCrmDeltaLabel>[0]; effects: readonly { state: string }[] } | null;
-  run: { id: string; version: number; state: string } }): IntakeTeamRoute | null {
+  run: { id: string; version: number; state: string }; rerunUndispatched?: boolean }): IntakeTeamRoute | null {
   const p = input.progress;
   if (!p || p.confirmed || p.state !== "waiting" || !p.crmRecheck?.humanRequired) return null;
   const sent = p.effects.some(e => e.state !== "planned");
   const delta = intakeCrmDeltaLabel(p.crmDelta ?? null);
-  if (p.runId !== input.run.id && input.run.version > p.version && !sent)
+  if (p.runId !== input.run.id && input.run.version > p.version && !sent) {
+    if (input.rerunUndispatched && !p.effects.length) return null;
     return { view: "to_validate", status: "execution_superseded",
       reason: `Exécution de la version ${p.version} obsolète : une analyse plus récente (version ${input.run.version}) existe. Aucune action n’a été envoyée par l’ancienne exécution et aucune ne le sera. `
         + `${delta ? `${delta} ` : ""}Décision de l’équipe : vérifier le dossier dans HubSpot, puis rattacher, créer ou marquer traité.` };
+  }
   return { view: "to_validate", status: "crm_review_required",
     reason: `Changement HubSpot à arbitrer${sent ? " (des actions déjà confirmées sont conservées)" : " ; aucune action envoyée"}. ${delta ? `${delta} ` : ""}Prochaine étape : ${nextSteps.human_decision}.` };
 }
@@ -270,4 +273,21 @@ export function intakeSensitiveRoute(result: { view: string | null; status: stri
   const why = intakeReasonLabel(result.reason) ?? "";
   return { view: "sensitive", status: "sensitive_team",
     reason: `Dossier sensible (résiliation ou facturation) : décision de l’équipe, jamais en attente technique. État : ${intakeStatusLabel(result.status)}.${why ? ` ${why}` : ""}` };
+}
+
+const routingRefusalReasons: Readonly<Record<string, string>> = {
+  SAV_INTAKE_ROUTING_ORIGINAL_TOO_LARGE: "Le message d’origine est trop volumineux pour être transféré.",
+  SAV_INTAKE_ROUTING_FORWARD_INVALID: "La destination du transfert n’a pas pu être vérifiée.",
+  SAV_INTAKE_ROUTING_BOUNDARY_COLLISION: "Le message d’origine n’a pas pu être joint au transfert.",
+  SAV_INTAKE_ROUTING_ARCHIVE_UNCONFIRMED: "Le retrait de la boîte de réception n’a pas été confirmé.",
+  reply_to_team: "L’équipe participe déjà à ce fil.",
+  newer_message: "Un nouveau message est arrivé.",
+  thread_ticket: "Ce fil est lié à un ticket.",
+  handled_externally: "Le message a été traité hors Studio.",
+  decision_changed: "La décision de routage a changé avant l’envoi.",
+};
+
+export function intakeRoutingNotAppliedRoute(reason: unknown): IntakeTeamRoute {
+  const cause = typeof reason === "string" && Object.hasOwn(routingRefusalReasons, reason) ? routingRefusalReasons[reason] : "Le routage n’a pas pu être appliqué.";
+  return { view: "to_validate", status: "routing_not_applied", reason: `${cause} Dossier à reprendre par l’équipe.` };
 }

@@ -948,3 +948,258 @@ describe("Orientation commercial vs customer follow-up", () => {
     expect(o.target.operation).not.toBe("reopen");
   });
 });
+
+describe("SAV-164 intake decisions", () => {
+  function intake(kinds?: MessageAnalysis["requests"][number]["kind"][]) {
+    const f = fixture(kinds);
+    f.input.message.fromEmail = "auteur@exemple.invalid";
+    f.input.message.toEmails = ["support@exemple.invalid"];
+    f.contacts["101"].emails = [f.input.message.fromEmail];
+    return f;
+  }
+  const zero = { zeroToValidate: true as const, threadTicketId: null };
+  const always = { threadAlwaysLink: true as const, threadTicketId: "201" };
+
+  it.each([
+    { name: "open, different subject", props: { stage: "open" }, operation: "link" },
+    { name: "new, different subject", props: { stage: "new" }, operation: "link" },
+    { name: "closed for ten days", props: { stage: "closed", closedAt: "2026-10-10T10:00:00.000Z", ownerId: "91" }, operation: "reopen" },
+    { name: "closed for twenty days", props: { stage: "closed", closedAt: "2026-09-30T10:00:00.000Z", createdAt: "2026-09-01T00:00:00.000Z" }, operation: "create" },
+  ] as const)("always links only the Gmail ticket: $name", async ({ props, operation }) => {
+    const f = intake();
+    f.tickets.push(ticket("201", props)); f.matches["201"] = "different";
+    expect(target(await f.run()).target).toMatchObject({ operation: "create", predecessor: null });
+    f.policy.toValidate = always;
+    const result = target(await f.run());
+    expect(result.target).toMatchObject(operation === "create" ? { operation, predecessor: { ticketId: "201" } } : { operation, ticketId: "201" });
+    if (operation === "reopen") expect(result.target).toMatchObject({ preserveOwnerId: "91" });
+    if (props.stage === "open") expect(result.requiredPermissions).toContain("set_ticket_new");
+  });
+
+  it("keeps finance and support typed, attaches a sensitive note and never changes the human owner", async () => {
+    const f = intake(["support", "finance"]); f.tickets.push(ticket("201", { ownerId: "91" }));
+    f.matches["201"] = "different";
+    expect(target(await f.run()).target.operation).toBe("create");
+    f.policy.toValidate = always;
+    const plan = await f.run();
+    expect(plan.decision.classification).toBe("finance");
+    expect(plan.decision.requests.map(request => request.kind)).toEqual(["support", "finance"]);
+    expect(target(plan)).toMatchObject({ target: { operation: "link", ticketId: "201" }, learning: "excluded" });
+    expect(plan.noteText).toContain("Nouveau message sensible (facturation/résiliation) dans ce fil");
+    expect(plan.steps.map(step => step.mutation)).toEqual(["link_ticket", "associate_email", "append_ticket_note", "set_ticket_new"]);
+  });
+
+  it("never attaches the Gmail ticket across contacts, even for an admitted relationship", async () => {
+    const f = intake(); f.link(); f.tickets.push(ticket("201", { contactIds: ["102"] }));
+    f.policy.toValidate = { ...zero, ...always };
+    expect(target(await f.run()).target).toMatchObject({ operation: "create", contactId: "101", predecessor: null });
+  });
+
+  it("never chooses a ticket of the declared contact during an identification continuation", async () => {
+    const f = intake();
+    delete f.contacts["101"];
+    f.contacts["102"].emails = ["autre@exemple.invalid"];
+    const initial = { ...f.input.message, id: otherMid, receivedAt: "2026-10-19T10:00:00.000Z" };
+    f.input.message.currentText = "Mon adresse d'inscription est autre@exemple.invalid";
+    f.input.conversation = read([initial, f.input.message]);
+    f.input.previousIdentification = { messageId: otherMid, address: f.input.message.fromEmail, state: "confirmed" };
+    f.input.identificationContinuation = { initialMessageId: otherMid, confirmedEffectId: "30000000-0000-4000-8000-000000000001" };
+    f.analysis.registration = { address: "autre@exemple.invalid", sourceMessageId: mid, quote: f.input.message.currentText };
+    f.analysis.requests[0].originMessageId = otherMid;
+    f.tickets.push(ticket("201", { contactIds: ["102"] }), ticket("202", { contactIds: ["102"], createdAt: "2026-10-02T00:00:00Z" }));
+    f.matches["201"] = f.matches["202"] = "partial";
+    reason(await f.run(), "same_issue_unresolved");
+    f.calls.length = 0;
+    f.policy.toValidate = { ...zero, ...always };
+    const safe = await f.run();
+    expect(safe.decision.disposition.kind).toBe("sender_ticket");
+    expect(safe.steps).not.toContainEqual(expect.objectContaining({ ticketId: expect.any(String) }));
+    expect(f.calls.filter(call => call.startsWith("lookup:"))).toEqual(["lookup:auteur@exemple.invalid"]);
+    expect(f.calls).not.toContain("tickets:102");
+  });
+
+  it("keeps acknowledgement_only for the existing V2 relay, even with a model nature of request", async () => {
+    const f = intake(["acknowledgement"]); f.analysis.nature = "request";
+    reason(await f.run(), "classification_incomplete");
+    f.policy.toValidate = { ...always, threadV2Case: true };
+    expect((await f.run()).decision.disposition).toMatchObject({ kind: "no_ticket", reason: "acknowledgement_only" });
+  });
+
+  it.each([
+    { name: "no requests", kinds: [], note: "Demande à qualifier." },
+    { name: "unknown request", kinds: ["unknown"], note: "Demande à qualifier." },
+    { name: "typed mixed directions", kinds: ["commercial", "partnership"], note: "Demande à qualifier." },
+    { name: "unattached acknowledgement presented as a request", kinds: ["acknowledgement"], nature: "request", note: "Remerciement à qualifier." },
+    { name: "other asking a question", kinds: ["other"], nature: "request", note: "Demande à qualifier." },
+  ] as const)("creates a support ticket for $name", async scenario => {
+    const { kinds, note } = scenario;
+    const f = intake([...kinds]);
+    if ("nature" in scenario) f.analysis.nature = scenario.nature;
+    reason(await f.run(), "classification_incomplete");
+    f.policy.toValidate = zero;
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.noteText).toContain(note);
+    expect(plan.decision.requests.map(r => r.kind)).toEqual(expect.arrayContaining([...kinds]));
+  });
+
+  it.each(["empty", "rejected", "provider"])("falls back after understanding is unavailable (%s)", async mode => {
+    const f = intake();
+    if (mode === "empty") f.input.message.currentText = "";
+    if (mode === "rejected") f.adapters.analyseMessage = async () => null as never;
+    if (mode === "provider") f.adapters.analyseMessage = async () => { throw Error("SYNTHETIC_PROVIDER"); };
+    reason(await f.run(), "classification_incomplete");
+    f.policy.toValidate = zero;
+    const plan = await f.run();
+    expect(target(plan).target).toMatchObject({ operation: "create", contactId: "101" });
+    expect(plan.newTicket?.title).toBe("Message client à qualifier");
+  });
+
+  it("keeps a commercial request typed when it answers the team", async () => {
+    const f = intake(["commercial"]); f.policy.quotedTeamReply = true;
+    reason(await f.run(), "classification_incomplete");
+    f.policy.toValidate = zero;
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.decision.requests.map(r => r.kind)).toContain("commercial");
+  });
+
+  it("links a commercial reply with THREAD_ALWAYS_LINK alone and keeps the commercial request", async () => {
+    const f = intake(["commercial"]);
+    f.policy.quotedMailboxReply = true;
+    f.tickets.push(ticket());
+    f.matches["201"] = "different";
+    reason(await f.run(), "classification_incomplete");
+    f.policy.toValidate = always;
+    const plan = await f.run();
+    expect(target(plan).target).toMatchObject({ operation: "link", ticketId: "201", contactId: "101" });
+    expect(plan.steps.map(step => step.mutation)).toContain("set_ticket_new");
+    expect(plan.decision.requests.map(request => request.kind)).toEqual(["commercial"]);
+    expect(f.calls).not.toContain("assess");
+  });
+
+  it("retains the finance and cancellation parts of a mail with an unread attachment", async () => {
+    const f = intake(["support", "finance", "cancellation"]);
+    f.input.message.unreadAttachments = [{ sourceId: "attachment-1", reason: "unsupported_type" }];
+    reason(await f.run(), "history_incomplete");
+    f.policy.toValidate = zero;
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.decision.requests.map(r => r.kind)).toEqual(["support", "finance", "cancellation"]);
+    expect(plan.noteText).toContain("Pièce jointe non lue.");
+  });
+
+  it.each([["finance", 1], ["finance", 15], ["cancellation", 1], ["cancellation", 15]] as const)(
+    "compares every request when %s is added alongside %i support requests", async (kind, count) => {
+      const f = intake(Array.from({ length: count }, () => "support"));
+      f.tickets.push(ticket());
+      f.matches["201"] = "different";
+      f.analysis.routing = { class: kind, confidence: "high", justification: "Demande sensible." };
+      const compare = vi.spyOn(f.adapters, "assessIssues");
+      f.policy.toValidate = zero;
+      const plan = await f.run();
+      expect(target(plan).target.operation).toBe("create");
+      const ids = plan.decision.requests.map(request => request.id);
+      expect(ids).toHaveLength(count + 1);
+      expect(compare.mock.calls[0][0].requests.map(request => request.id)).toEqual(ids);
+      expect(plan.newTicket?.requestIds).toEqual([...ids].sort());
+      expect(plan.decision.requests.at(-1)?.kind).toBe(kind);
+    },
+  );
+
+  it("THREAD_ALWAYS_LINK alone selects an exact contact only through a unique proven thread ticket", async () => {
+    const f = intake();
+    f.contacts["103"] = { id: "103", emails: [f.input.message.fromEmail], createdAt: at };
+    f.tickets.push(ticket("201"));
+    reason(await f.run(), "contact_ambiguous");
+    f.policy.toValidate = { ...always, threadTicketId: null };
+    reason(await f.run(), "contact_ambiguous");
+    f.policy.toValidate.threadTicketId = "202";
+    reason(await f.run(), "contact_ambiguous");
+    f.policy.toValidate = always;
+    expect(target(await f.run()).target).toMatchObject({ operation: "link", contactId: "101", ticketId: "201" });
+    f.tickets[0].contactIds.push("103");
+    reason(await f.run(), "contact_ambiguous");
+  });
+
+  it("chooses among exact contacts by open ticket, then by contact creation date", async () => {
+    const f = intake();
+    const email = f.input.message.fromEmail;
+    f.contacts["103"] = { id: "103", emails: [email], createdAt: at };
+    f.tickets.push(ticket("201"));
+    reason(await f.run(), "contact_ambiguous");
+    f.policy.toValidate = zero;
+    const first = await f.run();
+    expect(target(first).target).toMatchObject({ operation: "link", contactId: "101", ticketId: "201" });
+    expect(first.noteText).toContain("#103");
+    f.tickets.length = 0;
+    expect(target(await f.run()).target).toMatchObject({ operation: "create", contactId: "103" });
+  });
+
+  it("creates the sender-only ticket with no exact contact", async () => {
+    const f = intake(); delete f.contacts["101"];
+    expect((await f.run()).decision.disposition.kind).toBe("request_identification");
+    f.policy.toValidate = zero;
+    const plan = await f.run();
+    expect(plan.decision.disposition.kind).toBe("sender_ticket");
+    expect(plan.newTicket?.contactId).toBeNull();
+    expect(plan.originalRecipientEmails).toEqual([f.input.message.fromEmail]);
+    expect(plan.noteText).toContain("adresse exacte de l’expéditeur");
+  });
+
+  it("chooses the newest plausible open ticket, or the thread ticket before it", async () => {
+    const f = intake();
+    f.tickets.push(ticket("201"), ticket("202", { createdAt: "2026-10-02T00:00:00Z" }));
+    f.matches["202"] = "partial";
+    reason(await f.run(), "same_issue_unresolved");
+    f.policy.toValidate = zero;
+    const newest = await f.run();
+    expect(target(newest).target).toMatchObject({ operation: "link", ticketId: "202" });
+    expect(newest.noteText).toContain("#201");
+    f.policy.toValidate = { ...zero, threadTicketId: "201" };
+    expect(target(await f.run()).target).toMatchObject({ operation: "link", ticketId: "201" });
+  });
+
+  it("uses a duplicate warning when comparison is incomplete without a thread ticket", async () => {
+    const f = intake(); f.tickets.push(ticket()); f.matches["201"] = "unknown";
+    reason(await f.run(), "same_issue_unresolved");
+    f.policy.toValidate = zero;
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.noteText).toContain("Doublon possible de #201.");
+  });
+
+  it("creates with a reference when an off-thread ticket's owner is unknown and both switches are on", async () => {
+    const f = intake();
+    f.tickets.push(ticket("202", { ownerId: undefined }));
+    expect(target(await f.run()).target).toMatchObject({ operation: "link", ticketId: "202" });
+    f.policy.toValidate = { ...zero, ...always };
+    const plan = await f.run();
+    expect(target(plan).target).toMatchObject({ operation: "create", predecessor: { ticketId: "202", contactId: "101" } });
+    expect(plan.noteText).toContain("Propriétaire inconnu sur le ticket précédent #202.");
+  });
+
+  it.each([
+    [{ stage: "unknown" }, "ticket_stage_unknown", "link", "Étape HubSpot inconnue"],
+    [{ stage: "closed", closedAt: undefined }, "ticket_closure_date_unknown", "create", "Date de fermeture"],
+    [{ stage: "closed", closedAt: "2026-10-10T10:00:00.000Z", ownerId: undefined }, "ticket_owner_unknown", "create", "Propriétaire inconnu"],
+  ] as const)("handles incomplete ticket facts (%j)", async (facts, code, operation, note) => {
+    const f = intake(); f.tickets.push(ticket("201", facts));
+    reason(await f.run(), code);
+    f.policy.toValidate = zero;
+    const plan = await f.run();
+    expect(target(plan).target).toMatchObject(operation === "create" ? { operation, predecessor: { ticketId: "201" } } : { operation, ticketId: "201" });
+    expect(plan.noteText).toContain(note);
+  });
+
+  it("still waits on CRM failures before the bounded retry threshold", async () => {
+    const f = intake(["finance"]); f.adapters.findContactsByEmail = async () => ({ ...read([]), status: "failed", failureCode: "HUBSPOT_HTTP_503" });
+    reason(await f.run(), "contact_lookup_failed");
+    f.policy.toValidate = zero;
+    reason(await f.run(), "contact_lookup_failed");
+    f.policy.toValidate = { ...zero, crmRetriesExhausted: true };
+    const plan = await f.run();
+    expect(plan.decision.disposition.kind).toBe("sender_ticket");
+    expect(plan.decision.requests.map(r => r.kind)).toEqual(["finance"]);
+  });
+});

@@ -409,3 +409,9 @@ describe("SAV-139 delivery report archive", () => {
     expect(facts(false).noRequest).toBe(false);
   });
 });
+
+it("SAV-164 reads exact on values and gives thread-always-link precedence over the earlier switch", () => {
+  expect(savIntakeToValidatePolicy({ SAV_INTAKE_THREAD_ALWAYS_LINK: "ON", SAV_INTAKE_ZERO_TO_VALIDATE: "true" })).toBeUndefined();
+  const env = { SAV_INTAKE_THREAD_ALWAYS_LINK: "on", SAV_INTAKE_ZERO_TO_VALIDATE: "on", SAV_INTAKE_THREAD_TICKET_LINK: "on" };
+  expect(savIntakeToValidatePolicy(env, { threadTicketId: "201" })).toEqual({ threadAlwaysLink: true, zeroToValidate: true, threadTicketId: "201" });
+});

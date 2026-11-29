@@ -1,16 +1,21 @@
 /** SAV-139: the safe-archive facts through the real runtime and routing store (shadow): the sender's HubSpot answer is kept in the plan, the mail's
  * subject reaches the product veto, and the live re-read finds the same facts. Fictional data only. */
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
-import { savMailboxes, savMessages, savThreads } from "@/db/schema";
+import { savIntakeConsole, savIntakeRuns, savMailboxes, savMessages, savThreads } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
 import { encryptSavPayload } from "../crypto";
 import { intakeRuntimeHash, savIntakeRuntimeConfig } from "./runtime-contract";
-import { enqueueSavIntakeMessage, readSavIntakeCurrent } from "./runtime-store";
+import { enqueueSavIntakeMessage, pendingSavIntakeRuns, readSavIntakeCurrent } from "./runtime-store";
 import { analyseSavIntakeRuntime } from "./runtime";
-import { readIntakeRoutingFacts } from "./routing-store";
+import { createIntakeRoutingGmail, intakeRoutingAuditStore, readIntakeRoutingFacts } from "./routing-store";
+import { INTAKE_ROUTING_MAX_ORIGINAL_BYTES, routeIntakeMessage } from "./routing-effect";
+import { decideIntakeRouting } from "./routing-rules";
+import { projectIntakeThread } from "./console-store";
+import type { GmailRequest } from "./execution-adapters";
 
 const KEY = "synthetic-intake-runtime-encryption-key";
 const TEXT = "Black Friday : -40 % sur nos formations. Pour ne plus recevoir nos offres, cliquez ici.";
@@ -83,4 +88,91 @@ describe("SAV-139 safe archive through the runtime (shadow)", () => {
     expect(payload.routing).toMatchObject({ action: "keep", reason: "v1_collect_context" });
     expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive).toBeUndefined();
   });
+});
+
+it.each([[500, 500], [503, 503], [500, 401], [500, 403]])("SAV-164 retries HubSpot HTTP %s twice then distinguishes HTTP %s on the third call", async (firstStatus, finalStatus) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const environment = env(mailboxId, { SAV_INTAKE_ZERO_TO_VALIDATE: "on" }), config = savIntakeRuntimeConfig(environment)!;
+    const m = await stored("Demande synthétique");
+    const runId = (await enqueueSavIntakeMessage(m.id, config))!;
+    const semantic = provider(m.id);
+    let reads = 0;
+    const network: typeof fetch = url => String(url).startsWith("https://api.hubapi.com/")
+      ? Promise.resolve(new Response("", { status: ++reads < 3 ? firstStatus : finalStatus })) : semantic.network(url);
+    const first = await analyseSavIntakeRuntime(runId, config, { env: () => environment, network });
+    expect(first).toMatchObject({ state: "waiting", retryAt: expect.any(String) });
+    if (!("retryAt" in first) || !first.retryAt) throw Error("MISSING_FIRST_RETRY");
+    vi.setSystemTime(new Date(first.retryAt).getTime() + 1000);
+    expect(await pendingSavIntakeRuns(config)).toContainEqual({ id: runId });
+    const second = await analyseSavIntakeRuntime(runId, config, { env: () => environment, network });
+    expect(second).toMatchObject({ state: "waiting", retryAt: expect.any(String) });
+    if (!("retryAt" in second) || !second.retryAt) throw Error("MISSING_SECOND_RETRY");
+    vi.setSystemTime(new Date(second.retryAt).getTime() + 1000);
+    expect(await pendingSavIntakeRuns(config)).toContainEqual({ id: runId });
+    const third = await analyseSavIntakeRuntime(runId, config, { env: () => environment, network });
+    expect(reads).toBe(firstStatus === 503 ? 6 : 3);
+    const payload = (await readSavIntakeCurrent(threadId, config))!.payload;
+    expect(payload.reason).toBe(`HUBSPOT_HTTP_${finalStatus}`);
+    if (finalStatus >= 500) {
+      expect(third).toMatchObject({ state: "observed", retryAt: undefined });
+      expect(payload.plan?.decision.disposition).toMatchObject({ kind: "sender_ticket" });
+      expect(payload.plan?.noteText).toContain("après trois échecs");
+    } else {
+      expect(third).toMatchObject({ state: "waiting", retryAt: undefined });
+      expect(payload.plan?.decision.disposition).toMatchObject({ kind: "collect_context", reasons: expect.arrayContaining(["contact_lookup_failed"]) });
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+async function observedPartnership() {
+  vi.stubEnv("SAV_INTAKE_ZERO_TO_VALIDATE", "on");
+  const environment = env(mailboxId, { SAV_INTAKE_ZERO_TO_VALIDATE: "on", SAV_INTAKE_ROUTING_MODE: "live" });
+  const m = await stored("Partenariat synthétique");
+  await f.db.update(savMessages).set({ gmailMessageId: "abc123" }).where(eq(savMessages.id, m.id));
+  await f.db.update(savMailboxes).set({ email: "contact@limova.ai" }).where(eq(savMailboxes.id, mailboxId));
+  const runId = (await enqueueSavIntakeMessage(m.id, savIntakeRuntimeConfig(environment)!))!;
+  const model = { class: "partenariat", confidence: "medium", justification: "Un partenariat synthétique." } as const;
+  const plan = { decision: { classification: "partnership", requests: [{ kind: "partnership" }], disposition: { kind: "no_ticket" } }, progress: { kind: "supervised_action" } };
+  const routing = decideIntakeRouting({ messageId: m.id, model, zeroToValidate: true,
+    plan: { classification: "partnership", requestKinds: ["partnership"], disposition: "no_ticket", progress: "supervised_action" },
+    thread: { conversationLength: 1, ticketId: null, humanContext: false, quotedReply: false } });
+  expect(routing.action).toBe("forward");
+  await f.db.update(savIntakeRuns).set({ state: "observed", payloadCiphertext: encryptSavPayload({
+    plan, routing: { ...routing, mode: "live" }, semantics: { records: [{ method: "analyseMessage", result: { messageId: m.id, routing: model } }] },
+  }) }).where(eq(savIntakeRuns.id, runId));
+  return { m, environment };
+}
+
+it("SAV-164 never forwards after a team reply arrives between the first read and dispatch", async () => {
+  const { m, environment } = await observedPartnership();
+  const send = vi.fn();
+  const gmail: GmailRequest = async () => { throw Error("UNEXPECTED_GMAIL_CALL"); };
+  const readOriginal = vi.fn(async () => {
+    await f.db.insert(savMessages).values({ mailboxId, threadId, direction: "outbound", fromEmail: "contact@limova.ai",
+      toEmails: [m.fromEmail], subject: "Réponse de l’équipe", gmailMessageId: "abc124", bodyCiphertext: encryptSavPayload({ text: "Réponse synthétique" }), receivedAt: new Date() });
+    return Buffer.from("Mail synthétique");
+  });
+  const deps = { env: () => environment, authority: async () => undefined, readFacts: readIntakeRoutingFacts,
+    store: intakeRoutingAuditStore, gmail: { ...createIntakeRoutingGmail(gmail), send, readOriginal } };
+  expect(await routeIntakeMessage(m.id, deps)).toEqual({ final: "not_applied", reason: "reply_to_team" });
+  expect(readOriginal).toHaveBeenCalledOnce();
+  expect(send).not.toHaveBeenCalled();
+  expect(await intakeRoutingAuditStore.steps(m.id)).not.toContain("forward_dispatched");
+  expect((await readIntakeRoutingFacts(m.id))?.facts.thread).toMatchObject({ conversationLength: 2, supportReply: true, newerMessage: false });
+});
+
+it("SAV-164 projects an oversized forward as not applied with its reason", async () => {
+  const { m, environment } = await observedPartnership();
+  const send = vi.fn();
+  const gmail: GmailRequest = async () => { throw Error("UNEXPECTED_GMAIL_CALL"); };
+  const deps = { env: () => environment, authority: async () => undefined, readFacts: readIntakeRoutingFacts,
+    store: intakeRoutingAuditStore, gmail: { ...createIntakeRoutingGmail(gmail), send,
+      readOriginal: async () => Buffer.alloc(INTAKE_ROUTING_MAX_ORIGINAL_BYTES + 1) } };
+  expect(await routeIntakeMessage(m.id, deps)).toEqual({ final: "not_applied", reason: "SAV_INTAKE_ROUTING_ORIGINAL_TOO_LARGE" });
+  expect(send).not.toHaveBeenCalled();
+  expect(await projectIntakeThread(threadId)).toBe(true);
+  const [projection] = await f.db.select().from(savIntakeConsole).where(eq(savIntakeConsole.threadId, threadId));
+  expect(projection).toMatchObject({ messageId: m.id, view: "to_validate", status: "routing_not_applied",
+    reason: expect.stringContaining("Le message d’origine est trop volumineux") });
 });

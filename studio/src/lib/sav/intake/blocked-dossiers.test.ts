@@ -138,3 +138,12 @@ describe("sensitive dossiers", () => {
     expect(intakeSensitiveRoute({ view: null, status: "waiting", reason: null }, false)).toBeNull();
   });
 });
+
+it("SAV-164 offers the normal retry path for a newer execution with no registered effect", () => {
+  const progress = { state: "waiting", confirmed: false, runId: "previous", version: 1, crmRecheck: { humanRequired: true }, effects: [] as { state: string }[] };
+  const run = { id: "current", version: 2, state: "observed" };
+  expect(intakeExecutionDecisionRoute({ progress, run })).toMatchObject({ status: "execution_superseded", view: "to_validate" });
+  expect(intakeExecutionDecisionRoute({ progress, run, rerunUndispatched: true })).toBeNull();
+  expect(intakeExecutionDecisionRoute({ progress: { ...progress, effects: [{ state: "dispatched" }] }, run, rerunUndispatched: true }))
+    .toMatchObject({ status: "crm_review_required", view: "to_validate" });
+});

@@ -2,19 +2,24 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { createSavTestDb } from "../../../../test/sav-db";
+import { executionProvider } from "../../../../test/sav-intake-execution-provider";
 import { savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 // The real executor must never be loaded here: every test injects its progress reader.
 vi.mock("../intake/executor", () => ({ readIntakeExecutionProgress: () => { throw Error("EXECUTOR_NOT_ALLOWED"); } }));
 import { encryptSavPayload } from "../crypto";
-import { claimCaseForDecision, listCaseEvents, openCaseEvent, readCase, readCaseByTicket, updateCaseRecord } from "./case-store";
+import { claimCaseForDecision, listCaseEvents, listCaseTimers, openCaseEvent, readCase, readCaseByTicket, updateCaseRecord } from "./case-store";
 import { caseAdmissionStatus } from "./admission-policy";
 import { caseDedupeKey, caseRequestSearchText, caseRequestSubject, emptyCaseBody, type CaseAdmissionQualification } from "./case-types";
 import { intakeSemanticInputHash, SAV_INTAKE_SEMANTIC_RECORD_REVISION } from "../intake/semantic-records";
-import { savIntakeEvidenceContentHash } from "../intake/engine";
+import { planSavIntake, savIntakeEvidenceContentHash } from "../intake/engine";
+import { intakeThreadV2CaseFact, verifyIntakeAcknowledgementCase } from "../intake/ack-ticket-store";
+import { createSavIntakeHubspotReaders } from "../intake/hubspot-readers";
 import { SAV_INTAKE_MODEL_REVISION } from "../intake/model-readers";
 import { SAV_INTAKE_SIMPLE_REVISION } from "../intake/simple-revision";
+import { scheduleJ2ForConfirmedQuestion } from "./timer-store";
+import { v2EntryRelayDeps } from "./v2-entry";
 import { classifyCaseExit } from "./case-outcomes";
 import { intakeRuntimeHash } from "../intake/runtime-contract";
 import { admissionQualificationFromIntake, caseSensitivityOf, readIntakeAcknowledgement, recordCaseAfterConfirmedIntake, sweepCaseRelays } from "./intake-boundary";
@@ -236,6 +241,90 @@ describe("durable catch-up after a crash between V1 confirmation and the wake", 
 });
 
 describe("readIntakeAcknowledgement, against V1 tables", () => {
+  it("SAV-164 respects the V2 veto before considering proof for an older thank-you", async () => {
+    const { source, c } = await agentCase();
+    const old = await bareMessage(source.threadId, "2026-10-27T08:30:00.000Z");
+    const latest = await intake({ ticketId: source.ticketId });
+    await f.db.update(savMessages).set({ receivedAt: new Date("2026-10-27T09:30:00.000Z") }).where(eq(savMessages.id, latest.messageId));
+    await recordCaseAfterConfirmedIntake(latest.messageId, confirmed(source.ticketId));
+    const before = await readCase(c.caseId);
+    const proof = await ackRun(old);
+    const readAcknowledgement = vi.fn(async () => ({ ...proof, acknowledgementV2: { caseId: c.caseId, ticketId: source.ticketId, via: "thread" as const } }));
+    const routeReturn = vi.fn(async () => ({ skipped: "customer_return_not_consumed" as const }));
+    for (const setting of ["off", "on"]) {
+      expect(await recordCaseAfterConfirmedIntake(old, { ...noProgress, routeReturn, readAcknowledgement,
+        env: { SAV_CASE_RECORDING: "on", SAV_INTAKE_THREAD_ALWAYS_LINK: setting } })).toEqual({ skipped: "customer_return_not_consumed" });
+    }
+    expect(routeReturn.mock.calls).toHaveLength(2);
+    expect(readAcknowledgement).not.toHaveBeenCalled();
+    expect((await readCase(c.caseId))?.version).toBe(before?.version);
+    expect((await listCaseEvents(c.caseId)).filter(event => event.dedupeKey === `inbound:gm-${old}`)).toHaveLength(0);
+  });
+
+  it.each([
+    { received: "2026-10-27T08:30:00.000Z", older: true },
+    { received: "2026-10-27T10:30:00.000Z", older: false },
+  ])("SAV-164 relays a ticket-linked thank-you through the real V2 router only if current ($received)", async ({ received, older }) => {
+    const { source, c } = await agentCase();
+    const latest = await bareMessage(source.threadId);
+    const latestAt = "2026-10-27T09:30:00.000Z";
+    const { case: current } = await openCaseEvent({ ticketId: source.ticketId, threadId: source.threadId, admission: ADMITTED,
+      kind: "inbound_confirmed", dedupeKey: caseDedupeKey.inbound(`gm-${latest}`), sourceRef: { type: "email", id: `gm-${latest}` }, occurredAt: latestAt });
+    const sentAt = new Date("2026-10-27T10:00:00.000Z"), timerId = randomUUID(), questionEffectId = `effect-${timerId}`;
+    const asked = await updateCaseRecord({ caseId: c.caseId, expectedVersion: current.version, actor: { type: "agent" },
+      body: { ...current.body, questions: [{ id: "q1", text: "Question fictive", factKeys: [], askedAt: sentAt.toISOString(), askedInEffect: questionEffectId }] } });
+    const scheduled = await scheduleJ2ForConfirmedQuestion({ caseId: c.caseId, expectedVersion: asked.version, currentPolicyRevision: POLICY.revision,
+      questionEffectId, timerId, sentAt });
+    if (!scheduled.scheduled) throw Error(scheduled.reason);
+    const before = scheduled.case;
+    const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: `thread-${randomUUID()}`,
+      customerEmail: "client@example.invalid", hubspotTicketId: source.ticketId }).returning();
+    const messageId = await bareMessage(thread.id, received);
+    const [message] = await f.db.select().from(savMessages).where(eq(savMessages.id, messageId));
+    const { savIntakeSourceSnapshot } = await import("../intake/runtime-store");
+    const snapshot = await f.db.transaction(async tx => savIntakeSourceSnapshot(tx as never, message, new Date()));
+    const fake = executionProvider(message.fromEmail);
+    fake.seedTicket({ id: source.ticketId, contactIds: ["101"], stage: "open", subject: "Dossier synthétique", content: "Dossier synthétique", createdAt: RECEIVED });
+    const readers = createSavIntakeHubspotReaders({ network: fake.network });
+    const threadV2Case = await intakeThreadV2CaseFact({ threadId: thread.id, threadTicketId: source.ticketId });
+    if (!threadV2Case) throw Error("SYNTHETIC_CASE_TICKET_NOT_FOUND");
+    const plan = await planSavIntake(snapshot.input, { ...readers,
+      verifyAcknowledgementCase: signal => verifyIntakeAcknowledgementCase(message, readers, signal),
+      analyseMessage: async () => ({ messageId, requests: [{ id: "thanks", kind: "acknowledgement", currentMessageId: messageId }] }),
+      assessIssues: async () => { throw Error("UNEXPECTED_COMPARISON"); },
+    }, { relationRevision: "synthetic", admittedRelations: [], resources: {},
+      toValidate: { threadAlwaysLink: true, threadV2Case, threadTicketId: source.ticketId } });
+    expect(plan.acknowledgementV2).toEqual({ caseId: c.caseId, ticketId: source.ticketId, via: "ticket" });
+    expect(plan.steps).toEqual([]);
+    await f.db.insert(savIntakeRuns).values({ threadId: thread.id, messageId, version: 1, isCurrent: true, state: "observed",
+      configHash: "synthetic", policyHash: "synthetic", sourceHash: snapshot.sourceHash, payloadCiphertext: encryptSavPayload({ plan }) });
+    expect(await recordCaseAfterConfirmedIntake(messageId, noProgress)).toEqual({ skipped: "no_case_for_thread" });
+    const env = { SAV_CASE_RECORDING: "on", SAV_V2_ENTRY: "on", SAV_INTAKE_THREAD_ALWAYS_LINK: "on" };
+    const v2 = v2EntryRelayDeps(env, { network: fake.network });
+    const routeReturn = vi.fn(v2.routeReturn!);
+    const deps = { ...v2, ...noProgress, routeReturn, acknowledgementContacts: readers };
+    fake.setContacts([{ id: "102", emails: [message.fromEmail] }]);
+    expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toEqual({ skipped: "no_case_for_thread" });
+    expect((await listCaseEvents(c.caseId)).filter(event => event.dedupeKey === `inbound:gm-${messageId}`)).toHaveLength(0);
+    fake.setContacts([{ id: "101", emails: [message.fromEmail] }]);
+    if (older) {
+      for (let pass = 0; pass < 2; pass++)
+        expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toEqual({ skipped: "customer_return_not_consumed" });
+      expect(await readCase(c.caseId)).toMatchObject({ version: before.version, admissionInputVersion: before.admissionInputVersion });
+      expect(await listCaseTimers(c.caseId)).toEqual([expect.objectContaining({ id: timerId, state: "scheduled", cancelReason: null })]);
+    } else {
+      expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toMatchObject({ appended: true, caseId: c.caseId, created: false });
+      const after = await readCase(c.caseId);
+      expect(after?.version).toBeGreaterThan(before.version);
+      expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toMatchObject({ appended: false, caseId: c.caseId });
+      expect(await readCase(c.caseId)).toEqual(after);
+      expect(await listCaseTimers(c.caseId)).toEqual([expect.objectContaining({ id: timerId, state: "cancelled", cancelReason: "customer_inbound" })]);
+    }
+    expect(await routeReturn.mock.results[0]?.value).toBeNull();
+    expect(routeReturn.mock.calls).toHaveLength(3);
+    expect((await listCaseEvents(c.caseId)).filter(event => event.dedupeKey === `inbound:gm-${messageId}`)).toHaveLength(older ? 0 : 1);
+  });
+
   it("accepts only the latest accepted acknowledgement analysis whose sources still match", async () => {
     const { savIntakeSourceSnapshot } = await import("../intake/runtime-store");
     const { source } = await agentCase(), messageId = await bareMessage(source.threadId);
