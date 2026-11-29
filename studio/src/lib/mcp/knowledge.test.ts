@@ -60,6 +60,26 @@ beforeEach(async () => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Studio MCP knowledge fiches", () => {
+  it("SAV-166 : les deux outils acceptent les ID de fiches uniquement avec le réglage activé", async () => {
+    const published = await publish(await propose());
+    const { itemId, versionId } = published.data as { itemId: string; versionId: string };
+    const linked = { ...fiche, document: { ...document, relatedCards: [itemId] } };
+    try {
+      vi.stubEnv("SAV_KNOWLEDGE_RELATED", "ON");
+      for (const [tool, args] of [["propose_fiche", linked], ["propose_fiche_update", { ...linked, itemId }]] as const) {
+        expect((await call(tool, { ...args, idempotencyKey: key() })).outcome).not.toBe("done");
+      }
+      vi.stubEnv("SAV_KNOWLEDGE_RELATED", "on");
+      expect(await call("propose_fiche", { ...linked, document: { ...document, relatedCards: [versionId] }, idempotencyKey: key() }))
+        .toMatchObject({ outcome: "refused", code: "SAV_KNOWLEDGE_RELATED_ITEM_INVALID" });
+      for (const [tool, args] of [["propose_fiche", linked], ["propose_fiche_update", { ...linked, itemId }]] as const) {
+        expect(await call(tool, { ...args, idempotencyKey: key() })).toMatchObject({ outcome: "done" });
+      }
+      const drafts = (await f.db.select().from(savKnowledgeProposalDrafts)).filter(row => row.status === "draft");
+      expect(drafts.map(row => row.document.relatedCards)).toEqual([[itemId], [itemId]]);
+      expect(await f.db.select().from(savKnowledgeActivations)).toHaveLength(1);
+    } finally { vi.stubEnv("SAV_KNOWLEDGE_RELATED", undefined); }
+  });
   it("refuses every knowledge tool without the admin role, before anything is read or written", async () => {
     current = contact;
     const draftId = crypto.randomUUID();

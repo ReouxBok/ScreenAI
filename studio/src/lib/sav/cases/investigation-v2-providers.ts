@@ -29,6 +29,8 @@ import { smartAttachmentTokenRoom, smartFilesBudget, smartGeminiModel, smartInpu
 import { smartMaxExchanges } from "./smart/smart-memory";
 import type { SmartTurnPorts } from "./smart/smart-agent";
 import type { SmartCaseTraceSink } from "./smart/smart-trace";
+import { savKnowledgeRelatedOn } from "../knowledge-related";
+import { withSmartCircuitQuestions } from "./smart/smart-diagnostic-questions";
 
 /*
  * B (4/11, LOCAL and OFF): the real adapters of the V2 investigation. Each talks to its provider through an injected `network` (`fetch` by
@@ -97,7 +99,7 @@ export function caseKnowledgeVectorSearch(options: Readonly<{ locale: string; au
     dimension: SAV_RETRIEVAL_EMBEDDING_DIMENSION,
     readRevision: () => index().readRevision(),
     available: () => index().available(),
-    search: (queries, vectors, limit) => index().searchByVectors(queries, vectors, limit),
+    search: (queries, vectors, limit, searchOptions) => index().searchByVectors(queries, vectors, limit, searchOptions),
     readExact: refs => index().readExact(refs),
   };
 }
@@ -341,12 +343,13 @@ type SmartLivePorts = Pick<SmartCaseProviderDeps, "liveSearch" | "liveFound">;
 export function caseSmartDecisionProvider(input: Readonly<{ env: () => Env; network?: CaseV2Network; timeoutMs?: number; now?: () => Date; academy?: SmartTurnPorts["academy"]; trace?: SmartCaseTraceSink;
   sentReplies?: SmartCaseProviderDeps["sentReplies"] } & SmartLivePorts>): CaseV2ModelTransport {
   const now = input.now ?? (() => new Date());
-  return smartCaseDecisionProvider({ env: input.env, now, maxInputBytes: () => smartInputCap(input.env(), now()), maxExchanges: smartMaxExchanges(input.env()), ...(input.academy ? { academy: input.academy } : {}),
+  const provider = smartCaseDecisionProvider({ env: input.env, now, maxInputBytes: () => smartInputCap(input.env(), now()), maxExchanges: smartMaxExchanges(input.env()), ...(input.academy ? { academy: input.academy } : {}),
     ...(input.trace ? { trace: input.trace } : {}), ...(input.liveSearch ? { liveSearch: input.liveSearch } : {}), ...(input.liveFound ? { liveFound: input.liveFound } : {}),
     ...(input.sentReplies ? { sentReplies: input.sentReplies } : {}),
     // Smart images: read only for a context the reader granted (`SAV_V2_SMART_ATTACHMENT_IMAGES=on`, smart case).
     attachmentFit: () => ({ model: input.env()[SAV_V2_MODEL_ENV] ?? "", mediaTokens: smartAttachmentTokenRoom(input.env(), now()), budget: smartFilesBudget(input.env(), now()) }),
     model: smartGeminiModel({ env: input.env, now, ...(input.network ? { network: input.network } : {}), ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}) }) });
+  return request => savKnowledgeRelatedOn() ? withSmartCircuitQuestions(request.knowledge, () => provider(request)) : provider(request);
 }
 
 export function caseGeminiDecisionProvider(input: Readonly<{ env: () => Env; network?: CaseV2Network; timeoutMs?: number; smart?: CaseV2ModelTransport; trace?: SmartCaseTraceSink;

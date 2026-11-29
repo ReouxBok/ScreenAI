@@ -3,6 +3,7 @@ import type { CaseInvestigationModelRequest } from "./investigation-runner";
 import { searchSmartKnowledge } from "./smart/smart-knowledge";
 import type { SmartLiveSearch } from "./smart/smart-live-search";
 import { smartSearchFallbackText, smartSearchPrecisionOn } from "../smart-search-precision";
+import { savKnowledgeRelatedOn } from "../knowledge-related";
 
 /*
  * Live search (26/11): the circuit side of `chercher_fiches` in production. Kept OUT of `smart/`: it reaches the runner and the call ledger,
@@ -16,14 +17,15 @@ import { smartSearchFallbackText, smartSearchPrecisionOn } from "../smart-search
 export function smartCaseLiveSearch(deps: Omit<CaseBudgetedRetrievalDeps, "snapshot" | "inputKey"> & Readonly<{ scope: Readonly<{ locale: string; audience: "support" | "lead" }>; now: () => Date }>) {
   return (request: Pick<CaseInvestigationModelRequest, "snapshot" | "inputKey" | "customerContext">): SmartLiveSearch => {
     // Its own ledger subject (`<input>.knowledge.live`, 3 embeddings at most): the circuit's first search keeps all of its own keys, a relaunch included.
-    const retrieval = createCaseBudgetedRetrieval({ ...deps, snapshot: request.snapshot, inputKey: request.inputKey, subjectSuffix: ".live" });
+    const related = savKnowledgeRelatedOn();
+    const retrieval = createCaseBudgetedRetrieval({ ...deps, snapshot: request.snapshot, inputKey: request.inputKey, subjectSuffix: ".live", related });
     const precision = smartSearchPrecisionOn();
     let first = true;
     return async needs => {
       const fallback = precision && first ? smartSearchFallbackText(request.customerContext?.latestMessage?.text) : undefined;
       first = false;
       try {
-        const result = await searchSmartKnowledge(retrieval.backend, { ...deps.scope, now: deps.now() }, { precision, fallback })(needs);
+        const result = await searchSmartKnowledge(retrieval.backend, { ...deps.scope, now: deps.now() }, { precision, fallback, related })(needs);
         const stopped = retrieval.stop();
         if (stopped) return { status: "unavailable", sources: [], cards: [], codes: [`live_${stopped.reason}`] };
         return result;

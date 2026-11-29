@@ -10,6 +10,7 @@ import {
   smartAskedBefore, smartEmptyMemory, smartMemoryForModel, smartMergeMemory, smartNoProgressTwice, smartProgressGate, SAV_SMART_DEFAULT_MAX_EXCHANGES, type SmartCaseMemory,
 } from "./smart-memory";
 import type { SmartCallResult, SmartModelPort } from "./smart-model";
+import { smartDiagnosticQuestionsView } from "./smart-diagnostic-questions";
 import { smartWireBytes } from "./smart-model";
 import { smartMask, smartSafetyNet } from "./smart-net";
 import { SAV_CASE_ATTACHMENTS_INSTRUCTION } from "../investigation-customer-attachments";
@@ -144,7 +145,7 @@ const mergeSources = (given: readonly SmartSource[], found: readonly SmartSource
   return out;
 };
 const cardView = (card: SmartSource) => ({ cardId: card.cardId, version: card.version, title: card.title, content: card.content, steps: card.steps, needIds: card.needIds,
-  ...(card.validUntil ? { validUntil: card.validUntil } : {}), ...smartRelevanceView(card) });
+  ...(card.validUntil ? { validUntil: card.validUntil } : {}), ...smartRelevanceView(card), ...smartDiagnosticQuestionsView(card) });
 
 /*
  * The problems a narrowing correction may fix (bench 22/11): grounding and coverage only. Anything else (links, secrets, promises, account actions,

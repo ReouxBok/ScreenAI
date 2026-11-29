@@ -72,3 +72,18 @@ describe("SAV-162 : mesure et outil MCP de lecture", () => {
     expect(model.calls.filter(call => call.kind === "understand")).toHaveLength(2);
   });
 });
+
+it("SAV-166 : les fiches liées partagent la limite de trois fiches et le budget de contexte du besoin", async () => {
+  vi.stubEnv("SAV_RETRIEVAL_CARD_SIZE_FIX", "off");
+  const root = { ...card(id, "Racine fictive", 0.9), relatedCards: ["large", "first", "second", "third"] };
+  const searchRelated = vi.fn(async () => [
+    { ...card("large", "Fiche fictive volumineuse", 0.99), content: "x".repeat(15_000) },
+    card("first", "Fiche fictive 1", 0.95), card("second", "Fiche fictive 2", 0.9), card("third", "Fiche fictive 3", 0.85),
+  ]);
+  const run = (related: boolean) => searchSmartKnowledge({ search: async () => [[root]], searchRelated, readRevision: async () => "rev" },
+    { locale: "fr-FR", audience: "support", now: at }, { precision: true, related })(smartReading().needs);
+  expect((await run(false)).sources.map(row => row.cardId)).toEqual([id]);
+  expect(searchRelated).not.toHaveBeenCalled();
+  expect((await run(true)).sources.map(row => row.cardId)).toEqual([id, "first", "second"]);
+  expect(searchRelated).toHaveBeenCalledTimes(1);
+});

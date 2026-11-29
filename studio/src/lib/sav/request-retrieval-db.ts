@@ -6,6 +6,7 @@ import { embedTexts } from "@/lib/embeddings";
 import { retrieveSavKnowledgeByRequest, savRetrievalCardSizeFixOn, savRetrievalTokens, SAV_RETRIEVAL_LIMITS, type SavRetrievalBackend, type SavRetrievalCandidate } from "./request-retrieval";
 import { SAV_SEARCH_INDEX_PREFIX, SAV_SEARCH_INDEX_REVISION_KEY } from "./search-index-text";
 import { savPreciseLexicalMatch } from "./smart-search-precision";
+import { savCanonicalSupport } from "./knowledge-related";
 
 function rowsOf(result: unknown): Record<string, unknown>[] {
   return Array.isArray(result) ? result : (result as { rows: Record<string, unknown>[] }).rows;
@@ -32,6 +33,7 @@ const withinBudget = (queries: readonly string[], limit: number) =>
   queries.length <= SAV_RETRIEVAL_LIMITS.queriesPerAttempt && Number.isInteger(limit) && limit >= 1 && limit <= SAV_RETRIEVAL_LIMITS.candidatesPerQuery;
 const validVectors = (queries: readonly string[], vectors: readonly (readonly number[])[]) =>
   vectors.length === queries.length && !vectors.some(vector => vector.length !== SAV_RETRIEVAL_EMBEDDING_DIMENSION || vector.some(value => !Number.isFinite(value)));
+export type SavVectorSearchOptions = { canonicalSupport?: boolean; itemIds?: readonly string[] };
 
 /**
  * The SAV knowledge index without any embedding call: the active revision, whether any SAV card is active, and the
@@ -76,9 +78,13 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
       ) AS available`));
       return availability[0]?.available === true;
     },
-    async searchByVectors(queries: readonly string[], embeddings: readonly (readonly number[])[], limit: number): Promise<SavRetrievalCandidate[][]> {
+    async searchByVectors(queries: readonly string[], embeddings: readonly (readonly number[])[], limit: number, searchOptions?: SavVectorSearchOptions): Promise<SavRetrievalCandidate[][]> {
       if (!withinBudget(queries, limit)) throw new Error("SAV_RETRIEVAL_DB_BUDGET");
       if (!validVectors(queries, embeddings)) throw new Error("SAV_RETRIEVAL_EMBEDDING_INVALID");
+      const itemIds = searchOptions?.itemIds?.filter(id => UUID.test(id));
+      if (itemIds && !itemIds.length) return queries.map(() => []);
+      if (itemIds && itemIds.length > SAV_RETRIEVAL_LIMITS.sourcesPerRequest * 5) throw new Error("SAV_RETRIEVAL_DB_BUDGET");
+      const canonicalSupport = searchOptions?.canonicalSupport;
       return Promise.all(queries.map(async (query, index) => {
         const vector = `[${embeddings[index].join(",")}]`;
         const terms = savRetrievalTokens(query).slice(0, 40);
@@ -96,6 +102,8 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
             SELECT item.id, version.id AS "contentVersionId", activation.title AS title, item.slug AS source,
               ${contentSql} AS content,
               ${verification} AS "verifiedAt", item.locale,
+              ${canonicalSupport ? sql`canonical.document #> '{supportContext,diagnosticQuestions}' AS "diagnosticQuestions",
+                canonical.document -> 'relatedCards' AS "relatedCards",` : sql.empty()}
               CASE WHEN octet_length(${resolution}::text) <= ${readBytes} THEN ${resolution} ELSE NULL END AS resolution,
               (octet_length(version.body_markdown) > ${readBytes} OR octet_length(COALESCE(${resolution}::text, '')) > ${readBytes}) AS "sourceTooLarge",
               COALESCE(version.metadata -> 'resolution' ->> 'audience', 'support') AS audience,
@@ -111,7 +119,12 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
             ) version_review ON TRUE
             JOIN content_chunks chunk ON chunk.item_id = item.id AND chunk.version_id = activation.version_id
             ${options.precision ? sql`LEFT JOIN sav.sync_state enriched ON enriched.key = ${SAV_SEARCH_INDEX_PREFIX} || version.id::text` : sql.empty()}
+            ${canonicalSupport ? sql`LEFT JOIN knowledge_projections projection ON projection.item_id = item.id
+                AND projection.version_id = version.id AND projection.surface = 'sav'
+              LEFT JOIN knowledge_family_revisions canonical ON canonical.id = projection.revision_id
+                AND canonical.family_id = projection.family_id AND canonical.review_state = 'approved'` : sql.empty()}
             WHERE item.agent_key = 'sav' AND item.slug <> 'sav-master-playbook' AND item.type = 'article' AND item.status <> 'archived'
+              ${itemIds ? sql`AND item.id IN (${sql.join(itemIds.map(id => sql`${id}::uuid`), sql`, `)})` : sql.empty()}
               AND item.ai_enabled = true AND item.published_version_id IS NOT NULL AND item.locale = ${locale}
               AND COALESCE(version.metadata -> 'resolution' ->> 'audience', 'support') = ${audience}
               AND ${verification} >= ${new Date(now.getTime() - 90 * 86_400_000).toISOString()}::timestamptz
@@ -135,6 +148,7 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
             semanticScore: row.semanticScore !== null && row.semanticScore !== undefined && Number.isFinite(Number(row.semanticScore)) ? Number(row.semanticScore) : null,
             resolution: row.resolution && typeof row.resolution === "object" ? row.resolution as SavRetrievalCandidate["resolution"] : null,
             sourceTooLarge: row.sourceTooLarge === true,
+            ...(canonicalSupport ? savCanonicalSupport({ diagnosticQuestions: row.diagnosticQuestions, relatedCards: row.relatedCards }) : {}),
             availability: { active: true, published: true, indexed: true, archived: false, aiEnabled: true, locale: String(row.locale), audience: String(row.audience) },
           };
           return row.lexicalRecall === true && !savPreciseLexicalMatch(query, card) ? [] : [project(card, queries.join(" "))];
