@@ -110,7 +110,7 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
         const body = bodies.get(row.id) ?? null;
         const completeBody = body?.headers?.[SAV_GMAIL_BODY_TEXT_SOURCE_HEADER] === "verified_plain"
           && body.headers[SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER] === "false";
-        return { id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(body), completeBody };
+        return { id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(body), completeBody, ...(strictLatestMessage ? { gmailMessageId: row.gmailMessageId } : {}) };
       });
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }

@@ -126,7 +126,8 @@ export type SmartTurnResult = Readonly<{
   commercialForward?: Readonly<{ asks: readonly string[] }>;
 }>;
 
-const THREAD_MAX = 3, THREAD_CHARS = 800;
+export const SAV_SMART_THREAD_MESSAGES = 3;
+const THREAD_CHARS = 800;
 /** Decide passes per mail: 2 rounds of tools, then a decision (HARNAIS 1). */
 export const SAV_SMART_MAX_DECIDE_PASSES = 3;
 /** Worst case of model calls per mail: understand + 3 decide passes + verify + correct + reverify. */
@@ -198,7 +199,7 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   const verdicts: { first: SmartVerdict | null; second: SmartVerdict | null } = { first: null, second: null };
   const customer = {
     subject: smartMask(input.subject), mail: smartMask(input.body),
-    thread: input.thread.slice(-THREAD_MAX).map(row => ({ from: row.from, at: row.at, text: smartMask(row.text).slice(0, THREAD_CHARS) })),
+    thread: input.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(row => ({ from: row.from, at: row.at, text: smartMask(row.text).slice(0, THREAD_CHARS) })),
   };
   const customerText = [customer.subject, customer.mail, ...customer.thread.map(row => row.text)].join("\n");
   const latestCustomerText = `${customer.subject}\n${customer.mail}`;
@@ -222,7 +223,7 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   const noRepeat = ports.noRepeat ? smartNoRepeatContext(ports.noRepeat, input.thread, input.body) : null, prompts = smartTurnPrompts(Boolean(noRepeat), promptSet);
   const understandPrompt = ports.smartClose ? `${prompts.understand}
 
-Seulement si le dernier mail ne contient AUCUN besoin : ajoute "closure": {"kind":"close","quote":"citation exacte du dernier mail"} pour un remerciement sans réserve ou une confirmation de résolution. Ne le fais pas pour un merci lié à un transfert ou à une réponse à venir. Si le client annonce qu'il va regarder et revenir, ajoute "closure": {"kind":"wait"}. Une nouvelle demande l'emporte toujours sur la politesse. Omet "closure" dans les autres cas.` : prompts.understand;
+Lis aussi les demandes des mails précédents restées sans réponse. Ne propose aucune clôture si une de ces demandes reste ouverte. Seulement si le dernier mail ne contient AUCUN besoin : ajoute "closure": {"kind":"close","quote":"citation exacte du dernier mail"} pour un remerciement sans réserve ou une confirmation de résolution. Ne le fais pas pour un merci lié à un transfert ou à une réponse à venir. Si le client annonce qu'il va regarder et revenir, ajoute "closure": {"kind":"wait"}. Une nouvelle demande l'emporte toujours sur la politesse. Omet "closure" dans les autres cas.` : prompts.understand;
   const alreadySent = noRepeat ? { alreadySent: noRepeat.view } : {};
 
   const end = (outcome: SmartTurnOutcome, reasons: readonly string[], extra: Readonly<{ sensitiveStop?: "net" | "understand"; replyWithFooter?: string | null; note?: SmartTeamNote | null; noteText?: string | null }> = {}): SmartTurnResult => {

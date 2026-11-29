@@ -122,7 +122,7 @@ export function maskCaseCustomerText(value: string, options: { emails?: boolean 
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /** One stored mail of the case's threads, decrypted by the reader. `text: null`: unreadable (counted, never guessed). */
-export type CaseCustomerRawMessage = { id: string; direction: "inbound" | "outbound"; at: string; subject: string; text: string | null; completeBody?: boolean };
+export type CaseCustomerRawMessage = { id: string; gmailMessageId?: string | null; direction: "inbound" | "outbound"; at: string; subject: string; text: string | null; completeBody?: boolean };
 export type CaseCustomerRawTicket = { id: string; stage: "new" | "open" | "closed" | "unknown"; createdAt?: string; closedAt?: string; subject: string };
 export type CaseCustomerRawHistory = Array<{ id: string; kind: "note" | "email" | "stage"; text: string; at: string }>;
 /** V1's stored CRM snapshot for the case's contact (`ExecutionPayload.baseline`), or why there is none. */
@@ -205,6 +205,21 @@ function crmView(crm: Extract<CaseCustomerRawCrm, { status: "read" }>): NonNulla
   return view;
 }
 
+// Internal provenance follows the actual views, never the serialized model payload.
+const completeGmailIds = new WeakMap<CaseCustomerMessageView, string>();
+
+export function caseCustomerCompleteGmailId(view: CaseCustomerMessageView | null | undefined): string | undefined {
+  return view && !view.truncated ? completeGmailIds.get(view) : undefined;
+}
+
+function strictCustomerText(row: CaseCustomerRawMessage, raw: string) {
+  const split = splitSavMessageText(raw, { preserveInterleaved: true });
+  return {
+    text: [split.currentText, split.signatureText].filter(Boolean).join("\n"),
+    complete: row.completeBody === true && raw.length <= SAV_MESSAGE_SPLIT_MAX_CHARS && split.uncertainAttribution !== true,
+  };
+}
+
 /** Builds the bounded, masked context. Never throws on content: what is unusable is listed in `missing`. */
 export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseCustomerContext {
   const missing = new Set<CaseCustomerContextMissing>(input.missing ?? []);
@@ -214,14 +229,15 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
   let latestMessage: CaseCustomerContext["latestMessage"] = null;
   if (latestIndex >= 0 && ordered[latestIndex]!.text !== null) {
     const row = ordered[latestIndex]!, raw = row.text!;
-    const split = input.strictLatestMessage ? splitSavMessageText(raw, { preserveInterleaved: true }) : null;
-    const own = maskCaseCustomerText(split ? [split.currentText, split.signatureText].filter(Boolean).join("\n") : caseCustomerOwnText(raw));
+    const strict = input.strictLatestMessage ? strictCustomerText(row, raw) : null;
+    const own = maskCaseCustomerText(strict?.text ?? caseCustomerOwnText(raw));
     const body = cut(own, L.latestMessageChars);
     if (body.text) latestMessage = { at: iso(row.at)!, from: "customer", subject: cut(maskCaseCustomerText(row.subject).replace(/\s+/g, " "), L.subjectChars).text,
       text: body.text,
       // Closure needs a trusted whole body and unambiguous attribution. Older rows have no evidence of which text Gmail supplied.
-      truncated: body.truncated || (split !== null && (row.completeBody !== true || raw.length > SAV_MESSAGE_SPLIT_MAX_CHARS || split.uncertainAttribution === true)),
+      truncated: body.truncated || strict?.complete === false,
       instructionLikeText: containsPromptInjection(own) || containsPromptInjection(row.subject) };
+    if (latestMessage && strict?.complete && row.gmailMessageId) completeGmailIds.set(latestMessage, row.gmailMessageId);
   }
   if (!latestMessage) missing.add("latest_message_unavailable");
   // Only what came before the latest customer mail: a later mail belongs to a later input, never to this decision.
@@ -231,12 +247,15 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
   for (const row of previous) {
     if (thread.length >= L.threadMessages) break;
     if (row.text === null) { unreadable++; continue; }
-    const split = input.strictLatestMessage && row.direction === "inbound" ? splitSavMessageText(row.text, { preserveInterleaved: true }) : null;
-    const own = maskCaseCustomerText(split ? split.currentText || split.signatureText : caseCustomerOwnText(row.text));
+    const strict = input.strictLatestMessage && row.direction === "inbound" ? strictCustomerText(row, row.text) : null;
+    const own = maskCaseCustomerText(strict?.text ?? caseCustomerOwnText(row.text));
     if (!own) continue;
     const view = cut(own, Math.min(L.threadMessageChars, L.threadChars - used));
     if (!view.text || view.text === "…") break;
-    thread.push({ at: iso(row.at)!, from: row.direction === "inbound" ? "customer" : "support", text: view.text, truncated: view.truncated });
+    const message: CaseCustomerMessageView = { at: iso(row.at)!, from: row.direction === "inbound" ? "customer" : "support",
+      text: view.text, truncated: view.truncated || strict?.complete === false };
+    thread.push(message);
+    if (strict?.complete && row.gmailMessageId) completeGmailIds.set(message, row.gmailMessageId);
     used += view.text.length;
   }
   if (unreadable) missing.add("thread_unavailable");

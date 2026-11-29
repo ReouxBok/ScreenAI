@@ -317,6 +317,38 @@ async function ingestGmailReturn(mail: Awaited<ReturnType<typeof smartMail>>, te
   return parsed.bodyText;
 }
 
+
+async function confirmPriorSupportReply(mail: Awaited<ReturnType<typeof smartMail>>, closing: boolean, sentAt = new Date()) {
+  const snapshot = (await readCase(mail.caseId))!;
+  await recordConfirmedCaseReply({ proposal: { caseId: mail.caseId, caseVersion: snapshot.version, triggerEventId: "inbound:opening",
+    inboundMessageId: randomUUID(), purpose: closing ? "closing" : "answer", recipient: SENDER, subject: "Support fictif",
+    text: closing ? SMART_CLOSING_REPLY : "Voici la réponse à votre demande." },
+    effectId: randomUUID(), gmailMessageId: `sent-${randomUUID()}`, gmailThreadId: `thread-${mail.threadId}`, sentAt, currentPolicyRevision: null });
+}
+
+async function expectCourtesyTicketOpen(mail: Awaited<ReturnType<typeof smartMail>>) {
+  const plan = passage({ env: CLOSURE_ENV });
+  await applyProvenResolution({ caseId: mail.caseId, policy: plan.policy!, ...plan.store });
+  const closure = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+    .find(effect => effect.replyKey.includes(":closed:"));
+  const hubspot = { hs_pipeline: "0", hs_pipeline_stage: "2", hubspot_owner_id: V2_OWNER };
+  if (closure) {
+    const { intent } = decryptSavPayload<TicketStagePayload>(closure.payloadCiphertext);
+    const stage = buildTicketStageIntent(intent, V2_OWNER);
+    const adapters = createCaseTicketStageAdapters({ env: () => ({ ...CLOSURE_ENV, HUBSPOT_ACCESS_TOKEN: "synthetic" }),
+      network: async (_url, init) => {
+        if (init?.method === "PATCH") Object.assign(hubspot, JSON.parse(String(init.body)).properties);
+        return Response.json({ id: mail.ticketId, properties: hubspot });
+      } });
+    const { signal } = new AbortController();
+    const ack = await adapters.dispatch(stage, signal);
+    expect(await adapters.verify(stage, ack, new Date(), signal)).toMatchObject({ confirmed: true });
+  }
+  expect.soft(hubspot.hs_pipeline_stage).toBe("2");
+  expect.soft((await readCase(mail.caseId))?.phase).toBe("queued");
+  expect.soft(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
+}
+
 /** Seed the confirmed Gmail receipt at the provider boundary, then run the real receipt transaction. */
 async function projectReplyReceipt(execution: typeof savCaseEffectExecutions.$inferSelect, env: Record<string, string | undefined>) {
   const { proposal, validationId, context } = decryptSavPayload<CaseEffectPayload>(execution.payloadCiphertext);
@@ -347,13 +379,8 @@ describe("SAV-161 smart closure", () => {
 
   it.each([false, true, "journal"] as const)("validates the quote and queues a single closed stage, silent=%s", async silent => {
     const mail = await smartMail();
-    const sentAt = new Date(Date.now() - 5_000);
-    if (silent === "journal") {
-      const snapshot = (await readCase(mail.caseId))!;
-      await recordConfirmedCaseReply({ proposal: { caseId: mail.caseId, caseVersion: snapshot.version, triggerEventId: "inbound:opening",
-        inboundMessageId: randomUUID(), purpose: "closing", recipient: SENDER, subject: "Support fictif", text: SMART_CLOSING_REPLY },
-        effectId: randomUUID(), gmailMessageId: `sent-${randomUUID()}`, gmailThreadId: `thread-${mail.threadId}`, sentAt, currentPolicyRevision: null });
-    }
+    const sentAt = new Date();
+    await confirmPriorSupportReply(mail, silent === "journal", sentAt);
     await ingestGmailReturn(mail, THANKS);
     const sentReplies = vi.fn(async () => silent === true ? [{ at: sentAt.toISOString(), text: SMART_CLOSING_REPLY }] : []);
     const { deps, counts } = wiring({ env: CLOSURE_ENV, text: THANKS, script: courtesyScript(THANKS), sentReplies });
@@ -446,26 +473,34 @@ describe("SAV-161 smart closure", () => {
       }
       const { deps, counts } = wiring({ env: CLOSURE_ENV, text: snippet, script: courtesyScript(snippet) });
       await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => CLOSURE_ENV }) });
-      const plan = passage({ env: CLOSURE_ENV });
-      await applyProvenResolution({ caseId: mail.caseId, policy: plan.policy!, ...plan.store });
-      const closure = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
-        .find(effect => effect.replyKey.includes(":closed:"));
-      const hubspot = { hs_pipeline: "0", hs_pipeline_stage: "2", hubspot_owner_id: V2_OWNER };
-      if (closure) {
-        const { intent } = decryptSavPayload<TicketStagePayload>(closure.payloadCiphertext);
-        const stage = buildTicketStageIntent(intent, V2_OWNER);
-        const adapters = createCaseTicketStageAdapters({ env: () => ({ ...CLOSURE_ENV, HUBSPOT_ACCESS_TOKEN: "synthetic" }),
-          network: async (_url, init) => {
-            if (init?.method === "PATCH") Object.assign(hubspot, JSON.parse(String(init.body)).properties);
-            return Response.json({ id: mail.ticketId, properties: hubspot });
-          } });
-        const { signal } = new AbortController();
-        const ack = await adapters.dispatch(stage, signal);
-        expect(await adapters.verify(stage, ack, new Date(), signal)).toMatchObject({ confirmed: true });
-      }
-      expect.soft(hubspot.hs_pipeline_stage).toBe("2");
-      expect.soft((await readCase(mail.caseId))?.phase).toBe("queued");
-      expect.soft(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
+      await expectCourtesyTicketOpen(mail);
+      expect.soft(counts.brain).toEqual(["understand"]);
+    });
+
+
+  it.each(["preview", "history_cut"] as const)(
+    "SAV-161 review 4: keeps the ticket open when a calendar question before a second courtesy mail is hidden (%s)", async scenario => {
+      const mail = await smartMail();
+      const sentAt = new Date();
+      await confirmPriorSupportReply(mail, true, sentAt);
+
+      const question = "Comment synchroniser mon calendrier ?";
+      const snippet = "Je reviens vers vous.";
+      const previous = `${snippet}
+${"À propos de notre dernier échange. ".repeat(13)}
+${question}`;
+      vi.setSystemTime(new Date(sentAt.getTime() + 1_000));
+      await ingestGmailReturn(mail, previous, { snippet, detached: scenario === "preview" });
+      vi.setSystemTime(new Date(sentAt.getTime() + 2_000));
+      const latest = "Merci à vous et bonne journée";
+      await ingestGmailReturn(mail, latest);
+      const script = courtesyScript(latest);
+      const understand = vi.fn(() => script.understand as { output: unknown });
+      const { deps, counts } = wiring({ env: CLOSURE_ENV, text: latest, script: { ...script, understand } });
+      await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => CLOSURE_ENV }) });
+
+      expect(JSON.stringify(understand.mock.calls)).not.toContain(question);
+      await expectCourtesyTicketOpen(mail);
       expect.soft(counts.brain).toEqual(["understand"]);
     });
 
@@ -552,15 +587,23 @@ describe("SAV-161 smart closure", () => {
     expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
   });
 
-  it("honours an independent refusal, even after the first reading proposed closure", async () => {
-    const mail = await smartMail();
-    await returnMail(mail, THANKS);
-    const script = { ...courtesyScript(THANKS), verify: (payload: unknown) => ({
-      output: { verdicts: (payload as { closure: { requestId: string }[] }).closure.map(({ requestId }) => ({ requestId, verdict: "thanks_for_transfer" })) },
-    }) };
-    const { deps } = wiring({ env: CLOSURE_ENV, text: THANKS, script });
-    expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ closure: "no_close_transfer_thanks" });
-    expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
+  it("honours the independent reading of an earlier unanswered question", async () => {
+    const mail = await smartMail(), sentAt = new Date();
+    await confirmPriorSupportReply(mail, true, sentAt);
+    const earlier = "Comment synchroniser mon calendrier ?";
+    vi.setSystemTime(new Date(sentAt.getTime() + 1_000));
+    await ingestGmailReturn(mail, earlier);
+    vi.setSystemTime(new Date(sentAt.getTime() + 2_000));
+    await ingestGmailReturn(mail, THANKS);
+    const script = { ...courtesyScript(THANKS), verify: (payload: unknown) => {
+      const read = payload as { unansweredEarlier: string[]; closure: { requestId: string }[] };
+      expect(read.unansweredEarlier).toEqual([earlier]);
+      return { output: { verdicts: read.closure.map(({ requestId }) => ({ requestId, verdict: "not_resolved" })) } };
+    } };
+    const { deps, counts } = wiring({ env: CLOSURE_ENV, text: THANKS, script });
+    await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => CLOSURE_ENV }) });
+    expect(counts.brain).toEqual(["understand", "verify"]);
+    await expectCourtesyTicketOpen(mail);
   });
 });
 
