@@ -10,6 +10,8 @@ import { actionCategories, actionPolicyText, applyRestrictionChanges, policyDeci
 import { buildSystemPrompt } from './prompts/system-prompt.js';
 import { searchKB } from './knowledge-base/kb-search.js';
 import { createOnboardingPlan, advanceStep } from './prompts/onboarding-plan.js';
+import { createTeamService, isTeamMessage } from './team/team-service.js';
+import { APPROVAL_PAGE } from './team/approvals.js';
 
 // ============================================================================
 // Config
@@ -498,6 +500,11 @@ chrome.runtime.onInstalled.addListener((details) => {
   });
 });
 
+// DEL-2348: « Limova » connects to this browser as a device, in builds that ship it.
+// The whole feature lives in src/team/; the screenshot renderer is shared with Charly.
+const teamService = createTeamService({ renderCapture: renderSilentVisualCapture, onAgentTab: releaseAgentTab });
+teamService.init();
+
 function syncUninstallUrl() {
   // Chrome opens this page after removal; an empty URL disables it (opt-out).
   return Promise.resolve(chrome.runtime.setUninstallURL?.(
@@ -819,7 +826,7 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 });
 
 async function handleTabActivated(tabId) {
-  if (!sessionState.lockedTabId) return;
+  if (!sessionState.lockedTabId && !leftTabToAgent) return;
   if (tabId === voicePermissionTabId) return;
   if (tabId === sessionState.lockedTabId) {
     broadcastToSidebar({ type: 'CORRECT_TAB' });
@@ -843,7 +850,11 @@ async function handleTabActivated(tabId) {
   }
   if (tabId === sessionState.lockedTabId) return;
   if (tabId === voicePermissionTabId) return;
+  // DEL-2348: the device's approval window is the extension's own, not a « wrong » tab.
+  if (tab?.url?.startsWith(chrome.runtime.getURL(APPROVAL_PAGE))) return;
   if (await followActivatedTab(tabId)) return;
+  // After letting its tab go to an agent, Charly has no tab: nothing is « wrong ».
+  if (!sessionState.lockedTabId) return;
   broadcastToSidebar({ type: 'WRONG_TAB' });
 }
 
@@ -861,6 +872,8 @@ async function followActivatedTab(tabId) {
   if (tabOpeningsInProgress > 0) return true;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab?.id || !tab.active || !isAssistedUrl(tab.url)) return false;
+  // DEL-2348: a tab in the « Limova » agent's group is the agent's.
+  if (await teamService.isAgentTab(tab.id).catch(() => false)) return false;
   if (!(await isSidebarOpen())) return false;
   const previousTabId = sessionState.lockedTabId;
   if (isExternalSiteUrl(tab.url)) await ensureContentScript(tab.id).catch(() => {});
@@ -883,10 +896,40 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     sessionState.lockedTabId = null;
     broadcastToSidebar({ type: 'LOCKED_TAB_CLOSED' });
   }
+  // The tab Charly left to an agent is gone: Charly goes back to its usual behaviour.
+  if (tabId === releasedAgentTabId) forgetAgentTabRelease();
 });
+
+// DEL-2348: forget that Charly left a tab to an agent (session reset, sign-out).
+function forgetAgentTabRelease() {
+  leftTabToAgent = false;
+  releasedAgentTabId = null;
+}
+
+// DEL-2348: when « Limova » takes the tab Charly is on, Charly lets go of it, so the
+// two never drive the same tab; Charly follows the next tab the person opens.
+let leftTabToAgent = false;
+let releasedAgentTabId = null;
+
+// DEL-2348: a tab in the « Limova » agent's group is the agent's; no Charly entry point
+// (text, voice, page opening, handoff) picks it.
+async function isAgentDrivenTab(tabId) {
+  return Boolean(tabId) && await teamService.isAgentTab(tabId).catch(() => false);
+}
+function releaseAgentTab(tabId) {
+  if (!tabId || tabId !== sessionState.lockedTabId) return;
+  hideAgentPresence(tabId);
+  sendContentMessage(tabId, { type: 'SESSION_STATE', active: false }).catch(() => {});
+  sessionState.lockedTabId = null;
+  leftTabToAgent = true;
+  releasedAgentTabId = tabId;
+  scheduleSave();
+  Logger.event('tabs', 'ASSISTANT_RELEASED_AGENT_TAB', {});
+}
 
 function lockTab(tabId, { activateAssistant = true } = {}) {
   sessionState.lockedTabId = tabId;
+  forgetAgentTabRelease();
   if (activateAssistant) sessionState.isActive = true;
   sendContentMessage(tabId, { type: 'SESSION_STATE', active: sessionState.isActive }).catch(() => {});
   scheduleSave();
@@ -938,6 +981,7 @@ function isTrustedMessageSource(request, sender) {
 
 async function handleMessage(request, sender) {
   await initializationPromise;
+  if (isTeamMessage(request.type)) return teamService.handleMessage(request, sender);
   if (request.taskRevision !== undefined && request.taskRevision !== voiceTaskRevision) return cancelledOperation();
   if (request.policyRevision !== undefined && request.policyRevision !== actionPolicyRevision && [
     'VOICE_ACTION_REQUEST', 'VOICE_CONTROL_STATE_REQUEST', 'VOICE_SELECT_CONTROL_REQUEST', 'VOICE_TEXT_INPUT_REQUEST',
@@ -2810,8 +2854,11 @@ async function renderSilentVisualCapture(dataUrl, preparation) {
     context.textAlign = 'center';
     context.font = `700 ${Math.max(10, Math.round(10 * scaleY))}px sans-serif`;
     for (const marker of preparation.markers.slice(0, 80)) {
-      const label = `#${Number(marker.id)}`;
-      if (!/^#\d+$/.test(label)) continue;
+      // `#fr1.e3`: an element of a child frame (the « Limova » device, TEAM-751).
+      const label = typeof marker.label === 'string' && /^#(?:fr\d{1,2}\.)?e\d{1,4}$/.test(marker.label)
+        ? marker.label
+        : `#${Number(marker.id)}`;
+      if (!/^#(?:(?:fr\d{1,2}\.)?e)?\d+$/.test(label)) continue;
       const left = Math.max(2, Number(marker.left) * scaleX);
       const top = Math.max(2, Number(marker.top) * scaleY);
       const width = Math.max(24, context.measureText(label).width + 10 * scaleX);
@@ -3734,6 +3781,7 @@ async function getPageTechnicalDiagnostics(tabId, since = 0) {
 
 function handleResetSession() {
   const generation = ++sessionGeneration;
+  forgetAgentTabRelease();
   conversationActionRules = [];
   publishActionPolicy();
   for (const controller of voiceTokenControllers) controller.abort();
@@ -6368,7 +6416,7 @@ async function openPageForUser(rawUrl, { newTab = false, userApproved = false } 
     return requestActionApproval({ kind: 'navigation', label: `Ouvrir ${privacySafeUrl(url)}`, risk: 'low', operation },
       () => openPageForUser(rawUrl, { newTab, userApproved: true }));
   }
-  const keepCurrent = newTab || !current?.id || isLimovaUrl(current.url);
+  const keepCurrent = newTab || !current?.id || isLimovaUrl(current.url) || await isAgentDrivenTab(current.id);
   if (operation.policyRevision !== actionPolicyRevision) return changedActionPolicy();
   let tab;
   let pageReady = false;
@@ -6433,7 +6481,7 @@ async function handoffToLimova(rawRequest, { voice = false, userApproved = false
     ? { ...captureVoiceOperation(), tabId: null }
     : { generation: sessionGeneration, policyRevision: actionPolicyRevision };
   const source = voice ? await getVoiceContextTab() : (await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []))[0];
-  if (!source?.id || !isAssistedUrl(source.url)) {
+  if (!source?.id || !isAssistedUrl(source.url) || await isAgentDrivenTab(source.id)) {
     return { ok: false, error: 'Ouvre la page à utiliser avant de demander un contenu.' };
   }
   const handoffPermission = authorizationFor(['fill', 'send'], 'low');
@@ -6543,7 +6591,8 @@ async function getActiveLimovaTab() {
 // locked-tab behaviour.
 async function getActiveAssistedTab() {
   const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-  if (active?.id && isExternalSiteUrl(active.url)) return active;
+  // DEL-2348: never the tab « Limova » drives (its group).
+  if (active?.id && isExternalSiteUrl(active.url) && !(await teamService.isAgentTab(active.id).catch(() => false))) return active;
   return getActiveLimovaTab();
 }
 
@@ -6575,7 +6624,7 @@ async function getVoiceContextTab() {
     voiceContextFailureReason = 'context_lookup_failed';
     return [];
   });
-  if (active?.id && isAssistedUrl(active.url)) {
+  if (active?.id && isAssistedUrl(active.url) && !(await isAgentDrivenTab(active.id))) {
     voiceContextTabId = active.id;
     return active;
   }
@@ -6586,7 +6635,7 @@ async function getVoiceContextTab() {
   // or Web Store page must never silently redirect control to another site.
   if (active?.id === voicePermissionTabId || active?.url === chrome.runtime.getURL('src/sidebar/microphone-permission.html')) {
     const saved = await chrome.tabs.get(voiceContextTabId ?? sessionState.lockedTabId).catch(() => null);
-    if (saved?.windowId === (voiceContextWindowId ?? active.windowId) && isAssistedUrl(saved.url)) return saved;
+    if (saved?.windowId === (voiceContextWindowId ?? active.windowId) && isAssistedUrl(saved.url) && !(await isAgentDrivenTab(saved.id))) return saved;
   }
   return null;
 }
@@ -6613,6 +6662,8 @@ export {
   getProxyAccessToken,
   handleMessage,
   handleResetSession,
+  getVoiceContextTab,
+  getActiveAssistedTab,
   handleUrlChange,
   handleTakeScreenshot,
   handoffToLimova,
@@ -6625,6 +6676,7 @@ export {
   stopAgent,
   showAgentPresence,
   lockTab,
+  releaseAgentTab,
   privacySafeUrl,
   productionLimovaPayload,
   proposeOrExecuteAction,

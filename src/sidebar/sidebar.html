@@ -59,6 +59,12 @@
               Tester un parcours
             </button>
             <div class="menu-divider"></div>
+            <button class="menu-item" id="limovaConnectBtn" hidden>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v6"/><path d="M4.2 16.5l5.2-3"/><path d="M19.8 16.5l-5.2-3"/></svg>
+              <span id="limovaConnectLabel" data-i18n="limovaConnect">Connecter Limova à Chrome</span>
+              <span id="limovaConnectStatus" class="menu-item-status" hidden></span>
+            </button>
+            <div class="menu-divider"></div>
             <button class="menu-item" id="linksBtn">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
               Liens rapides
@@ -103,6 +109,14 @@
         </div>
       </div>
     </header>
+
+    <!-- DEL-2348: while « Limova » drives Chrome, is paused, or the person took over. -->
+    <div class="limova-banner" id="limovaBanner" role="status" aria-live="polite" hidden>
+      <span class="limova-banner-dot" aria-hidden="true"></span>
+      <span class="limova-banner-text" id="limovaBannerText"></span>
+      <button type="button" class="limova-banner-btn" id="limovaBannerControl"></button>
+      <button type="button" class="limova-banner-btn danger" id="limovaBannerStop" data-i18n="limovaStopAll">Tout arrêter</button>
+    </div>
 
     <section class="training-panel" id="trainingPanel" hidden aria-labelledby="trainingTitle">
       <button class="training-close" id="trainingClose" aria-label="Fermer">×</button>
@@ -274,6 +288,7 @@
   <script src="training-recorder.js"></script>
   <script src="site-access.js"></script>
   <script src="sidebar.js"></script>
+  <script src="../team/limova-entry.js"></script>
   <script src="voice-thread.js"></script>
 </body>
 </html>

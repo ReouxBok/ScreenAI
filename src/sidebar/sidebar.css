@@ -218,6 +218,21 @@ body {
   flex-shrink: 0;
 }
 
+/* DEL-2348: « Connecter Limova à Chrome » and the banner while Limova drives Chrome. */
+.menu-item[hidden] { display: none; }
+.menu-item-status { margin-left: auto; font-size: 11px; color: var(--color-gray-500); }
+.menu-item-status[hidden] { display: none; }
+.limova-banner { --product: #F15A24; display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: #FFF4EE; border-bottom: 1px solid var(--color-gray-200); font-size: 12px; }
+.limova-banner[hidden] { display: none; }
+.limova-banner-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--product); animation: limova-pulse 1.4s ease-in-out infinite; }
+.limova-banner-text { flex: 1; font-weight: 600; }
+.limova-banner-btn { border: 1px solid var(--color-gray-300); background: #fff; border-radius: 7px; padding: 4px 8px; font: 600 11px var(--font-family); cursor: pointer; }
+.limova-banner-btn[hidden] { display: none; }
+.limova-banner-btn.danger { color: #9A2F22; border-color: #F4C7BE; }
+.limova-banner button:focus-visible { outline: 3px solid rgba(241, 90, 36, .35); outline-offset: 2px; }
+@keyframes limova-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .limova-banner-dot { animation: none; } }
+
 /* Language Switcher */
 .lang-switcher {
   cursor: default;

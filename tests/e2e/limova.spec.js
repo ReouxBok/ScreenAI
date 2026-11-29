@@ -1,0 +1,221 @@
+import http from 'node:http';
+import { test, expect, LIMOVA_PRODUCT_IN_BUILD } from './fixtures.js';
+
+// DEL-2348: the « Limova » product (the Limova app's agent) on the device engine, in a
+// real Chromium with the built extension. No Limova server is contacted: the API host
+// does not resolve (fixtures.js) and the pairing answer comes from an in-page mock.
+
+const PAGE = `<!doctype html><html><head><title>Annonces</title></head><body style="margin:0">
+  <div style="height:900px"></div>
+  <label for="city">Ville</label><input id="city" type="text">
+  <label for="pw">Mot de passe</label><input id="pw" type="password">
+  <button id="search" onclick="document.getElementById('out').textContent='Recherche lancée'">Rechercher</button>
+  <div role="status" id="out"></div>
+</body></html>`;
+
+let server;
+let SITE;
+test.beforeAll(async () => {
+  server = http.createServer((request, response) => {
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    response.end(PAGE);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  SITE = `http://127.0.0.1:${server.address().port}`;
+});
+test.afterAll(async () => {
+  await new Promise(resolve => server.close(resolve));
+});
+
+async function enginePage(context, extensionId) {
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${extensionId}/src/team/pair-callback.html`);
+  return page;
+}
+
+test.describe('« Limova » left out of the shipped build', () => {
+  test.skip(LIMOVA_PRODUCT_IN_BUILD, 'This build ships the « Limova » product.');
+
+  test('Charly’s side panel neither loads nor shows the Limova menu entry, and the manifest is Charly’s', async ({ context, extensionId, serviceWorker }) => {
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/src/sidebar/sidebar.html`);
+    expect(await panel.locator('script[src="../team/limova-entry.js"]').count()).toBe(0);
+    await expect(panel.locator('#limovaConnectBtn')).toBeHidden();
+    await expect(panel.locator('#limovaBanner')).toBeHidden();
+    const manifest = await serviceWorker.evaluate(() => chrome.runtime.getManifest());
+    expect(manifest.permissions).not.toContain('tabGroups');
+    expect(manifest.content_security_policy.extension_pages).not.toContain('api.new.limova.ai');
+    expect(manifest.web_accessible_resources).toBeUndefined();
+  });
+});
+
+test.describe('« Limova » in Chrome', () => {
+  test.skip(!LIMOVA_PRODUCT_IN_BUILD, 'The shipped build has no « Limova » product (LIMOVA_PRODUCT=on adds it).');
+
+  test('the test build’s manifest reaches the Limova API and site, never localhost', async ({ serviceWorker }) => {
+    const manifest = await serviceWorker.evaluate(() => chrome.runtime.getManifest());
+    const csp = manifest.content_security_policy.extension_pages;
+    expect(csp).toContain('https://api.new.limova.ai');
+    expect(csp).toContain('wss://api.new.limova.ai');
+    expect(csp).not.toContain('localhost');
+    expect(manifest.web_accessible_resources[0].matches).toContain('https://new.limova.ai/*');
+  });
+
+  test('Charly’s menu offers « Connecter Limova à Chrome », which opens the Limova pairing page', async ({ context, extensionId }) => {
+    await context.route(/^https:\/\/new\.limova\.ai\//, route => route.fulfill({
+      status: 200, contentType: 'text/html', body: '<!doctype html><title>Associer</title><p>Associer cet appareil</p>'
+    }));
+    const panel = await context.newPage();
+    const errors = [];
+    panel.on('pageerror', error => errors.push(error.message));
+    await panel.goto(`chrome-extension://${extensionId}/src/sidebar/sidebar.html`);
+    // Charly's own start first (its sign-in), then, as for a person already signed in to
+    // Charly: its view, with the menu open.
+    await expect(panel.locator('#authPanel')).toBeVisible();
+    await panel.evaluate(() => {
+      document.getElementById('authPanel').hidden = true;
+      document.getElementById('headerMenu').hidden = false;
+    });
+    const item = panel.locator('#limovaConnectBtn');
+    await expect(item).toBeVisible();
+    await expect(panel.locator('#limovaConnectLabel')).toHaveText(/Limova/);
+    const opened = context.waitForEvent('page');
+    await item.click();
+    const pair = await opened;
+    await pair.waitForLoadState('domcontentloaded');
+    const url = new URL(pair.url());
+    expect(url.origin).toBe('https://new.limova.ai');
+    expect(url.pathname).toBe('/desktop/pair');
+    expect(url.searchParams.get('platform')).toBe('chrome');
+    expect(url.searchParams.get('extension_id')).toBe(extensionId);
+    expect(url.searchParams.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    // The site sends the tab back with a code: the API is unreachable here, and the
+    // message names Limova.
+    await pair.goto(`chrome-extension://${extensionId}/src/team/pair-callback.html?code=pc_test&state=${encodeURIComponent(url.searchParams.get('state'))}`);
+    await expect(pair.locator('body')).toContainText('Impossible de joindre Limova.', { timeout: 15_000 });
+    await expect(pair.locator('body')).not.toContainText('Limova Team');
+    expect(errors).toEqual([]);
+  });
+
+  test('pairing speaks the Limova dialect and the socket goes to /devices/me/socket', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const outcome = await host.evaluate(async () => {
+      const { createPairing } = await import(chrome.runtime.getURL('src/team/pairing.js'));
+      const { createConnectionStore } = await import(chrome.runtime.getURL('src/team/connections.js'));
+      const { socketUrl } = await import(chrome.runtime.getURL('src/team/product-api.js'));
+      const { getEnvironment } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const requests = [];
+      const fetchImpl = async (url, init) => {
+        requests.push({ url, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ statusCode: 201, message: 'OK', data: { deviceToken: 'lmd_e2e_token_0001', device: { id: 'd3f0c1aa-0000-4000-8000-000000000042' } } }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      };
+      const memory = new Map();
+      const storage = {
+        get: async key => (memory.has(key) ? { [key]: memory.get(key) } : {}),
+        set: async values => Object.entries(values).forEach(([key, value]) => memory.set(key, value)),
+        remove: async key => memory.delete(key)
+      };
+      const store = createConnectionStore({ storage });
+      const tabs = { create: async () => ({ id: 1 }) };
+      const pairing = createPairing({ session: storage, tabs, runtime: chrome.runtime, store, fetchImpl });
+      const started = await pairing.start({ productId: 'limova', environment: 'production' });
+      const pending = await pairing.readPending();
+      const connection = await pairing.complete({ code: 'pc_e2e', state: pending.state });
+      return {
+        started: Boolean(started),
+        request: requests[0],
+        connection: { product: connection.product, device_id: connection.device_id, token: connection.device_token },
+        socket: socketUrl(getEnvironment('limova', 'production'))
+      };
+    });
+    expect(outcome.request.url).toBe('https://api.new.limova.ai/devices/pair');
+    expect(Object.keys(outcome.request.body).sort()).toEqual(['appVersion', 'code', 'codeVerifier', 'machineId']);
+    expect(outcome.request.body.code).toBe('pc_e2e');
+    expect(outcome.connection).toEqual({ product: 'limova', device_id: 'd3f0c1aa-0000-4000-8000-000000000042', token: 'lmd_e2e_token_0001' });
+    expect(outcome.socket).toBe('wss://api.new.limova.ai/devices/me/socket');
+    await host.close();
+  });
+
+  test('the agent acts in the orange « Limova » group with a gliding, ringed pointer', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const opened = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      globalThis.limovaBrowser = browser;
+      const result = await browser.openTab({ url: `${site}/annonces`, active: true });
+      const tabId = result.data.tab.tab_id;
+      const group = await chrome.tabGroups.get((await chrome.tabs.get(tabId)).groupId);
+      const read = await browser.readPage({ tab_id: tabId });
+      return { tabId, group: { title: group.title, color: group.color }, read: read.data };
+    }, SITE);
+    expect(opened.group).toEqual({ title: 'Limova', color: 'orange' });
+    const id = name => opened.read.elements.find(element => element.name === name)?.id;
+    const site = context.pages().find(page => page.url().startsWith(`${SITE}/annonces`));
+    await site.bringToFront();
+
+    const acted = await host.evaluate(async ({ tabId, snapshot, button, city, password }) => {
+      const browser = globalThis.limovaBrowser;
+      const positions = [];
+      const sample = async () => {
+        const [frame] = await chrome.scripting.executeScript({
+          target: { tabId }, world: 'ISOLATED',
+          func: () => {
+            const pointer = globalThis.__limovaAgentCursor?.pointer;
+            return pointer ? getComputedStyle(pointer).transform : null;
+          }
+        });
+        if (frame?.result) positions.push(frame.result);
+      };
+      const click = await browser.prepareAction('browser.click', { tab_id: tabId, snapshot_id: snapshot, element_id: button, target: 'Rechercher' });
+      const started = performance.now();
+      let sampling = true;
+      const sampler = (async () => { while (sampling) { await sample(); await new Promise(resolve => setTimeout(resolve, 40)); } })();
+      const clicked = await browser.executeAction(click.plan);
+      const clickMs = performance.now() - started;
+      sampling = false;
+      await sampler;
+      const fill = await browser.prepareAction('browser.fill', { tab_id: tabId, snapshot_id: snapshot, element_id: city, target: 'Ville', value: 'Bordeaux', risk: 'write', risk_reason: null });
+      const fillStarted = performance.now();
+      const filled = await browser.executeAction(fill.plan);
+      const fillMs = performance.now() - fillStarted;
+      const sensitive = await browser.prepareAction('browser.fill', { tab_id: tabId, snapshot_id: snapshot, element_id: password, target: 'Mot de passe', value: 'x' });
+      const readStarted = performance.now();
+      await browser.readPage({ tab_id: tabId });
+      const readMs = performance.now() - readStarted;
+      return { clicked: clicked.ok, filled: filled.ok, clickMs, fillMs, readMs, positions: [...new Set(positions)], sensitive: sensitive.error?.error.code };
+    }, { tabId: opened.tabId, snapshot: opened.read.snapshot_id, button: id('Rechercher'), city: id('Ville'), password: id('Mot de passe') });
+
+    expect(acted.clicked).toBe(true);
+    expect(acted.filled).toBe(true);
+    await expect(site.locator('#out')).toHaveText('Recherche lancée');
+    await expect(site.locator('#city')).toHaveValue('Bordeaux');
+    // Human pace: travel + ring + press, and typing for the fill, within the bounds.
+    expect(acted.clickMs).toBeGreaterThanOrEqual(220 + 220);
+    expect(acted.clickMs).toBeLessThan(2600 + 1500);
+    expect(acted.fillMs).toBeGreaterThanOrEqual(220 + 140);
+    // The pointer moved through several positions: a glide, not a jump.
+    expect(acted.positions.length).toBeGreaterThanOrEqual(3);
+    // Reads are not slowed by the pointer.
+    expect(acted.readMs).toBeLessThan(400);
+    expect(acted.sensitive).toBe('sensitive_field');
+
+    // In the page: one fixed, zero-size layer that takes no click, outside the body.
+    const layer = await site.evaluate(() => {
+      const node = document.getElementById('limova-agent-cursor');
+      const style = node && getComputedStyle(node);
+      return node && {
+        parent: node.parentNode === document.documentElement,
+        position: style.position,
+        width: style.width,
+        height: style.height,
+        pointerEvents: style.pointerEvents,
+        open: node.shadowRoot !== null,
+        count: document.querySelectorAll('#limova-agent-cursor').length
+      };
+    });
+    expect(layer).toEqual({ parent: true, position: 'fixed', width: '0px', height: '0px', pointerEvents: 'none', open: false, count: 1 });
+    await host.close();
+  });
+});
