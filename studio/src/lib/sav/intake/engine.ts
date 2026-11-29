@@ -8,7 +8,7 @@ import { SAV_TICKET_RETURN_NOTE_VERSION, savTicketReturnNote } from "../ticket-r
 import { SAV_ACK_TICKET_NOTE_VERSION, savAckTicketNote, type SavAckTicketOutcome, type SavAckTicketReason } from "./ack-ticket";
 import { savEvidenceContains } from "../evidence-text";
 import { savIntakeAccountConflict, savIntakeDeclaredAccount } from "./registration-declaration";
-import { savIntakeDecideTicketChoice, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
+import { savIntakeDecideTicketChoice, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
 import {
   intakeMessageSchema, intakeContactSchema, intakeAssociationSchema, intakeTicketSchema, intakeHistorySchema,
   messageAnalysisSchema, issueAssessmentSchema, identityAssessmentSchema,
@@ -151,6 +151,22 @@ export async function planSavIntake(
   let acknowledgementOutcome: SavAckTicketOutcome | undefined;
   // SAV-139: switches and facts of `to-validate-rules.ts`; absent, none of the code below them runs.
   const toValidate = policy.toValidate;
+  const zero = toValidate?.zeroToValidate && !input.humanResolution && !policy.manualSupportOverride && !input.priorRequestReview
+    && !message.operatorInformation && input.mode === "current";
+  const alwaysLink = toValidate?.threadAlwaysLink && !input.humanResolution && input.mode === "current";
+  const threadTicketId = toValidate?.threadTicketId ?? policy.acknowledgementTicket?.ticketId ?? null;
+  const triageNote: string[] = [];
+  function qualifySupport(reason: string) {
+    triageNote.push(reason);
+    if (!requests.some(request => ["support", "finance", "cancellation"].includes(request.kind))) {
+      let id = "triage-support";
+      while (requests.some(request => request.id === id)) id += "-1";
+      // At the request limit the triage note carries the support disposition while the original requests stay typed.
+      if (requests.length < 15) requests.push({ id, kind: "support", evidenceIds: [current] });
+    }
+    classification = requests.some(r => r.kind === "cancellation") ? "cancellation"
+      : requests.some(r => r.kind === "finance") ? "finance" : "support";
+  }
   let senderContact: SavIntakeSenderContact | undefined;
   // SAV-139 review: a thanks admitted by SAV_INTAKE_THREAD_ACK for its thread's TICKET that cannot be attached to it goes to the team.
   let threadAckViaTicket = false;
@@ -160,10 +176,10 @@ export async function planSavIntake(
       threadId: message.threadId, receivedAt: message.receivedAt, classification, requests,
       evidence: [...evidence].sort((a, b) => a.id.localeCompare(b.id)), disposition,
     });
-    const mutations = disposition.kind === "ticket" ? disposition.requiredPermissions : disposition.kind === "request_identification" ? [disposition.permissionRequired] : [];
+    const mutations = disposition.kind === "ticket" || disposition.kind === "sender_ticket" ? disposition.requiredPermissions : disposition.kind === "request_identification" ? [disposition.permissionRequired] : [];
     const ticketId = disposition.kind === "ticket" && disposition.target.operation !== "create" ? disposition.target.ticketId : null;
-    const finalNote = disposition.kind === "ticket" ? noteText : null;
-    const finalCreation = disposition.kind === "ticket" && disposition.target.operation === "create" ? newTicket : undefined;
+    const finalNote = disposition.kind === "ticket" || disposition.kind === "sender_ticket" ? noteText : null;
+    const finalCreation = disposition.kind === "sender_ticket" || disposition.kind === "ticket" && disposition.target.operation === "create" ? newTicket : undefined;
     const fingerprint = savIntakePlanFingerprint({ candidateTicketIds, decision, noteText: finalNote, newTicket: finalCreation, supervisedResource,
       originalThreadId: message.threadId, originalRecipientEmails: [message.fromEmail], referenceMode: input.mode });
     return {
@@ -176,6 +192,17 @@ export async function planSavIntake(
       readCalls: calls, ...(acknowledgementOutcome ? { acknowledgementTicket: acknowledgementOutcome } : {}), ...(senderContact ? { senderContact } : {}), effects: "not_connected",
     };
   };
+  function senderTicket(reason: string): IntakePlan {
+    qualifySupport(reason);
+    for (let i = evidence.length - 1; i >= 0; i--) {
+      if (["crm_contact", "crm_ticket", "crm_event", "contact_association", "ticket_contact_association"].includes(evidence[i].source)) evidence.splice(i, 1);
+    }
+    noteText = unique(triageNote).join("\n");
+    newTicket = { contactId: null, title: "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte",
+      requestIds: requests.map(r => r.id).sort(), pipeline: "support", stage: "new", source: "email", owner: "leave_unassigned" };
+    return finalize({ kind: "sender_ticket", requestIds: requests.map(r => r.id), requiredPermissions: ["create_ticket", "associate_email", "append_ticket_note"],
+      renderedNoteHash: sha(noteText), evidenceIds: [current] }, { kind: "processing", phase: "dispatch", view: null });
+  }
   /** Today's acknowledgement plan (no ticket, no step), with the reason it was not put into the thread's ticket when that was asked. */
   const acknowledgementOnly = (reason?: SavAckTicketReason): IntakePlan => {
     if (reason) acknowledgementOutcome = { outcome: "not_attached", reason };
@@ -275,17 +302,17 @@ export async function planSavIntake(
       return finalize({ kind: "no_ticket", reason: "qualified_other", qualifiedInformation: "automated_noise", nextAction: "none", learning: "excluded", evidenceIds: [current, proof] },
         { kind: "qualified_other", classification: "other", classificationRule: resource, evidenceIds: [current, proof], view: "other" });
     }
-    if (!message.contentComplete) return context("classification_incomplete");
+    if (!message.contentComplete && !zero) return context("classification_incomplete");
     const conversation = complete(input.conversation, z.array(intakeMessageSchema).max(50), "history_incomplete");
     if (new Set(conversation.map(m => m.id)).size !== conversation.length || conversation.some(m => m.threadId !== message.threadId
       || Date.parse(m.receivedAt) > Date.parse(message.receivedAt))) return context("history_incomplete");
-    if (!message.currentText.trim()) {
+    if (!message.currentText.trim() && !zero) {
       for (const prior of conversation) addEvidence(`context-${prior.id}`, "customer_history", prior.id, prior, input.conversation.observedAt);
       if (message.forwardedQuoteOnly) return context("forwarded_origin_unverified");
       return context("classification_incomplete", "request_scope_uncertain");
     }
     const auto = policy.automatedReply;
-    if (auto && auto.messageId === message.id && !input.humanResolution && !policy.manualSupportOverride && !message.operatorInformation) {
+    if (auto && message.contentComplete && message.currentText.trim() && auto.messageId === message.id && !input.humanResolution && !policy.manualSupportOverride && !message.operatorInformation) {
       const proof = addEvidence("automation", "automation_headers", message.id, auto);
       classification = "acknowledgement";
       return finalize({ kind: "no_ticket", reason: "acknowledgement_only", qualifiedInformation: "verified_automatic_reply",
@@ -297,10 +324,20 @@ export async function planSavIntake(
       || normalizeEmail(initial.fromEmail) !== normalizeEmail(message.fromEmail) || Date.parse(initial.receivedAt) >= Date.parse(message.receivedAt)
       || input.previousIdentification?.state !== "confirmed" || input.previousIdentification.messageId !== initial.id
       || normalizeEmail(input.previousIdentification.address) !== normalizeEmail(message.fromEmail))) return context("history_incomplete");
-    const parsedAnalysis = messageAnalysisSchema.safeParse(await bounded(signal => adapters.analyseMessage({ message, conversation,
-      ...(continuation ? { identificationContinuation: continuation } : {}) }, signal), "classification_incomplete", modelTimeoutMs));
-    if (!parsedAnalysis.success) return context("classification_incomplete");
-    const analysis = parsedAnalysis.data;
+    let analysisUnavailable = !message.contentComplete || !message.currentText.trim();
+    let parsedAnalysis: ReturnType<typeof messageAnalysisSchema.safeParse> | undefined;
+    if (!analysisUnavailable) {
+      try {
+        parsedAnalysis = messageAnalysisSchema.safeParse(await bounded(signal => adapters.analyseMessage({ message, conversation,
+          ...(continuation ? { identificationContinuation: continuation } : {}) }, signal), "classification_incomplete", modelTimeoutMs));
+      } catch (error) {
+        if (!zero || continuation || !(error instanceof ContextFault)) throw error;
+        analysisUnavailable = true;
+      }
+    }
+    if (!parsedAnalysis?.success && (!zero || continuation)) return context("classification_incomplete");
+    const analysis = parsedAnalysis?.success ? parsedAnalysis.data : messageAnalysisSchema.parse({ messageId: message.id, nature: "indeterminate", requests: [] });
+    if (zero && (analysisUnavailable || !parsedAnalysis?.success)) triageNote.push("Message client à qualifier : analyse indisponible.");
     const inherited = analysis.requests.filter(r => r.originMessageId !== undefined);
     if (inherited.length && (!continuation || !initial || inherited.some(r => r.originMessageId !== initial.id)
       || !analysis.registration || analysis.registration.sourceMessageId !== message.id
@@ -324,13 +361,19 @@ export async function planSavIntake(
         && !message.unreadAttachments?.length && !continuation && !input.humanResolution
         && conversation.every(row => row.id === message.id)
         && analysis.requests.every(row => ["unknown", "other", "acknowledgement"].includes(row.kind));
-      if (!standalone) return context("classification_incomplete", "request_scope_uncertain");
-      analysis.requests = [{ id: "written-support", kind: "support", currentMessageId: message.id }];
-      analysis.ticketSummary = { title: "Dysfonctionnement signalé", description: message.currentText, requestIds: ["written-support"] };
+      if (!standalone && !zero) return context("classification_incomplete", "request_scope_uncertain");
+      if (standalone) analysis.requests = [{ id: "written-support", kind: "support", currentMessageId: message.id }];
+      if (standalone) analysis.ticketSummary = { title: "Dysfonctionnement signalé", description: message.currentText, requestIds: ["written-support"] };
     }
     analysis.requests.sort((a, b) => a.id.localeCompare(b.id));
     requests = analysis.requests.map(({ id, kind, originMessageId }) => ({ id, kind,
       evidenceIds: unique([current, ...(humanProof ? [humanProof] : []), ...(originMessageId && initialProof ? [initialProof] : [])]) }));
+    if (zero && (analysis.routing?.class === "finance" || analysis.routing?.class === "cancellation")
+      && requests.length < 15 && !requests.some(request => request.kind === analysis.routing!.class)) {
+      let id = "triage-sensitive";
+      while (requests.some(request => request.id === id)) id += "-1";
+      requests.push({ id, kind: analysis.routing.class, evidenceIds: [current] });
+    }
     const kinds = unique(requests.map(r => r.kind));
     /** SAV-139 (SAV_INTAKE_SUPPORT_DEFAULT): « Quelle demande ? » on a real customer mail becomes one support family: the routing class says support,
      * or the sender is a known contact and the class is unknown. Finance, cancellation, commercial, partnership, investor kinds or classes, a thanks,
@@ -357,7 +400,12 @@ export async function planSavIntake(
     // that also carries an active request, or that the reader itself calls a request, goes to
     // a person instead; nothing is forced to support and no other model call is made.
     // A person who already chose the classification is not asked again.
-    if (classification === "acknowledgement" && !input.humanResolution?.classification
+    const supportThread = Boolean(threadTicketId || toValidate?.threadV2Case || policy.quotedMailboxReply
+      || conversation.some(row => row.direction === "outbound" && row.id !== message.id));
+    if (classification === "acknowledgement" && (alwaysLink || zero) && toValidate?.threadV2Case) {
+      return acknowledgementOnly();
+    }
+    if (classification === "acknowledgement" && !zero && !input.humanResolution?.classification
       && (analysis.nature === "request" || savIntakeActiveRequestSignal(message.currentText))) {
       // SAV-139 (SAV_INTAKE_THREAD_ACK): in a known thread (its ticket, or a V2 case), a thanks the model only CALLED a request (no written request
       // marker) keeps the acknowledgement path: into the thread's ticket (SAV-128), or to V2's relay.
@@ -369,38 +417,57 @@ export async function planSavIntake(
       }
       threadAckViaTicket = threadAck && Boolean(policy.acknowledgementTicket?.ticketId);
     }
-    if (message.attachmentInputs?.length) {
-      const observations = analysis.attachmentObservations;
-      if (!observations || observations.length !== message.attachmentInputs.length
-        || new Set(observations.map(o => o.sourceId)).size !== observations.length
-        || observations.some(o => !message.attachmentInputs!.some(i => i.sourceId === o.sourceId && i.fileHash === o.fileHash))) return context("classification_incomplete");
-      const requirements = analysis.imageRequirements ?? [];
-      const explicitDependency = /(?:voir|regardez|cf\.?|see)\s+(?:la\s+|les\s+|the\s+)?(?:capture|image|screenshot|pi[eè]ce)/iu.test(message.currentText);
-      const accessory = (o: typeof observations[number]) => !explicitDependency && requirements.filter(r => r.sourceId === o.sourceId).length === 1
-        && requirements.some(r => r.sourceId === o.sourceId && r.fileHash === o.fileHash && r.role === "accessory"
-          && r.textQuote && savEvidenceContains(message.currentText, r.textQuote));
-      if (observations.some(o => o.status !== "analyzed" && !accessory(o))) return context("classification_incomplete");
-      for (const observation of observations) addEvidence(observation.sourceId, "current_attachment", message.id, observation);
-    } else if (analysis.attachmentObservations?.length) return context("classification_incomplete");
-    if (message.unreadAttachments?.length) {
-      // Text analysable, files not read: the reader judges each file's role. The engine only checks
-      // what it can verify: one requirement per file, role accessory, quote present in the current
-      // text. A required/unknown file keeps the dossier for the team; the wording is not parsed here.
-      const requirements = analysis.unreadAttachmentRequirements ?? [];
-      const accessory = (u: { sourceId: string }) => requirements.filter(r => r.sourceId === u.sourceId).length === 1
-        && requirements.some(r => r.sourceId === u.sourceId && r.role === "accessory" && r.textQuote && savEvidenceContains(message.currentText, r.textQuote));
-      if (requirements.some(r => !message.unreadAttachments!.some(u => u.sourceId === r.sourceId))) return context("classification_incomplete");
-      if (message.unreadAttachments.some(u => !accessory(u))) {
-        // SAV-139 review 2: a delivery report's returned copy stops here; the safe-archive checks still need the sender's HubSpot answer.
-        if (toValidate?.senderLookup && !requests.length) await lookupSender();
-        return context("history_incomplete");
+    if (zero && toValidate?.liveRouting && conversation.length === 1 && !supportThread && !policy.quotedTeamReply
+      && analysis.nature !== "request" && requests.every(request => request.kind === "other") && analysis.routing) {
+      const reason = toValidate.deliveryReport ? "history_incomplete" : requests.length ? "other_rule_not_applicable" : "classification_incomplete";
+      const facts = savIntakeSafeArchiveFacts({ plan: { decision: { requests, disposition: { kind: "collect_context", reasons: [reason] } },
+        senderContact: await lookupSender() }, message: { ...message, subject: toValidate.sourceSubject }, routing: analysis.routing, deliveryReport: toValidate.deliveryReport });
+      if (facts && !savIntakeSafeArchiveRefusal({ model: analysis.routing, safeArchive: facts })) {
+        const plan = context(reason);
+        return { ...plan, progress: { kind: "processing", phase: "decision", view: null } };
       }
-      for (const unread of message.unreadAttachments) addEvidence(unread.sourceId, "current_attachment", message.id, { ...unread, read: false });
-    } else if (analysis.unreadAttachmentRequirements?.length) return context("classification_incomplete");
+    }
+    const checkAttachments = () => {
+      if (message.attachmentInputs?.length) {
+        const observations = analysis.attachmentObservations;
+        if (!observations || observations.length !== message.attachmentInputs.length
+          || new Set(observations.map(o => o.sourceId)).size !== observations.length
+          || observations.some(o => !message.attachmentInputs!.some(i => i.sourceId === o.sourceId && i.fileHash === o.fileHash))) return false;
+        const requirements = analysis.imageRequirements ?? [];
+        const explicitDependency = /(?:voir|regardez|cf\.?|see)\s+(?:la\s+|les\s+|the\s+)?(?:capture|image|screenshot|pi[eè]ce)/iu.test(message.currentText);
+        const accessory = (o: typeof observations[number]) => !explicitDependency && requirements.filter(r => r.sourceId === o.sourceId).length === 1
+          && requirements.some(r => r.sourceId === o.sourceId && r.fileHash === o.fileHash && r.role === "accessory"
+            && r.textQuote && savEvidenceContains(message.currentText, r.textQuote));
+        if (observations.some(o => o.status !== "analyzed" && !accessory(o))) return false;
+        for (const observation of observations) addEvidence(observation.sourceId, "current_attachment", message.id, observation);
+      } else if (analysis.attachmentObservations?.length) return false;
+      if (message.unreadAttachments?.length) {
+        // Text analysable, files not read: the reader judges each file's role. The engine only checks
+        // what it can verify: one requirement per file, role accessory, quote present in the current
+        // text. A required/unknown file keeps the dossier for the team; the wording is not parsed here.
+        const requirements = analysis.unreadAttachmentRequirements ?? [];
+        const accessory = (u: { sourceId: string }) => requirements.filter(r => r.sourceId === u.sourceId).length === 1
+          && requirements.some(r => r.sourceId === u.sourceId && r.role === "accessory" && r.textQuote && savEvidenceContains(message.currentText, r.textQuote));
+        if (requirements.some(r => !message.unreadAttachments!.some(u => u.sourceId === r.sourceId))) return false;
+        if (message.unreadAttachments.some(u => !accessory(u))) {
+          // SAV-139 review 2: a delivery report's returned copy stops here; the safe-archive checks still need the sender's HubSpot answer.
+          return "history_incomplete" as const;
+        }
+        for (const unread of message.unreadAttachments) addEvidence(unread.sourceId, "current_attachment", message.id, { ...unread, read: false });
+      } else if (analysis.unreadAttachmentRequirements?.length) return false;
+      return true;
+    };
+    const attachmentCheck = checkAttachments();
+    if (attachmentCheck !== true) {
+      if (toValidate?.senderLookup && !requests.length && attachmentCheck === "history_incomplete") await lookupSender();
+      if (!zero) return context(attachmentCheck || "classification_incomplete");
+      qualifySupport("Pièce jointe non lue.");
+    }
     if (!requests.length && analysis.nature === "newsletter" && policy.qualifiedOther?.family === "authenticated_newsletter" && !policy.manualSupportOverride) classification = "other";
     else if (!requests.length || kinds.includes("unknown") || classification === "mixed") {
       // SAV-139 (SAV_INTAKE_SUPPORT_DEFAULT): a real customer mail goes to the support path instead of « Quelle demande ? ».
-      if (classification === "mixed" || !await defaultToSupport()) {
+      if (zero) qualifySupport("Demande à qualifier.");
+      else if (classification === "mixed" || !await defaultToSupport()) {
         // SAV-139 (SAV_INTAKE_SAFE_ARCHIVE): the sender's HubSpot answer, for the routing's server checks of a mail without any request.
         if (toValidate?.senderLookup && !requests.length) await lookupSender();
         return context("classification_incomplete", "request_scope_uncertain");
@@ -412,6 +479,14 @@ export async function planSavIntake(
     }
     // SAV-128 (Ugo 23/11): an acknowledgement goes into the ticket of its Gmail thread when the runtime gives that fact (never for a verified automatic
     // reply, handled above). No thread ticket: today's plan, its reason recorded. Otherwise the contact is identified exactly as for a support follow-up.
+    if (zero && classification === "acknowledgement") qualifySupport("Remerciement à qualifier.");
+    if (zero && (classification === "commercial" || classification === "partnership" || classification === "investor")) {
+      const routeClass = { commercial: "lead_commercial", partnership: "partenariat", investor: "investisseur" }[classification];
+      if (supportThread || classification === "commercial" && policy.quotedTeamReply) qualifySupport("Demande commerciale dans un échange existant.");
+      else if (!toValidate?.liveRouting || !analysis.routing || analysis.routing.class !== routeClass || analysis.routing.confidence === "low"
+        || !policy.resources[classification]) qualifySupport("Orientation commerciale à qualifier.");
+    }
+    if (zero && classification === "other") qualifySupport("Demande à qualifier.");
     const ackFact = classification === "acknowledgement" ? policy.acknowledgementTicket : undefined;
     if (ackFact && !(ackFact.ticketId && /^\d{1,30}$/.test(ackFact.ticketId))) return acknowledgementOnly("no_thread_ticket");
     if (ackFact) acknowledgementTicketId = ackFact.ticketId;
@@ -470,8 +545,11 @@ export async function planSavIntake(
     const identityEvidenceIds = [current];
     // SAV-46 R7: a current message that admits two distinct accounts is a conflict, whatever the
     // reader declared (one of them, an earlier declaration, or none): no lookup, no sender fallback.
-    if (savIntakeAccountConflict(message.currentText, { continuation: Boolean(continuation) })) return context("contact_lookup_incomplete");
-    if (analysis.registration) {
+    const senderOnly = Boolean((zero || alwaysLink && threadTicketId) && !continuation);
+    const accountConflict = savIntakeAccountConflict(message.currentText, { continuation: Boolean(continuation) });
+    if (accountConflict && !senderOnly) return context("contact_lookup_incomplete");
+    if (accountConflict && zero) triageNote.push("Plusieurs comptes déclarés ; vérification sur l’adresse d’expédition.");
+    if (!senderOnly && analysis.registration) {
       const declaration = analysis.registration;
       const source = declaration.sourceMessageId === message.id ? message : conversation.find(m => m.id === declaration.sourceMessageId);
       if (!source || source.direction !== "inbound" || !source.contentComplete || normalizeEmail(source.fromEmail) !== address
@@ -482,10 +560,11 @@ export async function planSavIntake(
       if (source.id !== message.id) identityEvidenceIds.push(addEvidence("registration-declaration", "customer_history", source.id, source, input.conversation.observedAt));
     }
     const lookup = await bounded(signal => adapters.findContactsByEmail(address, signal), "contact_lookup_failed");
-    if (lookup.status === "failed") return context("contact_lookup_failed");
+    if (lookup.status === "failed") return zero && toValidate?.crmRetriesExhausted ? senderTicket("Recherche HubSpot indisponible après trois échecs.") : context("contact_lookup_failed");
     let contacts = complete(lookup, z.array(intakeContactSchema).max(limits.contacts), "contact_lookup_incomplete", true);
     // An email search can return a different primary email. Require the full alias list.
-    if (contacts.some(c => !c.emails.some(e => normalizeEmail(e) === address))) return context("contact_lookup_incomplete");
+    if (senderOnly) contacts = contacts.filter(c => c.emails.some(e => normalizeEmail(e) === address));
+    else if (contacts.some(c => !c.emails.some(e => normalizeEmail(e) === address))) return context("contact_lookup_incomplete");
     const distinctContacts = new Map<string, IntakeContact>();
     for (const c of contacts) {
       const normalized = { ...c, emails: unique(c.emails.map(normalizeEmail)).sort() };
@@ -498,6 +577,7 @@ export async function planSavIntake(
     const expectedHumanCandidates = input.humanResolution?.equivalentContactIds;
     if (expectedHumanCandidates?.some(id => !contacts.some(contact => contact.id === id))) return context("contact_ambiguous");
     if (!contacts.length) {
+      if (zero) return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
       // SAV-128: never an identification email in answer to a thank-you (the thread's ticket was identified before).
       if (acknowledgementTicketId) return acknowledgementOnly("contact_not_found");
       if (input.previousIdentification?.messageId === message.id && normalizeEmail(input.previousIdentification.address) === address) return context("history_incomplete");
@@ -514,6 +594,16 @@ export async function planSavIntake(
     }
     function contactEvidence(c: IntakeContact, observedAt: string) { return addEvidence(`contact-${c.id}`, "crm_contact", c.id, { ...c, emails: unique(c.emails.map(normalizeEmail)).sort() }, observedAt); }
     // SAV-128: no identity model call nor operator choice for a thank-you.
+    if (senderOnly && contacts.length > 1) {
+      const matching = await Promise.all(contacts.map(async contact => ({ contact, ...await collectTickets(contact.id, "identity") })));
+      matching.sort((a, b) =>
+        Number(b.tickets.some(ticket => ticket.id === threadTicketId)) - Number(a.tickets.some(ticket => ticket.id === threadTicketId))
+        || Number(b.tickets.some(ticket => ticket.stage === "open" || ticket.stage === "new")) - Number(a.tickets.some(ticket => ticket.stage === "open" || ticket.stage === "new"))
+        || (b.contact.createdAt ?? "").localeCompare(a.contact.createdAt ?? "") || a.contact.id.localeCompare(b.contact.id));
+      const [chosen, ...others] = matching;
+      contacts = [chosen.contact];
+      if (zero) triageNote.push(`Autres contacts avec la même adresse : ${others.map(other => "#" + other.contact.id).join(", ")}.`);
+    }
     if (contacts.length > 1 && acknowledgementTicketId) return acknowledgementOnly("contact_ambiguous");
     if (contacts.length > 1) {
       candidateContactIds = contacts.map(c => c.id);
@@ -563,14 +653,14 @@ export async function planSavIntake(
     const primaryProof = contactEvidence(primary, lookup.observedAt); identityEvidenceIds.push(primaryProof);
     if (humanProof) identityEvidenceIds.push(humanProof);
     scopeContacts.push({ origin: "email_lookup", addressOrigin, contactId: primary.id, evidenceIds: [primaryProof] });
-    const edgeResult = await bounded(signal => adapters.directAssociations(primary.id, signal), "association_incomplete");
-    const edges = complete(edgeResult, z.array(intakeAssociationSchema).max(100), "association_incomplete", true);
-    addEvidence("association-search", "contact_association", `relations-${primary.id}`, [...edges].sort((a, b) => canonical(a).localeCompare(canonical(b))), edgeResult.observedAt);
+    const edgeResult = senderOnly ? undefined : await bounded(signal => adapters.directAssociations(primary.id, signal), "association_incomplete");
+    const edges = edgeResult ? complete(edgeResult, z.array(intakeAssociationSchema).max(100), "association_incomplete", true) : [];
+    if (edgeResult) addEvidence("association-search", "contact_association", `relations-${primary.id}`, [...edges].sort((a, b) => canonical(a).localeCompare(canonical(b))), edgeResult.observedAt);
     const admitted = edges.filter(edge => edge.fromContactId === primary.id && edge.toContactId !== primary.id
       && policy.admittedRelations.some(p => p.typeId === edge.typeId && p.category === edge.category));
-    const direct = [...new Map(admitted.sort((a, b) => canonical(a).localeCompare(canonical(b))).map(e => [e.toContactId, e])).values()].sort((a, b) => a.toContactId.localeCompare(b.toContactId));
+    const direct = !edgeResult ? [] : [...new Map(admitted.sort((a, b) => canonical(a).localeCompare(canonical(b))).map(e => [e.toContactId, e])).values()].sort((a, b) => a.toContactId.localeCompare(b.toContactId));
     if (direct.length + 1 > limits.contacts) return context("association_incomplete");
-    for (const edge of direct) {
+    if (edgeResult) for (const edge of direct) {
       const contactResult = await bounded(signal => adapters.getContact(edge.toContactId, signal), "association_incomplete");
       const c = complete(contactResult, intakeContactSchema, "association_incomplete", true);
       if (c.id !== edge.toContactId) return context("association_incomplete");
@@ -641,11 +731,95 @@ export async function planSavIntake(
           sourceMessageId: message.id, sourceEvidenceIds: [current], renderedContentHash: sha(noteText), deduplication: "source_message_and_final_ticket" },
         learning: "excluded", evidenceIds: [current, primaryProof] }, { kind: "processing", phase: "dispatch", view: null });
     }
-    const parsedAssessment = issueAssessmentSchema.safeParse(await bounded(signal => adapters.assessIssues({ message, requests: analysis.requests, tickets: collected, evidence: [...evidence], ...(initialProof ? { requestContext: initial } : {}) }, signal), "same_issue_unresolved", modelTimeoutMs));
-    if (!parsedAssessment.success) return context("same_issue_unresolved");
+    function buildTicket(selected: IntakeTicket | undefined, oldPredecessor: IntakeTicket | undefined, matchEvidence: string[]) {
+      const targetContactId = selected ? selected.contactIds.includes(primary.id) ? primary.id : selected.contactIds.filter(id => scopeContacts.some(c => c.contactId === id)).sort()[0] : primary.id;
+      const binding = (ticket: IntakeTicket, contactId: string) => ({ ticketId: ticket.id, contactId, ticketEvidenceId: `ticket-${ticket.id}`, contactAssociationEvidenceId: `membership-${ticket.id}-${contactId}` });
+      const predecessor = !selected && oldPredecessor
+        ? binding(oldPredecessor, oldPredecessor.contactIds.includes(primary.id) ? primary.id : oldPredecessor.contactIds.filter(id => scopeContacts.some(c => c.contactId === id)).sort()[0])
+        : null;
+      const target: Extract<SavIntakeDecision["disposition"], { kind: "ticket" }>["target"] = selected
+        ? selected.stage === "closed" ? { operation: "reopen", ...binding(selected, targetContactId), preserveOwnerId: selected.ownerId! }
+          : { operation: "link", ...binding(selected, targetContactId), alreadyNew: selected.stage === "new" }
+        : { operation: "create", contactId: primary.id, predecessor, selection: selectedEquivalent && humanProof ? { kind: "human_equivalent_contacts", equivalentContactIds: selectedEquivalent, choiceEvidenceId: humanProof } : { kind: "retained_email_match" } };
+      if (target.operation === "create") {
+        if (zero && !analysis.ticketSummary && !triageNote.length) triageNote.push("Demande à qualifier.");
+      const summary = triageNote.length ? { title: "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte", requestIds: requests.map(r => r.id) } : analysis.ticketSummary;
+        if (!summary || summary.title.split(/\s+/).length > 6 || summary.requestIds.length !== requests.length
+          || unique(summary.requestIds).length !== requests.length || requests.some(r => !summary.requestIds.includes(r.id))) return context("classification_incomplete");
+        // Unread files ride with the associated email; the team is told they were not read.
+        // SAV-43: a sent file the reader found unreadable (accessory) was not read either.
+        const unread = (message.unreadAttachments?.length ?? 0) + (message.attachmentInputs?.length ? analysis.attachmentObservations?.filter(o => o.status === "unreadable").length ?? 0 : 0);
+        const description = unread ? `${summary.description}\n\n${savIntakeUnreadAttachmentNotice(unread)}` : summary.description;
+        newTicket = { ...summary, description, requestIds: [...summary.requestIds].sort(), contactId: primary.id, pipeline: "support", stage: "new", source: "email", owner: "leave_unassigned" };
+      }
+      const openIds = candidateTickets.filter(t => t.stage !== "closed" && t.contactIds.includes(targetContactId)).map(t => t.id).sort();
+      const multiple = openIds.length + (target.operation === "link" ? 0 : 1) > 1;
+      const returns = target.operation === "reopen" || target.operation === "link" && !target.alreadyNew;
+      const warning = multiple ? policy.resources.multiTicketWarning : undefined;
+      if (multiple && !warning && (zero || alwaysLink)) triageNote.push(`Autres tickets ouverts : ${openIds.filter(id => id !== selected?.id).map(id => "#" + id).join(", ")}.`);
+      else if (multiple && (!warning || createHash("sha256").update(warning.text).digest("hex") !== warning.sha256)) return context("private_resource_unavailable");
+      const resource = warning ? savIntakePrivateResourceSchema.parse({ resourceId: warning.resourceId, revisionId: warning.revisionId, sha256: warning.sha256 }) : null;
+      noteText = returns ? [warning?.text, savTicketReturnNote(target.operation === "reopen" ? "closed" : "open")].filter(Boolean).join("\n\n") : warning?.text ?? null;
+      if (triageNote.length) noteText = [noteText, ...unique(triageNote)].filter(Boolean).join("\n\n");
+      const noteOrigin = { sourceMessageId: message.id, sourceEvidenceIds: [current], renderedContentHash: sha(noteText ?? ""), deduplication: "source_message_and_final_ticket" as const };
+      const note: Extract<SavIntakeDecision["disposition"], { kind: "ticket" }>["note"] = returns ? { kind: "existing_return_summary" as const, version: SAV_TICKET_RETURN_NOTE_VERSION, previousState: target.operation === "reopen" ? "closed" as const : "open" as const, warningPrefix: resource ? { placement: "before_summary" as const, resource } : null, ...noteOrigin }
+        : resource ? { kind: "multi_ticket_warning_only" as const, warningResource: resource, ...noteOrigin } : null;
+      const permissions: Extract<SavIntakeDecision["disposition"], { kind: "ticket" }>["requiredPermissions"] = [target.operation === "create" ? "create_ticket" : "link_ticket", "associate_email"];
+      if (note || triageNote.length) permissions.push("append_ticket_note");
+      if (returns) permissions.push("set_ticket_new");
+      return finalize({ kind: "ticket", target, requestIds: requests.map(r => r.id), contactScope: { primaryContactId: primary.id, contacts: scopeContacts, complete: true },
+        search: "complete", history: "complete", identity: { kind: selectedEquivalent ? "human_equivalent_contacts" : "unique_crm_match_for_intake", ...(selectedEquivalent ? { choiceEvidenceId: humanProof } : {}), addressOrigin, scope: "intake_only", evidenceIds: identityEvidenceIds },
+        sameIssueEvidenceIds: unique([current, ...matchEvidence]).sort(), requiredPermissions: permissions,
+        multiTicketNote: { openTicketIdsOnTargetContact: openIds }, note,
+        ...(triageNote.length ? { triageNoteHash: sha(noteText!) } : {}), learning: classification === "support" && !triageNote.length ? "eligible_after_confirmed_effect" : "excluded", evidenceIds: [current, primaryProof] },
+      { kind: "processing", phase: "dispatch", view: null });
+    }
+    const threadTicket = threadTicketId ? tickets.get(threadTicketId) : undefined;
+    const provenThread = threadTicket?.contactIds.includes(primary.id) && addressOrigin === "sender" ? threadTicket : undefined;
+    const ticketProofs = (ticket: IntakeTicket) => [`ticket-${ticket.id}`, `history-${ticket.id}`];
+    function resolveTicket(ticket: IntakeTicket): IntakePlan {
+      if (ticket.id === provenThread?.id && requests.some(r => r.kind === "finance" || r.kind === "cancellation")) triageNote.push("Nouveau message sensible (facturation/résiliation) dans ce fil");
+      const closedAt = ticket.closedAt ? Date.parse(ticket.closedAt) : NaN;
+      const closedBeforeMail = closedAt >= Date.parse(ticket.createdAt!) && closedAt <= Date.parse(message.receivedAt);
+      if (zero && ticket.ownerId === undefined && (!alwaysLink || ticket.stage === "closed")) {
+        triageNote.push(`Propriétaire inconnu sur le ticket précédent #${ticket.id}.`);
+        return buildTicket(undefined, ticket, ticketProofs(ticket));
+      }
+      if (ticket.stage === "open" || ticket.stage === "new" || zero && ticket.stage === "unknown") {
+        if (ticket.stage === "unknown") triageNote.push("Étape HubSpot inconnue ; ticket traité comme ouvert.");
+        return buildTicket(ticket, undefined, ticketProofs(ticket));
+      }
+      if (ticket.stage === "closed" && closedBeforeMail && Date.parse(message.receivedAt) - closedAt <= 15 * DAY && ticket.ownerId !== undefined)
+        return buildTicket(ticket, undefined, ticketProofs(ticket));
+      if (ticket.stage === "closed" && (closedBeforeMail || zero)) {
+        if (!closedBeforeMail) triageNote.push(`Date de fermeture à vérifier sur le ticket #${ticket.id}.`);
+        return buildTicket(undefined, ticket, ticketProofs(ticket));
+      }
+      return context(ticket.stage === "unknown" ? "ticket_stage_unknown" : ticket.ownerId === undefined ? "ticket_owner_unknown" : "ticket_closure_date_unknown");
+    }
+    if (provenThread && (alwaysLink || zero && triageNote.length)) return resolveTicket(provenThread);
+    function unresolvedComparison(plausibleIds: string[] = []) {
+      if (provenThread) return resolveTicket(provenThread);
+      const possible = candidateTickets.filter(ticket => ticket.contactIds.includes(primary.id)
+        && (plausibleIds.length ? plausibleIds.includes(ticket.id) : true));
+      if (possible.length) triageNote.push(`Doublon possible de ${possible.map(ticket => "#" + ticket.id).join(", ")}.`);
+      else triageNote.push("Comparaison des tickets à vérifier.");
+      return buildTicket(undefined, undefined, []);
+    }
+    if (zero && triageNote.length && (!candidateTickets.length || !parsedAnalysis?.success)) return buildTicket(undefined, undefined, []);
+    let rawAssessment: unknown;
+    try {
+      rawAssessment = await bounded(signal => adapters.assessIssues({ message, requests: analysis.requests, tickets: collected, evidence: [...evidence],
+        ...(initialProof ? { requestContext: initial } : {}) }, signal), "same_issue_unresolved", modelTimeoutMs);
+    } catch (error) {
+      if (!zero || !(error instanceof ContextFault)) throw error;
+      return unresolvedComparison();
+    }
+    const parsedAssessment = issueAssessmentSchema.safeParse(rawAssessment);
+    if (!parsedAssessment.success) return zero ? unresolvedComparison() : context("same_issue_unresolved");
     const assessment = parsedAssessment.data;
     const humanTicketId = input.humanResolution?.ticketId;
-    if (assessment.tickets.length !== candidateTickets.length || new Set(assessment.tickets.map(t => t.ticketId)).size !== assessment.tickets.length) return context("same_issue_unresolved");
+    if (assessment.tickets.length !== candidateTickets.length || new Set(assessment.tickets.map(t => t.ticketId)).size !== assessment.tickets.length) return zero ? unresolvedComparison() : context("same_issue_unresolved");
     for (const match of assessment.tickets) {
       const currentProof = match.evidenceIds.includes(current);
       const ticketProof = match.evidenceIds.includes(`ticket-${match.ticketId}`);
@@ -653,20 +827,20 @@ export async function planSavIntake(
       if (!tickets.has(match.ticketId) || !currentProof || !ticketProof || !historyProof || initialProof && !match.evidenceIds.includes(initialProof)
         || match.evidenceIds.some(id => !evidence.some(e => e.id === id))
         || match.requestIds.some(id => !requests.some(r => r.id === id))
-        || match.relation === "same" && (requests.length !== unique(match.requestIds).length || requests.some(r => !match.requestIds.includes(r.id)))) return context("same_issue_unresolved");
+        || match.relation === "same" && (requests.length !== unique(match.requestIds).length || requests.some(r => !match.requestIds.includes(r.id)))) return zero ? unresolvedComparison() : context("same_issue_unresolved");
     }
     // SAV-139 (SAV_INTAKE_THREAD_TICKET_LINK): when the comparison would ask the team « déjà couvert ? lequel ? », the open ticket of the mail's own
     // Gmail thread, on the same contact, answers it. Without such a ticket (several plausible tickets, no shared thread) the choice stays.
-    const threadTicketId = toValidate?.threadTicketLink && !humanTicketId ? toValidate.threadTicketId : null;
-    const threadTicket = threadTicketId ? tickets.get(threadTicketId) : undefined;
+    const legacyThreadTicketId = !alwaysLink && toValidate?.threadTicketLink && !humanTicketId ? toValidate.threadTicketId : null;
+    const legacyThreadTicket = legacyThreadTicketId ? tickets.get(legacyThreadTicketId) : undefined;
     const undecided = !assessment.investigationComplete || assessment.tickets.some(t => t.relation === "unknown" || t.relation === "partial")
       || assessment.tickets.filter(t => t.relation === "same" && tickets.get(t.ticketId)?.stage !== "closed").length > 1;
-    const threadRelation = threadTicket ? assessment.tickets.find(t => t.ticketId === threadTicket.id)?.relation : undefined;
-    if (threadTicket && undecided && threadRelation !== undefined && threadRelation !== "different" && classification !== "finance" && classification !== "cancellation"
-      && ["open", "new"].includes(threadTicket.stage) && threadTicket.contactIds.some(id => scopeContacts.some(c => c.contactId === id))) {
-      const proof = addEvidence("thread-ticket", "crm_ticket", threadTicket.id, { threadId: message.threadId, ticketId: threadTicket.id }, ticketObservedAt.get(threadTicket.id)!);
+    const threadRelation = legacyThreadTicket ? assessment.tickets.find(t => t.ticketId === legacyThreadTicket.id)?.relation : undefined;
+    if (legacyThreadTicket && undecided && threadRelation !== undefined && threadRelation !== "different" && classification !== "finance" && classification !== "cancellation"
+      && ["open", "new"].includes(legacyThreadTicket.stage) && legacyThreadTicket.contactIds.some(id => scopeContacts.some(c => c.contactId === id))) {
+      const proof = addEvidence("thread-ticket", "crm_ticket", legacyThreadTicket.id, { threadId: message.threadId, ticketId: legacyThreadTicket.id }, ticketObservedAt.get(legacyThreadTicket.id)!);
       for (const match of assessment.tickets) {
-        if (match.ticketId === threadTicket.id) Object.assign(match, { relation: "same", requestIds: requests.map(r => r.id), evidenceIds: unique([...match.evidenceIds, proof]) });
+        if (match.ticketId === legacyThreadTicket.id) Object.assign(match, { relation: "same", requestIds: requests.map(r => r.id), evidenceIds: unique([...match.evidenceIds, proof]) });
         else match.relation = "different";
       }
       assessment.investigationComplete = true;
@@ -678,6 +852,20 @@ export async function planSavIntake(
     // choice only when every destination is an open, evidenced candidate for
     // every request. An invalid assessment or a failed read never reaches here.
     const plausible = assessment.tickets.filter(t => t.relation !== "different");
+    if (zero) {
+      if (provenThread && (undecided || candidateTickets.some(ticket => ticket.stage === "unknown"))) return resolveTicket(provenThread);
+      const opened = candidateTickets.filter(ticket => plausible.some(match => match.ticketId === ticket.id && (match.relation === "same" || match.relation === "partial"))
+        && ticket.stage !== "closed" && ticket.contactIds.includes(primary.id))
+        .sort((a, b) => Date.parse(b.createdAt!) - Date.parse(a.createdAt!) || a.id.localeCompare(b.id));
+      if (opened.length > 1) {
+        triageNote.push(`Autres tickets plausibles : ${opened.slice(1).map(ticket => "#" + ticket.id).join(", ")}.`);
+        return resolveTicket(opened[0]);
+      }
+      if (!assessment.investigationComplete || plausible.some(match => ["unknown", "partial"].includes(match.relation))) return unresolvedComparison(plausible.map(match => match.ticketId));
+      const same = candidateTickets.filter(ticket => plausible.some(match => match.ticketId === ticket.id && match.relation === "same"));
+      if (same.length) return resolveTicket(opened[0] ?? same.sort((a, b) => (b.closedAt ?? "").localeCompare(a.closedAt ?? ""))[0]);
+      return buildTicket(undefined, undefined, []);
+    }
     const plausibleChoices = (!assessment.investigationComplete || plausible.some(t => t.relation === "partial"))
       && plausible.length >= 2
       && plausible.every(t => (t.relation === "same" || t.relation === "partial")
@@ -725,45 +913,13 @@ export async function planSavIntake(
       return context("same_issue_unresolved", "equivalent_ticket_choice");
     const selected = chosenTicket ? [...opened, ...recent].find(t => t.id === chosenTicket) : opened[0] ?? recent[0];
     if (selected?.stage === "closed" && selected.ownerId === undefined) return context("ticket_owner_unknown");
-    const targetContactId = selected ? selected.contactIds.includes(primary.id) ? primary.id : selected.contactIds.filter(id => scopeContacts.some(c => c.contactId === id)).sort()[0] : primary.id;
-    const binding = (ticket: IntakeTicket, contactId: string) => ({ ticketId: ticket.id, contactId, ticketEvidenceId: `ticket-${ticket.id}`, contactAssociationEvidenceId: `membership-${ticket.id}-${contactId}` });
-    const predecessor = !selected && oldPredecessor
-      ? binding(oldPredecessor, oldPredecessor.contactIds.includes(primary.id) ? primary.id : oldPredecessor.contactIds.filter(id => scopeContacts.some(c => c.contactId === id)).sort()[0])
-      : null;
-    const target: Extract<SavIntakeDecision["disposition"], { kind: "ticket" }>["target"] = selected
-      ? selected.stage === "closed" ? { operation: "reopen", ...binding(selected, targetContactId), preserveOwnerId: selected.ownerId! }
-        : { operation: "link", ...binding(selected, targetContactId), alreadyNew: selected.stage === "new" }
-      : { operation: "create", contactId: primary.id, predecessor, selection: selectedEquivalent && humanProof ? { kind: "human_equivalent_contacts", equivalentContactIds: selectedEquivalent, choiceEvidenceId: humanProof } : { kind: "retained_email_match" } };
-    if (target.operation === "create") {
-      const summary = analysis.ticketSummary;
-      if (!summary || summary.title.split(/\s+/).length > 6 || summary.requestIds.length !== requests.length
-        || unique(summary.requestIds).length !== requests.length || requests.some(r => !summary.requestIds.includes(r.id))) return context("classification_incomplete");
-      // Unread files ride with the associated email; the team is told they were not read.
-      // SAV-43: a sent file the reader found unreadable (accessory) was not read either.
-      const unread = (message.unreadAttachments?.length ?? 0) + (message.attachmentInputs?.length ? analysis.attachmentObservations?.filter(o => o.status === "unreadable").length ?? 0 : 0);
-      const description = unread ? `${summary.description}\n\n${savIntakeUnreadAttachmentNotice(unread)}` : summary.description;
-      newTicket = { ...summary, description, requestIds: [...summary.requestIds].sort(), contactId: primary.id, pipeline: "support", stage: "new", source: "email", owner: "leave_unassigned" };
-    }
-    const openIds = candidateTickets.filter(t => t.stage !== "closed" && t.contactIds.includes(targetContactId)).map(t => t.id).sort();
-    const multiple = openIds.length + (target.operation === "link" ? 0 : 1) > 1;
-    const returns = target.operation === "reopen" || target.operation === "link" && !target.alreadyNew;
-    const warning = multiple ? policy.resources.multiTicketWarning : undefined;
-    if (multiple && (!warning || createHash("sha256").update(warning.text).digest("hex") !== warning.sha256)) return context("private_resource_unavailable");
-    const resource = warning ? savIntakePrivateResourceSchema.parse({ resourceId: warning.resourceId, revisionId: warning.revisionId, sha256: warning.sha256 }) : null;
-    noteText = returns ? [warning?.text, savTicketReturnNote(target.operation === "reopen" ? "closed" : "open")].filter(Boolean).join("\n\n") : warning?.text ?? null;
-    const noteOrigin = { sourceMessageId: message.id, sourceEvidenceIds: [current], renderedContentHash: sha(noteText ?? ""), deduplication: "source_message_and_final_ticket" as const };
-    const note: Extract<SavIntakeDecision["disposition"], { kind: "ticket" }>["note"] = returns ? { kind: "existing_return_summary" as const, version: SAV_TICKET_RETURN_NOTE_VERSION, previousState: target.operation === "reopen" ? "closed" as const : "open" as const, warningPrefix: resource ? { placement: "before_summary" as const, resource } : null, ...noteOrigin }
-      : resource ? { kind: "multi_ticket_warning_only" as const, warningResource: resource, ...noteOrigin } : null;
-    const permissions: Extract<SavIntakeDecision["disposition"], { kind: "ticket" }>["requiredPermissions"] = [target.operation === "create" ? "create_ticket" : "link_ticket", "associate_email"];
-    if (note) permissions.push("append_ticket_note");
-    if (returns) permissions.push("set_ticket_new");
-    return finalize({ kind: "ticket", target, requestIds: requests.map(r => r.id), contactScope: { primaryContactId: primary.id, contacts: scopeContacts, complete: true },
-      search: "complete", history: "complete", identity: { kind: selectedEquivalent ? "human_equivalent_contacts" : "unique_crm_match_for_intake", ...(selectedEquivalent ? { choiceEvidenceId: humanProof } : {}), addressOrigin, scope: "intake_only", evidenceIds: identityEvidenceIds },
-      sameIssueEvidenceIds: unique([current, ...assessment.tickets.filter(m => m.relation === "same").flatMap(m => m.evidenceIds)]).sort(), requiredPermissions: permissions,
-      multiTicketNote: { openTicketIdsOnTargetContact: openIds }, note, learning: classification === "support" ? "eligible_after_confirmed_effect" : "excluded", evidenceIds: [current, primaryProof] },
-    { kind: "processing", phase: "dispatch", view: null });
+    return buildTicket(selected, oldPredecessor, assessment.tickets.filter(m => m.relation === "same").flatMap(m => m.evidenceIds));
   } catch (error) {
-    if (error instanceof ContextFault) return context(error.reason);
+    if (error instanceof ContextFault) {
+      if (zero && toValidate?.crmRetriesExhausted && ["contact_lookup_failed", "contact_lookup_incomplete", "association_incomplete",
+        "ticket_search_incomplete", "history_incomplete"].includes(error.reason)) return senderTicket("Lecture HubSpot indisponible après trois échecs.");
+      return context(error.reason);
+    }
     // Malformed injected data never becomes absence or a permission to create.
     return context("history_incomplete");
   }

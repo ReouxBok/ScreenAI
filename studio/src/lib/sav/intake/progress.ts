@@ -35,7 +35,7 @@ export function projectSavIntakeProgress(plan: IntakePlan, input: IntakeProgress
   }
   const parsedReceipts = z.array(savIntakeStepReceiptSchema).max(20).safeParse(input.receipts);
   if (!parsedReceipts.success) return processing();
-  const expectedMutations = disposition.kind === "ticket" ? disposition.requiredPermissions : [disposition.permissionRequired];
+  const expectedMutations = disposition.kind === "ticket" || disposition.kind === "sender_ticket" ? disposition.requiredPermissions : [disposition.permissionRequired];
   const expectedTicket = disposition.kind === "ticket" && disposition.target.operation !== "create" ? disposition.target.ticketId : null;
   if (plan.steps.length !== expectedMutations.length || plan.steps.some((step, i) => step.mutation !== expectedMutations[i]
     || step.requiresPermission !== expectedMutations[i] || step.ticketId !== expectedTicket

@@ -15,6 +15,8 @@ import type { SavIntakeRoutingAnalysis } from "./routing-rules";
 
 type Env = Partial<Record<string, string | undefined>>;
 const on = (env: Env, key: string) => env[key] === "on";
+export const savIntakeThreadAlwaysLinkEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_THREAD_ALWAYS_LINK");
+export const savIntakeZeroToValidateEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_ZERO_TO_VALIDATE");
 export const savIntakeSafeArchiveEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_SAFE_ARCHIVE");
 /** Bumped on every wording change of the safe-archive guideline: it enters the launch hash with the switch on. */
 export const SAV_INTAKE_SAFE_ARCHIVE_REVISION = "sav-intake-safe-archive-2026-11-25.v1";
@@ -26,6 +28,13 @@ export type SavIntakeToValidatePolicy = {
   threadAck?: true;
   supportDefault?: true;
   threadTicketLink?: true;
+  threadAlwaysLink?: true;
+  zeroToValidate?: true;
+  /** Set after the bounded CRM retry sequence, never from the model. */
+  crmRetriesExhausted?: true;
+  liveRouting?: true;
+  deliveryReport?: true;
+  sourceSubject?: string;
   /** The HubSpot ticket stored on the mail's Gmail thread (null: none). */
   threadTicketId?: string | null;
   /** A V2 case owns the thread or its ticket. */
@@ -33,16 +42,21 @@ export type SavIntakeToValidatePolicy = {
   /** SAV_INTAKE_TICKET_DECIDE (phase 3). */
   ticketDecide?: true;
 };
-export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: string | null; threadV2Case?: boolean } = {}): SavIntakeToValidatePolicy | undefined {
+export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: string | null; threadV2Case?: boolean; deliveryReport?: boolean; sourceSubject?: string } = {}): SavIntakeToValidatePolicy | undefined {
   const safeArchive = savIntakeSafeArchiveEnabled(env), supportDefault = on(env, "SAV_INTAKE_SUPPORT_DEFAULT");
-  const threadAck = on(env, "SAV_INTAKE_THREAD_ACK"), threadTicketLink = on(env, "SAV_INTAKE_THREAD_TICKET_LINK");
+  const threadAlwaysLink = savIntakeThreadAlwaysLinkEnabled(env), zeroToValidate = savIntakeZeroToValidateEnabled(env);
+  const threadAck = on(env, "SAV_INTAKE_THREAD_ACK"), threadTicketLink = !threadAlwaysLink && on(env, "SAV_INTAKE_THREAD_TICKET_LINK");
   // The routing field (class, customer signal) exists only with the routing on: no HubSpot lookup without it.
   const routingOn = env.SAV_INTAKE_ROUTING_MODE === "shadow" || env.SAV_INTAKE_ROUTING_MODE === "live";
   const ticketDecide = on(env, "SAV_INTAKE_TICKET_DECIDE");
-  if (!safeArchive && !supportDefault && !threadAck && !threadTicketLink && !ticketDecide) return undefined;
+  if (!safeArchive && !supportDefault && !threadAck && !threadTicketLink && !ticketDecide && !threadAlwaysLink && !zeroToValidate) return undefined;
   const ticketId = facts.threadTicketId && /^\d{1,30}$/.test(facts.threadTicketId) ? facts.threadTicketId : null;
   return { ...((safeArchive || supportDefault) && routingOn ? { senderLookup: true as const } : {}), ...(threadAck ? { threadAck: true as const } : {}),
     ...(supportDefault ? { supportDefault: true as const } : {}), ...(threadTicketLink ? { threadTicketLink: true as const } : {}), ...(ticketDecide ? { ticketDecide: true as const } : {}),
+    ...(threadAlwaysLink ? { threadAlwaysLink: true as const } : {}), ...(zeroToValidate ? { zeroToValidate: true as const } : {}),
+    ...(zeroToValidate && env.SAV_INTAKE_ROUTING_MODE === "live" ? { liveRouting: true as const } : {}),
+    ...(facts.deliveryReport ? { deliveryReport: true as const } : {}),
+    ...(facts.sourceSubject ? { sourceSubject: facts.sourceSubject } : {}),
     threadTicketId: ticketId, ...(facts.threadV2Case ? { threadV2Case: true as const } : {}) };
 }
 

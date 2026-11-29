@@ -37,11 +37,17 @@ function retainedAddress(plan: IntakePlan, input: unknown) {
     return matches[0];
 }
 export async function collectExecutionCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, readers: Pick<IntakeAdapters, "findContactsByEmail" | "directAssociations" | "getContact" | "ticketsForContact" | "ticketHistory">, signal: AbortSignal): Promise<CrmSnapshot> {
+    const d = plan.decision.disposition;
+    if (d.kind === "sender_ticket") {
+        const address = z.email().parse((input as { message?: { fromEmail?: string } }).message?.fromEmail).toLowerCase();
+        if (plan.originalRecipientEmails.length !== 1 || plan.originalRecipientEmails[0].toLowerCase() !== address)
+            throw Error("SAV_INTAKE_EXECUTION_ADDRESS_PROOF_UNRESOLVED");
+        return { address, lookup: [], contacts: {}, associations: [], tickets: {}, histories: {} };
+    }
     const address = retainedAddress(plan, input), lookup = value(await readers.findContactsByEmail(address, signal));
     const snap: CrmSnapshot = {
         address, lookup, contacts: {}, associations: [], tickets: {}, histories: {}
     };
-    const d = plan.decision.disposition;
     const primary = d.kind === "ticket" ? d.contactScope.primaryContactId : null;
     if (primary) {
         snap.associations = value(await readers.directAssociations(primary, signal));

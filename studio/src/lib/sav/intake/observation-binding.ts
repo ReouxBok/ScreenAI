@@ -59,7 +59,7 @@ export async function intakeObservationBlocker(tx: ExecutionTx, executionId: str
       : thread?.hubspotTicketId !== execution.ticketId ? "thread_ticket_mismatch" : !run?.isCurrent ? "run_not_current" : latest?.id !== execution.messageId ? "newer_inbound"
       : run.id !== payload.lastRunId || run.version !== execution.runVersion ? "run_version_changed"
       : payload.acceptedFingerprint !== decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext).plan?.fingerprint ? "plan_fingerprint_changed"
-      : plan.decision.disposition.kind !== "ticket" ? "not_ticket_disposition"
+      : plan.decision.disposition.kind !== "ticket" && plan.decision.disposition.kind !== "sender_ticket" ? "not_ticket_disposition"
       : !required.length || required.some(kind => !effects.some(e => e.kind === kind && e.state === "confirmed")) || effects.some(e => e.state !== "confirmed") ? "effects_incomplete"
       : !payload.completion || payload.completion.messageHash !== executionMessageHash(latest) ? "completion_missing"
       : !intakeSourceMatches(await savIntakeSourceSnapshot(tx, latest, new Date()), payload.completion.sourceHash) ? "completion_source_changed" : null;

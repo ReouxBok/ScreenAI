@@ -8,7 +8,7 @@ const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
 import { encryptSavPayload } from "../crypto";
 import { intakeRuntimeHash, savIntakeRuntimeConfig } from "./runtime-contract";
-import { enqueueSavIntakeMessage, readSavIntakeCurrent } from "./runtime-store";
+import { enqueueSavIntakeMessage, pendingSavIntakeRuns, readSavIntakeCurrent } from "./runtime-store";
 import { analyseSavIntakeRuntime } from "./runtime";
 import { readIntakeRoutingFacts } from "./routing-store";
 
@@ -83,4 +83,31 @@ describe("SAV-139 safe archive through the runtime (shadow)", () => {
     expect(payload.routing).toMatchObject({ action: "keep", reason: "v1_collect_context" });
     expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive).toBeUndefined();
   });
+});
+
+it("SAV-164 schedules two HubSpot retries then leaves a support creation plan even if lookup still fails", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const environment = env(mailboxId, { SAV_INTAKE_ZERO_TO_VALIDATE: "on" }), config = savIntakeRuntimeConfig(environment)!;
+    const m = await stored("Demande synthétique");
+    const runId = (await enqueueSavIntakeMessage(m.id, config))!;
+    const semantic = provider(m.id);
+    const network: typeof fetch = url => String(url).startsWith("https://api.hubapi.com/")
+      ? Promise.resolve(new Response("", { status: 503 })) : semantic.network(url);
+    const first = await analyseSavIntakeRuntime(runId, config, { env: () => environment, network });
+    expect(first).toMatchObject({ state: "waiting", retryAt: expect.any(String) });
+    if (!("retryAt" in first) || !first.retryAt) throw Error("MISSING_FIRST_RETRY");
+    vi.setSystemTime(new Date(first.retryAt).getTime() + 1000);
+    expect(await pendingSavIntakeRuns(config)).toContainEqual({ id: runId });
+    const second = await analyseSavIntakeRuntime(runId, config, { env: () => environment, network });
+    expect(second).toMatchObject({ state: "waiting", retryAt: expect.any(String) });
+    if (!("retryAt" in second) || !second.retryAt) throw Error("MISSING_SECOND_RETRY");
+    vi.setSystemTime(new Date(second.retryAt).getTime() + 1000);
+    expect(await pendingSavIntakeRuns(config)).toContainEqual({ id: runId });
+    const third = await analyseSavIntakeRuntime(runId, config, { env: () => environment, network });
+    expect(third).toMatchObject({ state: "observed", retryAt: undefined });
+    const { plan } = (await readSavIntakeCurrent(threadId, config))!.payload;
+    expect(plan?.decision.disposition).toMatchObject({ kind: "sender_ticket" });
+    expect(plan?.noteText).toContain("après trois échecs");
+  } finally { vi.useRealTimers(); }
 });

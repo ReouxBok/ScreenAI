@@ -3,6 +3,7 @@ import { collectTicketCreationHistory, ticketCreationAssociations, ticketCreatio
 import { z } from "zod";
 import { createSavHubspotTransport } from "../hubspot-transport";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
+import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
 import { requestSavGmail, parseGmailMessage } from "../gmail";
 import { readSavGmailPermissions } from "../gmail-permissions";
@@ -121,6 +122,11 @@ export function createIntakeExecutorAdapters(options: {
         const earliest = Math.min(...entries.map(entry => entry.at)), first = entries.filter(entry => entry.at === earliest);
         return first.length === 1 && first[0]!.value === ownerId && Math.abs(earliest - created) <= 5000;
     }
+    async function ticketHasNoContacts(ticketId: string, signal: AbortSignal) {
+        const page = z.object({ results: z.array(z.unknown()), paging: z.unknown().optional() })
+            .parse(await hub(`/crm/v4/objects/tickets/${id(ticketId)}/associations/contacts?limit=1`, "GET", signal));
+        return page.results.length === 0 && !page.paging;
+    }
     async function association(type: string, objectId: string, to: string, target: string, signal: AbortSignal) {
         let after: string | undefined;
         const seen = new Set<string>();
@@ -222,6 +228,7 @@ export function createIntakeExecutorAdapters(options: {
               &&exactMimeText(raw.payload)===expected.body&&Number.isFinite(at)&&Math.abs(at-Date.parse(expected.at))<=60_000&&at<=Date.now();
           }}),
         readCrm: (plan, input, config, signal) => collectExecutionCrm(plan, input, config, createSavIntakeHubspotReaders({
+            includeContactCreatedAt: savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()),
             network: authNetwork,
             onRead: trace => {
                 if (trace.status !== "complete") {
@@ -262,10 +269,12 @@ export function createIntakeExecutorAdapters(options: {
             }
             let result: unknown;
             if (intent.kind === "ticket_create") {
-                const history = ticketCreationHistorySchema.parse(intent.ticketHistory);
-                if (history.contactId !== id(intent.contactId)) throw Error("SAV_TICKET_HISTORY_CONTACT_CHANGED");
+                if (intent.senderOnlyTicket && (intent.contactId || intent.ticketHistory || intent.properties?.hubspot_owner_id))
+                    throw Error("SAV_TICKET_SENDER_ONLY_INTENT_INVALID");
+                const history = intent.senderOnlyTicket ? null : ticketCreationHistorySchema.parse(intent.ticketHistory);
+                if (history && history.contactId !== id(intent.contactId)) throw Error("SAV_TICKET_HISTORY_CONTACT_CHANGED");
                 result = await hub("/crm/v3/objects/tickets", "POST", signal, {
-                    properties: intent.properties, associations: ticketCreationAssociations(history)
+                    properties: intent.properties, ...(history ? { associations: ticketCreationAssociations(history) } : {})
                 });
             }
             else if (intent.kind === "note_create")
@@ -404,7 +413,7 @@ export function createIntakeExecutorAdapters(options: {
             // HubSpot's history showing it was the ticket's FIRST owner, set at its creation (review F3). A person who took the
             // ticket since keeps it (nothing is written) and the relay then reads « a person »; an insufficient history stays uncertain.
             if (type === "tickets")
-                ok = ok && Object.hasOwn(row.properties, "hubspot_owner_id") && (createdOwner ? true : !row.properties.hubspot_owner_id) && await association("tickets", id(candidate), "contacts", id(intent.contactId), signal) && Boolean(row.properties.createdate) && Date.parse(row.properties.createdate!) >= dispatchedAt.getTime() - 5000;
+                ok = ok && Object.hasOwn(row.properties, "hubspot_owner_id") && (createdOwner ? true : !row.properties.hubspot_owner_id) && (intent.senderOnlyTicket ? await ticketHasNoContacts(candidate, signal) : await association("tickets", id(candidate), "contacts", id(intent.contactId), signal)) && Boolean(row.properties.createdate) && Date.parse(row.properties.createdate!) >= dispatchedAt.getTime() - 5000;
             if (type === "tickets" && ok && intent.ticketHistory)
                 ok = intent.ticketHistory.contactId === intent.contactId && await verifyTicketCreationHistory(candidate, intent.ticketHistory,
                     (path, body) => hub(path, body === undefined ? "GET" : "POST", signal, body));
@@ -413,7 +422,7 @@ export function createIntakeExecutorAdapters(options: {
             return {
                 confirmed: ok, attributed: ok, ack: {
                     id: candidate
-                }, ...(type === "tickets" && ok ? {
+                }, ...(type === "tickets" && ok && !intent.senderOnlyTicket ? {
                     observedTicket: {
                         id: row.id, contactIds: [id(intent.contactId)], stage: "new" as const, ownerId: createdOwner ? row.properties.hubspot_owner_id || null : null, subject: row.properties.subject!, content: row.properties.content!, createdAt: new Date(row.properties.createdate!).toISOString()
                     }

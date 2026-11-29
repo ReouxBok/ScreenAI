@@ -53,7 +53,7 @@ async function storedMessage(thread = threadId, at = new Date()) {
         }), receivedAt: at
     }).returning())[0];
 }
-async function observed(mid = messageId, registration = false) {
+async function observed(mid = messageId, registration = false, policy = options.runtime.policy) {
     const runtime = options.runtime, id = (await enqueueSavIntakeMessage(mid, runtime))!, lease = (await claimSavIntakeRun(id, runtime))!;
     const crm = createSavIntakeHubspotReaders({
         network: p.network
@@ -71,7 +71,7 @@ async function observed(mid = messageId, registration = false) {
                 ticketId: t.id, relation: "same", requestIds: requests.map(r => r.id), evidenceIds: ["current", `ticket-${t.id}`, `history-${t.id}`]
             }))
         })
-    }, runtime.policy, {}, () => new Date());
+    }, policy, {}, () => new Date());
     await saveSavIntakeResult(lease, runtime, {
         revision: SAV_INTAKE_RUNTIME_REVISION, effects: "not_connected", plan, input: lease.input
     }, "observed");
@@ -2517,4 +2517,33 @@ it("SAV-92 resumes the stored original-email intent after interruption before it
     const writes = p.calls.filter(c => c.method !== "GET").length;
     await executeIntakePass(j.row.id, options);
     expect(p.calls.filter(c => c.method !== "GET")).toHaveLength(writes);
+});
+
+it("SAV-164 confirms a sender-only ticket with its email and note, without a CRM contact association", async () => {
+    environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
+    options.runtime = savIntakeRuntimeConfig(environment)!;
+    p.setContacts([]);
+    const created = vi.fn();
+    const network: typeof fetch = async (url, init) => {
+        if (new URL(String(url)).pathname === "/crm/v3/objects/tickets" && init?.method === "POST") {
+            const body = JSON.parse(String(init.body));
+            created(body);
+            if (Object.hasOwn(body, "associations")) throw Error("SYNTHETIC_UNEXPECTED_CONTACT_ASSOCIATION");
+            const id = "99801";
+            p.objects.tickets[id] = { id, properties: { ...body.properties, createdate: new Date().toISOString(), hubspot_owner_id: null } };
+            return Response.json({ id });
+        }
+        return p.network(url, init);
+    };
+    options.adapters = createIntakeExecutorAdapters({ network, gmailRequest: p.gmail, gmailPermissions: async () => {}, env: () => environment });
+    const id = await observed(messageId, false, { ...options.runtime.policy, toValidate: { zeroToValidate: true } });
+    const execution = await admitIntakeExecution(id, options);
+    expect(execution).not.toBeNull();
+    const pass = await executeIntakePass(execution!.id, options);
+    expect(pass).toEqual({ state: "confirmed", executionId: execution!.id });
+    expect(created).toHaveBeenCalledOnce();
+    expect(p.links.get("tickets:99801:contacts")).toBeUndefined();
+    expect(p.links.get("tickets:99801:emails")).toHaveLength(1);
+    expect(p.links.get("tickets:99801:notes")).toHaveLength(1);
+    expect(p.sent).toEqual({});
 });

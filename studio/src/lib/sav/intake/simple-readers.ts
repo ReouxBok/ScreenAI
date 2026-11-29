@@ -144,6 +144,7 @@ export function createSavIntakeSimpleReaders(options: {
   attachments?: { prepared: SavPreparedAttachments; onRead: (observations: SavAttachmentObservation[]) => void };
   provenance?: Provenance; onTrace?: (trace: IntakeModelTrace) => void;
   /** SAV-92: tickets already tied to the dossier (thread ticket, human choice) whose history is bounded last. */
+  threadTicketId?: string | null;
   historyPriorityTicketIds?: readonly (string | null | undefined)[];
   /** Accepted judgement summary for the team handoff (rationale, missing, per-ticket reasons). */
   onJudgement?: (judgement: { rationale: string; missing: SimpleOutput["missing"]; identity: SimpleOutput["identity"]; tickets: SimpleOutput["tickets"] }) => void;
@@ -181,6 +182,7 @@ export function createSavIntakeSimpleReaders(options: {
         ...(context.linked.some(l => l.contactId === c.id) ? { linkedFrom: context.linked.find(l => l.contactId === c.id)!.fromContactId } : {}) })),
       // SAV-92: bounded, explicit history per ticket (history-budget.ts); every ticket is still shown.
       tickets: boundIntakeTicketHistories(context.tickets, options.historyPriorityTicketIds).map(({ ticket, history, historyOmitted }) => ({ sourceId: `ticket-${ticket.id}`, historySourceId: `history-${ticket.id}`, ticketId: ticket.id,
+        ...(options.threadTicketId !== undefined ? { isThreadTicket: ticket.id === options.threadTicketId } : {}),
         contactIds: ticket.contactIds, stage: ticket.stage, createdAt: ticket.createdAt, closedAt: ticket.closedAt, subject: ticket.subject, content: ticket.content, history: historyText(history),
         ...(historyOmitted ? { historyNotice: intakeHistoryNotice(historyOmitted) } : {}) })),
       ...(visual ? { images: visual.selected.map(({ observation: o }) => ({ sourceId: o.sourceId, fileHash: o.fileHash })), imageInputs: visual.uniqueImages.map(savVisualMediaInput),

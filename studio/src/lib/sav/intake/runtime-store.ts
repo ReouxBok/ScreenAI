@@ -798,19 +798,23 @@ export async function readSavIntakeBudget(config: IntakeRuntimeConfig, now = new
 
 /** Transient retries scheduled for this MESSAGE across all its versions: the dispatch ordinal
  * of the next retry. A deployment creating a new version keeps this lineage. */
-const retriesOfMessage = async (tx: Pick<Tx, "select">, messageId: string) => (await tx.select({ id: savIntakeJournal.id }).from(savIntakeJournal)
+const retriesOfMessage = async (tx: Pick<Tx, "select">, messageId: string, kind = "retry_scheduled") => (await tx.select({ id: savIntakeJournal.id }).from(savIntakeJournal)
   .innerJoin(savIntakeRuns, eq(savIntakeRuns.id, savIntakeJournal.runId))
-  .where(and(eq(savIntakeRuns.messageId, messageId), eq(savIntakeJournal.kind, "retry_scheduled")))).length;
+  .where(and(eq(savIntakeRuns.messageId, messageId), eq(savIntakeJournal.kind, kind)))).length;
 export async function intakeTransientRetries(messageId: string) { return retriesOfMessage(requireDb(), messageId); }
+export const SAV_INTAKE_CRM_RETRY_DELAYS = SAV_INTAKE_TRANSIENT_RETRY.delaysMinutes.slice(0, 2);
+export async function intakeCrmTransientRetries(messageId: string) { return retriesOfMessage(requireDb(), messageId, "crm_retry_scheduled"); }
 /** After a transient provider failure: give the attempt back and record a durable due
  * time (leaseUntil without a lease token), the cause and the retries left. Survives
  * interruptions and deployments; a superseding version simply analyses at once. */
-export async function scheduleSavIntakeTransientRetry(runId: string, reason: string, now = new Date()) {
+export async function scheduleSavIntakeTransientRetry(runId: string, reason: string, now = new Date(), lane: "provider" | "crm" = "provider") {
   return requireDb().transaction(async tx => {
     const [run] = await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, runId)).for("update");
     if (!run?.isCurrent || run.state !== "waiting" || run.leaseToken) return null;
-    const done = await retriesOfMessage(tx, run.messageId);
-    const delays = SAV_INTAKE_TRANSIENT_RETRY.delaysMinutes;
+    const kind = lane === "crm" ? "crm_retry_scheduled" : "retry_scheduled";
+    const done = await retriesOfMessage(tx, run.messageId, kind);
+    const delays = lane === "crm" ? SAV_INTAKE_CRM_RETRY_DELAYS : SAV_INTAKE_TRANSIENT_RETRY.delaysMinutes;
+    if (lane === "crm" && (done >= delays.length || run.leaseUntil && run.leaseUntil > now)) return null;
     // Terminal exit: no more automatic dispatch; the dossier is visibly blocked for the team.
     const block = async (cause: string, detail: Record<string, unknown>) => {
       await journal(tx, runId, cause === "transient_retries_exhausted" ? "retry_exhausted" : "retry_ineligible", { reason, ...detail });
@@ -820,12 +824,12 @@ export async function scheduleSavIntakeTransientRetry(runId: string, reason: str
     if (done >= delays.length) return block("transient_retries_exhausted", { retries: done });
     // Never announce a retry the dispatch budget already forbids: same policy as the reservation.
     const calls = await tx.select({ runId: savIntakeModelCalls.runId }).from(savIntakeModelCalls).where(eq(savIntakeModelCalls.messageKey, intakeRuntimeHash(run.messageId)));
-    if (calls.length >= SAV_INTAKE_CALL_POLICY.perMessage || calls.filter(c => c.runId === runId).length >= SAV_INTAKE_CALL_POLICY.perVersion) {
+    if (lane === "provider" && (calls.length >= SAV_INTAKE_CALL_POLICY.perMessage || calls.filter(c => c.runId === runId).length >= SAV_INTAKE_CALL_POLICY.perVersion)) {
       return block("call_budget", { calls: calls.length, policy: SAV_INTAKE_CALL_POLICY });
     }
     const retryAt = new Date(now.getTime() + delays[done] * 60_000);
     await tx.update(savIntakeRuns).set({ attempts: sql`greatest(${savIntakeRuns.attempts} - 1, 0)`, leaseUntil: retryAt, updatedAt: now }).where(eq(savIntakeRuns.id, runId));
-    await journal(tx, runId, "retry_scheduled", { reason, retry: done + 1, retryAt: retryAt.toISOString(), remaining: delays.length - done - 1 });
+    await journal(tx, runId, kind, { reason, retry: done + 1, retryAt: retryAt.toISOString(), remaining: delays.length - done - 1 });
     return { retryAt, retry: done + 1, remaining: delays.length - done - 1 };
   });
 }

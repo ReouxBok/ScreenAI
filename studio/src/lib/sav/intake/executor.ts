@@ -31,15 +31,17 @@ export function requiredExecutionKinds(payload: ExecutionPayload): EffectKind[] 
     const d = payload.plan.decision.disposition;
     if (d.kind === "request_identification")
         return ["identity_send"];
+    if (d.kind === "sender_ticket")
+        return ["ticket_create", "note_create", "note_associate", "email_create", "email_associate"];
     if (d.kind !== "ticket")
         return [];
     return [...(d.target.operation === "create" ? ["ticket_create" as const] : []), ...(payload.plan.noteText || payload.originalRequestTicket ? ["note_create" as const, "note_associate" as const] : []), "email_create", "email_associate", ...(d.target.operation === "reopen" || d.target.operation === "link" && !d.target.alreadyNew ? ["stage_new" as const] : [])];
 }
 function finalTicket(lease: ExecutionLease, effects: Effect[]) {
     const d = lease.payload.plan.decision.disposition;
-    if (d.kind !== "ticket")
+    if (d.kind !== "ticket" && d.kind !== "sender_ticket")
         return null;
-    if (d.target.operation !== "create")
+    if (d.kind === "ticket" && d.target.operation !== "create")
         return d.target.ticketId;
     const create = effects.find(e => e.kind === "ticket_create" && e.state === "confirmed");
     return create ? ack(create)?.id ?? null : null;
@@ -107,10 +109,10 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
             kind: "identity_send", permission: "send_identity_template", key, sourceMessageId: messageId, mailbox: s.mailbox.email, threadId: s.thread.gmailThreadId, recipient, text, resource: reference, rfcMessageId, raw
         };
     }
-    if (d.kind !== "ticket")
+    if (d.kind !== "ticket" && d.kind !== "sender_ticket")
         return null;
     // Resolve only before the first creation intent. Existing tickets/effect receipts are never upgraded.
-    if (d.target.operation === "create" && !effects.some(e => e.kind === "ticket_create") && !lease.payload.originalRequestTicket) {
+    if (d.kind === "ticket" && d.target.operation === "create" && !effects.some(e => e.kind === "ticket_create") && !lease.payload.originalRequestTicket) {
         const original = await readOriginalRequestTicket(messageId, options.env());
         if (original && d.identity.addressOrigin === "customer_declared_registration") {
             const address = intakeWrittenAddresses(original.current.currentText).map(a => a.address).find(address =>
@@ -124,17 +126,21 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
         }
     }
     const original = lease.payload.originalRequestTicket;
-    if (d.target.operation === "create" && !confirmed("ticket_create")) {
+    if ((d.kind === "sender_ticket" || d.target.operation === "create") && !confirmed("ticket_create")) {
         if (!plan.newTicket)
             return fault("CREATION_INTENT_MISSING");
         // SAV-72: the description is the stored incoming email, not the planner summary.
         const s = await source(lease, original?.messageId), key = `create:${messageId}`, marker = intakeRuntimeHash(key);
         const description = intakeTicketDescription({ subject: s.message.subject, text: s.body.text, unreadAttachmentNotice: intakeUnreadAttachmentNotice(plan.newTicket.description) });
-        const owner = await ownerAtCreation(lease, options);
+        const owner = d.kind === "ticket" ? await ownerAtCreation(lease, options) : null;
+        const categories = options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on" || options.env().SAV_INTAKE_THREAD_ALWAYS_LINK === "on"
+            ? (["finance", "cancellation"] as const).filter(kind => plan.decision.requests.some(request => request.kind === kind))
+                .map(kind => kind === "finance" ? "billing" as const : "cancellation" as const)
+            : plan.decision.classification === "finance" ? ["billing" as const] : plan.decision.classification === "cancellation" ? ["cancellation" as const] : [];
         return {
-            kind: "ticket_create", permission: "create_ticket", key, sourceMessageId: messageId, contactId: d.target.contactId, marker, properties: {
+            kind: "ticket_create", permission: "create_ticket", key, sourceMessageId: messageId, ...(d.kind === "ticket" ? { contactId: d.target.contactId } : { senderOnlyTicket: true as const }), marker, properties: {
                 ...savSupportTicketProperties({
-                    title: plan.newTicket.title, description: `${description}\n\n[Studio intake: ${marker}]`, reviewedTitle: true, categories: plan.decision.classification === "finance" ? ["billing"] : plan.decision.classification === "cancellation" ? ["cancellation"] : undefined
+                    title: plan.newTicket.title, description: `${description}\n\n[Studio intake: ${marker}]`, reviewedTitle: true, categories: categories.length ? categories : undefined
                 }), ...(owner ? { hubspot_owner_id: owner } : {})
             }
         };
@@ -203,7 +209,7 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
             };
         }
     }
-    if ((d.target.operation === "reopen" || d.target.operation === "link" && !d.target.alreadyNew) && !confirmed("stage_new")) {
+    if (d.kind === "ticket" && (d.target.operation === "reopen" || d.target.operation === "link" && !d.target.alreadyNew) && !confirmed("stage_new")) {
         // The PATCH sets the stage only, so whatever owner the ticket has is kept. An owner
         // change by the team does not alter the choice (Ugo, 27/10): it no longer blocks.
         const t = Object.values(lease.payload.baseline?.tickets ?? {}).flat().find(t => t.id === ticketId);
@@ -285,8 +291,17 @@ async function preflight(lease: ExecutionLease, options: ExecutionOptions, inten
     else {
         await live(lease,options,intent?.permission);
         const effects = await getExecutionEffects(lease.row.id);
-        // Choice rule: changes that cannot alter the choice are traced, not refused.
-        const concurrent = assertExecutionCrmUnchanged(lease.payload.baseline, snapshot, effects, { finalizing: !intent, nextKind: intent?.kind, targetTicketId: finalTicket(lease, effects) });
+        const destination = finalTicket(lease, effects);
+        if (d.kind === "sender_ticket" && destination) {
+            const created = effects.find(effect => effect.kind === "ticket_create" && effect.state === "confirmed");
+            if (!created?.dispatchedAt || ack(created)?.id !== destination) return fault("FINAL_TICKET_MISSING");
+            const proof = await options.adapters.verify(effectIntent(created), ack(created), created.dispatchedAt, options.signal);
+            if (!proof.confirmed || !proof.attributed || proof.ack?.id !== destination) return fault("CRM_CHANGED");
+        }
+        // Sender-only creation proves its destination via the original marker and an empty contact association.
+        const concurrent = assertExecutionCrmUnchanged(lease.payload.baseline, snapshot, effects, {
+            finalizing: !intent, nextKind: intent?.kind, targetTicketId: d.kind === "sender_ticket" ? null : destination,
+        });
         // A clean comparison closes the earlier delta and its schedule; confirmed effects stay.
         if(lease.payload.crmDelta||lease.payload.crmRecheck){delete lease.payload.crmDelta;delete lease.payload.crmRecheck;await saveExecutionPayload(lease);}
         const receipt = intakeRuntimeHash(concurrent);
@@ -367,13 +382,13 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
             current = effects.find(e => e.businessKey === intent.key);
             if (!current) {
                 await driver.preflight(lease, options, intent);
-                const prepared = intent.kind === "ticket_create" && options.adapters.prepareTicketHistory
+                const prepared = intent.kind === "ticket_create" && !intent.senderOnlyTicket && options.adapters.prepareTicketHistory
                     ? { ...intent, ticketHistory: await options.adapters.prepareTicketHistory(intent.contactId!, options.signal) } : intent;
                 current = intent.kind === "identity_send" ? await identityEpisodeEffect(lease, intent) : await ensureExecutionEffect(lease, prepared);
             }
             if (current.state === "planned") {
                 const stored = effectIntent(current), through = Date.parse(stored.ticketHistory?.through ?? "");
-                if (current.kind === "ticket_create" && options.adapters.prepareTicketHistory && (!Number.isFinite(through) || Date.now() - through > 60_000))
+                if (current.kind === "ticket_create" && !stored.senderOnlyTicket && options.adapters.prepareTicketHistory && (!Number.isFinite(through) || Date.now() - through > 60_000))
                     current = await refreshCreationHistory(lease, current, await options.adapters.prepareTicketHistory(stored.contactId!, options.signal));
                 await hooks.beforeMarker?.(current);
                 // Review F1: the checks read the STORED creation, the body that will be sent.

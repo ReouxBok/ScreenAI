@@ -247,15 +247,17 @@ export function intakeContextRequiredRoute(input: { disposition?: { kind: string
  * execution is shown obsolete: it sent nothing and nothing will be sent from it; the team decides on the current one. */
 export function intakeExecutionDecisionRoute(input: { progress: { state: string; confirmed: boolean; runId: string | null; version: number;
   crmRecheck?: { humanRequired: boolean } | null; crmDelta?: Parameters<typeof intakeCrmDeltaLabel>[0]; effects: readonly { state: string }[] } | null;
-  run: { id: string; version: number; state: string } }): IntakeTeamRoute | null {
+  run: { id: string; version: number; state: string }; rerunUndispatched?: boolean }): IntakeTeamRoute | null {
   const p = input.progress;
   if (!p || p.confirmed || p.state !== "waiting" || !p.crmRecheck?.humanRequired) return null;
   const sent = p.effects.some(e => e.state !== "planned");
   const delta = intakeCrmDeltaLabel(p.crmDelta ?? null);
-  if (p.runId !== input.run.id && input.run.version > p.version && !sent)
+  if (p.runId !== input.run.id && input.run.version > p.version && !sent) {
+    if (input.rerunUndispatched && !p.effects.length) return null;
     return { view: "to_validate", status: "execution_superseded",
       reason: `Exécution de la version ${p.version} obsolète : une analyse plus récente (version ${input.run.version}) existe. Aucune action n’a été envoyée par l’ancienne exécution et aucune ne le sera. `
         + `${delta ? `${delta} ` : ""}Décision de l’équipe : vérifier le dossier dans HubSpot, puis rattacher, créer ou marquer traité.` };
+  }
   return { view: "to_validate", status: "crm_review_required",
     reason: `Changement HubSpot à arbitrer${sent ? " (des actions déjà confirmées sont conservées)" : " ; aucune action envoyée"}. ${delta ? `${delta} ` : ""}Prochaine étape : ${nextSteps.human_decision}.` };
 }

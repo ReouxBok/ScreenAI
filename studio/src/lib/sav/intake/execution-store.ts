@@ -161,7 +161,7 @@ export async function admitIntakeExecution(runId: string, options: ExecutionOpti
     // Expired observations keep their dates. Before any mutation the writer makes
     // a full authoritative CRM/Gmail/source revalidation of the unchanged facts.
     const plan = current.payload.plan;
-    if (!plan || !["ticket", "request_identification"].includes(plan.decision.disposition.kind))
+    if (!plan || !["ticket", "sender_ticket", "request_identification"].includes(plan.decision.disposition.kind))
         return null;
     if (plan.decision.disposition.kind === "request_identification"
         && (current.payload.input as {humanResolution?:{suppressOutbound?:boolean}} | undefined)?.humanResolution?.suppressOutbound) return null;
@@ -568,12 +568,16 @@ const crmRows = (executionId: SQL | string, kind: string) => sql`from sav.intake
 /** SQL twin of the schedule written by endExecutionPass, read from the durable journal so
  * it survives deployments: a waiting execution is due when no review is required, the
  * recheck bound is not reached and its delay elapsed, or when a newer run exists. */
-export function crmRecheckDueSql(executionId: SQL, messageId: SQL) {
+export function crmRecheckDueSql(executionId: SQL, messageId: SQL, rerunUndispatched = process.env.SAV_INTAKE_ZERO_TO_VALIDATE === "on") {
     const count = sql`(select count(*) ${crmRows(executionId, CRM_RECHECK_JOURNAL)})`, last = sql`(select max(c.created_at) ${crmRows(executionId, CRM_RECHECK_JOURNAL)})`;
     const lastCrm = sql`(select max(c.created_at) from sav.intake_effect_journal c where c.execution_id=${executionId} and c.kind in (${CRM_RECHECK_JOURNAL}, ${CRM_REVIEW_JOURNAL}))`;
+    const newerUndispatched = rerunUndispatched ? sql`or exists(select 1 from sav.intake_runs r
+        join sav.intake_executions e on e.id=${executionId}
+        where r.message_id=${messageId} and r.is_current and r.state='observed' and r.version>e.run_version
+          and not exists(select 1 from sav.intake_effects f where f.execution_id=e.id))` : sql``;
     return sql`((not exists(select 1 ${crmRows(executionId, CRM_REVIEW_JOURNAL)}) and (${count}=0 or (${count}<${CRM_RECHECK_POLICY.maxRechecks}
         and ${last}<=now()-(interval '1 millisecond' * ${CRM_RECHECK_POLICY.baseDelayMs} * power(2, ${count}-1)))))
-        or exists(select 1 from sav.intake_runs r where r.message_id=${messageId} and r.is_current and r.created_at>${lastCrm}))`;
+        or exists(select 1 from sav.intake_runs r where r.message_id=${messageId} and r.is_current and r.created_at>${lastCrm}) ${newerUndispatched})`;
 }
 async function crmRecheckState(tx: ExecutionTx, lease: ExecutionLease, crm: CrmRecheckDecision, now: Date) {
     const [row] = await tx.select({ count: sql<number>`count(*)::int` }).from(savIntakeEffectJournal).where(and(eq(savIntakeEffectJournal.executionId, lease.row.id),
@@ -757,6 +761,11 @@ export async function adoptCurrentExecutionVersion(lease: ExecutionLease, option
         });
     };
     if (facts(current.payload.input) !== facts(lease.payload.input))
+        return fault("VERSION_INCOMPATIBLE");
+    if (options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on"
+        && effects.some(effect => effect.state === "planned")
+        && intakeRuntimeHash({ disposition: old.decision.disposition, ticket: old.newTicket, note: old.noteText })
+           !== intakeRuntimeHash({ disposition: next.decision.disposition, ticket: next.newTicket, note: next.noteText }))
         return fault("VERSION_INCOMPATIBLE");
     const dispatched = effects.filter(e => e.state === "confirmed");
     if (dispatched.length) {

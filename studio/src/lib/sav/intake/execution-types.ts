@@ -48,6 +48,7 @@ export type EffectIntent = {
     key: string;
     ticketId?: string;
     contactId?: string;
+    senderOnlyTicket?: true;
     objectId?: string;
     properties?: Record<string, string>;
     expectedProperties?: Record<string, string>;

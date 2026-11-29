@@ -22,6 +22,7 @@ import { readIntakeExecutionProgress } from "./executor";
 import { invalidIntakeAddressMetadata, SAV_INTAKE_INVALID_SOURCE } from "./source-validation";
 import { savEffectiveReceivedAt } from "@/lib/sav/message-order";
 import { intakeRoutingShadowLabel, savIntakeRoutingClassLabels } from "./routing-rules";
+import { savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import { savAckTicketConsoleReason } from "./ack-ticket";
 export type ConsoleProjection = { view: SavIntakeView | null; status: string; reason: string | null };
 /** Runs only in the worker. CAS against the monotone source epoch means a new
@@ -36,7 +37,9 @@ export async function projectIntakeThread(threadId: string, beforePublish?: () =
   const [run] = await db.select().from(savIntakeRuns).where(and(eq(savIntakeRuns.threadId, threadId), eq(savIntakeRuns.isCurrent, true)));
   let result: ConsoleProjection = { view: null, status: "processing", reason: null };
   // SAV-92: whether the current mail already has a V1 decision or execution (a sensitive dossier is then never left in a technical wait).
+  const zero = savIntakeZeroToValidateEnabled();
   let decided = false;
+  let sensitiveDecision = false;
   let routingNote: string | null = null;
   if (message && await readSavExternalCompletion(message)) result = { view: null, status: "external_completion_pending", reason: "Traitement externe enregistré ; les commandes et résultats restent à rapprocher avant clôture administrative." };
   else if (await intakeThreadHumanHeld(threadId)) result = { view: "to_validate", status: "human_hold", reason: "L’équipe garde la main sur ce dossier. L’automatisation reste en pause ; une décision humaine est attendue." };
@@ -54,6 +57,7 @@ export async function projectIntakeThread(threadId: string, beforePublish?: () =
     const progress = await readIntakeExecutionProgress(run.messageId);
     const local = await db.transaction(async tx => savIntakeSourceSnapshot(tx, message, new Date()));
     decided = Boolean(plan || progress);
+    sensitiveDecision = Boolean(plan?.decision.requests.some(request => ["finance", "cancellation"].includes(request.kind)));
     // V1 routing (23/11): live receipts close the dossier; a shadow decision is only named (« aurait transféré à … »), nothing else changes.
     const routing = payload.routing?.messageId === run.messageId ? payload.routing : undefined;
     const routingFinal = routing?.mode === "live" && routing.action !== "keep" ? await (await import("./routing-store")).readIntakeRoutingFinal(run.messageId).catch(() => null) : null;
@@ -96,7 +100,8 @@ export async function projectIntakeThread(threadId: string, beforePublish?: () =
       && (payload.input as {humanResolution?:{suppressOutbound?:boolean}} | undefined)?.humanResolution?.suppressOutbound)
       result = {view:"to_validate",status:"identity_pending_approval",reason:"Demande analysée. Le mail d’identification attend votre accord ; aucun envoi par la reprise."};
     // SAV-92 (C): an execution stopped for a human decision goes to the team's queue; an older one is shown obsolete.
-    else if (progress) result = intakeExecutionDecisionRoute({ progress, run }) ?? { view: null, status: progress.state, reason: progress.reason };
+    else if (progress) result = intakeExecutionDecisionRoute({ progress, run, rerunUndispatched: zero }) ?? { view: null, status: progress.state, reason: progress.reason };
+    else if (zero && routing?.mode === "live" && routing.action !== "keep") result = { view: null, status: "observed", reason: "Routage automatique en attente de confirmation." };
     else if (plan?.progress.view === "to_validate") result = { view: "to_validate", status: "human_choice", reason: payload.reason ?? null };
     else if (plan?.progress.kind === "qualified_other") result = { view: "other", status: "qualified_other", reason: payload.other ? `${payload.other.label} · règle ${payload.other.ruleId}`
       : plan.decision.disposition.kind === "no_ticket" && plan.decision.disposition.qualifiedInformation === "automated_noise" ? `Mail automatique · ${payload.noise?.reason ?? "filtre déterministe"}` : "Classement confirmé par un opérateur" };
@@ -122,6 +127,9 @@ export async function projectIntakeThread(threadId: string, beforePublish?: () =
     decided = siblings.some(s => { try { return Boolean(decryptSavPayload<IntakeRuntimePayload>(s.payload).plan); } catch { return false; } });
   }
   if (route && decided && await intakeDossierSensitive(threadId, thread?.hubspotTicketId ?? null)) result = route;
+  if (zero && sensitiveDecision && (result.view === null && !["uncertain", "human_revalidation"].includes(result.status)
+    || ["context_required", "human_choice"].includes(result.status)))
+    result = { view: "sensitive", status: "sensitive_team", reason: result.reason ?? "Dossier sensible : décision de l’équipe." };
   if (routingNote) result = { ...result, reason: [result.reason, routingNote].filter(Boolean).join(" · ") };
   await beforePublish?.();
   const published = await db.update(savIntakeConsole).set({ ...result, projectedEpoch: projection.epoch,

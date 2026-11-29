@@ -17,11 +17,11 @@ const resource = { resourceId: "synthetic-private-resource", revisionId: "fixtur
 const warning = "SYNTHETIC MULTIPLE OPEN TICKETS WARNING";
 const read = <T>(data: T): ReadResult<T> => ({ status: "complete", data, observedAt: at, reconstructedAsOf: at });
 const days = (n: number) => new Date(Date.parse(at) - n * 86_400_000).toISOString();
-type Data = { outputReferences: SimpleWireReferences; current: string; contacts: { contactId: string }[]; tickets: { ticketId: string }[]; decidedRequests?: unknown[]; identificationContinuation?: unknown };
+type Data = { outputReferences: SimpleWireReferences; current: string; contacts: { contactId: string }[]; tickets: { ticketId: string; isThreadTicket?: boolean }[]; decidedRequests?: unknown[]; identificationContinuation?: unknown };
 type Answer = Record<string, unknown>;
 
 function bench(options: { text?: string; subject?: string; contacts?: IntakeContact[]; tickets?: IntakeTicket[]; edges?: IntakeAssociation[];
-  newsletterRule?: boolean; conversation?: EngineInput["message"][]; continuation?: EngineInput["identificationContinuation"]; unread?: EngineInput["message"]["unreadAttachments"];
+  newsletterRule?: boolean; threadTicketId?: string; conversation?: EngineInput["message"][]; continuation?: EngineInput["identificationContinuation"]; unread?: EngineInput["message"]["unreadAttachments"];
   onValidatedEvidence?: (evidence: IntakeValidatedEvidence) => void } = {}) {
   const contacts = options.contacts ?? [{ id: "101", emails: ["sender@example.test"] }];
   const tickets = options.tickets ?? [];
@@ -54,7 +54,7 @@ function bench(options: { text?: string; subject?: string; contacts?: IntakeCont
   };
   const shared = memoizeIntakeCrmReaders(crm);
   const provenance = new Map([[mid, { subject: options.subject ?? "Synchronisation agenda" } as never]]);
-  const semantic = createSavIntakeSimpleReaders({ model: "gemini-fixture", call, crm: shared, policy, provenance, onTrace: t => traces.push(t), onJudgement: judgement => judgements.push(judgement),
+  const semantic = createSavIntakeSimpleReaders({ model: "gemini-fixture", call, crm: shared, policy, provenance, ...(options.threadTicketId ? { threadTicketId: options.threadTicketId } : {}), onTrace: t => traces.push(t), onJudgement: judgement => judgements.push(judgement),
     ...(options.onValidatedEvidence ? { onValidatedEvidence: options.onValidatedEvidence } : {}) });
   const run = (answer: (data: Data, n: number) => Answer) => { script = answer; return planSavIntake(input, { ...shared, ...semantic }, policy); };
   const resumeIssues = async () => {
@@ -437,4 +437,17 @@ describe("SAV-46 validated evidence before the reader merges its requests", () =
     const plain = bench({ tickets }), mutating = bench({ tickets, onValidatedEvidence: e => { (e.value as { requests: unknown[] }).requests.length = 0; } });
     expect(await mutating.run(two)).toEqual(await plain.run(two));
   });
+});
+
+it("SAV-164 identifies the Gmail thread ticket in the model input only when enabled", async () => {
+  const tickets = [ticket("201"), ticket("202")];
+  const off = bench({ tickets });
+  await off.run(data => judgement(data));
+  expect(off.seen[0].tickets.every(row => !Object.hasOwn(row, "isThreadTicket"))).toBe(true);
+  const on = bench({ tickets, threadTicketId: "201" });
+  await on.run(data => judgement(data));
+  expect(on.seen[0].tickets).toEqual([
+    expect.objectContaining({ ticketId: "201", isThreadTicket: true }),
+    expect.objectContaining({ ticketId: "202", isThreadTicket: false }),
+  ]);
 });

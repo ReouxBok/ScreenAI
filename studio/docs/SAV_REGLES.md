@@ -93,7 +93,11 @@ _À remplir par le lot C (SAV-163)._
 
 ## Lot D : Agent de tri
 
-_À remplir par le lot D (SAV-164)._
+- `SAV_INTAKE_THREAD_ALWAYS_LINK=on` donne la priorité au ticket du fil Gmail lorsque le ticket et l’adresse d’expédition sont vérifiés sur le même contact. Le ticket ouvert repasse en « Nouveau ». Une fermeture datant de 15 jours maximum donne lieu à une réouverture avec le propriétaire conservé. Après ce délai, le nouveau ticket garde la référence du précédent. Ce réglage remplace `SAV_INTAKE_THREAD_TICKET_LINK`.
+- Un message sensible garde ses types et ajoute une note au ticket du fil. Le relais V2 existant garde les remerciements des dossiers Agent SAV.
+- `SAV_INTAKE_ZERO_TO_VALIDATE=on` qualifie les demandes incertaines dans un dossier support avec une note. La recherche se limite à l’adresse exacte de l’expéditeur. À défaut de contact vérifié, le ticket conserve le mail et la note sur l’adresse d’expédition, sans association CRM à un contact. Deux reprises HubSpot sont planifiées avant la création de secours au troisième échec.
+- Le transfert commercial utilise le routage autorisé. La confiance `medium` suffit pour un transfert cohérent hors d’un fil support. L’archivage sûr exige la preuve d’absence de signal client, y compris pour un rapport de non-distribution.
+- Les décisions humaines, les permissions et la protection contre le double envoi restent prioritaires. Une exécution sans effet enregistré peut adopter sa version plus récente. Le rejeu local en lecture seule agrège les résultats depuis un instantané JSONL privé (`scripts/replay-sav-intake-triage.ts`).
 
 ## Lot E : état des réglages
 

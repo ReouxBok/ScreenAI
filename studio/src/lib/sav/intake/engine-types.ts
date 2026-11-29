@@ -22,7 +22,7 @@ export const intakeMessageSchema = z.object({
   unreadAttachments: z.array(z.object({ sourceId: ref, reason: savAttachmentReasonSchema }).strict()).min(1).max(20).optional(),
 }).strict();
 export type IntakeMessage = z.infer<typeof intakeMessageSchema>;
-export const intakeContactSchema = z.object({ id, emails: z.array(z.email()).min(1).max(50) }).strict();
+export const intakeContactSchema = z.object({ id, emails: z.array(z.email()).min(1).max(50), createdAt: z.iso.datetime().optional() }).strict();
 export type IntakeContact = z.infer<typeof intakeContactSchema>;
 export const intakeAssociationSchema = z.object({
   fromContactId: id, toContactId: id, typeId: z.number().int().nonnegative(),
@@ -154,7 +154,7 @@ export type IntakePlan = {
   candidateTicketIds?: string[];
   // Provider-independent creation intent. The future writer must reuse the existing
   // savSupportTicketProperties mapper; this is not a HubSpot POST payload.
-  newTicket?: { contactId: string; title: string; description: string; requestIds: string[];
+  newTicket?: { contactId: string | null; title: string; description: string; requestIds: string[];
     pipeline: "support"; stage: "new"; source: "email"; owner: "leave_unassigned" };
   originalThreadId: string; originalRecipientEmails: string[];
   referenceMode: EngineInput["mode"];
