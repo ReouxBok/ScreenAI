@@ -12,13 +12,22 @@ describe("SAV-165 get_sav_flags", () => {
       },
       ownKeys() { throw Error("ENV_ENUMERATION_FORBIDDEN"); },
     });
-    const flags = readSavFlags(env);
+    const flags = readSavFlags(env, "preview");
     expect(flags.map(flag => flag.name)).toEqual(reads);
     expect(new Set(reads).size).toBe(60);
-    expect(flags.every(flag => flag.value === "off")).toBe(true);
+    expect(flags.filter(flag => flag.value !== "off")).toEqual([
+      { name: "SAV_INTAKE_TICKET_SAFETY_NET", value: "observe", lot: "Agent de tri" },
+      { name: "SAV_INTAKE_PIPELINE", value: "autre valeur", lot: "Agent de tri" },
+      { name: "SAV_V2_SMART_MAX_EXCHANGES", value: 5, lot: "Agent SAV, smart" },
+    ]);
     expect(flags.reduce<Record<string, number>>((counts, { lot }) => ({ ...counts, [lot]: (counts[lot] ?? 0) + 1 }), {}))
       .toEqual({ "Agent de tri": 20, "Agent SAV, socle et effets": 23, "Agent SAV, smart": 15, "Alertes": 2 });
     expect(flags).toContainEqual({ name: "SAV_V2_SMART_DIAGNOSIS_SKILL", value: "off", lot: "Agent SAV, smart" });
+  });
+
+  it("reports the production-only wake default through its runtime reader", () => {
+    expect(readSavFlags({}, "production").find(flag => flag.name === "SAV_V2_WAKE_WORKFLOWS")?.value).toBe("on");
+    expect(readSavFlags({ SAV_V2_WAKE_WORKFLOWS: "off" }, "production").find(flag => flag.name === "SAV_V2_WAKE_WORKFLOWS")?.value).toBe("off");
   });
 
   it.each(["on", "off", "shadow", "live", "auto", "draft", "supervised", "observe", "access", "qualification", "images", "images_pdf", "low", "medium", "high"])(

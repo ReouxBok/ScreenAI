@@ -1,6 +1,9 @@
 import "server-only";
 import { z } from "zod";
 import { smartMaxExchanges } from "@/lib/sav/cases/smart/smart-memory";
+import { savV2WakeWorkflowsEnabled } from "@/lib/sav/cases/case-v2-latency-wakes";
+import { savIntakePipeline } from "@/lib/sav/intake/runtime-contract";
+import { safetyNetMode } from "@/lib/sav/intake/ticket-safety-net";
 import type { StudioMcpTool } from "./tools";
 
 const FLAGS_BY_LOT = {
@@ -31,10 +34,19 @@ const MODES = new Set([
   "on", "off", "shadow", "live", "auto", "draft", "supervised", "observe", "access", "qualification", "images", "images_pdf", "low", "medium", "high",
 ]);
 
-export function readSavFlags(env: Readonly<Record<string, string | undefined>> = process.env) {
+export function readSavFlags(env: Readonly<Record<string, string | undefined>> = process.env, platform = process.env.VERCEL_ENV) {
+  const absentValues: Partial<Record<string, string | number>> = {
+    SAV_INTAKE_PIPELINE: savIntakePipeline({}),
+    SAV_INTAKE_TICKET_SAFETY_NET: safetyNetMode({}),
+    SAV_V2_SMART_MAX_EXCHANGES: smartMaxExchanges({}),
+    SAV_V2_WAKE_WORKFLOWS: savV2WakeWorkflowsEnabled({ VERCEL_ENV: platform }) ? "on" : "off",
+  };
   return Object.entries(FLAGS_BY_LOT).flatMap(([lot, keys]) => keys.map(name => {
     const value = env[name];
-    if (value === undefined) return { name, lot, value: "off" };
+    if (value === undefined) {
+      const fallback = absentValues[name] ?? "off";
+      return { name, lot, value: typeof fallback === "number" || MODES.has(fallback) ? fallback : "autre valeur" };
+    }
     if (MODES.has(value)) return { name, lot, value };
     // Only the numeric setting has a numeric representation, and only for values its reader accepts.
     if (name === "SAV_V2_SMART_MAX_EXCHANGES") {
@@ -48,7 +60,7 @@ export function readSavFlags(env: Readonly<Record<string, string | undefined>> =
 export const studioMcpSavFlagsTool: StudioMcpTool = {
   name: "get_sav_flags",
   title: "Réglages SAV",
-  description: "Valeurs des réglages SAV autorisés et lots concernés. Une valeur absente est affichée comme off. Lecture seule.",
+  description: "Valeurs filtrées des réglages SAV autorisés et lots concernés, avec leur valeur par défaut en l’absence de configuration. Lecture seule.",
   write: false,
   input: z.object({}).strict(),
   async run() { return { outcome: "done", code: "OK", message: "Réglages SAV", data: { flags: readSavFlags() } }; },

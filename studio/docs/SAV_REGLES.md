@@ -97,7 +97,7 @@ _À remplir par le lot D (SAV-164)._
 
 ## Lot E : état des réglages
 
-Le MCP Studio expose `get_sav_flags` en lecture seule. L’outil affiche les 60 noms autorisés, leur lot et une valeur filtrée. Une variable absente est affichée `off`. Les valeurs hors liste sont affichées `autre valeur`. Le plafond d’échanges est affiché comme un nombre lorsque sa valeur est reconnue. Les contrôles d’accès existants du MCP s’appliquent.
+Le MCP Studio expose `get_sav_flags` en lecture seule. L’outil affiche les 60 noms autorisés, leur lot et une valeur filtrée. Une variable absente affiche son défaut effectif lorsque cette valeur est autorisée. Les valeurs hors liste sont affichées `autre valeur`. Le plafond d’échanges est affiché comme un nombre lorsque sa valeur est reconnue. Les contrôles d’accès existants du MCP s’appliquent.
 
 ## Lot F : fiches
 
