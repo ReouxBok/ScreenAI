@@ -5,6 +5,7 @@ import { requireDb } from "@/db";
 import { embedTexts } from "@/lib/embeddings";
 import { retrieveSavKnowledgeByRequest, savRetrievalCardSizeFixOn, savRetrievalTokens, SAV_RETRIEVAL_LIMITS, type SavRetrievalBackend, type SavRetrievalCandidate } from "./request-retrieval";
 import { SAV_SEARCH_INDEX_PREFIX, SAV_SEARCH_INDEX_REVISION_KEY } from "./search-index-text";
+import { savPreciseLexicalMatch } from "./smart-search-precision";
 
 function rowsOf(result: unknown): Record<string, unknown>[] {
   return Array.isArray(result) ? result : (result as { rows: Record<string, unknown>[] }).rows;
@@ -123,16 +124,21 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
           ), lexical AS (
             SELECT * FROM cards WHERE lexical > 0 ORDER BY lexical DESC, id LIMIT ${half}
           )
-          SELECT * FROM semantic UNION SELECT * FROM lexical LIMIT ${limit}
+          ${options.precision ? sql`SELECT *, false AS "lexicalRecall" FROM semantic
+            UNION ALL SELECT *, true AS "lexicalRecall" FROM lexical WHERE id NOT IN (SELECT id FROM semantic) LIMIT ${limit}`
+            : sql`SELECT * FROM semantic UNION SELECT * FROM lexical LIMIT ${limit}`}
         `);
-        return rowsOf(response).map((row): SavRetrievalCandidate => project({
-          id: String(row.id), contentVersionId: String(row.contentVersionId), title: String(row.title), source: String(row.source), content: String(row.content),
-          verifiedAt: row.verifiedAt ? new Date(String(row.verifiedAt)).toISOString() : null,
-          semanticScore: row.semanticScore !== null && row.semanticScore !== undefined && Number.isFinite(Number(row.semanticScore)) ? Number(row.semanticScore) : null,
-          resolution: row.resolution && typeof row.resolution === "object" ? row.resolution as SavRetrievalCandidate["resolution"] : null,
-          sourceTooLarge: row.sourceTooLarge === true,
-          availability: { active: true, published: true, indexed: true, archived: false, aiEnabled: true, locale: String(row.locale), audience: String(row.audience) },
-        }, queries.join(" ")));
+        return rowsOf(response).flatMap((row): SavRetrievalCandidate[] => {
+          const card: SavRetrievalCandidate = {
+            id: String(row.id), contentVersionId: String(row.contentVersionId), title: String(row.title), source: String(row.source), content: String(row.content),
+            verifiedAt: row.verifiedAt ? new Date(String(row.verifiedAt)).toISOString() : null,
+            semanticScore: row.semanticScore !== null && row.semanticScore !== undefined && Number.isFinite(Number(row.semanticScore)) ? Number(row.semanticScore) : null,
+            resolution: row.resolution && typeof row.resolution === "object" ? row.resolution as SavRetrievalCandidate["resolution"] : null,
+            sourceTooLarge: row.sourceTooLarge === true,
+            availability: { active: true, published: true, indexed: true, archived: false, aiEnabled: true, locale: String(row.locale), audience: String(row.audience) },
+          };
+          return row.lexicalRecall === true && !savPreciseLexicalMatch(query, card) ? [] : [project(card, queries.join(" "))];
+        });
       }));
     },
     /**

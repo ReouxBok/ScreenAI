@@ -25,7 +25,7 @@ import { assertKnowledgeUgoApproval, canReviewKnowledgeCandidate, requiresKnowle
 import { assertOnboardingPublicationSource } from "./knowledge/onboarding-import";
 import { savSearchIndexText } from "./sav/search-index-text";
 import { writeSavSearchIndex } from "./sav/search-index-store";
-import { smartSearchPrecisionOn } from "./sav/smart-search-precision";
+import { smartLiveSearchPrecisionOn } from "./sav/smart-search-precision";
 
 function revisionId() {
   const now = new Date();
@@ -164,7 +164,7 @@ async function prepareVersion(itemId: string, actorEmail: string, expectedVersio
     return terms.length > 0 && !terms.some((term) => normalized.includes(term));
   });
   if (failed.length) throw new Error(`QUALITY_TESTS_FAILED:${failed.map((test) => test.id).join(",")}`);
-  const savSearchVectors = item.agentKey === "sav" && item.type === "article" && smartSearchPrecisionOn()
+  const savSearchVectors = item.agentKey === "sav" && item.type === "article" && smartLiveSearchPrecisionOn()
     ? await embedTexts(chunks.map(chunk => savSearchIndexText(publicationTitle, chunk, "intents" in version.metadata ? version.metadata : undefined)), "RETRIEVAL_DOCUMENT", { scope: "sav" })
     : null;
   return { item, version, chunks, embeddings, intents, limovaPaths, publicationTitle, savSearchVectors };

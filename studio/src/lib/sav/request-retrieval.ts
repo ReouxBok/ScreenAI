@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import { diagnosticKnowledgeSchema } from "@/lib/knowledge/diagnostic-contract";
 import { savDeliveryGroups, savSupportDeliveryProjectionSchema } from "@/lib/knowledge/support-delivery";
-import { savCardPassesSemanticFloor, savPreciseLexicalMatch } from "./smart-search-precision";
+import { savCardPassesSemanticFloor } from "./smart-search-precision";
 
 export const SAV_REQUEST_RETRIEVAL_REVISION = "sav-request-retrieval-2026-10-15.v1";
 export const SAV_RETRIEVAL_LIMITS = Object.freeze({
@@ -301,7 +301,7 @@ export async function retrieveSavKnowledgeByRequest(input: {
         const fallback = precision.fallback;
         const target = plans.find(plan => plan.request.id === precision.fallbackRequestId)
           ?? plans.find(plan => !plan.candidates.some(card => assessSavKnowledgeValidity(card, locale, audience, now).eligible
-            && (savCardPassesSemanticFloor(card) || savPreciseLexicalMatch(plan.query, card))));
+            && savCardPassesSemanticFloor(card)));
         if (target && (target.request.id === precision.fallbackRequestId || target.query !== fallback)) {
           const reused = queries.indexOf(fallback);
           if (reused < 0) { metrics.queryCount++; metrics.embeddingBatchesUpperBound++; }
@@ -336,8 +336,7 @@ export async function retrieveSavKnowledgeByRequest(input: {
           if (validity.revalidationDue) alerts.push({ code: "revalidation_due", sourceKey: `${candidate.id}:${candidate.contentVersionId}` });
           return true;
         });
-        const semantic = precision ? valid.filter(savCardPassesSemanticFloor) : valid;
-        const eligible = precision && !semantic.length ? valid.filter(card => savPreciseLexicalMatch(plan.query, card)) : semantic;
+        const eligible = precision ? valid.filter(savCardPassesSemanticFloor) : valid;
         const sorted = eligible.map(candidate => ({ candidate, signals: savRetrievalRanking(plan.query, candidate) }))
           .sort((a, b) => b.signals.rankingScore - a.signals.rankingScore || a.candidate.id.localeCompare(b.candidate.id));
         const unique = new Map<string, typeof sorted[number]>();

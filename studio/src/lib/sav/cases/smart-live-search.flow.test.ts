@@ -10,7 +10,7 @@ import {
 import { caseGeminiDecisionPreflight, caseGeminiDecisionProvider } from "./investigation-v2-providers";
 import type { CaseV2ModelTransport } from "./investigation-v2-spend";
 import { smartCaseDecisionProvider } from "./smart/smart-case-provider";
-import { createSmartLiveFoundRegistry, savV2SmartLiveSearchOn, type SmartLiveSearch } from "./smart/smart-live-search";
+import { createSmartLiveFoundRegistry, SAV_SMART_LIVE_SEARCH_LIMITS, savV2SmartLiveSearchOn, type SmartLiveSearch } from "./smart/smart-live-search";
 import { SMART_CONFORME, smartGoodDecision, smartReading, smartScriptedModel, type SmartScript } from "./smart/smart-test-doubles";
 import type { SmartCaseTrace } from "./smart/smart-trace";
 import { searchSmartKnowledge } from "./smart/smart-knowledge";
@@ -139,7 +139,33 @@ async function runCase(options: { live: boolean; search?: SmartLiveSearch; prove
 const accepted = (record: CaseInvestigationRecord | undefined) => record?.validation.outcome === "accepted" ? record.validation.decision : null;
 
 describe("SAV-162: première recherche précise dans le circuit smart", () => {
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
+
+  it.each(["timeout", "failed", "unavailable"] as const)("une première recherche %s met le runner en attente technique", async failure => {
+    vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "on");
+    vi.useFakeTimers();
+    let started!: () => void;
+    const startedSearch = new Promise<void>(resolve => { started = resolve; });
+    const search = vi.fn<SmartLiveSearch>(async () => {
+      started();
+      if (failure === "timeout") return new Promise(() => {});
+      if (failure === "failed") throw Error("SYNTHETIC_SEARCH_FAILURE");
+      return { status: "unavailable", sources: [], cards: [], codes: ["knowledge_search_unavailable"] };
+    });
+    const progress = new Map<string, CaseInvestigationProgress>(), outputs: unknown[] = [];
+    const running = runCase({ live: true, search, progress, outputs });
+    await startedSearch;
+    if (failure === "timeout") await vi.advanceTimersByTimeAsync(SAV_SMART_LIVE_SEARCH_LIMITS.timeoutMs);
+    const result = await running;
+    expect(result.report).toMatchObject({ status: "technical_wait" });
+    expect([...progress.values()]).toEqual([expect.objectContaining({ waiting: expect.objectContaining({ reason: "technical_wait" }), proposal: null, recordedOn: null })]);
+    expect(result.traces[0]).toMatchObject({ outcome: "failed", decision: { kind: "technical" },
+      searches: [{ status: "unavailable", codes: [`live_search_${failure}`] }], missing: [] });
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(result.brainCalls).toBe(1);
+    expect(result.records).toEqual([]);
+    expect(outputs).toEqual([]);
+  });
 
   it("cherche la formulation de la lecture en premier, écarte la fiche sous 0,65 et prouve la fiche citée", async () => {
     vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "on");

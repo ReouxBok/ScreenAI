@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { SAV_RETRIEVAL_EMBEDDING_DIMENSION } from "../../request-retrieval-db";
-import { smartSearchFallbackText, smartSearchPrecisionOn } from "../../smart-search-precision";
+import { smartSearchFallbackText, smartLiveSearchPrecisionOn } from "../../smart-search-precision";
 import { emptyCaseBody } from "../case-types";
 import { selectCaseKnowledge } from "../investigation-knowledge";
 import { casePromptCompactOn } from "../investigation-prompt-compact";
@@ -11,6 +11,7 @@ import { smartCaseKnowledge } from "./smart-case-provider";
 import { searchSmartKnowledge, smartDbRetrievalBackend } from "./smart-knowledge";
 import { savV2SmartLiveSearchOn, smartLiveKnowledge, type SmartLiveSearch } from "./smart-live-search";
 import { smartGeminiEmbed, smartGeminiModel, smartInputCap, type SmartModelPort } from "./smart-model";
+import type { CaseV2Network } from "../investigation-v2-providers";
 
 export const smartSearchQuestionSchema = z.string().trim().min(3).max(4_000);
 const measurementRow = z.object({
@@ -33,14 +34,14 @@ export function parseSmartSearchDataset(text: string): MeasurementRow[] {
 
 /** Search-only Smart turn on the SAV index, with a synthetic case and no trace or persistent bench report. */
 export function privateSmartSearchQuestion(deps: {
-  env?: Env; now?: () => Date; model?: SmartModelPort;
+  env?: Env; now?: () => Date; model?: SmartModelPort; network?: CaseV2Network;
   search?: (question: string, at: Date) => Promise<SmartKnowledgePort>;
 } = {}): SearchQuestion {
   const env = deps.env ?? process.env, now = deps.now ?? (() => new Date());
   return async question => {
     const at = now();
     if (!deps.model && smartInputCap(env, at) === null) return { status: "unavailable", rankedLists: [], transmitted: [] };
-    const model = deps.model ?? smartGeminiModel({ env: () => env, now, timeoutMs: 15_000 });
+    const model = deps.model ?? smartGeminiModel({ env: () => env, now, timeoutMs: 15_000, network: deps.network });
     const transmitted = new Set<string>(), rankedLists: string[][] = [];
     let searchUnavailable = false, sendAttempted = false;
     const observedModel: SmartModelPort = async call => {
@@ -54,7 +55,7 @@ export function privateSmartSearchQuestion(deps: {
       return result;
     };
     try {
-      const knowledge = await (deps.search ?? searchQuestionKnowledge(env))(question, at);
+      const knowledge = await (deps.search ?? searchQuestionKnowledge(env, deps.network))(question, at);
       const result = await runSmartBenchSearchTurn({ subject: "", body: question, thread: [] }, { now: at, env, model: observedModel, knowledge: async needs => {
         const found = await knowledge(needs);
         if (found.status !== "ok" || found.codes.some(code => /^live_search_(?:timeout|failed|unavailable)$/.test(code))) searchUnavailable = true;
@@ -69,11 +70,11 @@ export function privateSmartSearchQuestion(deps: {
   };
 }
 
-function searchQuestionKnowledge(env: Env) {
+function searchQuestionKnowledge(env: Env, network?: CaseV2Network) {
   return async (question: string, now: Date): Promise<SmartKnowledgePort> => {
-    const live = savV2SmartLiveSearchOn(env), precision = live && smartSearchPrecisionOn(env);
+    const live = savV2SmartLiveSearchOn(env), precision = smartLiveSearchPrecisionOn(env);
     const scope = { locale: "fr-FR", audience: "support" as const, now };
-    const transport = smartGeminiEmbed({ env: () => env, now: () => now, dimension: SAV_RETRIEVAL_EMBEDDING_DIMENSION });
+    const transport = smartGeminiEmbed({ env: () => env, now: () => now, dimension: SAV_RETRIEVAL_EMBEDDING_DIMENSION, network });
     let embeds = 0;
     const backend = smartDbRetrievalBackend({ now: () => now, precision, compact: !precision && casePromptCompactOn(env),
       embed: texts => ++embeds <= SAV_SMART_MAX_EMBED_CALLS ? transport(texts) : Promise.resolve({ status: "failed", problem: "call_budget", sent: false }),

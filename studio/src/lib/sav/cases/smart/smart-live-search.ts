@@ -3,6 +3,7 @@ import type { KnowledgeRef } from "../case-types";
 import type { CaseCustomerContext } from "../investigation-customer-context";
 import type { SmartKnowledgePort, SmartKnowledgeResult } from "./smart-agent";
 import { smartSearchPrecisionOn } from "../../smart-search-precision";
+export { SAV_V2_SMART_LIVE_SEARCH_ENV, savV2SmartLiveSearchOn } from "../../smart-search-precision";
 
 /*
  * Live search (26/11, behind `SAV_V2_SMART_LIVE_SEARCH=on`): in production, `chercher_fiches` really searches with the words the model wrote.
@@ -15,13 +16,10 @@ import { smartSearchPrecisionOn } from "../../smart-search-precision";
  * subject `<input>.knowledge.live`, at most 3 embeddings per input, so the circuit's first search keeps its own keys; a query already paid is reused
  * at no cost). Never the model's reservation: no `reservationExceeded` from a search.
  * Bounds of one turn: 2 live searches, 3 new cards each, 8 s each (past it the turn goes on). A card already in hand is not given twice.
- * A failure, a timeout or the bound: the circuit's cards, as before, with a closed code in the trace (`live_search_*`).
+ * Initial precision failures stop the turn. Later searches keep the circuit fallback for a timeout or thrown error.
  * The cards found are proven again by the runner at their exact version (`readScopeCards`) before the validator reads them.
  */
 
-type Env = Readonly<Record<string, string | undefined>>;
-export const SAV_V2_SMART_LIVE_SEARCH_ENV = "SAV_V2_SMART_LIVE_SEARCH";
-export const savV2SmartLiveSearchOn = (env: Env) => env[SAV_V2_SMART_LIVE_SEARCH_ENV] === "on";
 export const SAV_SMART_LIVE_SEARCH_LIMITS = Object.freeze({ searchesPerTurn: 2, cardsPerSearch: 3, timeoutMs: 8_000, foundPerTurn: 6 });
 /** The coverage limitation the runner adds when it adopts a card found by a live search. */
 export const SAV_SMART_LIVE_SEARCH_LIMITATION = "smart_live_search";
@@ -48,17 +46,27 @@ export function smartLiveKnowledge(input: Readonly<{
   };
   let timedOut = false;
   const live = async (needs: Parameters<SmartKnowledgePort>[0], initial: boolean): Promise<SmartKnowledgeResult> => {
+    const failedInitial = (codes: readonly string[]): SmartKnowledgeResult => ({
+      status: "unavailable", sources: [], codes, initialSearchUnavailable: true,
+    });
     if (timedOut || searches >= limits.searchesPerTurn || (precision && found.length >= limits.foundPerTurn)) return fallback(needs, ["live_search_limit"]);
     if (!initial) searches += 1;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let result: SmartLiveSearchResult | "timeout";
     try {
       result = await Promise.race([input.search(needs), new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), limits.timeoutMs); })]);
-    } catch { return fallback(needs, ["live_search_failed"]); } finally { if (timer) clearTimeout(timer); }
-    if (result === "timeout") { timedOut = precision; return fallback(needs, ["live_search_timeout"]); }
-    if (result.status !== "ok") return precision
-      ? { status: "unavailable", sources: [], codes: ["live_search_unavailable", ...result.codes.filter(code => code !== "knowledge_search_unavailable")] }
-      : fallback(needs, ["live_search_unavailable", ...result.codes]);
+    } catch {
+      return initial && precision ? failedInitial(["live_search_failed"]) : fallback(needs, ["live_search_failed"]);
+    } finally { if (timer) clearTimeout(timer); }
+    if (result === "timeout") {
+      timedOut = precision;
+      return initial && precision ? failedInitial(["live_search_timeout"]) : fallback(needs, ["live_search_timeout"]);
+    }
+    if (result.status !== "ok") {
+      if (!precision) return fallback(needs, ["live_search_unavailable", ...result.codes]);
+      const codes = ["live_search_unavailable", ...result.codes.filter(code => code !== "knowledge_search_unavailable")];
+      return initial ? failedInitial(codes) : { status: "unavailable", sources: [], codes };
+    }
     const fresh = result.sources.filter(source => !held(source.cardId, source.version)).slice(0, initial ? limits.foundPerTurn : limits.cardsPerSearch);
     for (const source of fresh) {
       const card = result.cards.find(row => row.id === source.cardId && row.contentVersionId === source.version);

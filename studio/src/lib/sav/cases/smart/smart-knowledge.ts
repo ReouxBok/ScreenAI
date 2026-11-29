@@ -3,7 +3,7 @@ import { retrieveSavKnowledgeByRequest, savCustomerProcedureSteps, savRetrievalC
 import type { SmartKnowledgePort } from "./smart-agent";
 import type { SmartSource } from "./smart-checks";
 import type { SmartEmbedPort } from "./smart-model";
-import { SAV_CASE_RELEVANCE_SEMANTIC_FLOOR } from "../../smart-search-precision";
+import { smartLiveSearchPrecisionOn } from "../../smart-search-precision";
 import type { SmartLiveSearch } from "./smart-live-search";
 
 /*
@@ -35,7 +35,7 @@ export function preciseSmartRetrievalInput(needs: Parameters<SmartKnowledgePort>
 }
 
 /** The cards of a retrieval result, with the needs each one was found for (a card of need A never supports need B). */
-export function smartSourcesOf(result: SavRequestRetrievalResult, precision = false): SmartSource[] {
+export function smartSourcesOf(result: SavRequestRetrievalResult): SmartSource[] {
   return result.sources.map(source => ({
     cardId: source.id, version: source.contentVersionId, title: source.title, content: source.content,
     // SAV_RETRIEVAL_CARD_SIZE_FIX on: a procedure card's customer steps, as the V1 planner reads them (never an internal step).
@@ -43,7 +43,6 @@ export function smartSourcesOf(result: SavRequestRetrievalResult, precision = fa
       ?? (Array.isArray(source.resolution?.steps) ? (source.resolution!.steps as unknown[]).filter((step): step is string => typeof step === "string") : []),
     needIds: [...source.requestIds],
     validUntil: typeof source.resolution?.validUntil === "string" && source.resolution.validUntil ? source.resolution.validUntil : null,
-    ...(precision && source.signals.every(signal => signal.semanticScore === null || signal.semanticScore < SAV_CASE_RELEVANCE_SEMANTIC_FLOOR) ? { lowRelevance: true } : {}),
   }));
 }
 
@@ -53,7 +52,9 @@ export function smartRetrievalCodes(result: SavRequestRetrievalResult): string[]
     ...result.alerts.map(alert => alert.code)])].slice(0, 30);
 }
 
-type SmartDbSearchOptions = Readonly<{ now: () => Date; embed: SmartEmbedPort; precision?: boolean; fallback?: string; compact?: boolean }>;
+type SmartDbSearchOptions = Readonly<{ now: () => Date; embed: SmartEmbedPort; precision?: boolean; fallback?: string; compact?: boolean;
+  env?: Readonly<Record<string, string | undefined>>;
+}>;
 
 export function smartDbRetrievalBackend(deps: SmartDbSearchOptions, now: Date): SavRetrievalBackend {
   const index = createSavKnowledgeVectorIndex({ locale: "fr-FR", audience: "support", now, compact: deps.compact ?? !deps.precision, precision: deps.precision });
@@ -86,7 +87,7 @@ export function searchSmartKnowledge(backend: SavRetrievalBackend, scope: { loca
         return batches;
       },
     });
-    const sources = smartSourcesOf(result, options.precision);
+    const sources = smartSourcesOf(result);
     return { status: result.revision === null ? "unavailable" : "ok", sources, codes: smartRetrievalCodes(result),
       cards: result.sources.flatMap(source => {
         const card = returned.get(keyOf(source));
@@ -96,11 +97,12 @@ export function searchSmartKnowledge(backend: SavRetrievalBackend, scope: { loca
 }
 
 export function smartDbKnowledge(deps: SmartDbSearchOptions): SmartKnowledgePort {
+  const options = { ...deps, precision: deps.precision ?? smartLiveSearchPrecisionOn(deps.env) };
   return async needs => {
     try {
       const now = deps.now();
       if (!smartRetrievalRequests(needs).length) return { status: "ok", sources: [], codes: ["no_searchable_need"] };
-      const { status, sources, codes } = await searchSmartKnowledge(smartDbRetrievalBackend(deps, now), { locale: "fr-FR", audience: "support", now }, deps)(needs);
+      const { status, sources, codes } = await searchSmartKnowledge(smartDbRetrievalBackend(options, now), { locale: "fr-FR", audience: "support", now }, options)(needs);
       return { status, sources, codes };
     } catch { return { status: "unavailable", sources: [], codes: ["search_failed"] }; }
   };

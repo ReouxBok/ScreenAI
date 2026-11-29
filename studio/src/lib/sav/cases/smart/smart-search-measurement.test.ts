@@ -1,11 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyFicheSearchTools } from "@/lib/mcp/verify-fiche-search";
-import type { StudioMcpContext } from "@/lib/mcp/tools";
 import type { SavRetrievalCandidate } from "../../request-retrieval";
 import { smartSearchFallbackText } from "../../smart-search-precision";
 import { searchSmartKnowledge } from "./smart-knowledge";
-import { measureSmartSearch, parseSmartSearchDataset, privateSmartSearchQuestion } from "./smart-search-measurement";
+import { measureSmartSearch, parseSmartSearchDataset, privateSmartSearchQuestion, verifySmartFicheSearch } from "./smart-search-measurement";
 import { SMART_CONFORME, smartGoodDecision, smartReading, smartScriptedModel, smartStaticKnowledge } from "./smart-test-doubles";
 
 const id = "10000000-0000-4000-8000-000000000001";
@@ -20,18 +19,17 @@ const card = (id: string, title: string, semanticScore: number, symptoms: string
 afterEach(() => vi.unstubAllEnvs());
 
 describe("SAV-162 : seuil et secours", () => {
-  it("utilise le corps courant en secours après la recherche typée et exige deux termes dans le titre ou les symptômes", async () => {
+  it("utilise le corps courant en secours et écarte une fiche seule à 0,64 malgré deux termes forts", async () => {
     const body = "Synchronisation calendrier\n--\nSignature fictive\nLe jour précédent a écrit :\n> Historique fictif";
     const fallback = smartSearchFallbackText(body);
     expect(fallback).toBe("Synchronisation calendrier");
-    const search = vi.fn(async (queries: readonly string[]) => queries.map(query => [
-      card(unrelated, "Calendrier sans procédure", 0.62),
-      ...(query === fallback ? [card(id, "Calendrier Orme", 0.55, ["Synchronisation inactive"])] : []),
-    ]));
+    const search = vi.fn(async (queries: readonly string[]) => queries.map(query => query === fallback
+      ? [card(id, "Calendrier Orme", 0.64, ["Synchronisation inactive"])]
+      : [card(unrelated, "Connexion code", 0.64)]));
     const result = await searchSmartKnowledge({ search, readRevision: async () => "rev" }, { locale: "fr-FR", audience: "support", now: at },
       { precision: true, fallback })(smartReading().needs);
     expect(search.mock.calls.map(([words]) => words)).toEqual([["connexion code non reçu"], [fallback]]);
-    expect(result.sources).toMatchObject([{ cardId: id, lowRelevance: true }]);
+    expect(result).toMatchObject({ status: "ok", sources: [], cards: [] });
   });
 
   it("ignore les correspondances faibles quand le même besoin a une fiche à 0,65 et évite le secours", async () => {
@@ -59,16 +57,15 @@ describe("SAV-162 : mesure et outil MCP de lecture", () => {
       question.includes("première") ? [{ cardId: id, title: "Orme", content: "Ouvrir le panneau fictif.", steps: [], needIds: ["n1"], version: "v1" }] : [],
     ) });
     vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "off");
-    expect(verifyFicheSearchTools(search)).toEqual([]);
+    expect(verifyFicheSearchTools()).toEqual([]);
     vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "on");
-    const [tool] = verifyFicheSearchTools(search);
+    vi.stubEnv("SAV_V2_SMART_LIVE_SEARCH", "on");
+    const [tool] = verifyFicheSearchTools();
     expect(tool).toMatchObject({ write: false, name: "verify_fiche_search" });
     const args = { itemId: id, questions: ["Question fictive première", "Question fictive seconde"] };
     expect(tool.input.safeParse({ ...args, questions: args.questions.slice(0, 1) }).success).toBe(false);
-    const staff = (role: "admin" | "staff") => ({ staff: { role } }) as StudioMcpContext;
-    expect(await tool.run(staff("staff"), tool.input.parse(args))).toMatchObject({ outcome: "refused", code: "SAV_KNOWLEDGE_MCP_FORBIDDEN" });
-    const result = await tool.run(staff("admin"), tool.input.parse(args));
-    expect(result.data).toEqual({ itemId: id, allInTop3: false, results: [
+    const result = await verifySmartFicheSearch(args.itemId, args.questions, search);
+    expect(result).toEqual({ itemId: id, allInTop3: false, results: [
       { questionNumber: 1, status: "ok", rank: 1, inTop3: true }, { questionNumber: 2, status: "ok", rank: null, inTop3: false },
     ] });
     expect(JSON.stringify(result)).not.toContain("Question fictive");
