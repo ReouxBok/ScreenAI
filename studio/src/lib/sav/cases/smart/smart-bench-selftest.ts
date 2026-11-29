@@ -153,12 +153,13 @@ function createSmartBenchMeter(options: {
   inputCap: number; left: () => number; network?: CaseV2Network; overrun?: () => boolean; onOverrun?: () => void;
 }) {
   const { maxCalls, maxEmbeds, worst, prices, inputCap, left } = options;
-  let cost = 0, calls = 0, embeds = 0, meterStop: string | null = null;
+  let cost = 0, calls = 0, embeds = 0, pendingModelCalls = 0, meterStop: string | null = null;
+  let closed = false;
   const send = options.network ?? ((url, init) => fetch(url, init));
   const meter: CaseV2Network = async (url, init) => {
     const timeout = Math.min(CALL_MAX_MS, left() - CALL_MARGIN_MS);
     // A measured cost above a conversation's reservation (in parallel): no other in-flight conversation sends another call either.
-    if (options.overrun?.() || cost > worst) { meterStop ??= "money_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_MONEY_BUDGET" }); }
+    if (closed || options.overrun?.() || cost > worst) { meterStop ??= "money_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_MONEY_BUDGET" }); }
     // Search only: a query embedding is its own budget (count and reservation), costed at V2's embedding reservation, never a model call.
     if (url.includes(":batchEmbedContents")) {
       if (embeds >= maxEmbeds) { meterStop ??= "call_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_CALL_BUDGET" }); }
@@ -173,16 +174,28 @@ function createSmartBenchMeter(options: {
     const bodyBytes = typeof init.body === "string" ? Buffer.byteLength(init.body, "utf8") : init.body == null ? 0 : Number.POSITIVE_INFINITY;
     if (bodyBytes > inputCap) return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_INPUT_TOO_LARGE" });
     calls += 1;
-    let response: Response;
-    try { response = await send(url, { ...init, signal: AbortSignal.timeout(timeout) }); }
-    catch (error) { cost += prices.modelReserve; throw error; }
-    if (!response.ok) { cost += response.status >= 500 || response.status === 408 || response.status === 429 ? prices.modelReserve : 0; return response; }
-    const json = await response.json().catch(() => null) as { usageMetadata?: unknown } | null;
-    cost += prices.modelCost(smartUsageOf(json?.usageMetadata));
-    if (cost > worst) options.onOverrun?.();
-    return json === null ? new Response("not json", { status: 200 }) : Response.json(json);
+    pendingModelCalls += 1;
+    try {
+      let response: Response;
+      try { response = await send(url, { ...init, signal: AbortSignal.timeout(timeout) }); }
+      catch (error) { cost += prices.modelReserve; throw error; }
+      if (!response.ok) { cost += response.status >= 500 || response.status === 408 || response.status === 429 ? prices.modelReserve : 0; return response; }
+      const json = await response.json().catch(() => null) as { usageMetadata?: unknown } | null;
+      cost += prices.modelCost(smartUsageOf(json?.usageMetadata));
+      if (cost > worst) options.onOverrun?.();
+      return json === null ? new Response("not json", { status: 200 }) : Response.json(json);
+    } finally {
+      pendingModelCalls -= 1;
+    }
   };
-  return { network: meter, get cost() { return cost; }, get calls() { return calls; }, get stopped() { return meterStop; } };
+  return {
+    network: meter, get cost() { return cost; }, get calls() { return calls; }, get stopped() { return meterStop; },
+    close() {
+      closed = true;
+      // Embeddings are charged on dispatch. Use the reserve for model calls still awaiting usage.
+      return cost + pendingModelCalls * prices.modelReserve;
+    },
+  };
 }
 
 /** Uses the configured bench run's atomic ledger. Only the reservation and its cost are kept. */
@@ -204,7 +217,8 @@ export async function withSmartBenchSearchBudget<T>(questions: number, run: (net
     status = "done";
     return result;
   } finally {
-    await settleSmartItem({ ...reservation, costMicroUsd: spend.cost, status, now: now(), result: null });
+    const costMicroUsd = spend.close();
+    await settleSmartItem({ ...reservation, costMicroUsd, status, now: now(), result: null });
   }
 }
 

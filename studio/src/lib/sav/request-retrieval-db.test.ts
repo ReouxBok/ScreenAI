@@ -20,6 +20,7 @@ import { accessSkillWireAnswer } from "./cases/access-skill/access-skill-wire";
 import { SAV_SMART_BENCH_SELFTEST_PREFIX, smartBenchRunPattern } from "./cases/smart/smart-bench-selftest";
 import { readSmartLedger, type SmartItemRow } from "./cases/smart/smart-ledger";
 import { decryptSavPayload } from "./crypto";
+import { SAV_SMART_LIVE_SEARCH_LIMITS } from "./cases/smart/smart-live-search";
 import { verifyFicheSearchTools } from "@/lib/mcp/verify-fiche-search";
 import type { StudioMcpContext } from "@/lib/mcp/tools";
 const now = new Date("2026-10-15T12:00:00Z");
@@ -76,25 +77,55 @@ describe("SAV72 production query against an isolated database", () => {
     expect(await smartDbKnowledge({ ...options, env: { SAV_V2_SMART_SEARCH_PRECISION: "on", SAV_V2_SMART_LIVE_SEARCH: "on" } })(needs))
       .toMatchObject({ status: "ok", sources: [] });
   });
-  it("SAV-162: la vérification impute génération et embedding au banc et conserve uniquement le coût", async () => {
+  it("SAV-162: la vérification solde les appels partis et bloque le secours après son retour", async () => {
     const scope = "verify-funded";
     for (const [name, value] of Object.entries({ ...ACCESS_SKILL_TEST_PROVIDER_ENV, SAV_V2_SMART_SEARCH_PRECISION: "on",
       SAV_V2_SMART_LIVE_SEARCH: "on", SAV_V2_SMART_BENCH_SELFTEST_ID: scope, SAV_ENCRYPTION_KEY_V1: "verify-funded-fixture-key-32-chars!" }))
       vi.stubEnv(name, value);
-    const network = vi.fn(async (url: string) => url.endsWith(":generateContent")
-      ? Response.json(accessSkillWireAnswer(smartReading())) : new Response(null, { status: 503 }));
+    const delayed = Promise.withResolvers<Response>();
+    const network = vi.fn(async (url: string) => {
+      if (url.endsWith(":generateContent")) return Response.json(accessSkillWireAnswer(smartReading()));
+      return network.mock.calls.length === 4 ? delayed.promise : new Response(null, { status: 503 });
+    });
     vi.stubGlobal("fetch", network);
+    const smartKnowledge = await import("./cases/smart/smart-knowledge");
+    const { searchSmartKnowledge } = smartKnowledge;
+    let latestSearch: ReturnType<ReturnType<typeof searchSmartKnowledge>> | undefined;
+    const searchSpy = vi.spyOn(smartKnowledge, "searchSmartKnowledge").mockImplementation((...args) => {
+      const search = searchSmartKnowledge(...args);
+      return needs => {
+        latestSearch = search(needs);
+        return latestSearch;
+      };
+    });
     try {
-      const { item } = await seed("connexion code", { verifiedAt: new Date(Date.now() - 86_400_000) });
+      const { item } = await seed("calendrier orme", { verifiedAt: new Date(Date.now() - 86_400_000) });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const [tool] = verifyFicheSearchTools();
       const args = { itemId: item.id, questions: ["Question fictive orme", "Question fictive azur"] };
-      const result = await tool.run({ staff: { role: "admin" } } as StudioMcpContext, args);
+      const run = tool.run({ staff: { role: "admin" } } as StudioMcpContext, args);
+      await vi.waitFor(() => expect(network).toHaveBeenCalledTimes(4));
+      await vi.advanceTimersByTimeAsync(SAV_SMART_LIVE_SEARCH_LIMITS.timeoutMs);
+      const result = await run;
       expect(result.data?.results.map(row => row.status)).toEqual(["unavailable", "unavailable"]);
       expect(network.mock.calls.map(([url]) => url.split(":").at(-1))).toEqual(["generateContent", "batchEmbedContents", "generateContent", "batchEmbedContents"]);
       expect(await readSmartLedger(SAV_SMART_BENCH_SELFTEST_PREFIX, scope)).toMatchObject({ items: 1, settledMicroUsd: 4, open: {} });
+
+      const orthogonalVector = [0, 1, ...vector().slice(2)];
+      delayed.resolve(Response.json({ embeddings: [{ values: orthogonalVector }] }));
+      expect(latestSearch).toBeDefined();
+      await latestSearch;
+      expect(network).toHaveBeenCalledTimes(4);
+      expect(await readSmartLedger(SAV_SMART_BENCH_SELFTEST_PREFIX, scope)).toMatchObject({ items: 1, settledMicroUsd: 4, open: {} });
       const [entry] = await f.db.select().from(savSyncState).where(like(savSyncState.key, smartBenchRunPattern(scope)));
       expect(decryptSavPayload<SmartItemRow<null>>(entry.cursor!)).toMatchObject({ costMicroUsd: 4, result: null });
-    } finally { vi.unstubAllEnvs(); vi.unstubAllGlobals(); }
+    } finally {
+      delayed.resolve(new Response(null, { status: 503 }));
+      vi.useRealTimers();
+      searchSpy.mockRestore();
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
   });
   it.each([["sav", "off", "on", false], ["sav", "on", "off", false], ["sav", "on", "on", true], ["charly", "on", "on", false]] as const)(
     "SAV-162: publication %s avec précision %s et live %s", async (agentKey, flag, live, enriched) => {
