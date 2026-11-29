@@ -12,6 +12,8 @@ import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations } from "@/db/schema";
 import type { ExecutionTx } from "../intake/execution-store";
 import { caseReplyKey } from "./case-effects";
+import { customerNoticeReplyState, customerNoticeWithTeamState } from "./case-customer-notice-store";
+import { smartTeamTaskKey } from "./case-smart-team-tasks";
 import { nextSweepPage } from "./case-sweep-cursor";
 import { listCaseEvents, lockCaseForWrite, readCase } from "./case-store";
 import { terminalReplyEnabled, handoffReplyTrigger } from "./case-terminal-reply";
@@ -81,6 +83,13 @@ async function handoffReplyOutstanding(snapshot: CaseSnapshot, events: readonly 
   const trigger = handoffReplyTrigger(snapshot, events, env());
   if (!trigger) return false;
   const key = caseReplyKey(snapshot.caseId, trigger), db = requireDb();
+  const taskKey = smartTeamTaskKey({ kind: "customer_notice", inputKey: trigger });
+  if (events.some(event => event.dedupeKey === taskKey)) {
+    // A dispatched or uncertain send keeps the ticket in place. A confirmed receipt settles the notice.
+    const receipt = await customerNoticeReplyState(db, snapshot.caseId, trigger)
+      ?? await customerNoticeWithTeamState(db, snapshot.caseId, trigger);
+    if (receipt) return receipt !== "confirmed";
+  }
   const [execution] = await db.select({ state: savCaseEffectExecutions.state }).from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.replyKey, key));
   if (execution) return execution.state !== "confirmed" && execution.state !== "refused";
   const validations = await db.select({ state: savCaseReplyValidations.state }).from(savCaseReplyValidations)

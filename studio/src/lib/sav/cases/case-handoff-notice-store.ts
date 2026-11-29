@@ -180,13 +180,15 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
     return { ok: false, code: "no_trigger", why: trigger.ok ? "input_other" : notTaken?.ok === false && notTaken.why !== "not_handoff" ? notTaken.why : trigger.why };
   }
   const threadId = snapshot.threadIds.at(-1) ?? null;
-  if (!threadId && !all.every(row => row.inputKey.startsWith("task:") || row === notTaken)) return { ok: false, code: "no_thread" };
+  // A durable task can use the ticket-only key even when the general notice must wait for a thread.
+  const admissible = threadId ? all : all.filter(row => row.inputKey.startsWith("task:") || row === notTaken);
+  if (!admissible.length) return { ok: false, code: "no_thread" };
   if (!threadId && !await ticketHandbackSchemaInstalled(requireDb())) return { ok: false, code: "no_thread", why: "schema_v11_missing" };
   const attachments = await readReceivedAttachments(snapshot.threadIds);
   const conversationId = config.analysisEmoji ? handoffConversationId(snapshot.body, attachments) : null;
   // The Smart trace already holds the note reason. Match the accepted proposal, including when its validation resumed later.
   let modelReason: HandoffNoticeFacts["modelReason"];
-  if (conversationId && trigger.ok && all.includes(trigger)) {
+  if (conversationId && trigger.ok && admissible.includes(trigger)) {
     const read = readCaseInvestigationProgress(events, trigger.inputKey);
     if (read.state === "found" && read.record.decision?.validation.outcome === "accepted"
       && read.record.decision.validation.decision.nextAction.kind === "handoff") {
@@ -215,7 +217,7 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
     }
   }
   let first: EnqueueHandoffNoticeResult | null = null;
-  for (const one of all) {
+  for (const one of admissible) {
     const stored = readCaseInvestigationProgress(events, one.inputKey);
     const durable = one.inputKey.startsWith("task:") || one.reason === SMART_PARTIAL_TRANSFER || one.reason === SMART_UNSENT_TRANSFER;
     const smart = stored.state === "found" && stored.record.decision?.validation.outcome === "accepted" && Boolean(stored.record.decision.validation.decision.smartAutonomy);
@@ -277,7 +279,8 @@ export async function enqueueHandoffNotices(input: Readonly<{ policy: Readonly<{
       const result = await enqueueHandoffNotice({ caseId: id, policy: input.policy, env: input.env });
       if (result.ok) { if (result.created) created++; else existing++; }
       else refused[result.why ?? result.code] = (refused[result.why ?? result.code] ?? 0) + 1;
-    } catch {
+    } catch (error) {
+      if (!smartAutonomyEnabled(input.env())) throw error;
       // The next lap retries this case; an unreadable item cannot strand later cases.
       refused.admission_failed = (refused.admission_failed ?? 0) + 1;
       console.warn("sav_handoff_notice_admission_failed", { caseId: id });

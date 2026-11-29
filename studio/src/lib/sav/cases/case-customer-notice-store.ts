@@ -21,12 +21,12 @@ export async function customerNoticeReplyState(db: Pick<ExecutionTx, "select">, 
 }
 
 /** Both writers take the case lock before their marker. An agreed Slack post gives this trigger to the team. */
-export async function customerNoticeWithTeamState(tx: ExecutionTx, caseId: string, trigger: string) {
-  const [task] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(
+export async function customerNoticeWithTeamState(db: Pick<ExecutionTx, "select">, caseId: string, trigger: string) {
+  const [task] = await db.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(
     eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.dedupeKey, smartTeamTaskKey({ kind: "customer_notice", inputKey: trigger })),
   ));
   if (!task) return null;
-  const [notice] = await tx.select({ state: savIntakeEffects.state }).from(savIntakeEffects).where(and(
+  const [notice] = await db.select({ state: savIntakeEffects.state }).from(savIntakeEffects).where(and(
     inArray(savIntakeEffects.businessKey, smartTaskNoticeKeys(caseId, task.id)), eq(savIntakeEffects.kind, "handoff_notify"),
     inArray(savIntakeEffects.state, RESERVED_STATES),
   ));

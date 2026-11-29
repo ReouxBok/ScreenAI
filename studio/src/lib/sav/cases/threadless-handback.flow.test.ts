@@ -171,8 +171,9 @@ describe("SAV-99: an assigned ticket without mail, the category never decides", 
     expect(s.counts.gmail).toBe(0);
   });
 
-  it("advances past a failing item and processes the next case", async () => {
-    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
+  it.each(["on", "off"])("sweep admission failure with SAV_V2_SMART_AUTONOMY=%s", async autonomy => {
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", autonomy);
+    vi.stubEnv("SAV_V2_SMART_CLOSE", "off");
     const cases = [];
     for (let index = 0; index < 2; index++) {
       const { input } = ticket(ACCESS_CONTENT, "");
@@ -186,6 +187,14 @@ describe("SAV-99: an assigned ticket without mail, the category never decides", 
     await f.db.update(savCases).set({ payloadCiphertext: "invalid-fixture" }).where(eq(savCases.id, invalid!.id));
     const run = () => enqueueHandoffNotices({ policy: { id: grant.id, hash: grant.policyHash }, env: () => process.env, since, limit: 1 });
     try {
+      if (autonomy === "off") {
+        const cursorBefore = await f.db.select().from(savSyncState).where(eq(savSyncState.key, sweepCursorKey("handoff")));
+        await expect.soft(run()).rejects.toThrow();
+        await expect.soft(run()).rejects.toThrow();
+        expect.soft(await f.db.select().from(savSyncState).where(eq(savSyncState.key, sweepCursorKey("handoff")))).toEqual(cursorBefore);
+        expect(await executionsOf(valid!.id)).toEqual([]);
+        return;
+      }
       expect(await run()).toMatchObject({ examined: 1, created: 0, refused: { admission_failed: 1 } });
       const [cursor] = await f.db.select().from(savSyncState).where(eq(savSyncState.key, sweepCursorKey("handoff")));
       expect(cursor?.cursor).toBe(`${since.toISOString()}|${invalid!.id}`);

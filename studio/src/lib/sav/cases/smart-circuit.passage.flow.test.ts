@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
-import { savCaseEffectExecutions, savCaseReplyValidations, savCaseTimers, savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
+import { savCases, savCaseEffectExecutions, savCaseReplyValidations, savCaseTimers, savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 // Strict local ports: no V1 executor, no model dispatcher, and fetch throws.
@@ -38,6 +38,9 @@ import { caseInvestigationGate } from "./investigation-gate";
 import { caseAdmissionStatus } from "./admission-policy";
 import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
 import { enqueueHandoffNotice, runHandoffNoticePass } from "./case-handoff-notice-store";
+import { handoffNoticeTrigger } from "./case-handoff-notice";
+import { enqueueHandoffStage } from "./case-handoff-stage";
+import { runCaseTicketStagePass } from "./case-ticket-stage-store";
 import { smartCaseKnowledge } from "./smart/smart-case-provider";
 import { enqueueCaseTicketStage } from "./case-ticket-stage-queue";
 import { buildTicketStageIntent, type TicketStagePayload } from "./case-ticket-stage";
@@ -692,10 +695,60 @@ const clientFact = { sentence: "Vous indiquez que LinkedIn est connecté.", need
   excerpt: "LinkedIn est connecté" };
 const clientReply = smartGoodDecision({ reply: clientFact.sentence, facts: [clientFact] });
 
+async function handoffPolicy() {
+  const executionPolicy: ExecutionPolicy = {
+    revision: "sav-intake-execution-2026-10-21.v1", mailboxId, codeRevision: "a".repeat(40), enginePolicyHash: "b".repeat(64), resourcesHash: "c".repeat(64),
+    receivedAfter: AT, createdAfter: AT, expiresAt: new Date(Date.now() + 60_000).toISOString(), maxDossiers: 10,
+    mutations: ["notify_case_handoff", "send_case_reply", "set_case_ticket_stage"], admission: { kind: "automatic" },
+  };
+  const hash = intakeRuntimeHash(executionPolicy);
+  const [grant] = await f.db.insert(savIntakeExecutionPolicies).values({ revision: executionPolicy.revision, state: "approved",
+    administratorId: staffUserId, policyHash: hash, payloadCiphertext: encryptSavPayload(executionPolicy) }).returning();
+  const effectPolicy = { id: grant!.id, hash };
+  const env = { ...AUTONOMY_ENV, ...SMART, ...AUTO, SAV_CASE_EFFECTS: "off", SAV_HANDOFF_NOTICE: "off",
+    SAV_INTAKE_EXECUTION_MODE: "execute", SAV_INTAKE_EXECUTION_POLICY_ID: effectPolicy.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: hash,
+    SAV_CODE_REVISION: executionPolicy.codeRevision };
+  return { executionPolicy, effectPolicy, hash, env };
+}
+
 describe("SAV-163 smart autonomy", () => {
   beforeEach(() => { vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on"); });
 
-  it.each(["gmail_first", "team_first"])("arbitrates a notice queued with effects off (%s)", async first => {
+  it.each(["on", "off"])("notifies once for billing discovered during an investigation without a thread (SAV_HANDOFF_NOTICE=%s)", async noticeMode => {
+    const text = "Je conteste le prélèvement sur mon compte.";
+    const mail = await smartMail({ text });
+    // Keep the investigation input, but the SAV ticket has no associated mail thread.
+    await f.db.update(savCases).set({ threadIds: [] }).where(eq(savCases.id, mail.caseId));
+    const script: SmartScript = { understand: { output: smartReading({ needs: [], sensitive: "yes",
+      sensible: { famille: "facturation", preuve: text }, sensitiveFamilies: ["finance"] }) } };
+    const { deps } = wiring({ env: AUTONOMY_ENV, text, script, cards: [] });
+    expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ outcome: "accepted" });
+    const snapshot = (await readCase(mail.caseId))!, events = await listCaseEvents(mail.caseId);
+    expect(snapshot).toMatchObject({ owner: "human", phase: "handoff_pending", threadIds: [] });
+    expect(handoffNoticeTrigger(snapshot, events)).toMatchObject({ ok: true, reason: "sensitive_request" });
+    const task = events.find(event => readSmartTeamTask(event)?.kind === "customer_notice")!;
+    expect(task).toBeDefined();
+    const { env, effectPolicy, executionPolicy } = await handoffPolicy();
+    const dispatch = vi.fn(async (intent: EffectIntent) => ({ id: intent.key, channel: "C00000000" }));
+    const outcomes = [];
+    for (const mode of [noticeMode, noticeMode === "on" ? "off" : "on"]) {
+      env.SAV_HANDOFF_NOTICE = mode;
+      outcomes.push(await enqueueHandoffNotice({ caseId: mail.caseId, policy: effectPolicy, env: () => env }));
+      await runHandoffNoticePass({ env: () => env, network: fetch, deadlineMs: Date.now() + 60_000,
+        context: { policy: executionPolicy, runtime: {} as never },
+        crm: async () => ({ ticket: { id: mail.ticketId, archived: false }, contacts: [{ id: "123", firstname: null, lastname: null, emails: [SENDER], archived: false }] }),
+        adapters: { dispatch, verify: async (_intent, ack) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) } });
+    }
+    const key = `handoff-notice:${mail.caseId}:ticket:${task.id}`;
+    expect.soft(outcomes).toMatchObject([{ ok: true, created: true, key }, { ok: true, created: false, key }]);
+    expect.soft(dispatch.mock.calls.map(([intent]) => [intent.kind, intent.key])).toEqual([["handoff_notify", key]]);
+    const executions = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
+    expect.soft(executions).toMatchObject([{ replyKey: key, threadId: null, state: "confirmed" }]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await rows(mail.caseId)).toMatchObject({ validations: 0 });
+  });
+
+  it.each(["gmail_first", "team_first", "manual_stage", "uncertain_stage"])("arbitrates a notice queued with effects off (%s)", async first => {
     const mail = await smartMail();
     const reply = "Un membre de l'équipe reprend votre demande.";
     const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED], upset: true }) },
@@ -705,28 +758,51 @@ describe("SAV-163 smart autonomy", () => {
     expect((await listCaseEvents(mail.caseId)).map(readSmartTeamTask).filter(Boolean))
       .toEqual([expect.objectContaining({ kind: "customer_notice", waitForModelReply: true })]);
 
-    const executionPolicy: ExecutionPolicy = {
-      revision: "sav-intake-execution-2026-10-21.v1", mailboxId, codeRevision: "a".repeat(40), enginePolicyHash: "b".repeat(64), resourcesHash: "c".repeat(64),
-      receivedAfter: AT, createdAfter: AT, expiresAt: new Date(Date.now() + 60_000).toISOString(), maxDossiers: 10,
-      mutations: ["notify_case_handoff", "send_case_reply"], admission: { kind: "automatic" },
-    };
-    const hash = intakeRuntimeHash(executionPolicy);
-    const [grant] = await f.db.insert(savIntakeExecutionPolicies).values({ revision: executionPolicy.revision, state: "approved",
-      administratorId: staffUserId, policyHash: hash, payloadCiphertext: encryptSavPayload(executionPolicy) }).returning();
-    const effectPolicy = { id: grant!.id, hash };
-    const env = { ...AUTONOMY_ENV, ...SMART, ...AUTO, SAV_CASE_EFFECTS: "off", SAV_HANDOFF_NOTICE: "off",
-      SAV_INTAKE_EXECUTION_MODE: "execute", SAV_INTAKE_EXECUTION_POLICY_ID: effectPolicy.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: hash,
-      SAV_CODE_REVISION: executionPolicy.codeRevision };
+    const { env, effectPolicy, executionPolicy, hash } = await handoffPolicy();
     const notice = await enqueueHandoffNotice({ caseId: mail.caseId, policy: effectPolicy, env: () => env });
     expect(notice).toMatchObject({ ok: true, created: true });
-    const slack = vi.fn(async (intent: EffectIntent) => ({ id: intent.key, channel: "C00000000" }));
+    const slack = vi.fn(async (intent: EffectIntent) => {
+      if (first === "uncertain_stage") throw Error("SYNTHETIC_SLACK_ACK_LOST");
+      return { id: intent.key, channel: "C00000000" };
+    });
     const customerAlerts = () => slack.mock.calls.filter(([intent]) => intent.key.includes(":task:"));
     const manualExecution = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
       .find(row => row.replyKey.includes(":task:"))!;
     const context = { policy: executionPolicy, runtime: {} as never };
     const noticePass = () => runHandoffNoticePass({ env: () => env, network: fetch, deadlineMs: Date.now() + 60_000, context,
       crm: async () => ({ ticket: null, contacts: [] }), adapters: { dispatch: slack,
-        verify: async (_intent, ack) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) } });
+        verify: async (_intent, ack) => ({ confirmed: first !== "uncertain_stage", attributed: first !== "uncertain_stage", ack: ack ?? undefined }) } });
+    if (first === "manual_stage" || first === "uncertain_stage") {
+      const confirmed = first === "manual_stage";
+      await noticePass();
+      const [receipt] = await f.db.select().from(savIntakeEffects).where(eq(savIntakeEffects.businessKey, manualExecution.replyKey));
+      expect(receipt?.state).toBe(confirmed ? "confirmed" : "uncertain");
+      env.SAV_V2_SMART_SUPPORT_MODE = "draft";
+      const stageWrites: Array<EffectIntent["properties"]> = [];
+      const dispatch = async (intent: EffectIntent) => {
+        if (intent.ticketId === mail.ticketId) stageWrites.push(intent.properties);
+        return { id: intent.ticketId };
+      };
+      const admissions = [];
+      for (const mode of ["off", "supervised"]) {
+        env.SAV_CASE_EFFECTS = mode;
+        if (mode === "supervised") {
+          const plan = passage({ env });
+          expect(await passCaseInvestigationToReplyPlan(mail.caseId, { ...plan, policy: effectPolicy })).toMatchObject({ status: "awaiting_person" });
+        }
+        for (let pass = 0; pass < 2; pass++) {
+          admissions.push(await enqueueHandoffStage({ caseId: mail.caseId, policy: effectPolicy, env: () => env }));
+          await runCaseTicketStagePass({ env: () => env, network: fetch, deadlineMs: Date.now() + 60_000, context,
+            readTicketOwner: async () => "v2", adapters: { dispatch, verify: async (_intent, ack) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) } });
+        }
+      }
+      expect.soft(admissions).toMatchObject(confirmed ? [
+        { ok: true, created: true }, { ok: true, created: false }, { ok: true, created: false }, { ok: true, created: false },
+      ] : Array.from({ length: 4 }, () => ({ ok: false, reason: "handoff_reply_pending" })));
+      expect.soft(stageWrites).toEqual(confirmed ? [{ hs_pipeline_stage: "1", hubspot_owner_id: "" }] : []);
+      expect(fetch).not.toHaveBeenCalled();
+      return;
+    }
     if (first === "team_first") {
       expect(await noticePass()).toMatchObject({ processed: expect.arrayContaining([{ executionId: manualExecution.id, state: "confirmed", reason: null }]) });
       expect(customerAlerts()).toHaveLength(1);
