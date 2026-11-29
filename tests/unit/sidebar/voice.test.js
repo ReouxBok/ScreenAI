@@ -296,6 +296,22 @@ describe('Gemini Live voice protocol', () => {
     expect(JSON.stringify(chromeMock.runtime.sendMessage.mock.calls)).not.toContain('QUJDRA==');
   });
 
+  it('shares a manual interaction on an unchanged DOM version once, including after a tool acknowledgment', async () => {
+    const { session, socket } = await startConnectedSession();
+    session.updatePageContext('Page: Profil', 2, 'navigation');
+    const before = socket.sent.length;
+    expect(session.updatePageContext('Clic utilisateur : Connecter HubSpot. Page: Profil', 2, 'user_click')).toBe(true);
+    expect(socket.sent).toHaveLength(before + 1);
+    expect(session.updatePageContext('Clic utilisateur : Connecter HubSpot. Page: Profil', 2, 'user_click')).toBe(false);
+    session.toolCallsInFlight = 1;
+    session.updatePageContext('Clic utilisateur : Autre contrôle. Page: Profil', 2, 'user_click');
+    session.acknowledgePageContext(2);
+    expect(session.pendingPageContext?.source).toBe('user_click');
+    session.toolCallsInFlight = 0;
+    expect(session.flushPageContextUpdate()).toBe(true);
+    expect(socket.sent.at(-1).clientContent.turns[0].parts[0].text).toContain('Autre contrôle');
+  });
+
   it('queues a page update until Live setup is complete', async () => {
     const session = new VoiceSession();
     session.lastContextVersion = 3;
@@ -416,7 +432,7 @@ describe('Gemini Live voice protocol', () => {
       return { getTracks: () => [mediaTrack] };
     });
     chromeMock.runtime.sendMessage.mockImplementation(async request => {
-      if (['DIAGNOSTIC_EVENT', 'VOICE_SESSION_STATE', 'VOICE_CONTEXT_REQUEST'].includes(request?.type)) return { ok: true };
+      if (['DIAGNOSTIC_EVENT', 'VOICE_SESSION_STATE', 'VOICE_CONTEXT_REQUEST', 'GET_ACTION_POLICY'].includes(request?.type)) return { ok: true };
       order.push('token');
       return {
         ok: true,

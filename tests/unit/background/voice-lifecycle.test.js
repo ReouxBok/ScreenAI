@@ -48,6 +48,29 @@ async function stopOrReset(reset) {
 }
 
 describe('voice page binding', () => {
+  it('restores the bound window and task after a service-worker restart without replaying an action', async () => {
+    await message({ type: 'GET_VOICE_PAGE_CONTEXT', windowId: 1, initialTabId: 17 });
+    const task = await message({ type: 'VOICE_TASK_BEGIN' });
+    await message({ type: 'VOICE_TRANSCRIPT', role: 'user', text: 'Ouvre Documents', utteranceId: 'restart:user:1', taskInstruction: 'Ouvre Documents', taskRevision: task.revision });
+    await message({ type: 'VOICE_TASK_PROGRESS', taskRevision: task.revision, phase: 'continuing', stepCount: 1 });
+    vi.resetModules();
+    background = await import('../../../src/background.js');
+    await message({ type: 'GET_SETTINGS' });
+    chromeMock.tabs.sendMessage.mockClear();
+    chromeMock.tabs.query.mockImplementation(async query => query.windowId === 1
+      ? [{ id: 17, windowId: 1, active: true, url: 'https://new.limova.ai/home' }]
+      : [{ id: 88, windowId: 2, active: true, url: 'https://other.example' }]);
+    expect(await background.getFreshVoiceContext()).toMatchObject({ ok: true });
+    expect(chromeMock.tabs.query).toHaveBeenLastCalledWith({ active: true, windowId: 1 });
+    expect(await message({ type: 'VOICE_TASK_PROGRESS', taskRevision: task.revision, phase: 'continuing', stepCount: 1 })).toMatchObject({ ok: true });
+    expect(mutationCalls()).toEqual([]);
+  });
+
+  it('clears persisted voice binding when the user stops', async () => {
+    await message({ type: 'GET_VOICE_PAGE_CONTEXT', windowId: 1, initialTabId: 17 });
+    await message({ type: 'VOICE_SESSION_STATE', active: false });
+    expect(await chromeMock.storage.session.get('charly_voice_runtime_v1')).toEqual({});
+  });
   it('keeps the panel window and restores its page while the microphone helper has focus', async () => {
     await message({ type: 'VOICE_SESSION_STATE', active: false });
     await message({ type: 'GET_VOICE_PAGE_CONTEXT', windowId: 1, initialTabId: 17 });

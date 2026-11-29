@@ -22,7 +22,47 @@ describe('content.js — DOM helpers', () => {
     vi.restoreAllMocks();
   });
 
+  it.each(['click', 'fill'])('revokes a %s during pointer movement before any DOM mutation', async kind => {
+    vi.useFakeTimers();
+    window.requestAnimationFrame = callback => setTimeout(callback, 0);
+    document.documentElement.dataset.limovaContextVersion = '11';
+    document.body.innerHTML = kind === 'click' ? '<button data-lid="5">Enregistrer</button>' : '<input data-lid="5" aria-label="Titre">';
+    const target = document.querySelector('[data-lid]');
+    target.getBoundingClientRect = () => ({ left: 100, top: 80, right: 220, bottom: 120, width: 120, height: 40 });
+    const clicked = vi.spyOn(target, 'click');
+    const pending = kind === 'click'
+      ? content.executeElementActionWithCursor(5, 11, { policyRevision: 1 })
+      : content.executeElementTextInputWithCursor(5, 11, 'Sport', { policyRevision: 1 });
+    await vi.advanceTimersByTimeAsync(10);
+    chrome.runtime.onMessage.addListener.mock.calls[0][0]({ type: 'ACTION_POLICY_REVISION', revision: 2 }, {}, () => {});
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(pending).resolves.toMatchObject({ ok: false, failureCode: 'action_policy_changed' });
+    expect(clicked).not.toHaveBeenCalled();
+    if (kind === 'fill') expect(target.value).toBe('');
+    vi.useRealTimers();
+  });
+
   describe('extractPageContent', () => {
+    it('verifies visible confirmation paragraphs without returning page text or matching hidden/private data', () => {
+      document.documentElement.dataset.limovaContextVersion = '12';
+      document.body.innerHTML = '<main><p>Enregistrement <strong>confirmé</strong></p><p hidden>SECRET_HIDDEN</p><p data-private>SECRET_PRIVATE</p><textarea>SECRET_EDITOR</textarea></main>';
+      const result = content.verifyVisibleTexts(12, ['Enregistrement confirmé', 'SECRET_HIDDEN', 'SECRET_PRIVATE', 'SECRET_EDITOR']);
+      expect(result).toEqual({ ok: true, matches: [true, false, false, false] });
+      expect(JSON.stringify(result)).not.toContain('SECRET');
+      expect(content.verifyVisibleTexts(11, ['Enregistrement confirmé'])).toEqual({ ok: false });
+    });
+    it('selects a native list option by its visible label and rejects ambiguous options', () => {
+      document.documentElement.dataset.limovaContextVersion = '12';
+      document.body.innerHTML = '<select data-lid="6" aria-label="Pays"><option value="fr">France</option><option value="be">Belgique</option></select>';
+      const field = document.querySelector('select');
+      field.getBoundingClientRect = () => ({ left: 20, top: 30, width: 240, height: 80 });
+      const change = vi.fn(); field.addEventListener('change', change);
+      expect(content.setElementText(6, 12, 'Belgique')).toMatchObject({ ok: true, expectedValue: 'be' });
+      expect(field.value).toBe('be'); expect(change).toHaveBeenCalledOnce();
+      field.insertAdjacentHTML('beforeend', '<option value="be-2">Belgique</option>');
+      expect(content.setElementText(6, 12, 'Belgique')).toMatchObject({ ok: false, failureCode: 'ambiguous_field' });
+      expect(field.value).toBe('be');
+    });
     it('collects visible heading/nav text and dedupes', () => {
       document.title = 'Limova - Accueil';
       document.body.innerHTML = `
@@ -527,6 +567,26 @@ describe('content.js — DOM helpers', () => {
 
       await expect(action).resolves.toMatchObject({ ok: true, inputVerified: true });
       expect(field.value).toBe('75001');
+      vi.useRealTimers();
+    });
+
+    it('verifies a controlled field replaced by the site without typing twice', async () => {
+      vi.useFakeTimers();
+      window.requestAnimationFrame = callback => setTimeout(callback, 0);
+      document.documentElement.dataset.limovaContextVersion = '17';
+      document.body.innerHTML = '<input id="company" data-lid="12" aria-label="Entreprise">';
+      const field = document.querySelector('input');
+      field.getBoundingClientRect = () => ({ left: 80, top: 60, width: 206, height: 50 });
+      const input = vi.fn(() => {
+        const replacement = field.cloneNode(); replacement.removeAttribute('data-lid'); replacement.value = field.value;
+        field.replaceWith(replacement);
+      });
+      field.addEventListener('input', input);
+      const action = content.executeElementTextInputWithCursor(12, 17, 'Limova');
+      await vi.advanceTimersByTimeAsync(1_100);
+      await expect(action).resolves.toMatchObject({ ok: true, inputVerified: true });
+      expect(input).toHaveBeenCalledOnce();
+      expect(document.querySelector('#company').value).toBe('Limova');
       vi.useRealTimers();
     });
 

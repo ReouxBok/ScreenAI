@@ -29,6 +29,7 @@ const req = () => {
 
 beforeAll(async () => {
   process.env.EXTENSION_GEMINI_API_KEY = 'test_gemini_key';
+  process.env.OPENAI_API_KEY = 'test_openai_key';
   process.env.ALLOWED_EXTENSION_ID = EXT_ID;
   process.env.PORT = '0';
   process.env.KNOWLEDGE_API_URL = 'https://studio.example';
@@ -211,6 +212,28 @@ describe('POST /api/knowledge/search', () => {
 });
 
 describe('POST /api/gemini', () => {
+  it('removes empty caption bubbles and merges adjacent roles before sending to Gemini', async () => {
+    fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }) });
+    const body = validConversation();
+    body.contents = [{ role: 'model', parts: [{ text: '' }] }, { role: 'user', parts: [{ text: 'Ouvre' }] }, { role: 'user', parts: [{ text: 'Documents' }] }];
+    expect((await req().post('/api/gemini').send(body)).status).toBe(200);
+    expect(JSON.parse(fetch.mock.calls.at(-1)[1].body).contents).toEqual([{ role: 'user', parts: [{ text: 'Ouvre' }, { text: 'Documents' }] }]);
+  });
+
+  it('retries a transient generation outage once, without replaying an action', async () => {
+    fetch.mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }) });
+    expect((await req().post('/api/gemini').send(validConversation())).status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][1].body).toBe(fetch.mock.calls[1][1].body);
+  });
+
+  it('rejects an empty caption request without calling the provider', async () => {
+    const body = validConversation(); body.contents[0].parts[0].text = ' ';
+    const result = await req().post('/api/gemini').send(body);
+    expect(result.status).toBe(400); expect(result.body.code).toBe('COPILOT_MESSAGE_REQUIRED');
+    expect(fetch).not.toHaveBeenCalled();
+  });
   it('rejects an empty conversation payload', async () => {
     const res = await req()
       .post('/api/gemini')
@@ -628,5 +651,28 @@ describe('unpublished onboarding template', () => {
     expect(first.body).toEqual({ revision: 'onboarding_fallback', template: null });
     expect(second.body).toEqual(first.body);
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe('GPT Live application permissions', () => {
+  it('gives speech and reasoning the initial restrictions and lets newer application revisions replace the initial mode', async () => {
+    fetch.mockResolvedValue({ ok: true, status: 201, json: async () => ({ session: { id: 'test-live-session' }, transport: { sdp: 'v=0\r\n' } }) });
+    const res = await req().post('/api/live-session').send({
+      lang: 'fr', autonomyMode: 'full', capabilities: ['browser_tasks'],
+      sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n',
+      actionPolicy: { revision: 4, rules: [{ action: 'send', decision: 'confirm' }, { action: 'delete', decision: 'deny' }, { action: 'INVALID_RULE_PRIVATE_VALUE', decision: 'deny' }] }
+    });
+    expect(res.status).toBe(201);
+    const upstream = fetch.mock.calls.find(([url]) => url === 'https://api.openai.com/v1/live/sessions');
+    const body = JSON.parse(upstream[1].body);
+    for (const instructions of [body.session.instructions, body.session.delegation.responses.instructions]) {
+      expect(instructions).toContain('révision la plus récente fait foi');
+      expect(instructions).toContain('"action":"send","decision":"confirm"');
+      expect(instructions).toContain('"action":"delete","decision":"deny"');
+      expect(instructions).not.toContain('INVALID_RULE_PRIVATE_VALUE');
+    }
+    expect(body.session.audio.output.voice).toBe('marin');
+    expect(body.session.model).toBe('gpt-live-1.1');
   });
 });

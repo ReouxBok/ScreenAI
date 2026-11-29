@@ -18,6 +18,7 @@ describe('content.js — Charly presence and Limova handoff', () => {
   let restoreLayout;
 
   beforeEach(() => {
+    sessionStorage.clear();
     document.body.innerHTML = '';
     document.head.innerHTML = '';
     HTMLElement.prototype.scrollIntoView ||= () => {};
@@ -119,6 +120,19 @@ describe('content.js — Charly presence and Limova handoff', () => {
 
       expect(replay.ok).toBe(true);
       expect(sent).toEqual(['Rédige un mail']);
+    }, 10_000);
+
+    it('shares an in-flight handoff and retains a receipt across a page-driver reload', async () => {
+      const { sent } = mountComposer();
+      const first = content.composeAndSendInChat('concurrent-handoff', 'Rédige un mail');
+      const second = content.composeAndSendInChat('concurrent-handoff', 'Rédige un mail');
+      const results = await Promise.all([first, second]);
+      expect(results.every(result => result.ok)).toBe(true);
+      expect(sent).toEqual(['Rédige un mail']);
+      const reloaded = loadSidebarScript('src/content/content.js');
+      expect(await reloaded.composeAndSendInChat('concurrent-handoff', 'Rédige un mail')).toMatchObject({ ok: true, deduplicated: true });
+      expect(sent).toHaveLength(1);
+      expect(sessionStorage.getItem('charly_handoff_concurrent-handoff')).toBe('confirmed');
     }, 10_000);
 
     it('asks the user to sign in instead of typing on the Limova login page', async () => {

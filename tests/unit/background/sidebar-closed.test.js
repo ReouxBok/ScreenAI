@@ -153,13 +153,17 @@ describe('closed side panel keeps the assistant silent', () => {
       const OPENED_TAB = 40;
       chromeMock.tabs.query.mockResolvedValueOnce([{ id: LIMOVA_TAB, index: 1, url: 'https://new.limova.ai/home' }]);
       // Chrome activates the new tab before its address is committed.
-      chromeMock.tabs.get.mockImplementation(async id => ({ id, windowId: 1, active: id === OPENED_TAB, status: 'complete', url: id === OPENED_TAB ? '' : 'https://new.limova.ai/home' }));
+      chromeMock.tabs.get.mockImplementation(async id => ({ id, windowId: 1, active: id === OPENED_TAB, status: 'complete', url: id === OPENED_TAB ? 'https://lefigaro.fr/' : 'https://new.limova.ai/home' }));
       chromeMock.tabs.create = vi.fn(async () => {
         chromeMock._listeners.tabs.onActivated[0]({ tabId: OPENED_TAB });
         return { id: OPENED_TAB };
       });
 
+      const originalScript = chromeMock.scripting.executeScript.getMockImplementation();
+      chromeMock.scripting.executeScript.mockImplementation(options => options.func?.toString().includes('usable:')
+        ? Promise.resolve([{ result: { usable: true, url: 'https://lefigaro.fr/' } }]) : originalScript(options));
       await background.openPageForUser('lefigaro.fr');
+      chromeMock.scripting.executeScript.mockImplementation(originalScript);
       await new Promise(resolve => setTimeout(resolve, 400));
 
       const types = port.messages.map(message => message.type);

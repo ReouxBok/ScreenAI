@@ -999,10 +999,11 @@ test.describe('Packaged extension — complete user flows', () => {
 
     await sidebar.locator('#userInput').fill('Que dit cette page ?');
     await sidebar.locator('#sendBtn').click();
-    await expect(sidebar.locator('.action-card')).toContainText('Envoyer');
-    expect(await outside.evaluate(() => document.body.dataset.sent || '0')).toBe('0');
-    await sidebar.locator('.action-cancel').click();
+    // A question does not authorize Send. Recover intent without presenting
+    // a permission card for an action the member never requested.
+    await expect.poll(async () => (await sidebar.evaluate(() => chrome.runtime.sendMessage({ type: 'GET_LOGS' }))).logs).toContain('intent_target_mismatch');
     await expect(sidebar.locator('.action-card')).toHaveCount(0);
+    expect(await outside.evaluate(() => document.body.dataset.sent || '0')).toBe('0');
 
     await sidebar.locator('#userInput').fill('Envoie le formulaire');
     await sidebar.locator('#sendBtn').click();

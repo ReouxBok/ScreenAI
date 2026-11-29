@@ -5,6 +5,8 @@
 
 import Logger from './utils/logger.js';
 import { createAnalytics } from './utils/analytics.js';
+import { matchingElementEntries } from './utils/element-target.js';
+import { actionCategories, actionPolicyText, applyRestrictionChanges, policyDecision, restrictionChanges } from './utils/action-policy.js';
 import { buildSystemPrompt } from './prompts/system-prompt.js';
 import { searchKB } from './knowledge-base/kb-search.js';
 import { createOnboardingPlan, advanceStep } from './prompts/onboarding-plan.js';
@@ -47,7 +49,9 @@ const analytics = createAnalytics({
   getCommonProperties: () => ({
     extension_version: chrome.runtime.getManifest().version,
     lang: currentLang,
-    chrome_version: Number(/Chrome\/(\d+)/.exec(globalThis.navigator?.userAgent || '')?.[1]) || undefined
+    chrome_version: Number(/Chrome\/(\d+)/.exec(globalThis.navigator?.userAgent || '')?.[1]) || undefined,
+    autonomy_mode: autonomyMode,
+    ...(voiceAnalytics?.id ? { voice_session_id: voiceAnalytics.id, task_revision: voiceTaskRevision } : {})
   })
 });
 const SIDEBAR_OPENED_AT_KEY = 'charly_analytics_sidebar_opened_at';
@@ -147,8 +151,8 @@ function isAssistedUrl(value) {
 async function ensureContentScript(tabId) {
   const reachable = await chrome.tabs.sendMessage(tabId, { type: 'DIAGNOSTIC_PING' }).catch(() => null);
   if (reachable) return true;
-  await chrome.scripting.executeScript({ target: { tabId }, files: ['src/content/content.js'] });
-  return true;
+  await chrome.scripting.executeScript({ target: { tabId }, files: ['src/content/content.js'], injectImmediately: true });
+  return (await chrome.tabs.sendMessage(tabId, { type: 'DIAGNOSTIC_PING' }).catch(() => null))?.ok === true;
 }
 
 // ============================================================================
@@ -166,6 +170,51 @@ let sessionState = {
   lastAnalysisTime: 0,
   lockedTabId: null
 };
+let actionPolicyRevision = 0;
+let conversationActionRules = [];
+let actionPolicyWrites = Promise.resolve();
+const ACTION_POLICY_RUNTIME_KEY = 'charly_action_policy_v1';
+
+function currentActionPolicy() {
+  const policy = { revision: actionPolicyRevision, mode: autonomyMode, rules: conversationActionRules.map(rule => ({ ...rule })) };
+  return { ...policy, instructions: actionPolicyText(policy) };
+}
+
+function changedActionPolicy() {
+  return { ok: false, status: 'unexpected', failureCode: 'action_policy_changed', retryWithFreshContext: true,
+    actionPolicy: currentActionPolicy(), error: 'Les autorisations du membre ont changé. Reprends avec les règles actuelles, sans rejouer une action déjà exécutée.' };
+}
+
+async function publishActionPolicy() {
+  actionPolicyRevision += 1;
+  const policy = currentActionPolicy();
+  actionPolicyWrites = actionPolicyWrites.catch(() => {}).then(() => chrome.storage.session.set({ [ACTION_POLICY_RUNTIME_KEY]: policy })).catch(() => {});
+  const tabs = new Set([sessionState.lockedTabId, voiceContextTabId, ...[...pendingActions.values()].map(action => action.operation.tabId)]);
+  // The policy update enters the model's queue before a waiting tool resumes.
+  broadcastToSidebar({ type: 'ACTION_POLICY_CHANGED', policy });
+  for (const actionId of [...pendingActions.keys()]) cancelPendingAction(actionId, 'action_policy_changed');
+  await Promise.allSettled([...tabs].filter(Number.isInteger).map(tabId => chrome.tabs.sendMessage(tabId, { type: 'ACTION_POLICY_REVISION', revision: policy.revision })));
+  await actionPolicyWrites;
+  Logger.event('settings', 'ACTION_POLICY_CHANGED', { revision: policy.revision, mode: policy.mode, ruleCount: policy.rules.length });
+  return policy;
+}
+
+async function updateConversationRestrictions(text, allowRelaxation = true) {
+  const next = applyRestrictionChanges(conversationActionRules, restrictionChanges(text, { allowRelaxation }));
+  if (JSON.stringify(next) === JSON.stringify(conversationActionRules)) return;
+  conversationActionRules = next;
+  await publishActionPolicy();
+}
+
+function authorizationFor(actions, risk = 'low', userMessage = '') {
+  const inline = normalizeActionLanguage(userMessage) === normalizeActionLanguage(lastUserTurn?.message) ? [] : restrictionChanges(userMessage, { allowRelaxation: false });
+  const rules = applyRestrictionChanges(conversationActionRules, inline);
+  return policyDecision({ mode: autonomyMode, rules }, actions, risk);
+}
+
+function deniedByUser() {
+  return { ok: false, status: 'blocked', failureCode: 'user_restriction', error: 'Cette action est exclue par une restriction explicite du membre. Poursuis les autres étapes autorisées.' };
+}
 
 let urlChangeTimeout = null;
 let activeAbortController = null;
@@ -178,7 +227,8 @@ let pageContextVersion = 0;
 let lastPageElements = new Map();
 let lastPageContext = '';
 const pageElementSnapshots = new Map();
-const PAGE_ELEMENT_SNAPSHOT_LIMIT = 8;
+// A batch can fill twelve fields while refreshing its map after each write.
+const PAGE_ELEMENT_SNAPSHOT_LIMIT = 32;
 let lastUserMessage = '';
 let lastUserTurn = null;
 let userTurnSequence = 0;
@@ -186,10 +236,46 @@ let voiceSessionActive = false;
 let voiceSessionGeneration = 0;
 let voiceContextWindowId = null;
 let voiceContextTabId = null;
+let voiceContextFailureReason = 'active_tab_missing';
 let voicePermissionTabId = null;
 let voiceTaskRevision = 0;
 let voiceTaskInstruction = '';
+let voiceTaskHasWrittenFields = false;
 let voiceTaskProgress = { phase: 'not_started', stepCount: 0 };
+const VOICE_RUNTIME_KEY = 'charly_voice_runtime_v1';
+let voiceRuntimeWrites = Promise.resolve();
+
+function saveVoiceRuntime(clear = false) {
+  const snapshot = { updatedAt: Date.now(), active: voiceSessionActive, windowId: voiceContextWindowId,
+    tabId: voiceContextTabId, permissionTabId: voicePermissionTabId, revision: voiceTaskRevision,
+    instruction: voiceTaskInstruction, hasWrittenFields: voiceTaskHasWrittenFields, lastUserTurn, progress: voiceTaskProgress };
+  // Ordered writes keep a delayed save from reviving a stopped conversation.
+  voiceRuntimeWrites = voiceRuntimeWrites.catch(() => {}).then(() => clear
+    ? chrome.storage.session.remove(VOICE_RUNTIME_KEY)
+    : chrome.storage.session.set({ [VOICE_RUNTIME_KEY]: snapshot })).catch(() => {});
+  return voiceRuntimeWrites;
+}
+
+async function restoreVoiceRuntime() {
+  const data = (await chrome.storage.session.get(VOICE_RUNTIME_KEY).catch(() => ({})))?.[VOICE_RUNTIME_KEY];
+  if (!data || !Number.isFinite(data.updatedAt) || Date.now() - data.updatedAt > 30 * 60_000) return;
+  voiceContextWindowId = Number.isInteger(data.windowId) ? data.windowId : null;
+  voiceContextTabId = Number.isInteger(data.tabId) ? data.tabId : null;
+  voicePermissionTabId = Number.isInteger(data.permissionTabId) ? data.permissionTabId : null;
+  voiceSessionActive = data.active === true;
+  voiceTaskRevision = Number.isSafeInteger(data.revision) ? data.revision : 0;
+  voiceTaskInstruction = typeof data.instruction === 'string' ? data.instruction : '';
+  voiceTaskHasWrittenFields = data.hasWrittenFields === true;
+  if (data.lastUserTurn?.source === 'voice') {
+    lastUserTurn = data.lastUserTurn;
+    lastUserMessage = data.lastUserTurn.message;
+    userTurnSequence = Math.max(userTurnSequence, Number(String(lastUserTurn.id).split('-').at(-1)) || 0);
+  }
+  const savedAnalytics = (await chrome.storage.session.get(VOICE_ANALYTICS_KEY).catch(() => ({})))?.[VOICE_ANALYTICS_KEY];
+  if (voiceSessionActive && savedAnalytics?.id) voiceAnalytics = savedAnalytics;
+  // Never resume a mutation or an approval closure after worker suspension.
+  voiceTaskProgress = { phase: 'needs_attention', stepCount: data.progress?.stepCount || 0 };
+}
 const userPageInteractionSequences = new Map();
 let trainingState = { active: false, stopping: false, token: null, session: null };
 let evaluationState = { active: false, token: null, run: null, testCase: null, content: null };
@@ -322,6 +408,12 @@ const loggerInitializationPromise = Logger.initialize({
 
 const initializationPromise = loggerInitializationPromise.then(() => Promise.all([
   restoreSession(),
+  restoreVoiceRuntime(),
+  chrome.storage.session.get(ACTION_POLICY_RUNTIME_KEY).then(data => {
+    const policy = data[ACTION_POLICY_RUNTIME_KEY];
+    actionPolicyRevision = Number.isSafeInteger(policy?.revision) ? policy.revision : 0;
+    conversationActionRules = applyRestrictionChanges(policy?.rules, []);
+  }).catch(() => {}),
   chrome.storage.local.get(AUTONOMY_KEY).then(data => {
     if (AUTONOMY_MODES.has(data[AUTONOMY_KEY])) autonomyMode = data[AUTONOMY_KEY];
   }).catch(() => {}),
@@ -343,7 +435,12 @@ Logger.onRecord = entry => {
   if (entry.level === 'ERROR') {
     analytics.trackError(entry.component, entry.code, {
       errorType: safeErrorType(entry.data?.name),
-      failureReason: safeFailureReason(entry.data?.failureReason || entry.data?.failureCode || entry.data?.reason)
+      failureReason: safeFailureReason(entry.data?.failureReason || entry.data?.failureCode || entry.data?.reason),
+      upstream_code: entry.data?.upstreamCode,
+      upstream_type: entry.data?.upstreamType,
+      command: entry.data?.command,
+      item_type: entry.data?.itemType,
+      source: entry.data?.source
     });
   }
 };
@@ -353,7 +450,12 @@ const SAFE_FAILURE_REASONS = new Set([
   'framework_reverted_input', 'sensitive_field', 'ambiguous_field', 'unsupported_field_type',
   'stale_context', 'field_length_limit', 'missing_text', 'content_script_unavailable', 'field_unavailable', 'text_input_retry_failed',
   'no_relevant_article', 'knowledge_unavailable',
-  'tab_closed', 'pdf_document', 'restricted_browser_page', 'host_permission_denied', 'navigation_race', 'injection_failed'
+  'action_policy_changed', 'user_restriction', 'target_label_mismatch', 'intent_target_mismatch',
+  'tab_closed', 'pdf_document', 'restricted_browser_page', 'host_permission_denied', 'navigation_race', 'injection_failed',
+  'invalid_field_value', 'target_missing', 'target_hidden', 'target_disabled', 'target_not_actionable', 'target_occluded',
+  'invalid_target', 'action_dispatch_failed', 'action_cancelled', 'control_state_unverified', 'content_action_failed',
+  'active_tab_missing', 'window_unavailable', 'context_lookup_failed', 'unsupported_page',
+  'not_signed_in', 'composer_not_found', 'send_unconfirmed', 'limova_unreachable'
 ]);
 
 function safeErrorType(value) {
@@ -432,7 +534,8 @@ function trackSidebarEvent(event, properties = {}) {
     const placement = ['welcome', 'menu', 'chat'].includes(properties.placement) ? properties.placement : 'other';
     if (link) analytics.track(event, { ...link, placement });
   } else if (event === 'voice_session_failed') {
-    analytics.track(event, { code: String(properties.code || 'VOICE_SESSION_FAILED').toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 80) });
+    analytics.track(event, { code: String(properties.code || 'VOICE_SESSION_FAILED').toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 80),
+      ...(safeFailureReason(properties.failure_reason) ? { failure_reason: properties.failure_reason } : {}) });
   } else if (event === 'voice_mic_muted') {
     analytics.track(event, { muted: properties.muted === true });
   } else if (event === 'voice_reconnected') {
@@ -459,7 +562,7 @@ let voiceAnalytics = null;
 async function trackVoiceSessionState(active, reason) {
   if (active) {
     if (voiceAnalytics) return;
-    voiceAnalytics = { startedAt: Date.now(), userTurns: 0, assistantTurns: 0, toolsUsed: 0, reconnects: 0 };
+    voiceAnalytics = { id: crypto.randomUUID(), startedAt: Date.now(), userTurns: 0, assistantTurns: 0, toolsUsed: 0, reconnects: 0 };
     chrome.storage.session.set({ [VOICE_ANALYTICS_KEY]: voiceAnalytics }).catch(() => {});
     analytics.track('voice_session_started', {
       training_mode: trainingState.active,
@@ -476,6 +579,7 @@ async function trackVoiceSessionState(active, reason) {
   voiceAnalytics = null;
   chrome.storage.session.remove(VOICE_ANALYTICS_KEY).catch(() => {});
   analytics.track('voice_session_ended', {
+    ...(session.id ? { voice_session_id: session.id } : {}),
     duration_ms: Math.max(0, Date.now() - session.startedAt),
     end_reason: ['user_stop', 'switched_to_text', 'panel_closed', 'error', 'reconnect_failed', 'reset'].includes(reason) ? reason : 'other',
     user_turns: session.userTurns,
@@ -806,7 +910,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   handleMessage(request, sender).then(sendResponse).catch(err => {
     const code = errorCodeOf(err, 'MESSAGE_HANDLER_FAILED');
     if (!isCancellation(err)) Logger.error('background', 'Message handler error', err, code);
-    sendResponse({ ok: false, error: userFacingErrorMessage(err, code), code });
+    sendResponse({ ok: false, error: userFacingErrorMessage(err, code), code,
+      ...(safeFailureReason(err?.failureReason) ? { failureReason: err.failureReason } : {}) });
   });
   return true;
 });
@@ -834,6 +939,10 @@ function isTrustedMessageSource(request, sender) {
 async function handleMessage(request, sender) {
   await initializationPromise;
   if (request.taskRevision !== undefined && request.taskRevision !== voiceTaskRevision) return cancelledOperation();
+  if (request.policyRevision !== undefined && request.policyRevision !== actionPolicyRevision && [
+    'VOICE_ACTION_REQUEST', 'VOICE_CONTROL_STATE_REQUEST', 'VOICE_SELECT_CONTROL_REQUEST', 'VOICE_TEXT_INPUT_REQUEST',
+    'VOICE_SCROLL_REQUEST', 'VOICE_DISMISS_POPUP_REQUEST', 'VOICE_OPEN_PAGE', 'VOICE_CREATE_IN_LIMOVA'
+  ].includes(request.type)) return changedActionPolicy();
   if (trainingState.active && [
     'USER_MESSAGE', 'ANALYZE_PAGE', 'TAKE_SCREENSHOT', 'NEXT_STEP',
     'VOICE_ACTION_REQUEST', 'VOICE_CONTROL_STATE_REQUEST', 'VOICE_SELECT_CONTROL_REQUEST', 'VOICE_TEXT_INPUT_REQUEST', 'VOICE_SCROLL_REQUEST', 'VOICE_KB_SEARCH',
@@ -899,12 +1008,16 @@ async function handleMessage(request, sender) {
     case 'GET_SETTINGS':
       return { hasApiKey: true, autonomyMode };
 
+    case 'GET_ACTION_POLICY':
+      return { ok: true, policy: currentActionPolicy() };
+
     case 'SET_AUTONOMY_MODE':
       if (!AUTONOMY_MODES.has(request.mode)) return { ok: false, error: 'Niveau d’autonomie invalide.' };
       autonomyMode = request.mode;
+      const policy = await publishActionPolicy();
       await chrome.storage.local.set({ [AUTONOMY_KEY]: autonomyMode });
       Logger.event('settings', 'AUTONOMY_MODE_CHANGED', { mode: autonomyMode });
-      broadcastToSidebar({ type: 'AUTONOMY_MODE_CHANGED', mode: autonomyMode });
+      broadcastToSidebar({ type: 'AUTONOMY_MODE_CHANGED', mode: autonomyMode, policy });
       return { ok: true, autonomyMode }; // Keys are on the proxy server
 
     case 'SAVE_SETTINGS':
@@ -1002,6 +1115,7 @@ async function handleMessage(request, sender) {
       const tab = await chrome.tabs.get(request.tabId).catch(() => null);
       if (!tab || (voiceContextWindowId != null && tab.windowId !== voiceContextWindowId)) return { ok: false };
       voicePermissionTabId = tab.id;
+      await saveVoiceRuntime();
       return { ok: true };
     }
 
@@ -1022,7 +1136,7 @@ async function handleMessage(request, sender) {
           : 'inspect_current_page',
         '',
         () => request.toolName === 'verify_expected_result'
-          ? verifyVoiceResult(request.conditions, request.expectation)
+          ? verifyVoiceResult(request.conditions)
           : getFreshVoiceContext(null, { capture: request.capture === true, operation: captureVoiceOperation() })
       );
 
@@ -1032,7 +1146,9 @@ async function handleMessage(request, sender) {
       clearPendingActions();
       voiceTaskRevision = request.type === 'VOICE_TASK_BEGIN' ? voiceTaskRevision + 1 : request.revision;
       voiceTaskInstruction = '';
+      if (request.continuation !== true) voiceTaskHasWrittenFields = false;
       voiceTaskProgress = { phase: request.type === 'VOICE_TASK_BEGIN' ? 'not_started' : 'listening', stepCount: 0 };
+      await saveVoiceRuntime();
       for (const tabId of [...presenceTabs]) hideAgentPresence(tabId, { stop: true });
       if (sessionState.lockedTabId) await chrome.tabs.sendMessage(sessionState.lockedTabId, { type: 'VOICE_TASK_REVISION', revision: voiceTaskRevision }).catch(() => {});
       Logger.event('voice', 'VOICE_TASK_UPDATED', { revision: voiceTaskRevision });
@@ -1042,6 +1158,7 @@ async function handleMessage(request, sender) {
       if (request.taskRevision !== voiceTaskRevision) return cancelledOperation();
       if (!['executing', 'continuing', 'verified', 'needs_attention', 'cancelled'].includes(request.phase)) return { ok: false };
       voiceTaskProgress = { phase: request.phase, stepCount: Math.max(0, Math.min(100, Number(request.stepCount) || 0)) };
+      await saveVoiceRuntime();
       return { ok: true };
 
     case 'VOICE_CONTROL_STATE_REQUEST':
@@ -1110,6 +1227,7 @@ async function handleMessage(request, sender) {
         if (request.active !== true) {
           clearPendingActions();
           voiceTaskInstruction = '';
+          voiceTaskHasWrittenFields = false;
           voiceContextWindowId = null;
           voiceContextTabId = null;
           voicePermissionTabId = null;
@@ -1130,6 +1248,7 @@ async function handleMessage(request, sender) {
         }).catch(() => {});
       }
       Logger.event('voice', voiceSessionActive ? 'VOICE_SESSION_MARKED_ACTIVE' : 'VOICE_SESSION_MARKED_INACTIVE');
+      await saveVoiceRuntime(!voiceSessionActive);
       return { ok: true };
 
     case 'START_TRAINING':
@@ -1427,8 +1546,23 @@ async function recordEvaluationEvent(event) {
 }
 
 async function runEvaluatedVoiceTool(toolName, targetLabel, operation) {
-  const result = await operation();
-  if (result?.cancelled) return result;
+  const attemptId = crypto.randomUUID();
+  const startedAt = Date.now();
+  const correlation = { attempt_id: attemptId, task_revision: voiceTaskRevision,
+    ...(voiceAnalytics?.id ? { voice_session_id: voiceAnalytics.id } : {}) };
+  analytics.track('tool_attempt_started', { tool: toolName, channel: 'voice', ...correlation });
+  let result;
+  try { result = await operation(); }
+  catch (error) {
+    analytics.track('tool_executed', { tool: toolName, channel: 'voice', status: isCancellation(error) ? 'cancelled' : 'failed',
+      duration_ms: Date.now() - startedAt, ...correlation,
+      ...(safeFailureReason(error?.failureReason) ? { failure_reason: safeFailureReason(error.failureReason) } : {}) });
+    throw error;
+  }
+  if (result?.cancelled) {
+    analytics.track('tool_executed', { tool: toolName, channel: 'voice', status: 'cancelled', duration_ms: Date.now() - startedAt, ...correlation });
+    return result;
+  }
   if (result?.ok && voiceSessionActive && lastUserTurn?.source === 'voice' && Date.now() - lastUserTurn.createdAt <= ACTION_INTENT_MAX_AGE_MS) lastUserTurn.createdAt = Date.now();
   const status = result?.retryWithFreshContext === true
     ? 'not_found'
@@ -1445,6 +1579,7 @@ async function runEvaluatedVoiceTool(toolName, targetLabel, operation) {
   const failureReason = safeFailureReason(result?.failureCode);
   analytics.track('tool_executed', {
     tool: toolName, status, channel: 'voice',
+    duration_ms: Date.now() - startedAt, ...correlation,
     ...(failureReason ? { failure_reason: failureReason } : {}),
     ...(result?.retryWithFreshContext ? { recovery_requested: true } : {})
   });
@@ -1689,6 +1824,7 @@ function rememberUserTurn(text, source = 'text') {
     source,
     createdAt: Date.now()
   };
+  if (source === 'voice') saveVoiceRuntime();
   return lastUserTurn;
 }
 
@@ -1719,6 +1855,7 @@ async function runUserMessage(text) {
   text = String(text || '').trim().slice(0, 8_000);
   if (!text) return { ok: false, error: 'Message vide.' };
   const turn = rememberUserTurn(text, 'text');
+  await updateConversationRestrictions(text);
   activeAbortController?.abort();
   const isCurrentTurn = () => generation === sessionGeneration && turn === lastUserTurn;
   if (!(await hasAIProcessingConsent())) {
@@ -2090,7 +2227,7 @@ async function executeCopilotTool(call, userMessage, operationId, signal) {
   }
   const requestedVersion = Number(args.contextVersion);
   if (Number.isInteger(requestedVersion)
-    && !['inspect_current_page', 'capture_current_view', 'fill_field', 'scroll_page'].includes(call.name)
+    && !['inspect_current_page', 'capture_current_view', 'verify_expected_result', 'fill_field', 'scroll_page'].includes(call.name)
     && requestedVersion !== pageContextVersion) {
     result = { ok: false, status: 'unexpected', error: 'La version DOM a changé.' };
   } else if (call.name === 'inspect_current_page') {
@@ -2119,12 +2256,14 @@ async function executeCopilotTool(call, userMessage, operationId, signal) {
     result = await scrollVoicePage(args.direction, args.amount, args.elementId, args.contextVersion, operation);
   } else if (call.name === 'verify_expected_result') {
     const page = await currentCopilotPage(null);
+    const proof = await verifyVoiceResult(args.conditions, operation, { ok: true, pageContext: page.dom, contextVersion: page.contextVersion });
+    if (!isCurrentOperation(operation)) return cancelledOperation();
     return {
       callId: call.id,
-      status: 'ok',
+      status: proof.ok ? 'ok' : 'unexpected',
       contextVersion: page.contextVersion,
       page,
-      message: `État courant relu après l’action. Attendu : ${String(args.expectation || '').slice(0, 500)}`
+      message: proof.ok ? 'Les conditions attendues sont confirmées sur la page.' : proof.error
     };
   } else {
     return { callId: call.id, status: 'failed', contextVersion: pageContextVersion, message: 'Outil non pris en charge.' };
@@ -2148,7 +2287,6 @@ async function executeCopilotTool(call, userMessage, operationId, signal) {
     contextVersion: page.contextVersion,
     page,
     ...(result?.error ? { message: String(result.error).slice(0, 1_000) } : {}),
-    ...(result?.technicalDiagnostics ? { technicalDiagnostics: String(result.technicalDiagnostics).slice(0, 4_000) } : {}),
     ...(capture ? { capture } : {})
   };
 }
@@ -2338,7 +2476,7 @@ async function sendToGemini({
     trigger,
     onboardingPlan: sessionState.onboardingPlan,
     lang: currentLang
-  });
+  }) + '\n\n' + actionPolicyText(currentActionPolicy());
 
   const userParts = [];
   if (userMessage) {
@@ -2767,13 +2905,26 @@ async function capturePageAnalysis(tabId = sessionState.lockedTabId, operationId
 // Page Context Extraction
 // ============================================================================
 
-async function getPageContext(tabId, operation = { generation: sessionGeneration }) {
+let pageContextReads = Promise.resolve();
+let pageContextReadScope = '';
+function getPageContext(tabId, operation = { generation: sessionGeneration }) {
+  const scope = `${sessionGeneration}:${voiceSessionGeneration}:${voiceTaskRevision}`;
+  if (scope !== pageContextReadScope) {
+    pageContextReadScope = scope;
+    pageContextReads = Promise.resolve();
+  }
+  const read = pageContextReads.catch(() => {}).then(() => extractPageContext(tabId, operation));
+  pageContextReads = read;
+  return read;
+}
+
+async function extractPageContext(tabId, operation) {
   if (!isCurrentOperation(operation)) return '';
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
+      injectImmediately: true,
       func: (contextVersion, limovaOrigins) => {
-        document.documentElement.dataset.limovaContextVersion = String(contextVersion);
         // Clean up previous IDs
         document.querySelectorAll('[data-lid]').forEach(el => el.removeAttribute('data-lid'));
 
@@ -3254,7 +3405,8 @@ async function getPageContext(tabId, operation = { generation: sessionGeneration
           );
           const entry = {
             id, type: 'input', inputType, text: label,
-            zone: getZone(el), pos: getPosition(el), filled: Boolean(el.value), sensitive
+            zone: getZone(el), pos: getPosition(el), filled: Boolean(el.value), sensitive,
+            fieldKey: el.id ? `id:${sanitizeVisibleText(el.id, 160)}` : el.name ? `name:${sanitizeVisibleText(el.name, 160)}` : undefined
           };
           if (el.required) entry.required = true;
           if (isDisabled(el)) entry.disabled = true;
@@ -3417,7 +3569,7 @@ async function getPageContext(tabId, operation = { generation: sessionGeneration
           return { visible, below: rest };
         }
 
-        return {
+        const pageMap = {
           title: sanitizeVisibleText(document.title, 120),
           url: `${window.location.origin}${generalizedPath(window.location.pathname)}`,
           viewport: `${window.innerWidth}x${window.innerHeight}`,
@@ -3426,6 +3578,15 @@ async function getPageContext(tabId, operation = { generation: sessionGeneration
           readable: limovaOrigins.includes(window.location.origin) ? null : getReadableText(),
           network
         };
+        // Identical reads retain IDs and their version; network timings alone
+        // do not invalidate controls that are still present on the page.
+        const fingerprint = JSON.stringify({ ...pageMap, network: undefined });
+        const previous = window.__limovaPageMapState;
+        const version = previous?.version === contextVersion - 1 && previous.fingerprint === fingerprint
+          ? previous.version : contextVersion;
+        window.__limovaPageMapState = { fingerprint, version };
+        document.documentElement.dataset.limovaContextVersion = String(version);
+        return { ...pageMap, contextVersion: version };
       },
       args: [pageContextVersion + 1, LIMOVA_APP_ORIGINS]
     });
@@ -3433,7 +3594,7 @@ async function getPageContext(tabId, operation = { generation: sessionGeneration
     if (!isCurrentOperation(operation)) return '';
     if (results?.[0]?.result) {
       const pc = results[0].result;
-      pageContextVersion += 1;
+      pageContextVersion = Number.isSafeInteger(pc.contextVersion) ? pc.contextVersion : pageContextVersion + 1;
       lastPageElements = new Map(pc.elements.filter(el => el.id).map(el => [el.id, el]));
       pageElementSnapshots.set(pageContextVersion, new Map(lastPageElements));
       while (pageElementSnapshots.size > PAGE_ELEMENT_SNAPSHOT_LIMIT) {
@@ -3573,6 +3734,8 @@ async function getPageTechnicalDiagnostics(tabId, since = 0) {
 
 function handleResetSession() {
   const generation = ++sessionGeneration;
+  conversationActionRules = [];
+  publishActionPolicy();
   for (const controller of voiceTokenControllers) controller.abort();
   for (const controller of voiceTranscriptControllers) controller.abort();
   voiceTranscriptControllers.clear();
@@ -3606,10 +3769,12 @@ function handleResetSession() {
   voiceSessionActive = false;
   voiceSessionGeneration += 1;
   voiceTaskInstruction = '';
+  voiceTaskHasWrittenFields = false;
   voiceContextWindowId = null;
   voiceContextTabId = null;
   voicePermissionTabId = null;
   externalPopupTabs.clear();
+  saveVoiceRuntime(true);
   externalPopupFlow = null;
   if (externalPopupCloseTimer) clearTimeout(externalPopupCloseTimer);
   externalPopupCloseTimer = null;
@@ -4038,6 +4203,7 @@ async function getLiveToken(context) {
       body: JSON.stringify({
         lang: currentLang,
         autonomyMode,
+        actionPolicy: currentActionPolicy(),
         ...(context.sdp ? { sdp: context.sdp } : {}),
         trainingMode,
         // Tells the proxy this extension follows every site and handles
@@ -4072,6 +4238,7 @@ async function getLiveToken(context) {
       ok: true,
       ...data,
       autonomyMode,
+      actionPolicy: currentActionPolicy(),
       contextVersion: freshContext.contextVersion,
       visualCapture: trainingMode ? null : freshContext.visualCapture || null
     };
@@ -4095,7 +4262,8 @@ async function getFreshVoiceContext(parentOperationId = null, { capture = false,
   if (!isCurrentOperation(operation)) return cancelledOperation();
   if (!tab?.id) {
     const error = codedError('VOICE_CONTEXT_TAB_MISSING', 'Ouvre une page web pour que Charly puisse l’analyser et la piloter.');
-    Logger.error('voice', 'Voice context tab missing', error, error.code, operationId);
+    error.failureReason = voiceContextFailureReason;
+    Logger.error('voice', 'Voice context tab missing', { name: error.name, failureReason: voiceContextFailureReason }, error.code, operationId);
     throw error;
   }
 
@@ -4204,7 +4372,7 @@ async function handleUserPageInteraction(rawInteraction, sender) {
   }
 }
 
-async function storeVoiceUtterance({ role, text, utteranceId, final = true, taskInstruction, taskRevision }) {
+async function storeVoiceUtterance({ role, text, utteranceId, final = true, taskInstruction, taskRevision, permissionBoundary = false }) {
   const generation = sessionGeneration;
   if (!['user', 'assistant'].includes(role) || !/^[a-zA-Z0-9:_-]{1,160}$/.test(utteranceId || '')) return { ok: false };
   if (!(await hasAIProcessingConsent()) || generation !== sessionGeneration) return { ok: false };
@@ -4218,6 +4386,14 @@ async function storeVoiceUtterance({ role, text, utteranceId, final = true, task
   // current request (including a continuation after a pause). An idle caption
   // flush must not overwrite that request with one fragment or an old prefix.
   if (role === 'user') {
+    const prefix = utteranceId.split(':')[0] + ':';
+    const sequence = Number(utteranceId.split(':').at(-1));
+    const newerUserExists = sessionState.conversationHistory.some(item => item.role === 'user'
+      && item.voiceUtteranceId?.startsWith(prefix) && Number(item.voiceUtteranceId.split(':').at(-1)) > sequence);
+    const sealed = final || permissionBoundary;
+    if (!newerUserExists && (previous?.content !== content || (sealed && !previous?.voicePermissionSealed))) {
+      await updateConversationRestrictions(content, sealed);
+    }
     if (typeof taskInstruction === 'string' && taskRevision === voiceTaskRevision) voiceTaskInstruction = taskInstruction.trim();
     const instruction = voiceTaskInstruction || content;
     if (previous?.content !== content || lastUserTurn?.message !== instruction) rememberUserTurn(instruction, 'voice');
@@ -4235,6 +4411,9 @@ async function storeVoiceUtterance({ role, text, utteranceId, final = true, task
   sessionState.conversationHistory = sessionState.conversationHistory.slice(-CONVERSATION_HISTORY_MAX_MESSAGES);
   scheduleSave();
   const item = sessionState.conversationHistory.find(item => item.voiceUtteranceId === utteranceId);
+  if (item && role === 'user') {
+    item.voicePermissionSealed = final || permissionBoundary;
+  }
   if (final && item && item.voicePersistedText !== content) {
     item.voicePersistedText = content;
     // Stable utterance ID prevents duplicate remote turns on delivery retries.
@@ -4249,6 +4428,7 @@ async function storeVoiceTranscript(role, text) {
   if (generation !== sessionGeneration) return { ok: false };
   const content = String(text || '').trim().slice(0, 4_000);
   if (!content) return { ok: false };
+  if (role === 'user' && !trainingState.active && !evaluationState.active) await updateConversationRestrictions(content);
   Logger.event('voice', 'VOICE_TRANSCRIPT_FINALIZED', { role, characterCount: content.length, contentExported: false });
   if (trainingState.active) {
     if (role === 'user') {
@@ -4415,6 +4595,7 @@ async function getPublishedOnboardingTemplate() {
 
 function captureVoiceOperation() {
   return { generation: sessionGeneration, voiceGeneration: voiceSessionGeneration,
+    policyRevision: actionPolicyRevision,
     ...(voiceTaskRevision > 0 ? { taskRevision: voiceTaskRevision } : {}), tabId: sessionState.lockedTabId };
 }
 
@@ -4436,10 +4617,23 @@ async function proposeVoiceAction(elementId, requestedContextVersion, toolIntent
   if (!isCurrentOperation(operation)) return cancelledOperation();
   if (!sessionState.lockedTabId) return { ok: false, error: 'Aucun onglet Limova actif.' };
   if (Number.isInteger(requestedContextVersion) && requestedContextVersion !== pageContextVersion) {
-    return { ok: false, status: 'unexpected', error: 'La carte DOM a changé.', retryWithFreshContext: true };
+    const snapshot = pageElementSnapshots.get(requestedContextVersion);
+    const original = snapshot?.get(elementId);
+    if (original) {
+      await getFreshVoiceContext(null, { operation }).catch(() => null);
+      if (!isCurrentOperation(operation)) return cancelledOperation();
+      const command = resolveElementCommand(elementId, requestedContextVersion, snapshot, 'action');
+      if (command) {
+        elementId = command.id;
+        requestedContextVersion = command.contextVersion;
+      }
+    }
+    if (requestedContextVersion !== pageContextVersion) return { ok: false, status: 'unexpected',
+      failureCode: 'stale_context', error: 'La carte DOM a changé. Utilise la nouvelle carte pour retrouver la cible.', retryWithFreshContext: true,
+      pageContext: lastPageContext, contextVersion: pageContextVersion };
   }
   const element = lastPageElements.get(elementId);
-  if (!element || element.disabled) return { ok: false, error: 'Élément absent ou indisponible.' };
+  if (!element || element.disabled) return { ok: false, failureCode: element?.disabled ? 'target_disabled' : 'target_missing', error: 'Élément absent ou indisponible.' };
   const voiceTurn = lastUserTurn
     && lastUserTurn.source === 'voice'
     && Date.now() - lastUserTurn.createdAt <= ACTION_INTENT_MAX_AGE_MS
@@ -4463,6 +4657,10 @@ async function proposeVoiceAction(elementId, requestedContextVersion, toolIntent
 
 async function dismissVoicePopup(contextVersion, operation = captureVoiceOperation()) {
   if (trainingState.active || !(await hasAIProcessingConsent()) || !isCurrentOperation(operation) || !operation.tabId) return { ok: false };
+  const permission = authorizationFor(['navigate']);
+  if (permission === 'deny') return deniedByUser();
+  if (permission === 'confirm' && !operation.userApproved) return requestActionApproval({ kind: 'popup', label: 'Fermer le sélecteur temporaire', risk: 'low', operation },
+    () => dismissVoicePopup(contextVersion, { ...operation, userApproved: true }));
   if (contextVersion !== pageContextVersion) return { ok: false, status: 'unexpected', retryWithFreshContext: true, error: 'La carte DOM a changé.' };
   const result = await sendContentMessage(operation.tabId, {
     type: 'DISMISS_TRANSIENT_POPUP', contextVersion, taskRevision: operation.taskRevision
@@ -4477,11 +4675,18 @@ async function dismissVoicePopup(contextVersion, operation = captureVoiceOperati
 
 async function setVoiceControlState(elementId, checked, contextVersion, targetLabel) {
   if (typeof checked !== 'boolean') return { ok: false, error: 'État coché requis.' };
+  if (Number.isInteger(contextVersion) && contextVersion !== pageContextVersion) {
+    const command = resolveElementCommand(elementId, contextVersion, pageElementSnapshots.get(contextVersion), 'action');
+    if (!command) return { ok: false, status: 'unexpected', retryWithFreshContext: true, failureCode: 'stale_context',
+      pageContext: lastPageContext, contextVersion: pageContextVersion, error: 'Le contrôle a changé. Utilise son identifiant actuel.' };
+    elementId = command.id;
+    contextVersion = command.contextVersion;
+  }
   const element = lastPageElements.get(elementId);
   if (!element || !['checkbox', 'radio', 'toggle'].includes(element.type)) return { ok: false, error: 'La cible n’est pas un contrôle de sélection.' };
   const label = normalizeActionLanguage(targetLabel);
   const candidates = [...lastPageElements.values()].filter(candidate => ['checkbox', 'radio', 'toggle'].includes(candidate.type)
-    && label && semanticTargetLabels(candidate).includes(label));
+    && label && fieldMatchesTargetLabel(candidate, targetLabel));
   if (candidates.length !== 1 || candidates[0].id !== elementId) return { ok: false, clarificationRequired: true,
     error: 'Le contrôle demandé n’est pas identifié de façon unique. Précise son libellé ou son contexte.' };
   return proposeVoiceAction(elementId, contextVersion, { explicitRequest: true, targetLabel, desiredChecked: checked });
@@ -4528,16 +4733,23 @@ async function selectVoiceControl(targetLabel, checked) {
     pageContext: `${String(proof.pageContext || '').split('\n').slice(0, 4).join('\n')}\n[contrôle vérifié]\n${target.text}: ${checked ? 'coché' : 'décoché'}.\nLa sélection est ${proof.ok ? 'confirmée' : 'non confirmée'} ; le contenu des rendez-vous n’a pas été vérifié par cette opération.` };
 }
 
-async function verifyVoiceResult(conditions) {
-  const operation = captureVoiceOperation();
-  const fresh = await getFreshVoiceContext(null, { operation });
+async function verifyVoiceResult(conditions, operation = captureVoiceOperation(), currentPage = null) {
+  const fresh = currentPage || await getFreshVoiceContext(null, { operation });
   if (!fresh.ok || !isCurrentOperation(operation)) return fresh;
   const valid = Array.isArray(conditions) && conditions.length > 0 && conditions.length <= 10;
   const tab = await chrome.tabs.get(sessionState.lockedTabId).catch(() => null);
   if (!isCurrentOperation(operation)) return cancelledOperation();
+  const texts = valid ? conditions.filter(condition => condition?.kind === 'text_present' && typeof condition.text === 'string' && condition.text.trim() && condition.text.length <= 500).map(condition => condition.text) : [];
+  const observed = texts.length ? await sendContentMessage(sessionState.lockedTabId, {
+    type: 'VERIFY_VISIBLE_TEXTS', contextVersion: fresh.contextVersion, texts
+  }, true, operation).catch(() => null) : null;
+  if (!isCurrentOperation(operation)) return cancelledOperation();
   const checks = valid ? conditions.map(condition => {
     if (condition?.kind === 'text_present' && typeof condition.text === 'string' && condition.text.trim()) {
-      return { kind: condition.kind, matched: fresh.pageContext.toLocaleLowerCase().includes(condition.text.trim().toLocaleLowerCase()) };
+      const index = texts.indexOf(condition.text);
+      return { kind: condition.kind, matched: observed?.ok && Array.isArray(observed.matches)
+        ? index >= 0 && observed.matches[index] === true
+        : fresh.pageContext.toLocaleLowerCase().includes(condition.text.trim().toLocaleLowerCase()) };
     }
     if (condition?.kind === 'url_path' && typeof condition.path === 'string' && condition.path.startsWith('/')) {
       let path; try { path = new URL(tab?.url).pathname; } catch (_) {}
@@ -4602,7 +4814,9 @@ async function scrollVoicePage(rawDirection, rawAmount, rawElementId, requestedC
     return { ok: false, status: 'unexpected', error: 'La zone de défilement n’existe plus.', retryWithFreshContext: true };
   }
 
-  if (autonomyMode === 'ask' && !operation.userApproved) {
+  const scrollPermission = authorizationFor(['scroll']);
+  if (scrollPermission === 'deny') return deniedByUser();
+  if (scrollPermission === 'confirm' && !operation.userApproved) {
     return requestActionApproval({ kind: 'scroll', label: 'Faire défiler la page', risk: 'low', operation },
       () => scrollVoicePage(rawDirection, rawAmount, rawElementId, requestedContextVersion, { ...operation, userApproved: true }));
   }
@@ -4640,7 +4854,7 @@ async function scrollVoicePage(rawDirection, rawAmount, rawElementId, requestedC
   };
 }
 
-const WRITABLE_TEXT_INPUT_TYPES = new Set(['text', 'textarea', 'email', 'search', 'tel', 'url', 'number', 'date', 'time', 'datetime-local']);
+const WRITABLE_TEXT_INPUT_TYPES = new Set(['text', 'textarea', 'email', 'search', 'tel', 'url', 'number', 'date', 'time', 'datetime-local', 'select']);
 
 function isWritableTextElement(element) {
   return element?.type === 'input'
@@ -4658,7 +4872,7 @@ function fieldMatchesTargetLabel(element, targetLabel) {
     || (label.length >= 4 && declared.includes(label)));
 }
 
-function resolveCurrentTextField(elementId, requestedVersion, targetLabel = '') {
+function resolveCurrentTextField(elementId, requestedVersion, targetLabel = '', explicitVersion = false) {
   const requestedSnapshot = pageElementSnapshots.get(requestedVersion);
   const original = requestedSnapshot?.get(elementId)
     || (requestedVersion === pageContextVersion ? lastPageElements.get(elementId) : null);
@@ -4666,12 +4880,9 @@ function resolveCurrentTextField(elementId, requestedVersion, targetLabel = '') 
   const writableFields = [...lastPageElements.entries()].filter(([, candidate]) => isWritableTextElement(candidate));
 
   if (requestedVersion === pageContextVersion && isWritableTextElement(currentExact)) {
-    const normalizedExactLabel = normalizeActionLanguage(currentExact.text);
-    const sameLabelFields = normalizedExactLabel
-      ? writableFields.filter(([, candidate]) => normalizeActionLanguage(candidate.text) === normalizedExactLabel)
-      : [];
-    if (sameLabelFields.length > 1) {
-      return { id: null, element: currentExact, reason: 'ambiguous_fields', candidateCount: sameLabelFields.length };
+    // The fresh ID already disambiguates repeated labels (e.g. two dates).
+    if (!explicitVersion && writableFields.filter(([, candidate]) => normalizeActionLanguage(candidate.text) === normalizeActionLanguage(currentExact.text)).length > 1) {
+      return { id: null, element: currentExact, reason: 'ambiguous_fields', candidateCount: writableFields.length };
     }
     if (!targetLabel || fieldMatchesTargetLabel(currentExact, targetLabel)) {
       return { id: elementId, element: currentExact, reason: 'exact', candidateCount: 1 };
@@ -4741,11 +4952,13 @@ async function typeVoiceText(elementId, rawText, requestedContextVersion, target
     }, operationId, failureCode, operation);
   };
 
-  if (Number.isInteger(requestedContextVersion) && requestedContextVersion !== pageContextVersion) {
+  if (requestedVersion !== pageContextVersion && !pageElementSnapshots.has(requestedVersion)) {
     await getFreshVoiceContext(operationId, { operation }).catch(() => null);
     if (!isCurrentOperation(operation)) return cancelledOperation();
+    if (!targetLabel) return rejectWithFreshContext('La cible de l’ancienne carte ne peut plus être identifiée.', {
+      failureCode: 'stale_context', clarificationRequired: true
+    });
   }
-
   const requestedElement = pageElementSnapshots.get(requestedVersion)?.get(elementId)
     || (requestedVersion === pageContextVersion ? lastPageElements.get(elementId) : null);
   if (requestedElement?.type === 'input') {
@@ -4756,7 +4969,7 @@ async function typeVoiceText(elementId, rawText, requestedContextVersion, target
         failureCode: 'sensitive_field'
       });
     }
-    if (requestedElement.disabled) {
+    if (requestedVersion === pageContextVersion && requestedElement.disabled) {
       return rejectWithFreshContext('Le champ demandé est absent ou indisponible.', {
         element: requestedElement,
         failureCode: 'field_unavailable'
@@ -4770,11 +4983,11 @@ async function typeVoiceText(elementId, rawText, requestedContextVersion, target
     }
   }
 
-  let resolution = resolveCurrentTextField(elementId, requestedVersion, targetLabel);
+  let resolution = resolveCurrentTextField(elementId, requestedVersion, targetLabel, Number.isInteger(requestedContextVersion));
   if (!resolution.id && resolution.candidateCount === 0) {
     const fresh = await getFreshVoiceContext(operationId, { operation }).catch(() => null);
     if (!isCurrentOperation(operation)) return cancelledOperation();
-    if (fresh?.ok) resolution = resolveCurrentTextField(elementId, requestedVersion, targetLabel);
+    if (fresh?.ok) resolution = resolveCurrentTextField(elementId, requestedVersion, targetLabel, Number.isInteger(requestedContextVersion));
   }
   const element = resolution.element;
   if (!resolution.id || !element) {
@@ -4818,7 +5031,9 @@ async function typeVoiceText(elementId, rawText, requestedContextVersion, target
     return rejectWithFreshContext('Le texte dicté est trop long. Demande une version plus courte.', { element, clarificationRequired: true, failureCode: 'field_length_limit' });
   }
 
-  if (autonomyMode === 'ask' && !operation.userApproved) {
+  const inputPermission = authorizationFor(['fill']);
+  if (inputPermission === 'deny') return deniedByUser();
+  if (inputPermission === 'confirm' && !operation.userApproved) {
     const approvedVersion = pageContextVersion;
     return requestActionApproval({ kind: 'text_input', elementId: resolvedElementId, label: `Renseigner « ${element.text || targetLabel || 'ce champ'} »`, detail: text,
       risk: 'low', operation, operationId }, () => typeVoiceText(resolvedElementId, text, approvedVersion, targetLabel || element.text, { ...operation, userApproved: true }));
@@ -4845,6 +5060,7 @@ async function typeVoiceText(elementId, rawText, requestedContextVersion, target
   }
   if (!isCurrentOperation(operation)) return cancelledOperation();
   let executedElementId = resolvedElementId;
+  if (result?.failureCode === 'action_policy_changed') return result;
   if (result?.ok !== true) {
     Logger.warn('action', 'Initial text input attempt rejected by page', {
       elementId: resolvedElementId,
@@ -4854,6 +5070,9 @@ async function typeVoiceText(elementId, rawText, requestedContextVersion, target
       error: String(result?.error || '').slice(0, 160),
       status: result?.status || 'unexpected'
     }, 'TEXT_INPUT_INITIAL_ATTEMPT_FAILED', operationId);
+    if (['invalid_field_value', 'ambiguous_field', 'sensitive_field', 'unsupported_field_type', 'missing_text', 'field_length_limit'].includes(result?.failureCode)) {
+      return rejectWithFreshContext(result.error, { element, status: 'blocked', clarificationRequired: true, failureCode: result.failureCode });
+    }
     const recovery = await refreshAndRetryElementCommand({
       requestedId: resolvedElementId,
       expectedContextVersion: pageContextVersion,
@@ -4882,9 +5101,13 @@ async function typeVoiceText(elementId, rawText, requestedContextVersion, target
         status: 'unexpected',
         clarificationRequired: Boolean(result?.clarificationRequired),
         error,
-        failureCode: textInputFailureCode(error)
+        failureCode: safeFailureReason(recovery?.result?.failureCode || result?.failureCode) || textInputFailureCode(error)
       }, operationId, 'text_input_retry_failed', operation);
     }
+  }
+  if (result?.ok === true && voiceSessionActive && lastUserTurn?.source === 'voice') {
+    voiceTaskHasWrittenFields = true;
+    saveVoiceRuntime();
   }
   Logger.event('action', result?.ok === true ? 'TEXT_INPUT_SUCCEEDED' : 'TEXT_INPUT_FAILED', {
     elementId: executedElementId,
@@ -4971,14 +5194,7 @@ function resolveElementCommand(
     return { id: requestedId, contextVersion: currentContextVersion };
   }
 
-  const candidates = [...currentElements.entries()].filter(([, candidate]) =>
-    candidate.type === original.type
-    && candidate.text === original.text
-    && (original.zone || '') === (candidate.zone || '')
-    && (original.section || '') === (candidate.section || '')
-    && (original.hrefPath || '') === (candidate.hrefPath || '')
-    && (original.inputType || '') === (candidate.inputType || '')
-  );
+  const candidates = matchingElementEntries(original, currentElements);
   if (candidates.length !== 1) {
     Logger.warn('action', 'Stale element command could not be remapped safely', {
       commandType,
@@ -5061,6 +5277,7 @@ async function refreshAndRetryElementCommand({
 }
 
 function textInputFailureCode(error, fallback = 'field_unavailable') {
+  if (fallback !== 'field_unavailable' && safeFailureReason(fallback)) return fallback;
   const value = String(error || '');
   if (/annulé/i.test(value)) return 'framework_reverted_input';
   if (/sensible/i.test(value)) return 'sensitive_field';
@@ -5243,7 +5460,6 @@ function isStrictExplicitRequest(intent, { toolExplicitRequest = false, toolTarg
 // A model's explicitRequest flag alone is never enough for this exception.
 const SAVE_CONTROL = /^(?:enregistrer|sauvegarder|save|guardar)(?: (?:les modifications|les changements|le brouillon|changes|draft|cambios))?$/;
 const SAVE_VERB = /\b(?:enregistre|enregistrer|sauvegarde|sauvegarder|save|guarda|guardar)\b/;
-const SAVE_HOLD = /\b(?:ne pas|ne jamais)\s+(?:enregistr\w*|sauvegard\w*)\b|\b(?:ne|n)\b.{0,30}\b(?:enregistre\w*|sauvegard\w*|save|guard\w*)\b.{0,25}\b(?:pas|jamais)\b|\b(?:sans|without|avant de|avant d|before)\b.{0,20}\b(?:enregistr\w*|sauvegard\w*|saving|save|guardar)\b|\b(?:do not|don t|no|never)\s+(?:save|guarda\w*)\b|\b(?:attends?|wait)\b/;
 const SAVE_INFORMATION_QUERY = /^(?:comment|pourquoi|explique|how|why|explain|como|a quoi|qu est ce|que se passe|what happens|dis moi comment|est ce que|peux tu m expliquer|tu peux m expliquer|can you explain)\b/;
 const SAVE_NEGATED_TASK = /\b(?:ne|n)\b.{0,20}\b(?:cree|creer|ajoute|ajouter|modifie|modifier|deplace|deplacer|planifie|programme)\b.{0,15}\b(?:pas|jamais)\b|\b(?:ne pas|ne jamais|do not|don t|never)\s+(?:cree\w*|ajout\w*|modifi\w*|create|add|edit|update|schedule)\b/;
 const SAVE_DANGERS = /\b(?:paiement|payer|payment|pay|achat|purchase|carte bancaire|credit card|facturation|billing|abonnement|subscription|publier|publish|autoriser|authorize|permission|mot de passe|password|invite|inviter|invitation|envoyer|send|supprimer|delete)\b/;
@@ -5261,7 +5477,7 @@ function isInformationRequest(message) {
 function isDelegatedFullAction(element, userMessage, toolExplicitRequest, source) {
   if (autonomyMode !== 'full' || !toolExplicitRequest || source !== 'voice' || isInformationRequest(userMessage)) return false;
   const request = normalizeActionLanguage(userMessage);
-  if (SAVE_HOLD.test(request) || SAVE_NEGATED_TASK.test(request)) return false;
+  if (authorizationFor(actionCategories(element), 'low', userMessage) === 'deny' || SAVE_NEGATED_TASK.test(request)) return false;
   const task = /\b(?:cree|creer|crees|ajoute|ajouter|modifie|modifier|deplace|deplacer|mets|mettre|planifie|programme|organise|bloque|reserver|reserve|remplis|remplir|ecris|redige|fais|faire|enregistre|sauvegarde|create|add|edit|update|schedule|fill|save|crea|anade|modifica|guardar)\b/.test(request);
   const target = normalizeActionLanguage(`${element.text || ''} ${(element.aliases || []).join(' ')} ${element.section || ''}`);
   const protectedTarget = SAVE_DANGERS.test(target)
@@ -5277,7 +5493,7 @@ function isPlainSaveControl(element) {
 function requestedSave(element, userMessage, pageContext) {
   if (!isPlainSaveControl(element)) return false;
   const request = normalizeActionLanguage(userMessage);
-  if (!request || SAVE_HOLD.test(request) || SAVE_NEGATED_TASK.test(request)
+  if (!request || authorizationFor(['save'], 'low', userMessage) === 'deny' || SAVE_NEGATED_TASK.test(request)
     || isInformationRequest(request)) return false;
   const target = normalizeActionLanguage(`${element.text} ${(element.aliases || []).join(' ')} ${element.section || ''}`);
   if (SAVE_DANGERS.test(target)) return false;
@@ -5311,7 +5527,7 @@ function classifyActionRisk(element, {
       ? { level: 'low', label, reason: 'explicit_state_control' }
       : { level: 'sensitive', label, reason: 'state_control_requires_confirmation' };
   }
-  if (isPlainSaveControl(element) && (SAVE_HOLD.test(normalizeActionLanguage(userMessage)) || SAVE_NEGATED_TASK.test(normalizeActionLanguage(userMessage)))) {
+  if (isPlainSaveControl(element) && (authorizationFor(['save'], 'low', userMessage) === 'deny' || SAVE_NEGATED_TASK.test(normalizeActionLanguage(userMessage)))) {
     return { level: 'sensitive', label, reason: 'save_explicitly_withheld' };
   }
   if (isPlainSaveControl(element) && isInformationRequest(userMessage)) return { level: 'sensitive', label, reason: 'save_requires_confirmation' };
@@ -5385,8 +5601,11 @@ function repeatedRejectedAction(intent, element, userMessage) {
 }
 
 async function proposeOrExecuteAction(elementId, userMessage, options = {}) {
-  const operation = options.operation || { generation: sessionGeneration, tabId: sessionState.lockedTabId };
+  const operation = options.operation || { generation: sessionGeneration, tabId: sessionState.lockedTabId, policyRevision: actionPolicyRevision };
   if (!isCurrentOperation(operation)) return cancelledOperation();
+  const latestSpeech = [...sessionState.conversationHistory].reverse().find(item => item.role === 'user');
+  if (lastUserTurn?.source === 'voice' && lastUserTurn.message === userMessage && latestSpeech?.voicePermissionSealed
+      && restrictionChanges(latestSpeech.content).some(change => change.decision === 'allow')) userMessage = latestSpeech.content;
   if (!sessionState.lockedTabId) return { ok: false, error: 'Aucun onglet Limova actif.' };
   const operationId = Logger.createOperationId('action');
   const requestedContextVersion = Number(options.requestedContextVersion);
@@ -5421,6 +5640,15 @@ async function proposeOrExecuteAction(elementId, userMessage, options = {}) {
     ))
   );
   const toolExplicitRequest = options.toolExplicitRequest === true && toolTargetMatched;
+  if (declaredTarget && !toolTargetMatched) {
+    // Target ambiguity is not an authorization problem. Recover the map instead
+    // of asking the member to approve an unidentified or mismatched control.
+    if (repeatedRejectedAction(intent, element, userMessage)) return { ok: false, status: 'blocked',
+      failureCode: 'target_label_mismatch', clarificationRequired: true, retryWithFreshContext: false,
+      error: 'La même cible reste incohérente après relecture. Choisis une autre cible ou demande une précision sur l’élément, sans demander une autorisation.' };
+    return enrichBlockedActionWithFreshContext({ ok: false, status: 'unexpected', failureCode: 'target_label_mismatch',
+      error: 'Le libellé de la cible ne correspond pas au contrôle actuel. Retrouve la bonne cible dans la carte fraîche.' }, operationId, 'target_label_mismatch', operation);
+  }
   const explicitRequest = intent.explicit || toolExplicitRequest;
   const confirmedSendTarget = sendTargetConfirmed(userMessage, element, { toolTargetMatched, intent });
   const strictExplicitRequest = confirmedSendTarget
@@ -5522,7 +5750,10 @@ async function proposeOrExecuteAction(elementId, userMessage, options = {}) {
     ...safeElementDiagnostic(element)
   }, operationId);
 
-  if (risk.reason === 'save_explicitly_withheld') return { ok: false, cancelled: true, status: 'cancelled' };
+  const actionTypes = actionCategories(element);
+  const decision = authorizationFor(actionTypes, risk.level === 'sensitive' ? 'sensitive' : 'low', userMessage);
+  if (decision === 'deny') return deniedByUser();
+  if (risk.reason === 'save_explicitly_withheld' && decision !== 'confirm') return { ok: false, cancelled: true, status: 'cancelled' };
   const action = {
     elementId, contextVersion: pageContextVersion, label: risk.label,
     risk: risk.level, targetDescriptor: element, operationId,
@@ -5534,9 +5765,26 @@ async function proposeOrExecuteAction(elementId, userMessage, options = {}) {
   }
   const consequential = element.buttonType === 'submit'
     || /supprim|delete|remove|payer|payment|achat|buy|purchase|send|envoyer|publish|publier|autoriser|authorize|allow|grant|confirmer|confirm|valider|submit|invite|déconnect|disconnect|revoke|révoqu/i.test(String(element.text || ''));
-  const approve = risk.reason === 'save_requires_confirmation' || autonomyMode === 'ask'
-    || (autonomyMode === 'balanced' && (risk.level === 'sensitive' || (consequential && risk.reason !== 'requested_save')))
-    || (autonomyMode === 'full' && risk.level === 'sensitive' && !strictExplicitRequest && !delegatedFullAction);
+  // The full-access choice controls ordinary Save too. A polite question or
+  // lexical mismatch must not force balanced-mode approval in full access.
+  const fullOrdinarySave = autonomyMode === 'full' && intent.source === 'voice' && toolExplicitRequest && isPlainSaveControl(element)
+    && (voiceTaskHasWrittenFields || requestedSave(element, userMessage, lastPageContext))
+    && (voiceTaskHasWrittenFields || !SAVE_DANGERS.test(normalizeActionLanguage(`${element.text} ${element.section || ''} ${lastPageContext.split('\n').slice(0, 3).join(' ')}`)));
+  const actionableRequest = !isInformationRequest(userMessage) && /\b(?:ouvre|ouvrir|affiche|afficher|montre|cherche|recherche|clique|selectionne|cree|creer|ajoute|modifie|remplis|ecris|enregistre|sauvegarde|envoie|envoyer|paye|payer|supprime|publie|autorise|connecte|je veux|je voudrais|j aimerais|tu peux|peux tu|open|show|find|create|fill|send|save|delete|pay)\b/.test(normalizeActionLanguage(userMessage));
+  const targetRisk = SAVE_DANGERS.test(normalizeActionLanguage(`${element.text} ${element.section || ''}`));
+  const requestedCategories = actionCategories({ text: userMessage });
+  const requestedRisk = actionTypes.some(type => requestedCategories.includes(type));
+  const fullToolAction = toolTargetMatched && actionableRequest && (!targetRisk || requestedRisk)
+    && (!isPlainSaveControl(element) || voiceTaskHasWrittenFields || requestedSave(element, userMessage, lastPageContext))
+    && !(isPlainSaveControl(element) && SAVE_DANGERS.test(normalizeActionLanguage(lastPageContext.split('\n').slice(0, 3).join(' '))));
+  if (autonomyMode === 'full' && risk.level === 'sensitive' && decision !== 'confirm'
+      && ((isInformationRequest(userMessage) && !voiceTaskHasWrittenFields)
+        || (!strictExplicitRequest && !delegatedFullAction && !fullOrdinarySave && !fullToolAction))) {
+    return enrichBlockedActionWithFreshContext({ ok: false, status: 'blocked', clarificationRequired: true,
+      failureCode: 'intent_target_mismatch', error: 'Cette cible n’est pas reliée à la demande actuelle. Relis la page et la consigne ; ne demande pas une approbation pour contourner cette ambiguïté.' }, operationId, 'intent_target_mismatch', operation);
+  }
+  const effectiveRisk = risk.level === 'sensitive' || (consequential && risk.reason !== 'requested_save') ? 'sensitive' : 'low';
+  const approve = authorizationFor(actionTypes, effectiveRisk, userMessage) === 'confirm';
   if (approve) return requestActionApproval(action, () => executeElementAction(action));
   return executeElementAction(action);
 }
@@ -5646,8 +5894,19 @@ async function executeElementAction(action) {
     result = { ok: false, failureCode: 'content_script_unavailable', error: 'La page Limova ne répond plus.' };
   }
   if (!isCurrentOperation(operation)) return result?.ok === true ? reportClickOpenedFollowedTab() : cancelledOperation();
+  if (result?.failureCode === 'action_policy_changed') return result;
   if (result?.ok !== true) {
-    const recovery = await refreshAndRetryElementCommand({
+    let mayRetry = true;
+    if (result?.failureCode === 'target_occluded') {
+      // Close only a detected transient selector, never the surrounding editor.
+      const dismissed = await sendContentMessage(operation.tabId, {
+        type: 'DISMISS_TRANSIENT_POPUP', contextVersion: pageContextVersion,
+        ...(operation.taskRevision === undefined ? {} : { taskRevision: operation.taskRevision })
+      }, true, operation).catch(() => null);
+      if (!isCurrentOperation(operation)) return cancelledOperation();
+      mayRetry = dismissed?.dismissed === true;
+    }
+    const recovery = mayRetry ? await refreshAndRetryElementCommand({
       requestedId: activeAction.elementId,
       expectedContextVersion: activeAction.contextVersion,
       descriptor: activeAction.targetDescriptor,
@@ -5656,7 +5915,7 @@ async function executeElementAction(action) {
         ...(typeof action.desiredChecked === 'boolean' ? { desiredChecked: action.desiredChecked } : {}) },
       operationId: activeAction.operationId,
       operation
-    }).catch(() => null);
+    }).catch(() => null) : null;
     if (!isCurrentOperation(operation)) return cancelledOperation();
     if (recovery?.result?.ok === true) {
       result = recovery.result;
@@ -5687,9 +5946,12 @@ async function executeElementAction(action) {
     let refreshedContext = await getPageContext(operation.tabId, operation).catch(() => '');
     if (!isCurrentOperation(operation)) return reportClickOpenedFollowedTab();
     if (!result.fieldFocused && (!refreshedContext || comparable(contextBeforeClick) === comparable(refreshedContext))) {
-      await new Promise(resolve => setTimeout(resolve, 700));
-      if (!isCurrentOperation(operation)) return reportClickOpenedFollowedTab();
-      refreshedContext = await getPageContext(operation.tabId, operation).catch(() => '');
+      for (const delay of [250, 450, 700]) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (!isCurrentOperation(operation)) return reportClickOpenedFollowedTab();
+        refreshedContext = await getPageContext(operation.tabId, operation).catch(() => '');
+        if (refreshedContext && comparable(contextBeforeClick) !== comparable(refreshedContext)) break;
+      }
     }
     if (!isCurrentOperation(operation)) return reportClickOpenedFollowedTab();
     const technical = await getPageTechnicalDiagnostics(operation.tabId, actionStartedAt);
@@ -5748,7 +6010,9 @@ async function executeElementAction(action) {
   analytics.track('action_executed', {
     result: actionResultCode === 'ACTION_EXECUTED' ? 'executed' : actionResultCode === 'ACTION_EFFECT_UNVERIFIED' ? 'unverified' : 'failed',
     interaction_mode: result?.interactionMode || '',
-    risk: activeAction.risk || ''
+    risk: activeAction.risk || '',
+    duration_ms: Date.now() - actionStartedAt,
+    ...(result?.ok !== true ? { failure_reason: actionFailureCode(result) } : {})
   });
   Logger.event('action', actionResultCode, {
     elementId: activeAction.elementId,
@@ -5796,6 +6060,10 @@ async function enrichBlockedActionWithFreshContext(payload, operationId, reason,
 
 async function sendContentMessage(tabId, message, allowRepair = true, operation = { generation: sessionGeneration }) {
   if (!isCurrentOperation(operation)) return cancelledOperation();
+  if (['EXECUTE_ELEMENT_ACTION', 'TYPE_ELEMENT_TEXT', 'EXECUTE_PAGE_SCROLL', 'DISMISS_TRANSIENT_POPUP'].includes(message?.type)) {
+    if (operation.policyRevision !== undefined && operation.policyRevision !== actionPolicyRevision) return changedActionPolicy();
+    message = { ...message, policyRevision: actionPolicyRevision };
+  }
   if (operation.taskRevision !== undefined && ['EXECUTE_ELEMENT_ACTION', 'TYPE_ELEMENT_TEXT', 'EXECUTE_PAGE_SCROLL'].includes(message?.type)) {
     message = { ...message, taskRevision: operation.taskRevision };
   }
@@ -5811,12 +6079,23 @@ async function sendContentMessage(tabId, message, allowRepair = true, operation 
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
-        files: ['src/content/content.js']
+        files: ['src/content/content.js'],
+        injectImmediately: true
       });
       if (!isCurrentOperation(operation)) return cancelledOperation();
-      Logger.event('content_script', 'CONTENT_SCRIPT_REPAIR_SUCCEEDED', { tabId, messageType: message?.type || 'unknown' });
+      // Injection can complete in a document that is already being replaced.
+      // Report success only after a read-only handshake reaches the listener.
+      let ready = false;
+      for (const delay of [0, 100, 250]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (!isCurrentOperation(operation)) return cancelledOperation();
+        const ping = await chrome.tabs.sendMessage(tabId, { type: 'DIAGNOSTIC_PING' }).catch(() => null);
+        if (ping?.ok === true) { ready = true; break; }
+      }
+      if (!ready) throw new Error('Content script unavailable during navigation');
       const mutatingMessage = ['EXECUTE_ELEMENT_ACTION', 'TYPE_ELEMENT_TEXT', 'EXECUTE_PAGE_SCROLL'].includes(message?.type);
       if (mutatingMessage) {
+        Logger.event('content_script', 'CONTENT_SCRIPT_REPAIR_SUCCEEDED', { tabId, messageType: message?.type || 'unknown' });
         // IDs belong to the DOM map created before the repair. Never replay a
         // mutating command blindly: the caller must rebuild and remap first.
         return {
@@ -5826,7 +6105,10 @@ async function sendContentMessage(tabId, message, allowRepair = true, operation 
           error: 'Le pilote de page a été restauré ; la cible doit être relue avant l’action.'
         };
       }
-      return await chrome.tabs.sendMessage(tabId, message);
+      const response = await chrome.tabs.sendMessage(tabId, message);
+      if (!isCurrentOperation(operation)) return cancelledOperation();
+      Logger.event('content_script', 'CONTENT_SCRIPT_REPAIR_SUCCEEDED', { tabId, messageType: message?.type || 'unknown' });
+      return response;
     } catch (repairError) {
       if (!isCurrentOperation(operation)) return cancelledOperation();
       const failureReason = await contentScriptRepairFailureReason(tabId, repairError);
@@ -5845,6 +6127,7 @@ async function sendContentMessage(tabId, message, allowRepair = true, operation 
         stack: repairError?.stack,
         failureReason
       }, 'CONTENT_SCRIPT_REPAIR_FAILED');
+      repairError.failureReason = failureReason;
       throw repairError;
     }
   }
@@ -5895,7 +6178,7 @@ function cancelPendingAction(actionId, reason = 'cancelled') {
   pendingActions.delete(actionId);
   clearTimeout(action.timer);
   action.operation.signal?.removeEventListener('abort', action.abortListener);
-  action.resolve({ ok: false, cancelled: true, status: 'cancelled', reason });
+  action.resolve(reason === 'action_policy_changed' ? changedActionPolicy() : { ok: false, cancelled: true, status: 'cancelled', reason });
   Logger.event('action', 'ACTION_CANCELLED', { actionId, elementId: action.elementId }, action.operationId);
   broadcastToSidebar({ type: 'ACTION_APPROVAL_RESOLVED', actionId, cancelled: true });
   return { ok: true, cancelled: true };
@@ -5946,10 +6229,12 @@ function pauseWhileSidebarClosed() {
   voiceSessionActive = false;
   voiceSessionGeneration += 1;
   voiceTaskInstruction = '';
+  voiceTaskHasWrittenFields = false;
   voiceContextWindowId = null;
   voiceContextTabId = null;
   voicePermissionTabId = null;
   for (const tabId of [...presenceTabs]) hideAgentPresence(tabId);
+  saveVoiceRuntime(true);
   for (const tabId of highlightTabs) {
     if (tabId !== sessionState.lockedTabId) chrome.tabs.sendMessage(tabId, { type: 'CLEAR_ASSISTANT_OVERLAYS' }).catch(() => {});
   }
@@ -6027,6 +6312,23 @@ function waitForTabLoaded(tabId, timeout = 30_000, { afterNavigation = false } =
   });
 }
 
+async function waitForUsablePage(tabId, operation, { previousUrl, requestedUrl, timeout = 6000 } = {}) {
+  const deadline = Date.now() + timeout;
+  do {
+    if (!isCurrentOperation(operation)) return false;
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return false;
+    const documentState = await chrome.scripting.executeScript({ target: { tabId }, injectImmediately: true,
+      func: () => ({ url: location.href, usable: Boolean(document.body?.children.length) && document.readyState !== 'loading' })
+    }).then(results => results?.[0]?.result).catch(() => null);
+    // The old document may still be readable immediately after tabs.update.
+    const committed = !previousUrl || requestedUrl === previousUrl || documentState?.url !== previousUrl;
+    if (documentState?.usable && committed && isWebPageUrl(documentState.url) && documentState.url === tab.url) return true;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  } while (Date.now() < deadline);
+  return false;
+}
+
 // The tab the extension just brought to the front becomes Charly's tab, and
 // the side panel stops warning about a wrong tab.
 function moveAssistantToTab(tabId, previousTabId) {
@@ -6054,18 +6356,22 @@ function normalizeRequestedPageUrl(rawUrl) {
 }
 
 async function openPageForUser(rawUrl, { newTab = false, userApproved = false } = {}) {
-  const operation = { generation: sessionGeneration, voiceGeneration: voiceSessionGeneration, taskRevision: voiceTaskRevision };
+  const operation = { generation: sessionGeneration, voiceGeneration: voiceSessionGeneration, taskRevision: voiceTaskRevision, policyRevision: actionPolicyRevision };
   const url = normalizeRequestedPageUrl(rawUrl);
   if (!url) return { ok: false, error: 'Adresse web invalide. Donne une adresse comme lemonde.fr.' };
   if (!(await hasAIProcessingConsent())) return { ok: false, consentRequired: true };
   const current = voiceContextWindowId != null ? await getVoiceContextTab() : (await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []))[0];
   if (!isCurrentOperation(operation)) return cancelledOperation();
-  if (autonomyMode === 'ask' && !userApproved) {
+  const navigationPermission = authorizationFor(['navigate']);
+  if (navigationPermission === 'deny') return deniedByUser();
+  if (navigationPermission === 'confirm' && !userApproved) {
     return requestActionApproval({ kind: 'navigation', label: `Ouvrir ${privacySafeUrl(url)}`, risk: 'low', operation },
       () => openPageForUser(rawUrl, { newTab, userApproved: true }));
   }
   const keepCurrent = newTab || !current?.id || isLimovaUrl(current.url);
+  if (operation.policyRevision !== actionPolicyRevision) return changedActionPolicy();
   let tab;
+  let pageReady = false;
   tabOpeningsInProgress += 1;
   try {
     if (keepCurrent) {
@@ -6083,11 +6389,13 @@ async function openPageForUser(rawUrl, { newTab = false, userApproved = false } 
     if (!isCurrentOperation(operation)) return cancelledOperation();
     moveAssistantToTab(tab.id, current?.id);
     Logger.event('navigation', 'PAGE_OPENED_FOR_USER', { origin: new URL(url).origin, newTab: keepCurrent });
-    await waitForTabLoaded(tab.id, 12_000, { afterNavigation: !keepCurrent });
+    pageReady = await waitForUsablePage(tab.id, operation, { previousUrl: keepCurrent ? null : current?.url, requestedUrl: url });
   } finally {
     tabOpeningsInProgress -= 1;
   }
   if (!isCurrentOperation(operation)) return cancelledOperation();
+  if (!pageReady) return { ok: true, opened: true, retryWithFreshContext: true,
+    error: 'La navigation est lancée ; attends que le nouveau document soit prêt avant de poursuivre.' };
   await ensureContentScript(tab.id).catch(() => {});
   try {
     return await getFreshVoiceContext(null, { capture: true, operation: { ...operation, tabId: tab.id } });
@@ -6102,12 +6410,14 @@ async function sendComposeRequest(tabId, message, operation) {
   // reports complete; retry while its content script is not reachable yet.
   for (let attempt = 0; attempt < 12; attempt += 1) {
     if (!isCurrentOperation(operation)) return cancelledOperation();
-    const response = await chrome.tabs.sendMessage(tabId, message).catch(() => null);
-    if (response) return response;
+    if (operation.policyRevision !== undefined && operation.policyRevision !== actionPolicyRevision) return changedActionPolicy();
+    const response = await chrome.tabs.sendMessage(tabId, { ...message, policyRevision: actionPolicyRevision }).catch(() => null);
+    if (response) return { ...response, ...(safeFailureReason(response.code) ? { failureCode: response.code } : {}) };
+    if (attempt === 0) await ensureContentScript(tabId).catch(() => {});
     await new Promise(resolve => setTimeout(resolve, 750));
     await waitForTabLoaded(tabId, 10_000);
   }
-  return { ok: false, code: 'limova_unreachable', error: 'Limova ne répond pas dans l’onglet ouvert.' };
+  return { ok: false, code: 'limova_unreachable', failureCode: 'limova_unreachable', error: 'Limova ne répond pas dans l’onglet ouvert.' };
 }
 
 // Everything happens in the extension: read the page the user is on, open
@@ -6120,13 +6430,15 @@ async function handoffToLimova(rawRequest, { voice = false, userApproved = false
     return { ok: false, consentRequired: true };
   }
   const operation = voice
-    ? { generation: sessionGeneration, voiceGeneration: voiceSessionGeneration }
-    : { generation: sessionGeneration };
+    ? { ...captureVoiceOperation(), tabId: null }
+    : { generation: sessionGeneration, policyRevision: actionPolicyRevision };
   const source = voice ? await getVoiceContextTab() : (await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []))[0];
   if (!source?.id || !isAssistedUrl(source.url)) {
     return { ok: false, error: 'Ouvre la page à utiliser avant de demander un contenu.' };
   }
-  if (autonomyMode === 'ask' && !userApproved) {
+  const handoffPermission = authorizationFor(['fill', 'send'], 'low');
+  if (handoffPermission === 'deny') return deniedByUser();
+  if (handoffPermission === 'confirm' && !userApproved) {
     return requestActionApproval({ kind: 'handoff', label: 'Créer dans Limova', detail: request, risk: 'sensitive', operation },
       () => handoffToLimova(rawRequest, { voice, userApproved: true }));
   }
@@ -6243,10 +6555,14 @@ async function prepareVoicePageContext({ windowId, initialTabId }) {
   const tab = await chrome.tabs.get(initialTabId).catch(() => null);
   if (!isCurrentOperation(operation)) return cancelledOperation();
   if (!tab?.active || tab.windowId !== windowId || !isAssistedUrl(tab.url)) {
-    return { ok: false, code: 'VOICE_CONTEXT_TAB_MISSING', error: 'Ouvre une page web pour que Charly puisse l’analyser et la piloter.' };
+    const failureReason = !tab || tab.windowId !== windowId ? 'window_unavailable' : !tab.active ? 'active_tab_missing'
+      : /^(chrome|chrome-extension|edge|about):/.test(tab.url || '') || /chromewebstore\.google\.com|chrome\.google\.com\/webstore/.test(tab.url || '')
+        ? 'restricted_browser_page' : 'unsupported_page';
+    return { ok: false, code: 'VOICE_CONTEXT_TAB_MISSING', failureReason, error: 'Ouvre une page web pour que Charly puisse l’analyser et la piloter.' };
   }
   voiceContextWindowId = windowId;
   voiceContextTabId = tab.id;
+  await saveVoiceRuntime();
   return getFreshVoiceContext(null, { operation });
 }
 
@@ -6254,11 +6570,18 @@ async function getVoiceContextTab() {
   const query = voiceContextWindowId == null
     ? { active: true, lastFocusedWindow: true }
     : { active: true, windowId: voiceContextWindowId };
-  const [active] = await chrome.tabs.query(query).catch(() => []);
+  voiceContextFailureReason = 'active_tab_missing';
+  const [active] = await chrome.tabs.query(query).catch(() => {
+    voiceContextFailureReason = 'context_lookup_failed';
+    return [];
+  });
   if (active?.id && isAssistedUrl(active.url)) {
     voiceContextTabId = active.id;
     return active;
   }
+  if (active?.url) voiceContextFailureReason = /^(chrome|chrome-extension|edge|about):/.test(active.url)
+    || /chromewebstore\.google\.com|chrome\.google\.com\/webstore/.test(active.url)
+    ? 'restricted_browser_page' : 'unsupported_page';
   // Only our temporary microphone helper may borrow focus. A Chrome settings
   // or Web Store page must never silently redirect control to another site.
   if (active?.id === voicePermissionTabId || active?.url === chrome.runtime.getURL('src/sidebar/microphone-permission.html')) {
