@@ -23,6 +23,34 @@ L’extension n’envoie jamais de mot de passe, clé API, valeur de formulaire 
 
 Le modèle ne peut fournir que l’identifiant numérique d’un élément cartographié localement. Aucun sélecteur, script, clic par coordonnées ni URL distant n’est exécuté. L’envoi d’un message nécessite une demande explicite associée au bouton exact. Le membre choisit dans le panneau « Demander une approbation », « Approuver pour moi » (par défaut) ou « Accès complet ». Le niveau est conservé localement et communiqué à la session IA pour adapter son comportement. Selon ce niveau et le risque, une action attend un accord dans le panneau ou à la voix avant de poursuivre ; une cible ambiguë entraîne une nouvelle observation puis une clarification. Les approbations en attente restent en mémoire, expirent après cinq minutes et sont annulées si la consigne change ou si la session s’arrête. Charly vérifie à nouveau la page avant d’exécuter une action approuvée.
 
+## Limova dans Chrome (DEL-2348, pas encore livré)
+
+**Pas encore livré.** Ce produit n’existe que dans les versions de test de l’extension (`limovaProduct` dans `src/team/build-config.js` : version locale, version de préproduction et tests de bout en bout). La version publiée ne le contient pas : son manifeste reste celui de Charly (aucune permission, aucune origine ni page accessible ajoutée), son panneau ne charge pas l’entrée de menu, et le validateur du paquet refuse toute version qui le contient sans `--local` ou `--test-build`. Cette section sera relue avant la première publication qui l’active.
+
+Ce traitement n’a lieu que si la personne choisit « Connecter Limova à Chrome » dans le menu de Charly, puis approuve l’appareil sur le site de Limova (`new.limova.ai`). Il s’arrête avec « Déconnecter Limova de Chrome » (après confirmation), qui révoque le jeton sur le serveur, ou quand Limova révoque l’appareil. Charly ne change pas : ses données, sa session et son compte ne sont jamais envoyés à ce produit, et inversement.
+
+Destinataire : l’API Limova (`api.new.limova.ai`, ou `api.staging.new.limova.ai` dans une version de préproduction, en `https` et `wss`), uniquement en réponse à une demande de l’agent Limova, et uniquement pour les onglets du groupe « Limova » (ou l’onglet courant de la personne, ajouté au groupe quand l’agent le demande, après son accord dans la fenêtre décrite plus bas, sauf à « Accès complet ») :
+
+- le titre, l’origine et le chemin de l’onglet (jamais la query string ni le fragment), l’adresse `https` de son icône ;
+- le texte visible de la page (au plus 20 000 caractères en tout, cadres compris), sans le texte saisi dans les zones de saisie ;
+- la carte des éléments interactifs : rôle, nom visible, libellé, texte d’aide et texte voisin, état `empty` / `filled` / `sensitive`, libellé de l’option choisie d’une liste, case cochée ou non, nombre de fichiers d’un champ de fichier ; jamais la valeur d’un champ ni le nom d’un fichier choisi ;
+- le contenu des cadres visibles de la page, au plus 20 cadres sur 5 niveaux, lu de la même façon ; un cadre sur LinkedIn ou sur Limova est seulement nommé par son origine, jamais lu ;
+- les textes cachés qui ressemblent à des consignes adressées à un assistant (pour la protection contre l’injection de consignes) ;
+- une capture JPEG de la zone visible, avec tous les champs masqués, uniquement quand l’agent la demande ;
+- le nombre d’autres onglets ouverts, et ce que la page affiche après une action (alertes et messages de statut, au plus 5 lignes).
+
+Jamais envoyé : les valeurs des champs, les mots de passe, numéros de carte et codes (l’extension refuse de les saisir), les cookies, les onglets hors du groupe. Un fichier que l’agent dépose dans un champ de fichier vient du serveur, jamais du disque, et n’est ni stocké ni renvoyé.
+
+**Le pointeur.** Avant chaque action, un pointeur aux couleurs de Limova glisse jusqu’à l’élément et l’entoure. Il est dessiné dans la page (calque fermé qui ne prend aucun clic), n’apparaît jamais sur un champ de mot de passe, de carte ou de code, ni dans une capture envoyée au serveur, et disparaît dès « Tout arrêter ». Il n’envoie rien.
+
+**L’accord sur l’appareil.** Selon le niveau choisi par la personne dans Limova (« Demander une approbation », « Approuver pour moi », « Accès complet ») et le risque de l’action, l’extension affiche sa propre petite fenêtre (jamais un élément de la page) qui décrit l’action avant de la faire : le site, toutes les étapes, et le texte entier qui sera saisi (dans un cadre qui défile ; les noms des éléments sont coupés à 120 caractères). Pour un onglet demandé, elle nomme son site, et seul cet onglet est ajouté s’il est encore sur la même page. La fenêtre demande aussi chaque fois que l’API Limova le réclame (`needs_approval`), par exemple avant d’ouvrir une page ou d’en changer après une page qui contenait des instructions cachées ; l’API Limova ne le réclame jamais en « Accès complet », où rien ne demande donc, envoyer, supprimer et publier compris. Un paiement ou un achat est toujours refusé, à tous les niveaux : Limova ne paie rien pour l’instant. Une nouvelle connexion demande avant chaque action tant que Limova n’a pas envoyé le niveau de la personne. La réponse (« Autoriser », « Refuser » ou sans réponse) est envoyée au serveur ; le contenu de la fenêtre reste en mémoire et disparaît après la réponse.
+
+**Le bandeau de Charly.** Tant que Limova agit, que la personne a pris la main ou que Limova est en pause, un bandeau du panneau le dit, avec « Prendre la main », « Rendre la main », « Tout arrêter » et « Reprendre ».
+
+Conservé dans Chrome : dans `chrome.storage.local`, le jeton d’appareil `lmd_…`, l’identifiant d’appareil, un identifiant de machine aléatoire, le nom affiché (« Chrome · macOS »), l’environnement, le niveau et la pause ; dans `chrome.storage.session` (effacé à la fermeture de Chrome), le vérificateur PKCE et le `state` d’un appairage en cours, l’identifiant du groupe d’onglets et l’attente imposée par le serveur avant une reconnexion. L’adresse e-mail du compte reste en mémoire. Aucune capture, aucun texte de page ni aucune valeur de champ n’est écrit dans `chrome.storage` ni dans les journaux.
+
+Permissions des versions de test seulement : `tabGroups` crée et nomme le groupe d’onglets « Limova », seul endroit où l’agent agit ; `alarms` reconnecte la connexion chaque minute après un redémarrage du service worker ; Chrome 116 au minimum (le service worker reste actif tant que la connexion échange des messages).
+
 ## Cookies et statistiques d’utilisation
 
 L’extension ne lit, n’écrit et ne demande aucun cookie.
@@ -46,3 +74,4 @@ Le bouton « Vérifier Charly » contacte uniquement le endpoint public `/health
 - Cocher l’engagement Limited Use et ne pas utiliser les données pour la publicité ou le scoring.
 - Fournir une justification distincte pour `storage`, `scripting`, `webNavigation`, `sidePanel` et les deux hôtes déclarés (application Limova et proxy IA). L’extension ne demande pas la permission sensible `tabs` ; l’authentification est appelée dans le contexte isolé de la page Limova.
 - Vérifier la suppression/rétention dans les contrats et journaux du proxy avant publication.
+- Avant la première publication qui active « Limova » (DEL-2348, pas encore livré) : mentionner l’API Limova (`api.new.limova.ai`) comme destinataire des données de page de ce produit, uniquement après sa connexion explicite, justifier `tabGroups` et `alarms`, et décrire la fenêtre d’accord de l’appareil.

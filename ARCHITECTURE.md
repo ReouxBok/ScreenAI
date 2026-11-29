@@ -44,6 +44,22 @@ Le schéma privé `charly_memory` stocke les profils, sessions, messages, résum
 
 `src/utils/analytics.js` met en file les événements d’usage du service worker (persistés dans `chrome.storage.session`, envoyés par lots au proxy sur `/api/events`). Le proxy (`proxy/analytics.js`) applique une liste blanche, rattache le compte OTP vérifié (`$identify` de l’identifiant d’installation) et transmet à PostHog UE. Il émet aussi des événements serveur (`server_*`) sur les routes copilote, voix, connaissances et OTP. `chrome.runtime.setUninstallURL` pointe vers `/api/uninstalled`. L’opt-out du menu coupe les deux sources. Détails : `docs/PRIVACY.md`.
 
+## Limova dans Chrome (DEL-2348, versions de test seulement)
+
+L’agent de l’app Limova (pas Charly) peut lire et agir dans le Chrome de la personne, comme « appareil navigateur » de l’API Limova. Le moteur vient du travail Chrome de Limova Team (TEAM-724, TEAM-751) ; seul ce dont Limova a besoin est ici. Tout le code vit dans `src/team/` ; `background.js` crée le service, lui transmet les messages `TEAM_*`, et lâche l’onglet de Charly quand l’agent le prend. Le produit n’existe que dans les versions de test (`limovaProduct`, `scripts/build-extension.sh`) ; la version publiée est Charly seul, manifeste inchangé. Résumé : `docs/LIMOVA_CHROME.md`.
+
+```text
+Menu et bandeau de Charly (limova-entry.js) ── TEAM_* ──► team-service.js
+             connections.js (jeton lmd_, niveau, pause) ── chrome.storage.local
+             device-socket.js ── wss://api.new.limova.ai/devices/me/socket
+                                       │ call / set_autonomy / browser_control
+             team-controller.js (niveau, fenêtre d’accord, prise de main, Tout arrêter)
+                    │                         └─ approvals.js ── approval.html
+             browser-engine.js (groupe d’onglets « Limova », pointeur) ── chrome.scripting
+                                       │
+             page-snapshot.js / page-actions.js / page-cursor.js (monde isolé de l’onglet)
+```
+
 ## Sécurité et confidentialité
 
 - Consentement IA affirmatif et distinct.

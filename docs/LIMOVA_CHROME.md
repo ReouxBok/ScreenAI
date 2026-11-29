@@ -1,0 +1,47 @@
+# Limova dans Chrome (DEL-2348)
+
+L’agent de l’app Limova (pas Charly) peut lire et agir dans le Chrome de la personne, comme « appareil navigateur » de l’API Limova. Le moteur (lecture des pages, actions, cadres, touches, fichiers, captures masquées) vient du travail Chrome de Limova Team (TEAM-724, TEAM-726, TEAM-751) ; seul ce dont Limova a besoin est ici : ni chat dans le panneau, ni enregistreur, ni coffre de connexions, ni envoi de session, ni « Pointer un élément ». Contrat côté serveur : API Limova, module `device` (plan `docs/plans/DEL-2328-limova-desktop.md` du dépôt api).
+
+## Versions
+
+Le produit n’existe que dans les versions de test, jamais publiées :
+
+| Commande | Produit | Environnement |
+| --- | --- | --- |
+| `bash scripts/build-extension.sh` | non (version du Store) | — |
+| `LIMOVA_PRODUCT=on bash scripts/build-extension.sh` | oui | production (tests de bout en bout) |
+| `LIMOVA_ENV=staging bash scripts/build-extension.sh` | oui | `staging.new.limova.ai`, `api.staging.new.limova.ai` |
+| `LIMOVA_ENV=local bash scripts/build-extension.sh` | oui | site `localhost:3010`, api `localhost:3033` |
+
+Une version de test réécrit `src/team/build-config.js` dans `build/` seulement, étend le manifeste (`scripts/limova-manifest.mjs` : `tabGroups`, `alarms`, Chrome 116, API Limova dans `connect-src`, page de retour d’appairage accessible depuis le site Limova) et range son archive dans `dist/local-DO-NOT-PUBLISH/`. La version du Store garde le manifeste de Charly et son panneau ne charge pas `limova-entry.js`. `scripts/validate-package.mjs` vérifie les deux formes et refuse une version de test sans `--test-build` ou `--local`.
+
+## Fichiers (`src/team/`)
+
+| Fichier | Rôle |
+| --- | --- |
+| `products.js` | Le produit « Limova », ses origines fixes, les sites bloqués. |
+| `build-config.js` | Ce que la version contient (produit, environnement, local). |
+| `product-api.js` | Comment l’API Limova se parle : routes à la racine, camelCase, enveloppe `{statusCode, message, data}`. |
+| `pairing.js`, `pair-callback.html`, `pair-callback.js` | Appairage PKCE par un onglet du site Limova. |
+| `connections.js` | Le jeton `lmd_…`, le niveau et la pause, dans `chrome.storage.local`. |
+| `device-socket.js` | La connexion WebSocket (jeton en second sous-protocole, ping, reconnexion, cache des résultats). |
+| `team-service.js` | Câble le tout dans le service worker ; badge « IA » ; alarme de reconnexion. |
+| `team-controller.js` | Niveau, fenêtre d’accord, prise de main, « Tout arrêter », « Reprendre ». |
+| `approvals.js`, `approval.html`, `approval.js` | La fenêtre d’accord de l’extension (`browser.approvals.v1`). |
+| `browser-engine.js`, `page-snapshot.js`, `page-actions.js`, `frame-tree.js`, `risk.js` | Le moteur : lire, agir, juger le risque. |
+| `agent-cursor.js`, `page-cursor.js` | Le pointeur visible au rythme d’une personne. |
+| `limova-entry.js` | « Connecter Limova à Chrome » dans le menu de Charly, et le bandeau. |
+
+## Comportement
+
+- **Connexion.** « Connecter Limova à Chrome » ouvre `https://new.limova.ai/desktop/pair?…&platform=chrome&extension_id=…` ; une fois connecté, l’entrée affiche l’état et « Déconnecter Limova de Chrome ». La page de retour nomme « Limova » et son groupe.
+- **Accord sur l’appareil.** Le hello annonce `browser.approvals.v1`. Le serveur envoie chaque action avec son `risk` (`read`, `write` ou une raison : `external_form`, `send`, `delete`, `pay`, `account`…), et le niveau par `set_autonomy`. L’extension garde la lecture la plus stricte entre celle du serveur et celle de l’élément réel, puis demande dans sa propre fenêtre (jamais dans la page) : « Demander une approbation » avant toute action, « Approuver pour moi » avant une action risquée (et `request_tab`), « Accès complet » jamais, envoyer, supprimer et publier compris. Un paiement est refusé à tous les niveaux (`payment_confirmation_required`). Le serveur peut aussi envoyer `needs_approval: true` (jamais en « Accès complet ») : la fenêtre demande alors quel que soit le niveau, avant une action, `request_tab`, `open_tab` ou `navigate`. Pendant la demande, `progress` `waiting_approval` ; « Refuser », Échap ou la fenêtre fermée répondent `denied_by_owner`, et sans réponse en 90 s (moins que les 120 s du serveur), `approval_timeout`. Une seule fenêtre à la fois. La fenêtre liste toutes les étapes et le texte entier qui sera saisi ; « Refuser » a le focus, Entrée n’autorise jamais, et « Autoriser » ne compte qu’après 600 ms d’affichage avec le focus (vérifié aussi par le service worker, qui n’accepte une réponse que de la fenêtre ouverte pour cette demande). Après « Autoriser », l’élément est relu : une lecture plus stricte, ou un changement de ce que la fenêtre montrait, redemande. Une nouvelle connexion demande avant chaque action tant que le serveur n’a pas envoyé le niveau.
+- **Onglets.** Charly ne suit jamais la personne dans un onglet du groupe « Limova », et lâche son onglet quand l’agent le prend ; il suit de nouveau l’onglet libre suivant. Sans connexion, aucune vérification n’est faite.
+- **Bandeau.** Tant que Limova agit, que la personne a pris la main ou que Limova est en pause, un bandeau du panneau de Charly le dit, avec « Prendre la main », « Rendre la main », « Tout arrêter » et « Reprendre ».
+- **Pointeur.** Avant chaque action sur un élément, un pointeur glisse vers lui sur une courbe douce, l’entoure d’un anneau orange, puis clique ou attend le temps de frappe du texte. Délais dans `agent-cursor.js`. Jamais sur un mot de passe, une carte ou un code, ni dans un onglet en arrière-plan, ni dans une capture. « Stop » pendant le pointeur annule l’action ; l’action n’attend jamais plus de 2,6 s.
+- **Sites bloqués.** LinkedIn, `lnkd.in`, `new.limova.ai`, `api.new.limova.ai` et leurs adresses de préproduction (et localhost dans la version locale).
+
+## Tests
+
+- `npx vitest run tests/unit/team` : moteur, fenêtre d’accord, socket, appairage, service.
+- `npm run test:e2e` : la suite complète sur la version du Store, puis sur une version avec le produit (`tests/e2e/limova.spec.js`).
