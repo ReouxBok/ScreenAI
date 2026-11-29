@@ -10,7 +10,8 @@ import type { SavIntakeDecision } from "../intake/contract";
 import type { ExecutionPayload } from "../intake/execution-types";
 import type { IntakeRuntimePayload } from "../intake/runtime-contract";
 import { readSavAgentPause } from "../intake/agent-pause";
-import { acknowledgementCaseContactReaders, readLocalAcknowledgementCase, verifyIntakeAcknowledgementCase, type IntakeAcknowledgementCase } from "../intake/ack-ticket-store";
+// Type-only: the HubSpot readers behind ack-ticket-store load only when the flag is on, so V2 case modules never import the transport.
+import type { acknowledgementCaseContactReaders, IntakeAcknowledgementCase } from "../intake/ack-ticket-store";
 import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "../intake/to-validate-rules";
 import { decideCaseAdmission } from "./admission-policy";
 import { customerMailOrder } from "./customer-return";
@@ -413,8 +414,9 @@ async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps): 
   const env = deps.env ?? process.env;
   const proof = savIntakeThreadAlwaysLinkEnabled(env) || savIntakeZeroToValidateEnabled(env) ? acknowledgement.acknowledgementV2 : undefined;
   let target: { id: string; ticketId: string };
-  if (proof) {
-    const verified = await verifyIntakeAcknowledgementCase(message, deps.acknowledgementContacts ?? acknowledgementCaseContactReaders(env), AbortSignal.timeout(10_000));
+  const ack = proof ? await import("../intake/ack-ticket-store") : null;
+  if (proof && ack) {
+    const verified = await ack.verifyIntakeAcknowledgementCase(message, deps.acknowledgementContacts ?? ack.acknowledgementCaseContactReaders(env), AbortSignal.timeout(10_000));
     if (!verified || verified.caseId !== proof.caseId || verified.ticketId !== proof.ticketId) return { skipped: "no_case_for_thread" };
     target = { id: proof.caseId, ticketId: proof.ticketId };
   } else {
@@ -435,8 +437,8 @@ async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps): 
       const [run] = await tx.select({ state: savIntakeRuns.state, version: savIntakeRuns.version }).from(savIntakeRuns)
         .where(eq(savIntakeRuns.id, acknowledgement.runId)).for("share");
       if (run?.state !== "observed" || run.version !== acknowledgement.runVersion) throw Error("SAV_CASE_INTAKE_NOT_CONFIRMED");
-      if (proof) {
-        const current = await readLocalAcknowledgementCase(message, tx);
+      if (proof && ack) {
+        const current = await ack.readLocalAcknowledgementCase(message, tx);
         if (current?.caseId !== target.id || current.ticketId !== target.ticketId) throw Error("SAV_CASE_INTAKE_NOT_CONFIRMED");
         if (proof.via === "ticket") {
           // V2's thread lookup can miss this case. Compare its recorded inbound mails under the ticket lock.
