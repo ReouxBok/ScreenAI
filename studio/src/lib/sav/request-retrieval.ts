@@ -257,7 +257,7 @@ export function assertSavRequestCandidateLinks(result: SavRequestRetrievalResult
 export async function retrieveSavKnowledgeByRequest(input: {
   requests: SavRetrievalRequest[]; primaryRequestId?: string | null; locale?: string; audience?: "support" | "lead"; now?: Date;
   smartPrecision?: { fallback?: string; fallbackRequestId?: string };
-  smartRelated?: { rootAllowed?: (requestId: string, card: SavRetrievalCandidate) => boolean };
+  smartRelated?: { typedRequestIds?: ReadonlySet<string> };
 }, backend: SavRetrievalBackend): Promise<SavRequestRetrievalResult> {
   const requests = z.array(requestSchema).max(15).parse(input.requests);
   if (new Set(requests.map(request => request.id)).size !== requests.length) throw new Error("SAV_RETRIEVAL_REQUEST_IDS_INVALID");
@@ -298,7 +298,9 @@ export async function retrieveSavKnowledgeByRequest(input: {
         return batches;
       };
       const batches = await search(queries);
-      const plans = queryable.map(plan => ({ ...plan, candidates: batches[queries.indexOf(plan.query)] ?? [] }));
+      const plans = queryable.map(plan => ({ ...plan, candidates: batches[queries.indexOf(plan.query)] ?? [],
+        relatedQuery: input.smartRelated?.typedRequestIds?.has(plan.request.id) ? plan.query : null,
+      }));
       const precision = input.smartPrecision;
       if (precision?.fallback && precision.fallback.length >= 3) {
         const fallback = precision.fallback;
@@ -380,21 +382,21 @@ export async function retrieveSavKnowledgeByRequest(input: {
         const selected = selections.get(plan.request.id)?.[slot];
         if (selected) attach(rows.find(row => row.requestId === plan.request.id)!, selected);
       }
-      if (input.smartRelated && backend.searchRelated) {
+      if (input.smartRelated?.typedRequestIds?.size && backend.searchRelated) {
         // Only the base selection opens links. Related results can fill slots, never evict a root or open another link.
         const linked = await Promise.all(plans.map(async plan => {
           const row = rows.find(row => row.requestId === plan.request.id)!;
-          const roots = (selections.get(row.requestId) ?? []).filter(({ candidate }) => row.candidateKeys.includes(`${candidate.id}:${candidate.contentVersionId}`)
-            && input.smartRelated?.rootAllowed?.(row.requestId, candidate) !== false);
-          if (!roots.length || row.candidateKeys.length >= SAV_RETRIEVAL_LIMITS.sourcesPerRequest) return { row, matches: [] };
+          const query = plan.relatedQuery;
+          if (!query || row.candidateKeys.length >= SAV_RETRIEVAL_LIMITS.sourcesPerRequest) return { row, matches: [] };
+          const roots = (selections.get(row.requestId) ?? []).filter(({ candidate }) => row.candidateKeys.includes(`${candidate.id}:${candidate.contentVersionId}`));
           const ids = [...new Set(roots.flatMap(entry => entry.candidate.relatedCards ?? []))].filter(id => !roots.some(entry => entry.candidate.id === id));
           if (!ids.length) return { row, matches: [] };
-          const candidates = await backend.searchRelated!(plan.query, ids, SAV_RETRIEVAL_LIMITS.candidatesPerQuery);
+          const candidates = await backend.searchRelated!(query, ids, SAV_RETRIEVAL_LIMITS.candidatesPerQuery);
           const matches = candidates.filter(card => ids.includes(card.id) && savCardPassesSemanticFloor(card)
             && !conflicted.has(card.id) && !inconsistent.has(`${card.id}:${card.contentVersionId}`)
             && ![...sources.values()].some(source => source.id === card.id && source.contentVersionId !== card.contentVersionId)
             && assessSavKnowledgeValidity(card, locale, audience, now).eligible)
-            .map(candidate => ({ candidate, signals: savRetrievalRanking(plan.query, candidate) }))
+            .map(candidate => ({ candidate, signals: savRetrievalRanking(query, candidate) }))
             .sort((a, b) => b.signals.rankingScore - a.signals.rankingScore || a.candidate.id.localeCompare(b.candidate.id));
           return { row, matches };
         }));

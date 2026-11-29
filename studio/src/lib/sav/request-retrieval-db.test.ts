@@ -170,14 +170,14 @@ describe("SAV72 production query against an isolated database", () => {
     const query = "racine orme";
     const needs = [{ id: "n1", ask: "Tester Orme", alreadyDone: [], search: query, theme: null }];
     const scope = { locale: "fr-FR", audience: "support" as const, now };
-    const search = async (related: boolean) => {
+    const search = async (related: boolean, fallback?: string, searchNeeds = needs) => {
       const index = smartDbRetrievalBackend({ now: () => now, embed, precision: true, related }, now);
       const baseSearch = index.search;
       const searchRelated = index.searchRelated ? vi.fn(index.searchRelated) : undefined;
       // Limit the base port to the selected root. The linked SQL reads all its requested items from the actual index.
       const result = await searchSmartKnowledge({ ...index, search: async (queries, limit) =>
         (await baseSearch(queries, limit)).map(cards => cards.filter(card => card.id === root.item.id)), searchRelated },
-      scope, { precision: true, related })(needs);
+      scope, { precision: true, related, fallback })(searchNeeds);
       return { result, searchRelated };
     };
     const off = await search(false);
@@ -191,6 +191,26 @@ describe("SAV72 production query against an isolated database", () => {
     expect(on.result.cards.map(card => card.id)).toEqual([root.item.id, high.item.id]);
     expect(on.searchRelated?.mock.calls).toEqual([[query, [high.item.id, low.item.id], 24]]);
     expect(embed.mock.calls).toEqual([[[query]], [[query]]]);
+
+    const fallback = "calendrier notification";
+    const fallbackVector = [0, 1, ...vector().slice(2)];
+    const lowVector = [0.4, 0.9, Math.sqrt(1 - 0.4 ** 2 - 0.9 ** 2), ...vector().slice(3)];
+    await f.db.update(contentChunks).set({ embedding: fallbackVector }).where(eq(contentChunks.itemId, root.item.id));
+    await f.db.update(contentChunks).set({ embedding: lowVector }).where(eq(contentChunks.itemId, low.item.id));
+    embed.mockClear().mockImplementation(async texts => ({ status: "ok", vectors: texts.map(text => text === fallback ? fallbackVector : vector()) }));
+    const index = createSavKnowledgeVectorIndex({ now, precision: true });
+    const [needMatches, fallbackMatches] = await index.searchByVectors([query, fallback], [vector(), fallbackVector], 24, { itemIds: [low.item.id] });
+    expect(needMatches[0].semanticScore).toBeCloseTo(0.4);
+    expect(fallbackMatches[0].semanticScore).toBeCloseTo(0.9);
+
+    const withFallback = await search(true, fallback);
+    expect(withFallback.result.sources.map(source => source.cardId)).toEqual([root.item.id, high.item.id]);
+    expect(withFallback.searchRelated?.mock.calls).toEqual([[query, [high.item.id, low.item.id], 24]]);
+    expect(embed.mock.calls).toEqual([[[query]], [[fallback]]]);
+
+    const fallbackOnly = await search(true, fallback, [{ ...needs[0], search: "" }]);
+    expect(fallbackOnly.result.sources.map(source => source.cardId)).toEqual([root.item.id]);
+    expect(fallbackOnly.searchRelated).not.toHaveBeenCalled();
   });
   it("excludes inactive, unpublished, disabled, stale, wrong audience and malformed dates", async () => {
     await seed("inactive", { active: false }); await seed("unpublished", { published: false });

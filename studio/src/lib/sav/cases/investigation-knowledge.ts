@@ -160,16 +160,12 @@ export async function selectCaseKnowledge(snapshot: Pick<CaseSnapshot, "body">, 
       (batches ?? []).forEach((batch, index) => byQuery.set(queries[index]!, batch));
       return batches;
     },
-    ...(backend.searchRelated ? { async searchRelated(query: string, itemIds: readonly string[], limit: number) {
-      const cards = await backend.searchRelated!(query, itemIds, limit);
-      for (const card of cards) if (!returned.has(cardKeyOf(card))) returned.set(cardKeyOf(card), card);
-      return cards;
-    } } : {}),
   };
+  // Before the Smart reading, this circuit has canonical questions but no typed search query for following links.
   const result = await retrieveSavKnowledgeByRequest({ requests: [...searched.map(plan => ({ id: plan.alias, summary: plan.summary })),
     ...(wordsSearched ? [{ id: WORDS_ALIAS, summary: words }] : [])],
     primaryRequestId: primary?.alias ?? (wordsSearched ? WORDS_ALIAS : null), locale: scope.locale, audience: scope.audience, now: scope.now,
-    ...(scope.related ? { smartRelated: { rootAllowed: (requestId, card) => requestId !== WORDS_ALIAS || !belowFloor(card) } } : {}) }, capturing);
+    ...(scope.related ? { smartRelated: {} } : {}) }, capturing);
   const failed = result.requests.find(row => row.status === "search_unavailable" || row.status === "revision_unstable");
   if (failed) return { status: "unavailable", reason: failed.status === "revision_unstable" ? "revision_unstable" : "search_unavailable" };
 

@@ -16,7 +16,7 @@ export async function reviewKnowledgeCandidate(candidateId: string, input: { exp
   assertKnowledgeCandidateReview(actorEmail, "sav");
   if (input.reason.trim().length < 10) throw new Error("KNOWLEDGE_REVIEW_REASON_REQUIRED");
   return requireDb().transaction(async (tx) => {
-    const { assertWorkspaceReview, finishWorkspaceLearningReview, finishWorkspaceLearningRejection, lockWorkspaceLearningSource, previewSavKnowledgeReview, readSavLearningEvidence } = await import("./proposals");
+    const { assertSavRelatedCardsReview, assertWorkspaceReview, finishWorkspaceLearningReview, finishWorkspaceLearningRejection, lockWorkspaceLearningSource, previewSavKnowledgeReview, readSavLearningEvidence } = await import("./proposals");
     const [unlocked] = await tx.select().from(knowledgeProjectionCandidates).where(eq(knowledgeProjectionCandidates.id, candidateId));
     const [unlockedSource] = unlocked ? await tx.select().from(knowledgeFamilySources).where(eq(knowledgeFamilySources.id, unlocked.sourceId)) : [];
     if (unlockedSource?.evidence.importKind === "sav_workspace" && typeof unlockedSource.evidence.learningCandidateId === "string") {
@@ -82,7 +82,9 @@ export async function reviewKnowledgeCandidate(candidateId: string, input: { exp
         relatedVersions: comparison.findings.map(({ ref, versionId, signal }) => ({ ref, versionId, signal })),
         reviewedBy: actorEmail, reviewedAt: new Date().toISOString(), reason: input.reason };
     }
-    const document = canonicalKnowledgeSchema.parse(input.document ?? originalRevision.document);
+    const originalDocument = canonicalKnowledgeSchema.parse(originalRevision.document);
+    const document = input.document == null ? originalDocument : canonicalKnowledgeSchema.parse(input.document);
+    if (!input.workspaceSnapshot) await assertSavRelatedCardsReview(document, originalDocument, tx);
     if (catalog) { assertSafeOnboardingKnowledge(document); assertCompleteOnboardingKnowledge(document); }
     if (!["shared", "sav_only"].includes(document.applicability) || !document.steps.length) throw new Error("KNOWLEDGE_NOT_APPLICABLE_TO_SAV");
     // Contextual variants are kept for review, not flattened into universal advice.
@@ -90,7 +92,7 @@ export async function reviewKnowledgeCandidate(candidateId: string, input: { exp
     if (document.validUntil && document.validUntil < new Date().toISOString().slice(0, 10)) throw new Error("KNOWLEDGE_EXPIRED");
     let revision = originalRevision;
     const hash = savContentHash(document);
-    if (hash !== savContentHash(canonicalKnowledgeSchema.parse(originalRevision.document))) {
+    if (hash !== savContentHash(originalDocument)) {
       [revision] = await tx.select().from(knowledgeFamilyRevisions).where(and(eq(knowledgeFamilyRevisions.familyId, candidate.familyId), eq(knowledgeFamilyRevisions.canonicalHash, hash)));
       if (!revision) {
         const [{ latest }] = await tx.select({ latest: max(knowledgeFamilyRevisions.revision) }).from(knowledgeFamilyRevisions).where(eq(knowledgeFamilyRevisions.familyId, candidate.familyId));
@@ -99,7 +101,7 @@ export async function reviewKnowledgeCandidate(candidateId: string, input: { exp
     }
     const original = parseContentInput(candidate.proposedInput);
     const qualifiedDelivery = source.evidence.importKind === "sav_workspace" && source.evidence.delivery
-      ? savDeliveryMetadata(document, createSavDeliveryEnvelope(document, readSavDeliveryEnvelope(canonicalKnowledgeSchema.parse(originalRevision.document), source.evidence.delivery).qualification)) : null;
+      ? savDeliveryMetadata(document, createSavDeliveryEnvelope(document, readSavDeliveryEnvelope(originalDocument, source.evidence.delivery).qualification)) : null;
     // Removing the canonical expiry must also clear the candidate projection.
     const inheritedResolution = { ...("resolution" in original.metadata ? original.metadata.resolution : {}) };
     delete inheritedResolution.validUntil;

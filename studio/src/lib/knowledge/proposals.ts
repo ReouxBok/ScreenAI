@@ -129,22 +129,29 @@ async function sourceFingerprint(sources: SavKnowledgeSource[], db: Db = require
   }
   return savContentHash(proofs);
 }
+async function assertSavRelatedCards(relatedCards: CanonicalKnowledge["relatedCards"], db: Db) {
+  if (!savKnowledgeRelatedOn()) throw Error("SAV_KNOWLEDGE_RELATED_DISABLED");
+  const ids = [...new Set((relatedCards ?? []).map(id => id.toLowerCase()))];
+  if (!ids.length) return;
+  const items = await db.select({ id: contentItems.id }).from(contentItems)
+    .where(and(inArray(contentItems.id, ids), eq(contentItems.agentKey, "sav"), eq(contentItems.type, "article")));
+  if (items.length !== ids.length) throw Error("SAV_KNOWLEDGE_RELATED_ITEM_INVALID");
+}
+
+export async function assertSavRelatedCardsReview(document: CanonicalKnowledge, original: CanonicalKnowledge, db: Db) {
+  if (JSON.stringify(document.relatedCards) !== JSON.stringify(original.relatedCards)) await assertSavRelatedCards(document.relatedCards, db);
+}
+
 export async function saveSavKnowledgeProposal(raw: SaveSavKnowledgeProposalInput, actorEmail: string, transaction?: Tx) {
   assertSavActor(actorEmail);
   const input = proposalSchema.parse(raw);
-  if (input.document.relatedCards !== undefined && !savKnowledgeRelatedOn()) throw Error("SAV_KNOWLEDGE_RELATED_DISABLED");
-  const relatedIds = [...new Set((input.document.relatedCards ?? []).map(id => id.toLowerCase()))];
   const delivery = assertSavSupportDelivery(input.document, input.delivery ?? unclassifiedSavDelivery);
   assertSafeKnowledgeDraft({ ...savCardProse(input.document), objective: input.title });
   assertSafeKnowledgeDraft(savCardProse(input.document));
   if (input.sources.some((source) => source.ref.startsWith("sav-learning:") && source.ref !== `sav-learning:${input.learningCandidateId}`)) throw new Error("KNOWLEDGE_LEARNING_ORIGIN_REQUIRED");
   if (input.learningCandidateId) assertKnowledgeUgoApproval(actorEmail);
   const persist = async (tx: Tx) => {
-    if (relatedIds.length) {
-      const items = await tx.select({ id: contentItems.id }).from(contentItems)
-        .where(and(inArray(contentItems.id, relatedIds), eq(contentItems.agentKey, "sav"), eq(contentItems.type, "article")));
-      if (items.length !== relatedIds.length) throw Error("SAV_KNOWLEDGE_RELATED_ITEM_INVALID");
-    }
+    if (input.document.relatedCards !== undefined) await assertSavRelatedCards(input.document.relatedCards, tx);
     if (!input.draftId && input.learningCandidateId) {
       await lockWorkspaceLearningSource(input.learningCandidateId, tx);
       await tx.select().from(savLearningCandidates).where(eq(savLearningCandidates.id, input.learningCandidateId)).for("update");
@@ -268,12 +275,14 @@ export async function previewSavKnowledgeReview(candidateId: string, actorEmail:
   const [source] = await db.select().from(knowledgeFamilySources).where(eq(knowledgeFamilySources.id, candidate.sourceId));
   const [revision] = await db.select().from(knowledgeFamilyRevisions).where(eq(knowledgeFamilyRevisions.id, candidate.revisionId));
   if (!source || !revision) throw new Error("KNOWLEDGE_PROVENANCE_REQUIRED");
-  const document = canonicalKnowledgeSchema.parse(keepRevisionTemporaryIncident(rawDocument, revision.document) ?? revision.document);
+  const original = canonicalKnowledgeSchema.parse(revision.document);
+  const document = rawDocument == null ? original : canonicalKnowledgeSchema.parse(keepRevisionTemporaryIncident(rawDocument, original));
+  await assertSavRelatedCardsReview(document, original, db);
   let delivery = unclassifiedSavDelivery;
   if (source.evidence.importKind === "sav_workspace" && source.evidence.delivery) {
     // Bind the submitted qualification to its immutable source first. A review
     // correction requires a new preview and acknowledgement of the full rendering.
-    delivery = readSavDeliveryEnvelope(canonicalKnowledgeSchema.parse(revision.document), source.evidence.delivery).qualification;
+    delivery = readSavDeliveryEnvelope(original, source.evidence.delivery).qualification;
     assertSavSupportDelivery(document, delivery);
   }
   const target = await targetState(candidate.targetItemId, db);

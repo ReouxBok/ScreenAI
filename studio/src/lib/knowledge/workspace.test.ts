@@ -27,6 +27,43 @@ async function submit(input: SaveSavKnowledgeProposalInput = proposal, who = act
 async function approve(candidate: Awaited<ReturnType<typeof submit>>, who = actor, corrected = document) { const preview = await previewSavKnowledgeReview(candidate.id, who, corrected); return reviewSavKnowledgeProposal({ candidateId: candidate.id, expectedRevisionId: candidate.revisionId, snapshot: preview.snapshot, decision: "approve", reason: "Sources et procédure comparées puis vérifiées.", document: corrected }, who); }
 async function active() { const approved = await approve(await submit()); await publishSavKnowledgeVersion({ itemId: approved.targetItemId!, expectedVersionId: approved.materializedVersionId! }, actor); await activateSavKnowledgeVersion({ itemId: approved.targetItemId!, expectedPublishedVersionId: approved.materializedVersionId!, expectedActiveVersionId: null }, actor); return approved; }
 
+describe("SAV-166 contrôle des fiches liées en revue Studio", () => {
+  it.each([
+    ["off", "item", "SAV_KNOWLEDGE_RELATED_DISABLED"],
+    ["on", "version", "SAV_KNOWLEDGE_RELATED_ITEM_INVALID"],
+  ] as const)("refuse une modification %s avec un UUID %s", async (flag, reference, code) => {
+    const previous = process.env.SAV_KNOWLEDGE_RELATED;
+    vi.stubEnv("SAV_KNOWLEDGE_RELATED", flag);
+    try {
+      const target = await approve(await submit());
+      const candidate = await submit();
+      const preview = await previewSavKnowledgeReview(candidate.id, actor);
+      const corrected = { ...document, relatedCards: [reference === "item" ? target.targetItemId! : target.materializedVersionId!] };
+      await expect(previewSavKnowledgeReview(candidate.id, actor, corrected)).rejects.toThrow(code);
+      await expect(reviewSavKnowledgeProposal({ candidateId: candidate.id, expectedRevisionId: candidate.revisionId,
+        snapshot: preview.snapshot, decision: "approve", reason: "Vérification de la procédure fictive.", document: corrected }, actor)).rejects.toThrow(code);
+      expect((await previewSavKnowledgeReview(candidate.id, actor)).candidate.status).toBe("pending");
+    } finally { vi.stubEnv("SAV_KNOWLEDGE_RELATED", previous); }
+  });
+
+  it("relit les liens conservés réglage éteint après une revue valide", async () => {
+    const previous = process.env.SAV_KNOWLEDGE_RELATED;
+    vi.stubEnv("SAV_KNOWLEDGE_RELATED", "on");
+    try {
+      const target = await approve(await submit());
+      const candidate = await submit();
+      const corrected = { ...document, relatedCards: [target.targetItemId!] };
+      const approved = await approve(candidate, actor, corrected);
+      const pending = await submit({ ...proposal, document: corrected });
+      vi.stubEnv("SAV_KNOWLEDGE_RELATED", "off");
+      expect((await getSavKnowledgeDetail({ candidateId: approved.id }, actor))?.document?.relatedCards).toEqual(corrected.relatedCards);
+      const preview = await previewSavKnowledgeReview(pending.id, actor);
+      expect(preview.document.relatedCards).toEqual(corrected.relatedCards);
+      expect((await previewSavKnowledgeReview(pending.id, actor, preview.document)).document).toEqual(preview.document);
+    } finally { vi.stubEnv("SAV_KNOWLEDGE_RELATED", previous); }
+  });
+});
+
 describe("SAV-55 canonical knowledge workspace", () => {
   it("saves a learning preparation in its caller transaction so an aborted triage leaves no orphan draft", async () => {
     await expect(fixture.db.transaction(async tx => {

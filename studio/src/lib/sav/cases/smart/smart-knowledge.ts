@@ -92,7 +92,8 @@ export function searchSmartKnowledge(backend: SavRetrievalBackend, scope: { loca
     if (!plan.requests.length) return { status: "ok", sources: [], cards: [], codes: ["no_searchable_need"] };
     const keyOf = (card: Pick<SavRetrievalCandidate, "id" | "contentVersionId">) => `${card.id}:${card.contentVersionId}`;
     const returned = new Map<string, SavRetrievalCandidate>();
-    const result = await retrieveSavKnowledgeByRequest({ ...plan, ...scope, ...(options.related ? { smartRelated: {} } : {}) }, {
+    const smartRelated = options.related ? { typedRequestIds: new Set(needs.filter(need => (need.search?.trim().length ?? 0) >= 3).map(need => need.id)) } : undefined;
+    const result = await retrieveSavKnowledgeByRequest({ ...plan, ...scope, smartRelated }, {
       readRevision: () => backend.readRevision(),
       async search(queries, limit) {
         const batches = await backend.search(queries, limit);
