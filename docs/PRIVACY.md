@@ -72,6 +72,7 @@ Le bouton « Vérifier Charly » contacte uniquement le endpoint public `/health
 - Mentionner PostHog (UE) comme sous-traitant des statistiques d’utilisation dans la politique publique.
 - Décrire Google Gemini et OpenAI comme prestataires de traitement et aligner la politique publique sur les flux ci-dessus.
 - Cocher l’engagement Limited Use et ne pas utiliser les données pour la publicité ou le scoring.
-- Fournir une justification distincte pour `storage`, `scripting`, `webNavigation`, `sidePanel` et les deux hôtes déclarés (application Limova et proxy IA). L’extension ne demande pas la permission sensible `tabs` ; l’authentification est appelée dans le contexte isolé de la page Limova.
+- Fournir une justification distincte pour `storage`, `scripting`, `webNavigation`, `sidePanel`, `downloads` et les deux hôtes déclarés (application Limova et proxy IA). L’extension ne demande pas la permission sensible `tabs` ; l’authentification est appelée dans le contexte isolé de la page Limova.
 - Vérifier la suppression/rétention dans les contrats et journaux du proxy avant publication.
+- `downloads` (DEL-2348, décidé le 29/11/2026) : sert uniquement à signaler à l’agent Limova le nom, la taille et l’état d’un fichier que son action vient de télécharger. L’extension ne lit jamais le contenu du fichier et ne liste pas l’historique des téléchargements. Cette permission ajoute un avertissement à la mise à jour pour tous les utilisateurs de Charly.
 - Avant la première publication qui active « Limova » (DEL-2348, pas encore livré) : mentionner l’API Limova (`api.new.limova.ai`) comme destinataire des données de page de ce produit, uniquement après sa connexion explicite, justifier `tabGroups` et `alarms`, et décrire la fenêtre d’accord de l’appareil.

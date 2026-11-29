@@ -29,6 +29,20 @@ export function resetIsolatedWorld() {
   delete globalThis.__limovaLastAction;
 }
 
+// A chrome event: listeners can be added and removed, and a test fires it.
+export function fakeEvent() {
+  const listeners = [];
+  return {
+    addListener: fn => listeners.push(fn),
+    removeListener: fn => {
+      const index = listeners.indexOf(fn);
+      if (index >= 0) listeners.splice(index, 1);
+    },
+    fire: value => listeners.slice().forEach(listener => listener(value)),
+    get size() { return listeners.length; }
+  };
+}
+
 // A chrome.* fake where executeScript runs the injected function against jsdom.
 export function createChromeFake({ tabs = [], groupId = 7, windowId = 1 } = {}) {
   const tabsById = new Map(tabs.map(tab => [tab.id, { windowId, status: 'complete', active: true, ...tab }]));
@@ -95,6 +109,10 @@ export function createChromeFake({ tabs = [], groupId = 7, windowId = 1 } = {}) 
         set: vi.fn(async values => { Object.assign(sessionData, values); }),
         remove: vi.fn(async key => { delete sessionData[key]; })
       }
+    },
+    downloads: {
+      onCreated: fakeEvent(),
+      onChanged: fakeEvent()
     },
     _tabs: tabsById,
     _groups: groups

@@ -25,12 +25,24 @@ const TABLE_PAGE = `<!doctype html><html><head><title>Transactions</title>
   <div role="status" id="out"></div>
 </body></html>`;
 
+// DEL-2348: a click that downloads a CSV, reported to the agent with the action.
+const EXPORTS_PAGE = `<!doctype html><html><head><title>Exports</title></head><body>
+  <h2>Exports</h2><a id="get" href="/files/export-2026.csv">Télécharger l'export</a>
+</body></html>`;
+const CSV = 'date;libelle;montant\n2026-01-03;Loyer;-1200\n';
+
 let server;
 let SITE;
 test.beforeAll(async () => {
   server = http.createServer((request, response) => {
+    if (request.url.startsWith('/files/')) {
+      response.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename="export-2026.csv"' });
+      response.end(CSV);
+      return;
+    }
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    response.end(request.url.startsWith('/transactions') ? TABLE_PAGE : PAGE);
+    if (request.url.startsWith('/exports')) response.end(EXPORTS_PAGE);
+    else response.end(request.url.startsWith('/transactions') ? TABLE_PAGE : PAGE);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   SITE = `http://127.0.0.1:${server.address().port}`;
@@ -274,6 +286,27 @@ test.describe('« Limova » in Chrome', () => {
     expect(await site.locator('#all').isChecked()).toBe(true);
     expect(run.opened).toBe(true);
     expect(run.revealed).toEqual(['Exporter']);
+    await host.close();
+  });
+  test('a click that downloads a file is reported with the action, by name, size and state', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const opened = await browser.openTab({ url: `${site}/exports`, active: true });
+      const tabId = opened.data.tab.tab_id;
+      const read = await browser.readPage({ tab_id: tabId });
+      const link = read.data.elements.find(element => element.name.startsWith('Télécharger'));
+      const clicked = await browser.executeAction((await browser.prepareAction('browser.click', {
+        tab_id: tabId, snapshot_id: read.data.snapshot_id, element_id: link.id, target: link.name, risk: 'write', risk_reason: null
+      })).plan);
+      return { ok: clicked.ok, downloads: clicked.data?.verification?.downloads ?? null };
+    }, SITE);
+    expect(run.ok).toBe(true);
+    expect(run.downloads).toHaveLength(1);
+    expect(run.downloads[0]).toEqual(expect.objectContaining({ state: 'complete', size: 44 }));
+    expect(run.downloads[0].filename).toMatch(/\.csv$|^[0-9a-f-]{36}$/);
     await host.close();
   });
 });

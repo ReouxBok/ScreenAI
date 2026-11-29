@@ -57,7 +57,9 @@ if (limovaBuild && manifest.minimum_chrome_version !== LIMOVA_MINIMUM_CHROME) {
   failures.push(`A build with the Limova product needs Chrome ${LIMOVA_MINIMUM_CHROME}`);
 }
 
-const expectedPermissions = ['activeTab', 'sidePanel', 'storage', 'scripting', 'webNavigation', ...(limovaBuild ? LIMOVA_PERMISSIONS : [])];
+// DEL-2348: `downloads` (Reouven, 2026-11-29) lets the Limova agent report a file its
+// action downloaded; it shows a new permission warning on update.
+const expectedPermissions = ['activeTab', 'sidePanel', 'storage', 'scripting', 'webNavigation', 'downloads', ...(limovaBuild ? LIMOVA_PERMISSIONS : [])];
 const actualPermissions = [...(manifest.permissions || [])].sort();
 if (JSON.stringify(actualPermissions) !== JSON.stringify([...expectedPermissions].sort())) {
   failures.push(`permissions must stay least-privilege: ${expectedPermissions.join(', ')}`);

@@ -23,7 +23,7 @@ test.describe('Extension — loading and bootstrap', () => {
   test('required permissions are declared', async ({ serviceWorker }) => {
     const manifest = await serviceWorker.evaluate(() => chrome.runtime.getManifest());
     expect(manifest.permissions).toEqual(
-      expect.arrayContaining(['activeTab', 'sidePanel', 'storage', 'scripting', 'webNavigation'])
+      expect.arrayContaining(['activeTab', 'sidePanel', 'storage', 'scripting', 'webNavigation', 'downloads'])
     );
     expect(manifest.permissions).not.toContain('tabs');
     expect(manifest.permissions).not.toContain('cookies');

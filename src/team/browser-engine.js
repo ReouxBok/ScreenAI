@@ -78,6 +78,14 @@ export const UPLOAD_MAX_FILES = 10;
 export const UPLOAD_MAX_INLINE_BYTES = 5 * 1024 * 1024;
 const ELEMENT_ID_HELP = 'element_id must look like e12 (or fr2.e12 in a frame)';
 const OPEN_TAB_WAIT_MS = 10_000;
+// DEL-2348: downloads an action starts are reported in its verification (never the file's
+// contents): at most DOWNLOADS_MAX, names cut, and a download still running is awaited
+// for DOWNLOAD_SETTLE_MAX_MS at most.
+export const DOWNLOADS_MAX = 5;
+const DOWNLOAD_NAME_MAX = 120;
+const DOWNLOAD_SETTLE_MAX_MS = 3_000;
+const DOWNLOAD_SETTLE_POLL_MS = 100;
+const DOWNLOAD_STATES = ['in_progress', 'complete', 'interrupted'];
 // DEL-2348: after a navigation, how long to wait for a single-page app to show its
 // controls instead of its loading screen, and how often to look.
 const USABLE_MAX_MS = 6_000;
@@ -797,16 +805,65 @@ export function createBrowserEngine({
 
     // ---------------------------------------------------------------- verification
 
+    // DEL-2348: also the downloads that start while the action runs. A download item has
+    // no tab id, so the window of the action is what ties it to the action; downloads
+    // made by another extension are left out.
     function watchNewTabs(openerTabId) {
       const opened = [];
+      const downloads = new Map();
       const listener = tab => {
         if (tab?.openerTabId === openerTabId) opened.push(tab);
       };
+      const onDownload = item => {
+        if (!Number.isInteger(item?.id) || item.byExtensionId || downloads.size >= DOWNLOADS_MAX) return;
+        downloads.set(item.id, { ...item });
+      };
+      const onDownloadChanged = delta => {
+        const item = downloads.get(delta?.id);
+        if (!item) return;
+        for (const key of ['filename', 'state', 'fileSize', 'totalBytes']) {
+          if (delta[key] && 'current' in delta[key]) item[key] = delta[key].current;
+        }
+      };
       chromeApi.tabs.onCreated?.addListener(listener);
+      chromeApi.downloads?.onCreated?.addListener(onDownload);
+      chromeApi.downloads?.onChanged?.addListener(onDownloadChanged);
       return {
         opened,
-        stop: () => chromeApi.tabs.onCreated?.removeListener(listener)
+        downloads,
+        stop: () => {
+          chromeApi.tabs.onCreated?.removeListener(listener);
+          chromeApi.downloads?.onCreated?.removeListener(onDownload);
+          chromeApi.downloads?.onChanged?.removeListener(onDownloadChanged);
+        }
       };
+    }
+
+    function downloadName(item) {
+      const path = String(item.filename || '') || safeUrl(item.finalUrl || item.url || '') || '';
+      const name = path.split(/[\\/]/).filter(Boolean).pop() || '';
+      return name.slice(0, DOWNLOAD_NAME_MAX);
+    }
+
+    function toDownload(item) {
+      const size = Number(item.fileSize) > 0 ? Number(item.fileSize) : Number(item.totalBytes) > 0 ? Number(item.totalBytes) : null;
+      return {
+        filename: downloadName(item),
+        size,
+        state: DOWNLOAD_STATES.includes(item.state) ? item.state : 'in_progress'
+      };
+    }
+
+    // A download the action started may still be running when the page is quiet: wait a
+    // little for it to finish, then report where it stands.
+    async function settledDownloads(watch, signal) {
+      if (!watch?.downloads?.size) return [];
+      const started = now();
+      while (!isCancelled(signal) && now() - started < DOWNLOAD_SETTLE_MAX_MS) {
+        if ([...watch.downloads.values()].every(item => item.state === 'complete' || item.state === 'interrupted')) break;
+        await sleep(DOWNLOAD_SETTLE_POLL_MS);
+      }
+      return [...watch.downloads.values()].map(toDownload);
     }
 
     // What the frames an action touched say now (TEAM-751: one action may run in a child
@@ -861,6 +918,7 @@ export function createBrowserEngine({
         const fresh = await chromeApi.tabs.get(opened.id).catch(() => opened);
         newTab = toTab(fresh);
       }
+      const downloads = await settledDownloads(newTabs, signal);
       const urlChanged = Boolean(tab && before.url !== (tab.url || ''));
       const newDocument = Boolean(info && !info.same_document);
       const domChanged = urlChanged || newDocument || Boolean(info?.mutations);
@@ -872,7 +930,8 @@ export function createBrowserEngine({
           dom_changed: domChanged,
           messages: Array.isArray(info?.messages) ? info.messages.slice(0, 5) : [],
           field_state: watched.some(target => target.elementId) && info?.same_document ? info.field_state ?? null : null,
-          new_tab: newTab
+          new_tab: newTab,
+          ...(downloads.length ? { downloads } : {})
         },
         snapshot_stale: urlChanged || newDocument || Boolean(info?.structural)
       };

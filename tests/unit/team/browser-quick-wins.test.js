@@ -244,3 +244,81 @@ describe('a quicker pointer and a quieter page (DEL-2348)', () => {
     }
   });
 });
+
+describe('downloads an action starts (DEL-2348)', () => {
+  let restoreLayout;
+  beforeEach(() => {
+    resetIsolatedWorld();
+    history.replaceState(null, '', '/exports');
+    document.body.innerHTML = '<main><h2>Exports</h2><button id="get">Télécharger</button></main>';
+    restoreLayout = installLayout();
+  });
+  afterEach(() => restoreLayout());
+
+  async function clickDownload(browser) {
+    const data = await read(browser);
+    const button = data.elements.find(element => element.name === 'Télécharger');
+    const prepared = await browser.prepareAction('browser.click', {
+      tab_id: TAB_ID, snapshot_id: data.snapshot_id, element_id: button.id, target: button.name, risk: 'write', risk_reason: null
+    });
+    expect(prepared.error).toBeUndefined();
+    return browser.executeAction(prepared.plan);
+  }
+
+  it('reports the file the click downloaded, by name only, once it is complete', async () => {
+    const { chromeApi, sleep, browser } = setup();
+    let pending = null;
+    document.getElementById('get').addEventListener('click', () => {
+      chromeApi.downloads.onCreated.fire({ id: 41, filename: '', url: 'https://app.pennylane.example/exports/export-2026.csv?token=secret', state: 'in_progress', totalBytes: 0 });
+      pending = 41;
+    });
+    sleep.mockImplementation(async () => {
+      if (pending === null) return;
+      chromeApi.downloads.onChanged.fire({
+        id: pending,
+        filename: { current: '/Users/someone/Downloads/export-2026.csv' },
+        state: { current: 'complete' },
+        fileSize: { current: 2048 }
+      });
+      pending = null;
+    });
+    const result = await clickDownload(browser);
+    expect(result.ok).toBe(true);
+    expect(result.data.verification.downloads).toEqual([{ filename: 'export-2026.csv', size: 2048, state: 'complete' }]);
+    expect(chromeApi.downloads.onCreated.size).toBe(0);
+    expect(chromeApi.downloads.onChanged.size).toBe(0);
+  });
+
+  it('says a download is still running after a bounded wait, named from its address without the query', async () => {
+    const { chromeApi, sleep, browser } = setup();
+    document.getElementById('get').addEventListener('click', () => {
+      chromeApi.downloads.onCreated.fire({ id: 42, filename: '', finalUrl: 'https://cdn.example/files/rapport.pdf?sig=abc', state: 'in_progress', totalBytes: 9000 });
+    });
+    const result = await clickDownload(browser);
+    expect(result.data.verification.downloads).toEqual([{ filename: 'rapport.pdf', size: 9000, state: 'in_progress' }]);
+    expect(sleep.mock.calls.length).toBeLessThan(40);
+  });
+
+  it('keeps at most five, cuts long names and leaves out other extensions and interrupted states as they are', async () => {
+    const { chromeApi, browser } = setup();
+    document.getElementById('get').addEventListener('click', () => {
+      chromeApi.downloads.onCreated.fire({ id: 1, filename: '/tmp/a.csv', state: 'complete', fileSize: 10, byExtensionId: 'otherextension' });
+      chromeApi.downloads.onCreated.fire({ id: 2, filename: `/tmp/${'x'.repeat(300)}.csv`, state: 'complete', fileSize: 10 });
+      chromeApi.downloads.onCreated.fire({ id: 3, filename: 'C:\\Users\\a\\Downloads\\b.xlsx', state: 'interrupted', totalBytes: 5 });
+      for (const id of [4, 5, 6, 7, 8]) chromeApi.downloads.onCreated.fire({ id, filename: `/tmp/f${id}.txt`, state: 'complete', fileSize: id });
+    });
+    const result = await clickDownload(browser);
+    const downloads = result.data.verification.downloads;
+    expect(downloads).toHaveLength(5);
+    expect(downloads[0].filename).toHaveLength(120);
+    expect(downloads[1]).toEqual({ filename: 'b.xlsx', size: 5, state: 'interrupted' });
+    expect(downloads.map(item => item.filename)).not.toContain('a.csv');
+  });
+
+  it('adds nothing when the action downloads nothing', async () => {
+    const { browser } = setup();
+    const result = await clickDownload(browser);
+    expect(result.ok).toBe(true);
+    expect(result.data.verification).not.toHaveProperty('downloads');
+  });
+});
