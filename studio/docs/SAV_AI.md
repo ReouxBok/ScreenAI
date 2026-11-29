@@ -1,5 +1,7 @@
 # SAV IA — configuration et mise en production
 
+> Les règles de comportement de l’Agent SAV et de l’Agent de tri sont dans [`SAV_REGLES.md`](SAV_REGLES.md), qui fait foi en cas de différence avec ce document.
+
 ## Garanties produit
 
 - Tous les emails entrants sont enregistrés avant traitement.
@@ -165,9 +167,9 @@ Changer de mode uniquement après avoir vérifié les indicateurs du dashboard. 
 - Un bounce, spam ou message automatique reste visible sans ticket.
 - Une demande « parler à un humain » suspend immédiatement l’IA et affiche l’échéance à trois jours.
 - Une réponse IA contient les deux choix IA/humain.
-- Un mail sensible ou une tentative de prompt injection exige un humain.
+- Un mail sensible exige un humain. Une consigne cachée dans un mail est ignorée : l’agent répond au vrai besoin et n’exécute jamais la consigne.
 - Une réponse approuvée est envoyée une seule fois et journalisée dans HubSpot.
-- Les relances J+2, J+5 et J+10 s’arrêtent dès qu’un nouveau mail arrive.
+- Une seule relance, à J+2 ; elle ne part pas si un nouveau mail arrive avant.
 - Un ticket fermé avec correction humaine crée un candidat de résolution.
 - Un compte `member` est redirigé hors de `/studio/sav` et ne peut appeler aucune action SAV.
 
