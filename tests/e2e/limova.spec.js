@@ -13,12 +13,24 @@ const PAGE = `<!doctype html><html><head><title>Annonces</title></head><body sty
   <div role="status" id="out"></div>
 </body></html>`;
 
+// DEL-2348: the Pennylane case: a select-all checkbox hidden behind a styled box, an
+// icon-only menu button, and the menu it reveals.
+const TABLE_PAGE = `<!doctype html><html><head><title>Transactions</title>
+  <style>.box{display:inline-block;width:14px;height:14px;border:1px solid #888}input.hidden{display:none}</style></head><body>
+  <h2>Transactions</h2>
+  <table><thead><tr><th><label><input type="checkbox" class="hidden" id="all"><span class="box"></span></label></th><th>Libellé</th></tr></thead>
+  <tbody><tr><td><label><input type="checkbox" class="hidden" id="row1"><span class="box"></span></label></td><td>Loyer novembre</td></tr></tbody></table>
+  <button id="more" aria-haspopup="menu" onclick="document.getElementById('menu').hidden=false"><svg width="16" height="16"><use href="#icon-dots"></use></svg></button>
+  <div id="menu" role="menu" hidden><div role="menuitem" tabindex="0" onclick="document.getElementById('out').textContent='Export lancé'">Exporter</div></div>
+  <div role="status" id="out"></div>
+</body></html>`;
+
 let server;
 let SITE;
 test.beforeAll(async () => {
   server = http.createServer((request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    response.end(PAGE);
+    response.end(request.url.startsWith('/transactions') ? TABLE_PAGE : PAGE);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   SITE = `http://127.0.0.1:${server.address().port}`;
@@ -157,25 +169,28 @@ test.describe('« Limova » in Chrome', () => {
 
     const acted = await host.evaluate(async ({ tabId, snapshot, button, city, password }) => {
       const browser = globalThis.limovaBrowser;
-      const positions = [];
-      const sample = async () => {
-        const [frame] = await chrome.scripting.executeScript({
-          target: { tabId }, world: 'ISOLATED',
-          func: () => {
-            const pointer = globalThis.__limovaAgentCursor?.pointer;
-            return pointer ? getComputedStyle(pointer).transform : null;
-          }
-        });
-        if (frame?.result) positions.push(frame.result);
-      };
+      // The pointer's position on every frame, recorded in the page's isolated world
+      // (a sampler from here, one script call every 40 ms, misses a short glide).
+      const inPage = func => chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', func });
+      await inPage(() => {
+        globalThis.__limovaTestSamples = [];
+        globalThis.__limovaTestSampling = true;
+        const tick = () => {
+          const pointer = globalThis.__limovaAgentCursor?.pointer;
+          if (pointer) globalThis.__limovaTestSamples.push(getComputedStyle(pointer).transform);
+          if (globalThis.__limovaTestSampling) requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
       const click = await browser.prepareAction('browser.click', { tab_id: tabId, snapshot_id: snapshot, element_id: button, target: 'Rechercher' });
       const started = performance.now();
-      let sampling = true;
-      const sampler = (async () => { while (sampling) { await sample(); await new Promise(resolve => setTimeout(resolve, 40)); } })();
       const clicked = await browser.executeAction(click.plan);
       const clickMs = performance.now() - started;
-      sampling = false;
-      await sampler;
+      const [sampled] = await inPage(() => {
+        globalThis.__limovaTestSampling = false;
+        return globalThis.__limovaTestSamples;
+      });
+      const positions = sampled?.result || [];
       const fill = await browser.prepareAction('browser.fill', { tab_id: tabId, snapshot_id: snapshot, element_id: city, target: 'Ville', value: 'Bordeaux', risk: 'write', risk_reason: null });
       const fillStarted = performance.now();
       const filled = await browser.executeAction(fill.plan);
@@ -191,10 +206,11 @@ test.describe('« Limova » in Chrome', () => {
     expect(acted.filled).toBe(true);
     await expect(site.locator('#out')).toHaveText('Recherche lancée');
     await expect(site.locator('#city')).toHaveValue('Bordeaux');
-    // Human pace: travel + ring + press, and typing for the fill, within the bounds.
-    expect(acted.clickMs).toBeGreaterThanOrEqual(220 + 220);
-    expect(acted.clickMs).toBeLessThan(2600 + 1500);
-    expect(acted.fillMs).toBeGreaterThanOrEqual(220 + 140);
+    // Human pace: travel + ring + press, and typing for the fill, within the bounds
+    // (DEL-2348: about a second before an action, at most).
+    expect(acted.clickMs).toBeGreaterThanOrEqual(160 + 150);
+    expect(acted.clickMs).toBeLessThan(1000 + 1500);
+    expect(acted.fillMs).toBeGreaterThanOrEqual(160 + 100);
     // The pointer moved through several positions: a glide, not a jump.
     expect(acted.positions.length).toBeGreaterThanOrEqual(3);
     // Reads are not slowed by the pointer.
@@ -216,6 +232,48 @@ test.describe('« Limova » in Chrome', () => {
       };
     });
     expect(layer).toEqual({ parent: true, position: 'fixed', width: '0px', height: '0px', pointerEvents: 'none', open: false, count: 1 });
+    await host.close();
+  });
+
+  test('the agent sees a checkbox hidden behind its box and an icon-only menu, and the menu it reveals', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const opened = await browser.openTab({ url: `${site}/transactions`, active: true });
+      const tabId = opened.data.tab.tab_id;
+      const read = await browser.readPage({ tab_id: tabId });
+      const find = (data, start) => data.elements.find(element => element.name.startsWith(start));
+      const all = find(read.data, 'case à cocher (en-tête');
+      const more = find(read.data, 'bouton icône');
+      const checked = await browser.executeAction((await browser.prepareAction('browser.batch', {
+        tab_id: tabId, snapshot_id: read.data.snapshot_id, risk: 'write', risk_reason: null,
+        steps: [{ action: 'check', element_id: all.id, target: all.name, checked: true }]
+      })).plan);
+      const reread = await browser.readPage({ tab_id: tabId });
+      const moreAgain = find(reread.data, 'bouton icône');
+      const opening = await browser.executeAction((await browser.prepareAction('browser.click', {
+        tab_id: tabId, snapshot_id: reread.data.snapshot_id, element_id: moreAgain.id, target: moreAgain.name, risk: 'write', risk_reason: null
+      })).plan);
+      const after = await browser.readPage({ tab_id: tabId });
+      return {
+        loading: opened.data.loading ?? null,
+        names: read.data.elements.map(element => element.name),
+        moreName: more?.name ?? null,
+        checked: checked.ok && checked.data.steps[0].ok,
+        opened: opening.ok,
+        revealed: after.data.elements.filter(element => element.revealed).map(element => element.name)
+      };
+    }, SITE);
+    expect(run.loading).toBeNull();
+    expect(run.names).toEqual(expect.arrayContaining(['case à cocher (en-tête du tableau)', 'case à cocher (Loyer novembre)']));
+    expect(run.moreName).toMatch(/^bouton icône « dots »/);
+    expect(run.checked).toBe(true);
+    const site = context.pages().find(page => page.url().startsWith(`${SITE}/transactions`));
+    expect(await site.locator('#all').isChecked()).toBe(true);
+    expect(run.opened).toBe(true);
+    expect(run.revealed).toEqual(['Exporter']);
     await host.close();
   });
 });

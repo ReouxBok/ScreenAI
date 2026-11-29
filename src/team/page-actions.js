@@ -42,10 +42,14 @@ export function performPageAction(options) {
     el = deepActive() || document.body || document.documentElement;
   } else {
     el = map.elements.get(String(options?.elementId || ''));
-    // A hidden file input is reachable through its label or button (TEAM-751).
-    const shown = el && (action === 'upload' && kit.isFileInput(el) ? kit.fileReachable(el) : kit.isRendered(el));
+    // A hidden file input is reachable through its label or button (TEAM-751), a hidden
+    // checkbox through its styled box (DEL-2348).
+    const shown = el && (action === 'upload' && kit.isFileInput(el) ? kit.fileReachable(el)
+      : kit.isCheckableInput?.(el) ? kit.checkableReachable(el) : kit.isRendered(el));
     if (!el || !el.isConnected || !shown || kit.isDisabled(el)) return { ok: false, code: 'element_not_found' };
-    if (kit.normalize(kit.nameOf(el)) !== kit.normalize(options?.expectName)) return { ok: false, code: 'stale_snapshot' };
+    // The name read_page gave (DEL-2348: a generated one for an unnamed control).
+    const liveName = typeof kit.displayNameOf === 'function' ? kit.displayNameOf(el) : kit.nameOf(el);
+    if (kit.normalize(liveName) !== kit.normalize(options?.expectName)) return { ok: false, code: 'stale_snapshot' };
   }
 
   function startWatch() {
@@ -55,17 +59,31 @@ export function performPageAction(options) {
     if (options?.keepWatch && previous?.observer) return;
     try { previous?.observer?.disconnect(); } catch (_) { /* ignore */ }
     const before = new Set();
-    document.querySelectorAll('[role="alert"], [role="status"], [aria-live]:not([aria-live="off"])').forEach(node => {
+    document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="status"], [aria-live]:not([aria-live="off"]), output').forEach(node => {
       const text = kit.clean(node.textContent);
       if (text) before.add(text);
     });
-    const watch = { mutations: 0, structural: 0, lastAt: 0, startedAt: Date.now(), before, observer: null };
+    // DEL-2348: the controls shown before the action, so the next read can point at
+    // the ones it revealed (a menu, a pop-up).
+    const shownBefore = new WeakSet();
+    if (kit.INTERACTIVE_SELECTOR) {
+      let scanned = 0;
+      for (const node of document.querySelectorAll(kit.INTERACTIVE_SELECTOR)) {
+        if (scanned++ >= 3000) break;
+        if (kit.reachable(node)) shownBefore.add(node);
+      }
+    }
+    const watch = { mutations: 0, structural: 0, lastAt: 0, startedAt: Date.now(), before, shownBefore, observer: null };
     watch.observer = new MutationObserver(records => {
       watch.mutations += records.length;
+      let meaningful = false;
       for (const record of records) {
         if (record.type === 'childList' && (record.addedNodes.length || record.removedNodes.length)) watch.structural += 1;
+        // An animation rewrites `style` many times a second: it is not the page
+        // answering (DEL-2348), so it does not keep the page from being quiet.
+        if (record.type !== 'attributes' || record.attributeName !== 'style') meaningful = true;
       }
-      watch.lastAt = Date.now();
+      if (meaningful) watch.lastAt = Date.now();
     });
     watch.observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
     globalThis.__limovaBrowserWatch = watch;
@@ -84,7 +102,20 @@ export function performPageAction(options) {
     }
   }
 
-  function clickElement(target) {
+  function clickElement(node) {
+    // A checkbox the page hides behind a styled box is clicked where a person clicks it
+    // (DEL-2348); if that box does not toggle it, the checkbox itself is clicked.
+    if (kit.isCheckableInput?.(node) && !kit.isRendered(node)) {
+      const box = kit.checkableWrapperOf(node);
+      const before = node.checked;
+      if (box) clickAt(box);
+      if (!box || node.checked === before) clickAt(node);
+      return;
+    }
+    clickAt(node);
+  }
+
+  function clickAt(target) {
     target.scrollIntoView?.({ block: 'center', inline: 'center' });
     fire(target, 'pointerdown');
     fire(target, 'mousedown');
@@ -678,17 +709,20 @@ export function collectPageVerification(options) {
     return style.display !== 'none' && style.visibility !== 'hidden';
   }
   const watch = globalThis.__limovaBrowserWatch || null;
+  // DEL-2348: only what the page said after the action. A message already there before
+  // (a badge count, an old banner) is not the page answering; neither is a bare number.
   const fresh = [];
-  const old = [];
+  let scanned = 0;
   for (const node of document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="status"], [aria-live]:not([aria-live="off"]), output')) {
-    if (fresh.length + old.length >= 20) break;
+    if (fresh.length >= 5 || scanned++ >= 40) break;
     if (!shown(node)) continue;
     const text = clean(typeof node.innerText === 'string' ? node.innerText : node.textContent, 200);
-    if (!text) continue;
-    if (fresh.includes(text) || old.includes(text)) continue;
-    (watch?.before?.has(clean(node.textContent)) ? old : fresh).push(text);
+    if (!text || !/\p{L}/u.test(text)) continue;
+    if (fresh.includes(text)) continue;
+    if (watch?.before?.has(clean(node.textContent))) continue;
+    fresh.push(text);
   }
-  const messages = [...fresh, ...old].slice(0, 5);
+  const messages = fresh;
   let fieldState = null;
   const kit = globalThis.__limovaBrowserKit;
   const map = globalThis.__limovaBrowserMaps?.[String(options?.productKey || '')];
@@ -710,6 +744,12 @@ export function collectPageVerification(options) {
   if (options?.finish && watch) {
     try { watch.observer?.disconnect(); } catch (_) { /* ignore */ }
     globalThis.__limovaBrowserWatch = null;
+    // The next read_page marks the controls this action revealed (DEL-2348).
+    if (watch.shownBefore && kit) {
+      globalThis.__limovaLastAction = {
+        productKey: String(options?.productKey || ''), path: kit.pagePath(), at: Date.now(), shownBefore: watch.shownBefore
+      };
+    }
   }
   return result;
 }

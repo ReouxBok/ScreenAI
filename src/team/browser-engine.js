@@ -50,7 +50,7 @@ import { blockedHostSuffixes, classifyUrl, domainOf, safeFavicon, safeUrl } from
 import {
   ACTIVATING_KEYS, classifyAction, classifyKey, PRESS_KEYS, riskHint, strictestOf, targetMatches
 } from './risk.js';
-import { inspectPageElement, pageSnapshot, preparePageCapture, probeFrame } from './page-snapshot.js';
+import { inspectPageElement, pageReadiness, pageSnapshot, preparePageCapture, probeFrame } from './page-snapshot.js';
 import { collectPageVerification, performPageAction, probeFocus, scrollPage } from './page-actions.js';
 import { hideAgentCursor, presentAgentAction } from './page-cursor.js';
 import { AGENT_CURSOR_TIMING, betweenStepsTime, typingTime } from './agent-cursor.js';
@@ -65,7 +65,8 @@ const NAVIGATION_SETTLE_MAX_MS = 20_000;
 const VERIFY_FIRST_CHECK_MS = 120;
 const VERIFY_POLL_MS = 100;
 const VERIFY_MIN_MS = 350;
-const VERIFY_MAX_MS = 3_000;
+// DEL-2348: a page that keeps animating is not answering; 1.5 s is enough to see it react.
+const VERIFY_MAX_MS = 1_500;
 const VERIFY_QUIET_MS = 300;
 const LOAD_POLL_FALLBACK_MS = 500;
 const BATCH_NAVIGATION_PEEK_MS = 120;
@@ -77,6 +78,11 @@ export const UPLOAD_MAX_FILES = 10;
 export const UPLOAD_MAX_INLINE_BYTES = 5 * 1024 * 1024;
 const ELEMENT_ID_HELP = 'element_id must look like e12 (or fr2.e12 in a frame)';
 const OPEN_TAB_WAIT_MS = 10_000;
+// DEL-2348: after a navigation, how long to wait for a single-page app to show its
+// controls instead of its loading screen, and how often to look.
+const USABLE_MAX_MS = 6_000;
+const USABLE_POLL_MS = 300;
+const USABLE_TEXT_DRIFT = 50;
 const TEXT_LIMITS = { min: 500, max: 20000, fallback: 8000 };
 // `include_page` reads a shorter page by default (TEAM-726).
 const INCLUDED_TEXT_LIMITS = { min: 500, max: 20000, fallback: 4000 };
@@ -456,6 +462,28 @@ export function createBrowserEngine({
       }
     }
 
+    // DEL-2348: a loaded tab may still show the app's loading screen. Wait until the
+    // page has controls and they stop changing (two looks in a row), at most
+    // USABLE_MAX_MS. False when the page is still loading at the end.
+    async function waitUntilUsable(tabId, signal) {
+      const started = now();
+      let previous = null;
+      while (now() - started < USABLE_MAX_MS) {
+        if (isCancelled(signal)) return false;
+        const run = await execute(tabId, pageReadiness, {});
+        const look = run.ok && run.result?.ok ? run.result : null;
+        if (!look) return true;
+        const steady = previous
+          && previous.path === look.path
+          && previous.interactive === look.interactive
+          && Math.abs(previous.text - look.text) < USABLE_TEXT_DRIFT;
+        if (steady && look.interactive > 0 && !look.busy && look.ready_state !== 'loading') return true;
+        previous = look;
+        await sleep(USABLE_POLL_MS);
+      }
+      return false;
+    }
+
     async function targetWindowId() {
       const groupId = await currentGroupId();
       if (groupId !== null) {
@@ -492,7 +520,9 @@ export function createBrowserEngine({
       });
       await addToGroup(created.id, busy);
       const loaded = await waitForLoad(created.id, OPEN_TAB_WAIT_MS, signal);
-      return ok({ tab: toTab(loaded || created) });
+      const usable = loaded && !pageError(loaded) ? await waitUntilUsable(created.id, signal) : true;
+      const fresh = await chromeApi.tabs.get(created.id).catch(() => loaded || created);
+      return ok({ tab: toTab(fresh || loaded || created), ...(usable ? {} : { loading: true }) });
     }
 
     async function closeTab(args) {
@@ -605,6 +635,10 @@ export function createBrowserEngine({
         entry.in_viewport = Boolean(item.in_viewport) && (!frame || frame.in_viewport);
         if (item.disabled) entry.disabled = true;
         if (frame) entry.frame = frame.id;
+        // DEL-2348: a name Limova made up for an unnamed control, and the controls the
+        // last action revealed (a menu, a pop-up).
+        if (item.generated_name === true) entry.generated_name = true;
+        if (item.revealed === true) entry.revealed = true;
         // Label, placeholder, nearby text and hints help the agent tell elements apart.
         // Never a value.
         Object.assign(entry, descriptorFieldsOf(item));
@@ -904,11 +938,14 @@ export function createBrowserEngine({
       latestSnapshots.delete(tab.id);
       const outcome = await verify(tab.id, before, { signal, newTabs, busy });
       newTabs.stop();
+      const landed = await chromeApi.tabs.get(tab.id).catch(() => null);
+      const usable = done && landed && !pageError(landed) ? await waitUntilUsable(tab.id, signal) : true;
       return ok({
         tab: outcome.tab || toTab(tab),
         done,
         verification: outcome.verification,
-        snapshot_stale: true
+        snapshot_stale: true,
+        ...(usable ? {} : { loading: true })
       });
     }
 

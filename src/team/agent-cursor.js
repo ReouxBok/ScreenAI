@@ -7,31 +7,32 @@
 
 export const AGENT_CURSOR_TIMING = Object.freeze({
   // Travel: a fixed start plus a little per pixel, kept between a min and a max.
-  travelBaseMs: 160,
-  travelPerPxMs: 0.45,
-  travelMinMs: 220,
-  travelMaxMs: 700,
+  travelBaseMs: 120,
+  travelPerPxMs: 0.3,
+  travelMinMs: 160,
+  travelMaxMs: 450,
   // How far the path bends away from the straight line, as a share of the distance.
   travelBend: 0.16,
   // The ring stays on the element this long before the click or the typing.
-  highlightMs: 220,
+  highlightMs: 150,
   // The press of a click.
-  pressMs: 90,
+  pressMs: 70,
   // Typing: per character, between a min and a max.
-  typingPerCharMs: 28,
-  typingMinMs: 140,
-  typingMaxMs: 1200,
+  typingPerCharMs: 18,
+  typingMinMs: 100,
+  typingMaxMs: 600,
   // The ring fades this long after the action.
   ringAfterMs: 380,
   // The pointer stays on screen this long after the last action, then fades.
   lingerMs: 1800,
   // A pause between two steps of a batch, with a small human jitter (± share).
-  betweenStepsMs: 160,
+  betweenStepsMs: 130,
   betweenStepsJitter: 0.35,
   // With « Réduire les animations », no travel: the ring shows this long, nothing moves.
   reducedMotionMs: 140,
-  // The action never waits longer than this for the pointer.
-  presentTimeoutMs: 2600
+  // The action never waits longer than this for the pointer (DEL-2348: the whole
+  // pointer show before an action stays around a second, still a person's pace).
+  presentTimeoutMs: 1000
 });
 
 // How long typing `length` characters takes.

@@ -27,7 +27,9 @@
 export function pageSnapshot(options) {
   // 2: descriptor fields for read_page (TEAM-731).
   // 3: file inputs and their openers, frame paths (TEAM-751).
-  const KIT_VERSION = 3;
+  // 4: checkboxes hidden behind a styled box, a name for unnamed controls, controls
+  //    only a pop-up attribute or a tabindex marks (DEL-2348).
+  const KIT_VERSION = 4;
 
   function buildKit() {
     const SENSITIVE_HINT = /(pass(?:word|wd|code|phrase)?\b|mot[ -]de[ -]passe|contrase|\bpin\b|\bcvv\d?\b|\bcvc\d?\b|\bcvn\b|security code|code de s[ée]curit|card.?num|num[ée]ro de carte|carte bancaire|credit.?card|\bcc.?num|\biban\b|\botp\b|one.?time|code de v[ée]rification|verification code|\b2fa\b|\bmfa\b|code (?:re[çc]u|sms)|\bsecret\b|api.?key|\btoken\b)/i;
@@ -97,6 +99,9 @@ export function pageSnapshot(options) {
         return 'textbox';
       }
       if (el.isContentEditable) return 'textbox';
+      // A div the page made clickable: a pop-up opener, an onclick, or a tab stop.
+      if (el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded') || el.hasAttribute('onclick')
+        || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')) return 'button';
       return 'generic';
     }
 
@@ -314,6 +319,113 @@ export function pageSnapshot(options) {
       };
     }
 
+    // ------------------------------------------------------------------ hidden checkboxes (DEL-2348)
+
+    function isCheckableInput(el) {
+      return el instanceof HTMLInputElement && CHECKABLE_TYPES.includes(inputType(el));
+    }
+
+    // What the page shows for a checkbox or radio it hides behind a styled box: its
+    // shown label, or the shown box around it. Null when nothing is shown.
+    function checkableWrapperOf(input) {
+      const labels = input.labels ? [...input.labels] : [];
+      const label = labels.find(node => isRendered(node));
+      if (label) return label;
+      let node = input.parentElement;
+      for (let depth = 0; node && depth < 2; depth += 1, node = node.parentElement) {
+        if (node === document.body || node === document.documentElement) break;
+        if (isRendered(node)) return node;
+      }
+      return null;
+    }
+
+    function checkableReachable(input) {
+      return isRendered(input) || Boolean(checkableWrapperOf(input));
+    }
+
+    // Where a person sees the control: the control itself, or what the page shows for it.
+    function shownBoxOf(el) {
+      if (isFileInput(el) && !isRendered(el)) return fileOpenerOf(el) || el.parentElement || el;
+      if (isCheckableInput(el) && !isRendered(el)) return checkableWrapperOf(el) || el;
+      return el;
+    }
+
+    // ------------------------------------------------------------------ unnamed controls (DEL-2348)
+
+    const TOOLTIP_ATTRIBUTES = ['data-tooltip', 'data-tip', 'data-original-title', 'data-title', 'data-label', 'data-tooltip-content', 'mattooltip'];
+    const ICON_CLASS = /(?:^|\s)(?:icon|fa|lucide|bi|mdi|ti|ri|ph|heroicon|tabler)-([a-z][a-z0-9-]{1,30})/i;
+
+    function iconWord(value) {
+      return clean(String(value || '').replace(/^.*#/, '').replace(/^(?:icon|ic|i)[-_]/i, '').replace(/[-_]+/g, ' '), 40);
+    }
+
+    // The words a page gives an icon-only control somewhere else than its name.
+    function iconHintOf(el) {
+      for (const attribute of TOOLTIP_ATTRIBUTES) {
+        const value = clean(el.getAttribute(attribute) || '', 60);
+        if (value) return value;
+      }
+      const describedBy = el.getAttribute('aria-describedby');
+      if (describedBy) {
+        const text = clean(describedBy.split(/\s+/).map(id => textWithoutControls(document.getElementById(id))).join(' '), 60);
+        if (text) return text;
+      }
+      const labelled = el.querySelector?.('svg[aria-label], [role="img"][aria-label]');
+      if (labelled && clean(labelled.getAttribute('aria-label'))) return clean(labelled.getAttribute('aria-label'), 60);
+      if (el.textContent && clean(el.textContent) && !clean(visibleText(el))) return clean(el.textContent, 60);
+      const use = el.querySelector?.('use');
+      const ref = use && (use.getAttribute('href') || use.getAttribute('xlink:href'));
+      if (ref && iconWord(ref)) return iconWord(ref);
+      const icons = [el, ...(el.querySelectorAll?.('svg, i, span, img') || [])].slice(0, 6);
+      for (const node of icons) {
+        const named = node.getAttribute?.('data-icon') || node.getAttribute?.('data-testid') || '';
+        if (named && iconWord(named)) return iconWord(named);
+        const match = ICON_CLASS.exec(typeof node.className === 'string' ? node.className : node.getAttribute?.('class') || '');
+        if (match && iconWord(match[1])) return iconWord(match[1]);
+      }
+      return '';
+    }
+
+    function kindOf(el) {
+      if (isCheckableInput(el)) return inputType(el) === 'radio' ? 'bouton radio' : 'case à cocher';
+      const role = roleOf(el);
+      if (role === 'checkbox' || role === 'switch' || role === 'menuitemcheckbox') return 'case à cocher';
+      if (role === 'radio' || role === 'menuitemradio') return 'bouton radio';
+      if (role === 'link') return 'lien icône';
+      if (role === 'menuitem' || role === 'option' || role === 'treeitem' || role === 'tab') return 'élément sans nom';
+      if (isEditable(el) || el instanceof HTMLSelectElement) {
+        const type = inputType(el);
+        return type && type !== 'text' ? `champ (${type})` : 'champ';
+      }
+      return 'bouton icône';
+    }
+
+    // A stable name for a control the page left unnamed, built from what a person sees
+    // around it: « case à cocher (en-tête du tableau) », « bouton icône « more » (Factures) ».
+    // Never a value. The same element gets the same name at read time and at action time.
+    function generatedNameOf(el) {
+      const box = shownBoxOf(el);
+      let hint = iconHintOf(el);
+      if (!hint && box !== el) hint = clean(box.getAttribute?.('aria-label') || box.getAttribute?.('title') || textWithoutControls(box), 60);
+      let where = '';
+      const row = el.closest?.('tr, [role="row"]');
+      if (el.closest?.('thead, th, [role="columnheader"]')) where = 'en-tête du tableau';
+      else if (row) {
+        // A row's own checkbox or icon is named after the row (its first other cell).
+        const cell = [...row.querySelectorAll('th, td, [role="cell"], [role="gridcell"], [role="rowheader"]')]
+          .find(node => !node.contains(el) && headingText(node));
+        where = cell ? clean(headingText(cell), 50) : '';
+      }
+      if (!where) where = clean(nearbyOf(el) || landmarkOf(el), 50);
+      return clean(`${kindOf(el)}${hint ? ` « ${hint} »` : ''}${where ? ` (${where})` : ''}`, 120);
+    }
+
+    // The name read_page gives and every action checks: the accessible name, or a
+    // generated one when the page gives none.
+    function displayNameOf(el) {
+      return nameOf(el) || generatedNameOf(el);
+    }
+
     // ------------------------------------------------------------------ frames (TEAM-751)
 
     // This frame's index chain from the top frame (`[]` for the top frame), the way
@@ -343,23 +455,27 @@ export function pageSnapshot(options) {
     }
 
     function describe(el) {
-      const name = nameOf(el);
+      const accessible = nameOf(el);
+      const name = accessible || generatedNameOf(el);
       const form = formOf(el);
       const file = isFileInput(el);
-      // A hidden file input is placed where its opener (or its parent) is.
-      const placed = file && !isRendered(el) ? (fileOpenerOf(el) || el.parentElement || el) : el;
+      const checkable = isCheckableInput(el);
+      // A hidden file input is placed where its opener (or its parent) is; a hidden
+      // checkbox where its styled box is (DEL-2348).
+      const placed = shownBoxOf(el);
       const rect = placed.getBoundingClientRect();
       return {
         name,
+        generated_name: !accessible,
         role: roleOf(el),
         tag: el.tagName.toLowerCase(),
         type: el instanceof HTMLInputElement ? inputType(el) : null,
         editable: isEditable(el),
         is_select: el instanceof HTMLSelectElement,
-        is_checkable: el instanceof HTMLInputElement && CHECKABLE_TYPES.includes(inputType(el)),
-        sensitive: isSensitive(el, name),
+        is_checkable: checkable,
+        sensitive: isSensitive(el, accessible),
         disabled: isDisabled(el),
-        rendered: file ? fileReachable(el) : isRendered(el),
+        rendered: file ? fileReachable(el) : checkable ? checkableReachable(el) : isRendered(el),
         is_file: file,
         multiline: el instanceof HTMLTextAreaElement || Boolean(el.isContentEditable),
         submits: submitsForm(el),
@@ -532,12 +648,43 @@ export function pageSnapshot(options) {
       return target;
     }
 
+    // Every control read_page lists (DEL-2348: also the ones only a pop-up attribute, an
+    // onclick or a tab stop marks).
+    const BASE_SELECTOR = [
+      'a[href]', 'button', 'input', 'textarea', 'select', 'summary',
+      '[contenteditable]:not([contenteditable="false"])',
+      '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]', '[role="switch"]',
+      '[role="tab"]', '[role="menuitem"]', '[role="menuitemcheckbox"]', '[role="menuitemradio"]',
+      '[role="option"]', '[role="combobox"]', '[role="textbox"]', '[role="searchbox"]', '[role="slider"]', '[role="treeitem"]'
+    ].join(', ');
+    // DEL-2348: controls only a pop-up attribute, an onclick or a tab stop marks.
+    const MARKED_SELECTOR = '[aria-haspopup]:not([aria-haspopup="false"]), [aria-expanded], [onclick], [tabindex]:not([tabindex="-1"])';
+    const INTERACTIVE_SELECTOR = `${BASE_SELECTOR}, ${MARKED_SELECTOR}`;
+    const MARKED_ONLY_MAX_TEXT = 80;
+
+    // Can a person reach this control? Shown, or (file inputs and checkboxes) shown
+    // through what the page puts in front of it. A control only a pop-up attribute, an
+    // onclick or a tab stop marks counts when it has no other role (a scrolling region,
+    // a dialog, a list is not a control) and its own text is short (a whole card is not).
+    function reachable(el) {
+      if (isFileInput(el)) return fileReachable(el);
+      if (isCheckableInput(el)) return checkableReachable(el);
+      if (!isRendered(el)) return false;
+      if (!el.matches(BASE_SELECTOR)) {
+        if (el.hasAttribute('role')) return false;
+        if (clean(visibleText(el)).length > MARKED_ONLY_MAX_TEXT) return false;
+      }
+      return true;
+    }
+
     return {
       version: KIT_VERSION,
       clean, normalize, isRendered, isDisabled, isEditable, isSensitive, fieldState, nameOf, roleOf,
       formOf, formInfo, submitsForm, safeHref, inViewport, pagePath, describe, inputType,
       labelOf, nearbyOf, hintsOf, descriptorFields, targetOf, stableId, landmarkOf, visibleText,
-      isFileInput, fileOpenerOf, fileReachable, fileInputFor, uploadTargetOf, framePath, frameOrigin
+      isFileInput, fileOpenerOf, fileReachable, fileInputFor, uploadTargetOf, framePath, frameOrigin,
+      isCheckableInput, checkableWrapperOf, checkableReachable, shownBoxOf, generatedNameOf, displayNameOf,
+      INTERACTIVE_SELECTOR, reachable
     };
   }
 
@@ -565,31 +712,38 @@ export function pageSnapshot(options) {
   if (!document.documentElement) return { ok: false, code: 'page_unavailable' };
 
   // 1. Interactive elements, in document order; the visible ones first when cut.
-  const SELECTOR = [
-    'a[href]', 'button', 'input', 'textarea', 'select', 'summary',
-    '[contenteditable]:not([contenteditable="false"])',
-    '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]', '[role="switch"]',
-    '[role="tab"]', '[role="menuitem"]', '[role="menuitemcheckbox"]', '[role="menuitemradio"]',
-    '[role="option"]', '[role="combobox"]', '[role="textbox"]', '[role="searchbox"]', '[role="slider"]', '[role="treeitem"]'
-  ].join(', ');
   const candidates = [];
   const seen = new Set();
-  for (const el of document.querySelectorAll(SELECTOR)) {
+  for (const el of document.querySelectorAll(kit.INTERACTIVE_SELECTOR)) {
     if (candidates.length >= 5000) break;
     if (seen.has(el)) continue;
     seen.add(el);
     if (el instanceof HTMLInputElement && kit.inputType(el) === 'hidden') continue;
     if (el.isContentEditable && el.parentElement?.isContentEditable) continue;
-    // A file input hidden behind its label or button still counts (TEAM-751).
-    if (kit.isFileInput(el) ? !kit.fileReachable(el) : !kit.isRendered(el)) continue;
+    // A file input hidden behind its label or button (TEAM-751), a checkbox hidden
+    // behind its styled box (DEL-2348) still count.
+    if (!kit.reachable(el)) continue;
+    // A control nested in another listed control (an icon span inside its button) is
+    // the same control.
+    if (el.parentElement?.closest('button, a[href], [role="button"], [role="link"], [role="menuitem"]') && kit.roleOf(el) === 'button' && !el.matches('button, a[href], input, select, textarea, [role]')) continue;
     const info = kit.describe(el);
-    if (!info.name && !info.editable && !info.is_select && !info.is_checkable) continue;
     candidates.push({ el, info });
   }
   const visible = candidates.filter(item => item.info.in_viewport);
   const offscreen = candidates.filter(item => !item.info.in_viewport);
   const picked = new Set([...visible, ...offscreen].slice(0, maxElements));
   const chosen = candidates.filter(item => picked.has(item));
+
+  // DEL-2348: controls the last action revealed (a menu, a pop-up, a dialog): shown now,
+  // not shown just before that action. Only when few appeared or they sit in an
+  // overlay: a page that re-rendered everything has nothing to point at.
+  const last = globalThis.__limovaLastAction;
+  const shownBefore = last && last.productKey === productKey && last.path === kit.pagePath() && Date.now() - last.at < 120_000
+    ? last.shownBefore
+    : null;
+  const OVERLAY = '[role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"], [role="tooltip"], [aria-modal="true"], [popover], dialog[open]';
+  const appeared = shownBefore ? chosen.filter(item => !shownBefore.has(item.el)) : [];
+  const revealed = new Set(appeared.length <= 40 ? appeared : appeared.filter(item => item.el.closest(OVERLAY)));
 
   const formIds = new Map();
   const forms = [];
@@ -624,6 +778,8 @@ export function pageSnapshot(options) {
       // Label, placeholder, nearby, hints. Never a value.
       ...kit.descriptorFields(item.el)
     };
+    if (item.info.generated_name) entry.generated_name = true;
+    if (revealed.has(item)) entry.revealed = true;
     if (item.info.editable || item.info.is_select || item.info.is_checkable) entry.state = kit.fieldState(item.el);
     if (item.info.is_checkable) entry.checked = item.el.checked === true;
     if (item.info.is_file) {
@@ -735,6 +891,28 @@ export function inspectPageElement(options) {
     element: info,
     page: { origin: kit.frameOrigin(), path: location.pathname, title: kit.clean(document.title, 300) }
   };
+}
+
+// DEL-2348: is the page usable yet? A single-page app first shows a loading screen
+// with no control (« En cours de chargement… »); navigate and open_tab poll this until
+// the controls are there and stop changing. Reads counts only, never content.
+export function pageReadiness() {
+  const SELECTOR = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="menuitem"], [role="tab"], [contenteditable]:not([contenteditable="false"])';
+  let interactive = 0;
+  let scanned = 0;
+  for (const el of document.querySelectorAll(SELECTOR)) {
+    if (scanned++ >= 3000) break;
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) interactive += 1;
+  }
+  let busy = false;
+  for (const node of document.querySelectorAll('[aria-busy="true"]')) {
+    const rect = node.getBoundingClientRect();
+    if (rect.width * rect.height >= innerWidth * innerHeight * 0.25) { busy = true; break; }
+  }
+  const body = document.body;
+  const text = body ? (typeof body.innerText === 'string' ? body.innerText : body.textContent || '').length : 0;
+  return { ok: true, interactive, busy, text, ready_state: document.readyState, path: `${location.origin}${location.pathname}` };
 }
 
 // TEAM-751 (`browser.v2+frames`): where this frame sits, run in every frame before a

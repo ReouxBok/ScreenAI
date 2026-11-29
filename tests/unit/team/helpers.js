@@ -26,6 +26,7 @@ export function resetIsolatedWorld() {
   delete globalThis.__limovaBrowserKit;
   delete globalThis.__limovaBrowserMaps;
   delete globalThis.__limovaBrowserWatch;
+  delete globalThis.__limovaLastAction;
 }
 
 // A chrome.* fake where executeScript runs the injected function against jsdom.
