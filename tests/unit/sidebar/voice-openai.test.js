@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import { installChromeMock, uninstallChromeMock } from '../../helpers/chrome-mock.js';
+import { actionPolicyText } from '../../../src/utils/action-policy.js';
 import { loadSidebarScript } from '../../helpers/load-script.js';
 
 let session, sent;
@@ -22,7 +23,144 @@ const call = (id, name = 'click_element', args = {}) => session.handleLiveEvent(
 } });
 
 describe('GPT Live browser task contract', () => {
-  it.each(['Oui, tu peux enregistrer', 'Oui vas-y enregistre-le', 'C’est bon tu peux le faire', 'Je confirme', 'Tu peux enregistrer le rendez-vous maintenant'])('accepts natural spoken approval once: %s', text => {
+  it('notifies speech and reasoning of a mode change once without replacing the task', async () => {
+    utterance('Crée un rendez-vous Sport');
+    const taskRevision = session.taskRevision;
+    session.ready = true;
+    const rules = [{ action: 'send', decision: 'confirm' }];
+    const policy = { mode: 'full', revision: 4, rules };
+    policy.instructions = actionPolicyText(policy);
+    expect(session.setActionPolicy(policy)).toBe(true);
+    expect(session.setActionPolicy(policy)).toBe(false);
+    await session.policyUpdate;
+    expect(sent.filter(event => event.type === 'session.thinking.append')).toHaveLength(1);
+    expect(sent.find(event => event.type === 'session.thinking.append').content).toContain('Accès complet');
+    expect(sent.find(event => event.item?.type === 'message').item.content[0].text).toContain('envoyer');
+    expect(sent.some(event => event.type === 'response.create')).toBe(false);
+    expect(session.taskRevision).toBe(taskRevision);
+    expect(session.task.instruction).toBe('Crée un rendez-vous Sport');
+    expect(session.setActionPolicy({ ...policy, revision: 3, mode: 'ask' })).toBe(false);
+    expect(session.actionPolicy.mode).toBe('full');
+  });
+
+  it('binds a queued function call to the permissions that existed when it arrived', async () => {
+    utterance('Ouvre mon agenda');
+    session.handleLiveEvent({ type: 'session.delegation.created', delegation: { id: 'delegation-old' } });
+    session.actionPolicyRevision = 1;
+    session.handleToolCalls = vi.fn(async () => {});
+    call('old-policy');
+    session.ready = true;
+    const policy = { mode: 'ask', revision: 2, rules: [] };
+    session.setActionPolicy({ ...policy, instructions: actionPolicyText(policy) });
+    await session.toolQueue;
+    expect(session.handleToolCalls.mock.calls[0][1].policyRevision).toBe(1);
+    expect(session.actionPolicyRevision).toBe(2);
+  });
+
+  it('keeps the goal when a later spoken instruction changes a restriction', () => {
+    utterance('Crée un rendez-vous Sport');
+    session.handleLiveEvent({ type: 'session.delegation.created', delegation: { id: 'initial' } });
+    utterance('Demande-moi avant d’envoyer une invitation', 5000);
+    session.handleLiveEvent({ type: 'session.delegation.created', delegation: { id: 'permission-change' } });
+    expect(session.task.instruction).toContain('Crée un rendez-vous Sport');
+    expect(session.task.instruction).toContain('Demande-moi avant d’envoyer');
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'VOICE_TASK_UPDATE', continuation: true }));
+  });
+
+  it('waits for all queued tool outputs before requesting a single backend continuation', async () => {
+    utterance('Clique puis analyse');
+    session.handleLiveEvent({ type: 'session.delegation.created', delegation: { id: 'delegation-old' } });
+    session.sendVisualContext = vi.fn(async () => {});
+    session.handleToolCalls = vi.fn(async calls => session.sendLegacy(JSON.stringify({ toolResponse: { functionResponses: [{ id: calls[0].id, response: { status: 'ok' } }] } })));
+    call('first'); call('second'); await session.toolQueue;
+    expect(sent.filter(event => event.item?.type === 'function_call_output')).toHaveLength(2);
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(1);
+    expect(sent.at(-1).type).toBe('response.create');
+  });
+
+  it('continues before response.completed without resending the accepted continuation', async () => {
+    session.backendResponseActive = true;
+    session.sendVisualContext = vi.fn(async () => {});
+    await session.sendLegacy(JSON.stringify({ toolResponse: { functionResponses: [{ id: 'done', response: { status: 'ok' } }] } }));
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(1);
+    session.handleLiveEvent({ type: 'response.event', event: { type: 'response.completed', response: { output: [] } } });
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(1);
+  });
+
+  it('waits for a late tool output after a tool_outputs_required rejection without replaying an action', async () => {
+    session.sendVisualContext = vi.fn(async () => {});
+    await session.sendLegacy(JSON.stringify({ toolResponse: { functionResponses: [{ id: 'first-result', response: { status: 'ok' } }] } }));
+    const command = sent.find(event => event.type === 'response.create');
+    session.handleLiveEvent({ type: 'error', error: { type: 'invalid_request_error', code: 'function_call_outputs_required', client_event_id: command.event_id } });
+    session.handleLiveEvent({ type: 'response.event', event: { type: 'response.completed', response: { output: [] } } });
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(1);
+    await session.sendLegacy(JSON.stringify({ toolResponse: { functionResponses: [{ id: 'late-result', response: { status: 'ok' } }] } }));
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(2);
+    expect(sent.filter(event => event.item?.call_id === 'first-result')).toHaveLength(1);
+  });
+
+  it('does not mark an entire multistep task complete after selecting one control', () => {
+    utterance('Affiche le calendrier puis crée un rendez-vous');
+    session.onToolResult({ name: 'select_control' }, { status: 'ok', verification: { status: 'confirmed', scope: 'selection_state' } });
+    expect(session.task.phase).toBe('continuing');
+  });
+
+  it('shares a concise frontend summary once and keeps full context for the backend', async () => {
+    const raw = JSON.stringify({ clientContent: { turns: [{ parts: [{ text: 'Contexte technique' }] }] } });
+    await session.sendLegacy(raw); await session.sendLegacy(raw);
+    expect(sent.map(event => event.type)).toEqual(['session.thinking.append', 'response.item.create']);
+  });
+
+  it('requests a final proof once after a mutation-only backend answer, without replaying tools', async () => {
+    utterance('Remplis puis enregistre');
+    session.onToolResult({ name: 'click_element' }, { status: 'ok' });
+    session.handleLiveEvent({ type: 'response.created' });
+    session.handleLiveEvent({ type: 'response.completed', response: { output: [] } });
+    session.handleLiveEvent({ type: 'response.completed', response: { output: [] } });
+    await session.outgoingQueue;
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(1);
+    expect(sent.find(event => event.item?.type === 'message').item.content[0].text).toContain('VÉRIFICATION FINALE REQUISE');
+    session.onToolResult({ name: 'verify_expected_result' }, { status: 'ok', verification: { status: 'confirmed' } });
+    session.handleLiveEvent({ type: 'response.created' });
+    session.handleLiveEvent({ type: 'response.completed', response: { output: [] } });
+    await session.outgoingQueue;
+    expect(session.task.phase).toBe('verified');
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(1);
+  });
+
+  it('requests proof of a dispatched click whose immediate effect remains unconfirmed', async () => {
+    utterance('Enregistre le formulaire');
+    session.onToolResult({ name: 'click_element' }, { status: 'unexpected', verificationRequired: true });
+    session.handleLiveEvent({ type: 'response.created' });
+    session.handleLiveEvent({ type: 'response.completed' });
+    await session.outgoingQueue;
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(1);
+    expect(session.task.verificationRequired).toBe(true);
+  });
+
+  it('bounds unanswered verification reminders and never verifies a read-only task unnecessarily', async () => {
+    utterance('Lis cette page');
+    session.onToolResult({ name: 'inspect_current_page' }, { status: 'ok' });
+    session.handleLiveEvent({ type: 'response.completed' });
+    await session.outgoingQueue;
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(0);
+    session.onToolResult({ name: 'fill_field' }, { status: 'ok' });
+    for (let i = 0; i < 4; i++) {
+      session.handleLiveEvent({ type: 'response.created' });
+      session.handleLiveEvent({ type: 'response.completed' });
+      await session.outgoingQueue;
+    }
+    expect(sent.filter(event => event.type === 'response.create')).toHaveLength(2);
+    expect(session.task.phase).toBe('needs_attention');
+  });
+
+  it('uses general session context for approval hints in Responses delegation', () => {
+    utterance('Enregistre le rendez-vous');
+    session.handleLiveEvent({ type: 'session.delegation.created', delegation: { id: 'delegation-old' } });
+    session.requestApproval({ actionId: 'save', label: 'Enregistrer' });
+    expect(sent.find(event => event.type === 'session.thinking.append')).toMatchObject({ delegation_id: null });
+  });
+  it.each(['Oui, tu peux enregistrer le rendez-vous avec Anthony Limova demain à quinze heures dans mon agenda personnel, merci', 'Oui, tu peux enregistrer', 'Oui vas-y enregistre-le', 'C’est bon tu peux le faire', 'Je confirme', 'Tu peux enregistrer le rendez-vous maintenant'])('accepts natural spoken approval once: %s', text => {
     utterance('Crée un rendez-vous', 0);
     const revision = session.taskRevision;
     session.requestApproval({ actionId: 'save', label: 'Enregistrer' });
@@ -286,6 +424,13 @@ describe('GPT Live browser task contract', () => {
     session.queueVisualCapture({ mimeType: 'image/jpeg', data: 'AA==' }, 1, 'qa');
     expect(await session.sendVisualContext()).toBe(true);
     expect(sent[0].item.content[1]).toEqual({ type: 'input_image', image_url: 'data:image/jpeg;base64,AA==' });
+    session.queueVisualCapture({ mimeType: 'image/jpeg', data: 'AA==' }, 2, 'unchanged');
+    expect(await session.sendVisualContext()).toBe(false);
+    expect(sent).toHaveLength(1);
+    HTMLCanvasElement.prototype.toDataURL.mockReturnValue('data:image/jpeg;base64,AQ==');
+    session.queueVisualCapture({ mimeType: 'image/jpeg', data: 'AQ==' }, 3, 'changed');
+    expect(await session.sendVisualContext()).toBe(true);
+    expect(sent).toHaveLength(2);
   });
   it('splits a dense unicode page without losing its last target or exceeding WebRTC messages', async () => {
     const text = 'Élément 👋 '.repeat(18000) + 'TARGET_AT_THE_END';

@@ -18,6 +18,16 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
     this.userSegments = [];
     this.activeDelegation = null;
     this.taskChangedAt = null;
+    this.queuedToolCalls = 0;
+    this.continuationRequested = false;
+    this.backendResponseActive = false;
+    this.lastFrontendContext = '';
+    this.lastPageContextText = '';
+    this.lastBackendContext = '';
+    this.lastVisualImage = '';
+    this.responseHadToolCalls = false;
+    this.awaitingToolOutputs = false;
+    this.policyUpdate = Promise.resolve();
   }
 
   sendEvent(event) {
@@ -50,6 +60,8 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
   }
 
   async sendBackendContext(text, lifecycle = this.lifecycleId) {
+    if (lifecycle !== this.lifecycleId) return false;
+    if (text === this.lastBackendContext) return true;
     // WebRTC messages have a byte limit. Split the complete map into ordered
     // text items; no control or tail of the page is silently discarded.
     const parts = [];
@@ -65,6 +77,7 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
       const value = parts.length === 1 ? parts[index] : `[Contexte technique ${index + 1}/${parts.length} — attends la fin de la carte avant d’agir]\n${parts[index]}`;
       if (!(await this.sendBackendItem({ type: 'message', role: 'user', content: [{ type: 'input_text', text: value }] }, lifecycle))) return false;
     }
+    this.lastBackendContext = text;
     return true;
   }
 
@@ -84,7 +97,7 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
         try {
           let output = JSON.stringify(result.response);
           if (new TextEncoder().encode(output).byteLength > 24_000 && result.response.pageContext) {
-            await this.sendBackendContext(`Carte DOM courante, version ${result.response.contextVersion}. Source : résultat ${result.name || 'outil'}.\n${result.response.pageContext}`, lifecycle);
+            if (!(await this.sendBackendContext(`Carte DOM courante, version ${result.response.contextVersion}. Source : résultat ${result.name || 'outil'}.\n${result.response.pageContext}`, lifecycle))) return;
             output = JSON.stringify({ ...result.response, pageContext: 'Carte complète transmise dans les messages techniques précédents.' });
           }
           delivered = await this.sendBackendItem({ type: 'function_call_output', call_id: result.id, output }, lifecycle);
@@ -96,13 +109,30 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
       }
       if (!submitted) return;
       await this.sendVisualContext();
-      if (lifecycle === this.lifecycleId) this.sendEvent({ type: 'response.create' });
+      this.awaitingToolOutputs = false;
+      this.continuationRequested = true;
+      this.sendContinuation(lifecycle);
     } else if (message.clientContent) {
       const text = message.clientContent.turns.flatMap(t => t.parts.map(p => p.text || '')).join('\n');
-      this.sendEvent({ type: 'session.thinking.append', delegation_id: null, content: text.slice(0, 350) });
+      const summary = text.slice(0, 350);
+      if (summary && summary !== this.lastFrontendContext) {
+        this.sendEvent({ type: 'session.thinking.append', delegation_id: null, content: summary });
+        this.lastFrontendContext = summary;
+      }
       await this.sendBackendContext(text, lifecycle);
       this.diagnostic('VOICE_BACKEND_CONTEXT_QUEUED', { characterCount: text.length });
     }
+  }
+
+  sendContinuation(lifecycle = this.lifecycleId) {
+    // Live accepts a continuation before response.completed and queues it.
+    // Do not wait for a Realtime-only response.done event, or resend on completion.
+    // https://developers.openai.com/api/docs/guides/live-delegation#return-tool-results-and-approvals
+    if (lifecycle !== this.lifecycleId || !this.continuationRequested || this.queuedToolCalls > 0 || this.awaitingToolOutputs) return false;
+    if (!this.sendEvent({ type: 'response.create' })) return false;
+    this.backendResponseActive = true;
+    this.continuationRequested = false;
+    return true;
   }
 
   async start() {
@@ -122,6 +152,17 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
     this.userSegments = [];
     this.activeDelegation = null;
     this.taskChangedAt = null;
+    this.queuedToolCalls = 0;
+    this.continuationRequested = false;
+    this.backendResponseActive = false;
+    this.lastFrontendContext = '';
+    this.lastPageContextText = '';
+    this.lastBackendContext = '';
+    this.lastVisualImage = '';
+    this.responseHadToolCalls = false;
+    this.awaitingToolOutputs = false;
+    this.policyUpdate = Promise.resolve();
+    this.lastPolicyNotified = undefined;
     this.emit('limova-voice-status', { status: 'connecting' });
     let timeout;
     try {
@@ -136,6 +177,7 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
         if (initialContext?.consentRequired) this.emit('limova-voice-consent-required');
         const error = new Error(initialContext?.error || 'Ouvre une page web dans cette fenêtre avant de démarrer Charly.');
         error.voiceDiagnosticCode = initialContext?.code || (initialContext?.consentRequired ? 'VOICE_CONSENT_REQUIRED' : 'VOICE_CONTEXT_UNAVAILABLE');
+        error.voiceFailureReason = initialContext?.failureReason;
         throw error;
       }
       const task = await chrome.runtime.sendMessage({ type: 'VOICE_TASK_BEGIN' });
@@ -197,7 +239,11 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
       dc.addEventListener('close', () => {
         if (lifecycle !== this.lifecycleId) return;
         if (!this.ready) rejectReady(new Error('Connexion GPT Live fermée.'));
-        else this.fail(new Error('Connexion GPT Live interrompue. Relance la voix.'));
+        else {
+          const error = new Error('La connexion vocale a été interrompue. Relance la voix pour reprendre.');
+          error.voiceDiagnosticCode = 'LIVE_TRANSPORT_CLOSED';
+          this.fail(error);
+        }
       });
       peer.addEventListener('connectionstatechange', () => {
         if (lifecycle === this.lifecycleId && peer.connectionState === 'failed') this.fail(new Error('Connexion audio interrompue.'));
@@ -218,6 +264,7 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
       if (!result?.ok || !result.sdp) {
         const error = new Error(result?.error || 'GPT Live indisponible.');
         error.voiceDiagnosticCode = result?.code || 'LIVE_SESSION_SERVICE_FAILED';
+        error.voiceFailureReason = result?.failureReason;
         throw error;
       }
       await peer.setRemoteDescription({ type: 'answer', sdp: result.sdp });
@@ -226,13 +273,17 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
       this.cancelSocketSetup = null;
       this.lastContextVersion = result.contextVersion || 0;
       this.markBackgroundVoiceState(true);
+      const permissions = await chrome.runtime.sendMessage({ type: 'GET_ACTION_POLICY' }).catch(() => null);
+      if (lifecycle !== this.lifecycleId) return;
+      if (permissions?.policy) this.setActionPolicy(permissions.policy);
+      await this.policyUpdate;
       // GPT Live's speech frontend also needs page context. The full DOM stays
       // in the delegated tool result; provide only a short, silent orientation.
       const current = await chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST' });
       if (lifecycle !== this.lifecycleId) return;
       if (current?.ok) this.updatePageContext(current.pageContext, current.contextVersion, 'session_start');
       this.emit('limova-voice-status', { status: 'listening' });
-      this.diagnostic('LIVE_SETUP_COMPLETED', { model: 'gpt-live-1', voice: 'marin', lang: 'fr-FR', autonomyMode: result.autonomyMode || 'unknown' });
+      this.diagnostic('LIVE_SETUP_COMPLETED', { model: result.model || 'gpt-live-1.1', voice: 'marin', lang: 'fr-FR', autonomyMode: result.autonomyMode || 'unknown' });
     } catch (error) {
       if (lifecycle !== this.lifecycleId) return;
       this.fail(error);
@@ -246,7 +297,24 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
   setAutonomyMode(mode) {
     const label = { ask: 'Demander une approbation', balanced: 'Approuver pour moi', full: 'Accès complet' }[mode];
     if (!label || !this.ready) return;
-    this.socket?.send(JSON.stringify({ clientContent: { turns: [{ parts: [{ text: `[RÉGLAGE UTILISATEUR — aucune nouvelle tâche] Niveau d’autonomie : ${label}. L’application applique ce choix ; les approbations déjà affichées attendent toujours la décision du membre.` }] }] } }));
+    this.setActionPolicy({ revision: (this.actionPolicyRevision || 0) + 1, mode, rules: [], instructions: `[RÉGLAGE UTILISATEUR — aucune nouvelle tâche] Niveau d’autonomie : ${label}. L’application applique ce choix aux prochaines actions.` });
+  }
+
+  setActionPolicy(policy) {
+    if (!policy || !Number.isSafeInteger(policy.revision) || policy.revision < (this.actionPolicyRevision || 0)) return false;
+    this.actionPolicyRevision = policy.revision;
+    this.actionPolicy = policy;
+    if (!this.ready || this.events?.readyState !== 'open' || this.lastPolicyNotified === policy.revision || !policy.instructions) return false;
+    const lifecycle = this.lifecycleId;
+    this.lastPolicyNotified = policy.revision;
+    // The speech frontend and the delegated reasoner have separate contexts.
+    // Notify both, without starting a new user task or replaying an old tool.
+    this.sendEvent({ type: 'session.thinking.append', delegation_id: null, content: policy.instructions });
+    this.policyUpdate = this.outgoingQueue = this.outgoingQueue.then(async () => {
+      if (lifecycle === this.lifecycleId) await this.sendBackendContext(policy.instructions, lifecycle);
+    });
+    this.diagnostic('VOICE_ACTION_POLICY_APPLIED', { revision: policy.revision, mode: policy.mode, ruleCount: policy.rules?.length || 0 });
+    return true;
   }
 
   requestApproval(action) {
@@ -256,8 +324,10 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
     this.flushTranscript('user');
     this.transcripts.user = null;
     this.pendingApproval = action;
-    this.sendEvent({ type: 'session.thinking.append', delegation_id: null,
-      content: `Une approbation attend pour l’action ${JSON.stringify(action.label)}. Rien n’est encore exécuté. Demande une confirmation courte. L’utilisateur peut cliquer sur le bouton du panneau ou dire oui ; l’application exécutera cette action une seule fois après son accord. Ne relance pas cette action avec un autre outil.` });
+    const content = `Une approbation attend pour l’action ${JSON.stringify(action.label)}. Rien n’est encore exécuté. Demande une confirmation courte. Le membre peut cliquer dans le panneau ou dire oui ; l’application exécutera cette action une seule fois après son accord. Ne relance pas cette action avec un autre outil.`;
+    // Non-null append IDs are for client delegations. This session uses
+    // Responses delegation, so UI/approval context must use null.
+    this.sendEvent({ type: 'session.thinking.append', delegation_id: null, content });
   }
 
   resolveSpokenApproval(segment) {
@@ -267,10 +337,11 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
     const correction = /\b(?:change|changer|modifie|modifier|remplace|remplacer|decale|deplace|plutot|instead|autre|cree|ajoute|mets)\b/.test(text);
     const qualified = /\b(?:mais|sauf|avant|apres|but|except|si)\b|\bne\b.*\bpas\b/.test(text);
     const startsYes = /^(?:oui|ouais|yes|ok|okay|d accord|c est bon|vas y|go|je confirme|je valide|tu peux|vous pouvez|confirme|valide|enregistre|autorise|approuve)\b/.test(text);
-    const allowed = new Set(('oui ouais yes ok okay d accord c est bon vas y go je confirme valide tu peux vous pouvez on peut le la l les ce cet cette ces faire fais enregistrer enregistre sauvegarder sauvegarde valider confirmer autoriser approuver maintenant merci s il te vous plait stp please do it proceed save rendez vous evenement formulaire modifications changements').split(' '));
-    const label = String(this.pendingApproval.label || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    for (const word of label.split(' ')) allowed.add(word);
-    const yes = startsYes && !qualified && !correction && text.split(' ').every(word => allowed.has(word));
+    // Natural assent can include names, dates and a complete sentence. Keep
+    // correction/negation checks; do not require a fixed vocabulary.
+    const question = /\b(?:pourquoi|comment|est ce que|qu est ce|what|why|how)\b/.test(text);
+    const negated = /\b(?:non|pas|jamais|not|never|cancel)\b/.test(text);
+    const yes = startsYes && !qualified && !correction && !question && !negated;
     if (yes || (no && !correction)) {
       segment.approvalHandled = true;
       segment.approvalDecision = yes ? 'approved' : 'cancelled';
@@ -298,9 +369,12 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
     this.taskRevision += 1;
     if (reason !== 'first_request' && Number.isFinite(offset)) this.taskChangedAt = offset;
     if (segment) segment.revision = this.taskRevision;
-    this.task = { revision: this.taskRevision, utteranceId: segment?.id, instruction: utterances.map(part => part.text).join(' '), phase: 'listening', steps, utterances };
+    this.task = { revision: this.taskRevision, utteranceId: segment?.id, instruction: utterances.map(part => part.text).join(' '), phase: 'listening', steps, utterances,
+      verificationRequired: continuation && this.task?.verificationRequired === true, verificationReminders: 0 };
+    this.lastBackendContext = '';
     this.currentUserTurnText = this.task.instruction.slice(-4000);
-    this.taskUpdate = chrome.runtime.sendMessage({ type: 'VOICE_TASK_UPDATE', revision: this.taskRevision });
+    this.taskUpdate = chrome.runtime.sendMessage({ type: 'VOICE_TASK_UPDATE', revision: this.taskRevision,
+      ...(continuation ? { continuation: true } : {}) });
     this.diagnostic('VOICE_TASK_REPLACED', { taskRevision: this.taskRevision, reason });
   }
 
@@ -317,10 +391,34 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
   }
 
   handleLiveEvent(event) {
+    const backendEvent = event.type === 'response.event' ? event.event : event;
+    if (backendEvent?.type === 'response.created') {
+      this.backendResponseActive = true;
+      this.responseHadToolCalls = false;
+      if (this.task) this.task.verificationReminderPending = false;
+    }
+    if (['response.completed', 'response.done', 'response.failed', 'response.cancelled', 'response.incomplete'].includes(backendEvent?.type)) {
+      this.backendResponseActive = false;
+      if (['response.completed', 'response.done'].includes(backendEvent.type) && !this.responseHadToolCalls
+          && !this.queuedToolCalls && !this.continuationRequested && !this.pendingApproval
+          && this.task?.verificationRequired && ['continuing', 'needs_attention'].includes(this.task.phase)) this.requestFinalVerification();
+      this.sendContinuation();
+    }
     if (event.type === 'error' || event.type === 'session.failed') {
       const error = this.liveError(event);
       if (event.type === 'error' && event.error?.type === 'invalid_request_error') {
         this.diagnostic('VOICE_COMMAND_ERROR', error.voiceErrorDetails);
+        if (error.voiceErrorDetails.command === 'response.create'
+            && ['tool_outputs_required', 'function_call_outputs_required'].includes(error.voiceErrorDetails.upstreamCode)) {
+          // More calls can arrive after an early continuation. Wait for their
+          // outputs; executing a completed browser action again is unnecessary.
+          this.continuationRequested = true;
+          this.awaitingToolOutputs = true;
+          return;
+        }
+        // A duplicate output must never replay the browser action. The
+        // provider already has this output; let its active turn complete.
+        if (error.voiceErrorDetails.upstreamCode === 'duplicate_output' && error.voiceErrorDetails.itemType === 'function_call_output') return;
         if (this.task) this.task.phase = 'needs_attention';
         chrome.runtime.sendMessage({ type: 'VOICE_TASK_PROGRESS', taskRevision: this.taskRevision,
           phase: 'needs_attention', stepCount: this.task?.steps.length || 0 }).catch(() => {});
@@ -343,11 +441,12 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
       if (!outdated && user && user.revision === this.taskRevision && this.activeDelegation?.revision === this.taskRevision
           && this.activeDelegation.user?.id !== user.id && !user.approvalId && !this.pendingApproval) {
         const normalized = user.text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-        const continuation = /^(?:et|puis|ensuite|and|then|y|luego)\b/.test(normalized)
+        const permissionInstruction = /^(?:ne |n |demande moi avant|demande avant|attends mon accord|attends ma confirmation|tu peux maintenant|je t autorise|desormais|a partir de maintenant)/.test(normalized);
+        const continuation = permissionInstruction || /^(?:et|puis|ensuite|and|then|y|luego)\b/.test(normalized)
           || (this.task?.phase !== 'verified' && /^(?:oui|ouais|ok|okay|d accord|c est bon|vas y|yes|demain|pour|avec|a|de|du|le|la|[0-9]+)\b/.test(normalized));
         this.replaceTask(user, continuation ? 'continuation_delegation' : 'new_delegation', event.offset_ms ?? user.start, continuation);
       }
-      const delegation = { revision: outdated ? -1 : user?.revision ?? this.taskRevision, user };
+      const delegation = { id, revision: outdated ? -1 : user?.revision ?? this.taskRevision, user };
       this.delegations.set(id, delegation);
       if (delegation.revision === this.taskRevision) this.activeDelegation = delegation;
       while (this.delegations.size > 100) this.delegations.delete(this.delegations.keys().next().value);
@@ -395,11 +494,14 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
     } else if (event.type === 'response.event' && event.event?.type === 'response.output_item.done') {
       const call = event.event.item;
       if (call?.type !== 'function_call' || this.seenCalls.has(call.call_id)) return;
+      this.responseHadToolCalls = true;
       this.seenCalls.add(call.call_id);
       let args;
       try { args = JSON.parse(call.arguments || '{}'); }
       catch { args = {}; }
       const lifecycle = this.lifecycleId;
+      const policyRevision = this.actionPolicyRevision;
+      this.queuedToolCalls += 1;
       const delegation = this.delegations.get(event.delegation_id) || (event.delegation_id ? { revision: -1 } : { revision: this.taskRevision, user: this.transcripts.user });
       let revision = delegation.revision;
       const user = delegation.user;
@@ -418,14 +520,18 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
         if (!isCurrent()) return cancelled();
         if (user?.text.trim()) {
           await chrome.runtime.sendMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: user.text, utteranceId: user.id,
-            taskInstruction: this.task?.instruction || user.text, final: false, taskRevision: revision });
+            taskInstruction: this.task?.instruction || user.text, final: false, permissionBoundary: true, taskRevision: revision });
         }
         if (!isCurrent()) return cancelled();
         if (this.task) this.task.phase = 'executing';
         chrome.runtime.sendMessage({ type: 'VOICE_TASK_PROGRESS', taskRevision: revision, phase: 'executing', stepCount: this.task?.steps.length || 0 }).catch(() => {});
-        await this.handleToolCalls([{ id: call.call_id, name: call.name, args }], { isCurrent, taskRevision: revision });
+        await this.handleToolCalls([{ id: call.call_id, name: call.name, args }], { isCurrent, taskRevision: revision, policyRevision });
         if (!isCurrent()) await cancelled();
-      }).catch(error => { if (lifecycle === this.lifecycleId) this.fail(error); });
+      }).catch(error => { if (lifecycle === this.lifecycleId) this.fail(error); }).finally(() => {
+        if (lifecycle !== this.lifecycleId) return;
+        this.queuedToolCalls = Math.max(0, this.queuedToolCalls - 1);
+        this.sendContinuation(lifecycle);
+      });
     }
   }
 
@@ -446,15 +552,47 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
 
   onToolResult(call, response) {
     if (!this.task) return;
+    const verifiedSelection = ['select_control', 'set_control_state'].includes(call.name) && response.verification?.status === 'confirmed';
+    if ((response.status === 'ok' || response.verificationRequired === true) && !verifiedSelection
+        && ['click_element', 'fill_field', 'fill_fields', 'select_control', 'set_control_state', 'open_page', 'create_in_limova'].includes(call.name)) {
+      this.task.verificationRequired = true;
+    }
+    if (call.name === 'verify_expected_result' && response.verification?.status === 'confirmed') this.task.verificationRequired = false;
     this.task.steps.push({ tool: call.name, status: response.status, contextVersion: response.contextVersion });
     this.task.steps = this.task.steps.slice(-100);
-    this.task.phase = response.verification?.status === 'confirmed' ? 'verified' : response.status === 'ok' ? 'continuing' : 'needs_attention';
+    this.task.phase = call.name === 'verify_expected_result' && response.verification?.status === 'confirmed'
+      ? 'verified' : response.status === 'ok' ? 'continuing' : 'needs_attention';
     this.diagnostic('VOICE_TASK_PROGRESS', { taskRevision: this.task.revision, stepCount: this.task.steps.length, phase: this.task.phase });
     chrome.runtime.sendMessage({ type: 'VOICE_TASK_PROGRESS', taskRevision: this.task.revision, phase: this.task.phase, stepCount: this.task.steps.length }).catch(() => {});
   }
 
   queueVisualCapture(capture, contextVersion = 0, source = 'page') {
     return super.queueVisualCapture(capture, contextVersion, source);
+  }
+
+  requestFinalVerification() {
+    const task = this.task;
+    if (task?.verificationReminderPending) return;
+    if (!task || task.verificationReminders >= 2) {
+      if (task) {
+        task.phase = 'needs_attention';
+        chrome.runtime.sendMessage({ type: 'VOICE_TASK_PROGRESS', taskRevision: task.revision,
+          phase: 'needs_attention', stepCount: task.steps.length }).catch(() => {});
+      }
+      return;
+    }
+    task.verificationReminders = (task.verificationReminders || 0) + 1;
+    task.verificationReminderPending = true;
+    const lifecycle = this.lifecycleId;
+    const revision = task.revision;
+    this.outgoingQueue = this.outgoingQueue.then(async () => {
+      if (lifecycle !== this.lifecycleId || revision !== this.taskRevision || !task.verificationRequired || this.pendingApproval) return;
+      const sent = await this.sendBackendContext('[VÉRIFICATION FINALE REQUISE] Des actions ont été exécutées. Avant de déclarer la tâche terminée, vérifie les conditions observables de la dernière consigne avec verify_expected_result. Relis la page si nécessaire. Ne répète aucune écriture ni aucun clic déjà exécuté. Si le résultat ne peut pas être prouvé, dis précisément ce qui reste non confirmé.', lifecycle);
+      if (sent && lifecycle === this.lifecycleId && revision === this.taskRevision) {
+        this.continuationRequested = true;
+        this.sendContinuation(lifecycle);
+      }
+    }).catch(() => {});
   }
 
   async sendVisualContext() {
@@ -480,11 +618,15 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
         url = canvas.toDataURL('image/jpeg', 0.6);
       }
       if (url.length > 40_000 || lifecycle !== this.lifecycleId || revision !== this.taskRevision) return false;
+      if (url === this.lastVisualImage) return false;
       const sent = this.sendEvent({ type: 'response.item.create', item: { type: 'message', role: 'user', content: [
         { type: 'input_text', text: `Capture masquée de la page, version DOM ${capture.contextVersion}. Utilise les identifiants DOM pour agir.` },
         { type: 'input_image', image_url: url }
       ] } });
-      if (sent) this.diagnostic('VOICE_VISUAL_CONTEXT_PUSHED', { contextVersion: capture.contextVersion, encodedCharacters: url.length, source: capture.source });
+      if (sent) {
+        this.lastVisualImage = url;
+        this.diagnostic('VOICE_VISUAL_CONTEXT_PUSHED', { contextVersion: capture.contextVersion, encodedCharacters: url.length, source: capture.source });
+      }
       return sent;
     } catch (_) {
       this.diagnostic('VOICE_VISUAL_CONTEXT_UNAVAILABLE', { contextVersion: capture.contextVersion });
@@ -499,8 +641,9 @@ class LimovaOpenAiVoiceSession extends window.LimovaVoiceSession {
     if (this.failed) return;
     this.failed = true;
     const code = error.voiceDiagnosticCode || 'VOICE_SESSION_FAILED';
-    this.diagnostic(code, { name: error.name, ...error.voiceErrorDetails });
-    if (!['VOICE_MIC_DISMISSED', 'VOICE_CONSENT_REQUIRED'].includes(code)) this.trackEvent('voice_session_failed', { code });
+    this.diagnostic(code, { name: error.name, failureReason: error.voiceFailureReason, ...error.voiceErrorDetails });
+    if (!['VOICE_MIC_DISMISSED', 'VOICE_CONSENT_REQUIRED'].includes(code)) this.trackEvent('voice_session_failed', { code,
+      ...(error.voiceFailureReason ? { failure_reason: error.voiceFailureReason } : {}) });
     this.stop(false, 'error');
     this.emit('limova-voice-status', { status: 'error', error: error.message });
   }

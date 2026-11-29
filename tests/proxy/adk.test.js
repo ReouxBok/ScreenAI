@@ -41,6 +41,7 @@ describe('Google ADK contracts', () => {
     expect(declarations.navigate_internal.parameters.properties).toHaveProperty('contextVersion');
     expect(declarations.navigate_internal.parameters.properties).not.toHaveProperty('url');
     expect(declarations.fill_field.parameters.properties).toHaveProperty('text');
+    expect(declarations.verify_expected_result.parameters.required).toContain('conditions');
     expect(declarations.scroll_page.parameters.properties.direction.enum).toEqual(['up', 'down', 'top', 'bottom']);
     expect(declarations.scroll_page.parameters.properties).not.toHaveProperty('coordinates');
     expect(JSON.stringify(Object.values(declarations))).not.toContain('exclusiveMinimum');

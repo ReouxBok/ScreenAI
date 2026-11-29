@@ -93,6 +93,9 @@ describe('Charly on other sites and Limova handoff', () => {
     chromeMock.tabs.query.mockResolvedValueOnce([{ id: 4, index: 2, url: 'https://new.limova.ai/home' }]);
     chromeMock.tabs.get.mockResolvedValueOnce({ id: 99, status: 'complete', active: true, url: 'https://lemonde.fr/' });
 
+    const originalScript = chromeMock.scripting.executeScript.getMockImplementation();
+    chromeMock.scripting.executeScript.mockImplementation(options => options.func?.toString().includes('usable:')
+      ? Promise.resolve([{ result: { usable: true, url: 'https://lemonde.fr/' } }]) : originalScript(options));
     await background.openPageForUser('lemonde.fr');
 
     expect(chromeMock.tabs.create).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://lemonde.fr/', index: 3, openerTabId: 4, active: true }));

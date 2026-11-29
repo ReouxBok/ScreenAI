@@ -41,8 +41,11 @@ class LimovaVoiceSession {
     this.reconnectAttempts = 0;
     this.receivedFrameCount = 0;
     this.lastContextVersion = 0;
+    this.lastPageContextText = '';
     this.pendingPageContext = null;
     this.pendingVisualCapture = null;
+    this.visualContextSequence = 0;
+    this.lastVisualCaptureData = '';
     this.currentTurnHasUserTranscript = false;
     this.currentTurnHasAssistantOutput = false;
     this.currentUserTurnText = '';
@@ -94,7 +97,8 @@ class LimovaVoiceSession {
     if (this.trainingMode) return false;
     const version = Number(contextVersion || 0);
     const context = String(pageContext || '');
-    if (!context || version <= this.lastContextVersion) return false;
+    if (!context || version < this.lastContextVersion
+        || (version === this.lastContextVersion && context === this.lastPageContextText)) return false;
     this.pendingPageContext = { context, version, source };
     this.queueVisualCapture(visualCapture, version, source);
     const pushed = this.flushPageContextUpdate();
@@ -102,10 +106,21 @@ class LimovaVoiceSession {
     return pushed;
   }
 
+  setActionPolicy(policy) {
+    if (!policy || !Number.isSafeInteger(policy.revision) || policy.revision < (this.actionPolicyRevision || 0)) return false;
+    this.actionPolicyRevision = policy.revision;
+    this.actionPolicy = policy;
+    if (!this.ready || !this.socket || this.lastPolicyNotified === policy.revision || !policy.instructions) return false;
+    this.lastPolicyNotified = policy.revision;
+    this.socket.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text: policy.instructions }] }], turnComplete: false } }));
+    return true;
+  }
+
   queueVisualCapture(capture, contextVersion = 0, source = 'page') {
     if (this.trainingMode || !capture || !['image/jpeg', 'image/png'].includes(capture.mimeType)) return false;
     const data = String(capture.data || '');
     if (!data || data.length > 1_500_000 || !/^[A-Za-z0-9+/=]+$/.test(data)) return false;
+    this.visualContextSequence += 1;
     this.pendingVisualCapture = {
       mimeType: capture.mimeType,
       data,
@@ -120,9 +135,10 @@ class LimovaVoiceSession {
   primeVisualContext() {
     if (this.trainingMode) return;
     const lifecycleId = this.lifecycleId;
+    const requestSequence = this.visualContextSequence;
     chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST', capture: true })
       .then(result => {
-        if (lifecycleId !== this.lifecycleId || !result?.visualCapture) return;
+        if (lifecycleId !== this.lifecycleId || requestSequence !== this.visualContextSequence || !result?.visualCapture) return;
         this.queueVisualCapture(result.visualCapture, result.contextVersion, 'session_start');
         this.flushVisualCapture();
       })
@@ -134,6 +150,8 @@ class LimovaVoiceSession {
     if (this.isOutputBusy()) return false;
     const capture = this.pendingVisualCapture;
     this.pendingVisualCapture = null;
+    if (capture.contextVersion < this.lastContextVersion || capture.data === this.lastVisualCaptureData) return false;
+    this.lastVisualCaptureData = capture.data;
     this.socket.send(JSON.stringify({
       realtimeInput: {
         video: { mimeType: capture.mimeType, data: capture.data }
@@ -164,6 +182,7 @@ class LimovaVoiceSession {
       }
     }));
     this.lastContextVersion = update.version;
+    this.lastPageContextText = update.context;
     this.diagnostic('VOICE_PAGE_CONTEXT_PUSHED', {
       contextVersion: update.version,
       characterCount: update.context.length,
@@ -176,7 +195,8 @@ class LimovaVoiceSession {
     const version = Number(contextVersion || 0);
     if (!version) return false;
     this.lastContextVersion = Math.max(this.lastContextVersion, version);
-    if (this.pendingPageContext?.version <= version) this.pendingPageContext = null;
+    if (this.pendingPageContext?.version < version
+        || (this.pendingPageContext?.version === version && !this.pendingPageContext.source.startsWith('user_'))) this.pendingPageContext = null;
     if (this.pendingVisualCapture?.contextVersion <= version) this.pendingVisualCapture = null;
     return true;
   }
@@ -214,6 +234,10 @@ class LimovaVoiceSession {
       if (lifecycleId !== this.lifecycleId) return;
       await this.startCapture(lifecycleId);
       if (lifecycleId !== this.lifecycleId) return;
+      this.lastPolicyNotified = undefined;
+      const permissions = await chrome.runtime.sendMessage({ type: 'GET_ACTION_POLICY' }).catch(() => null);
+      if (lifecycleId !== this.lifecycleId) return;
+      if (permissions?.policy) this.setActionPolicy(permissions.policy);
       this.markBackgroundVoiceState(true);
       // Activating the session cancels earlier background requests, so the
       // fallback screenshot is only asked for once the session is marked active.
@@ -753,7 +777,9 @@ class LimovaVoiceSession {
     const lifecycleId = this.lifecycleId;
     const isCurrent = () => lifecycleId === this.lifecycleId && (!execution.isCurrent || execution.isCurrent());
     const sendToolMessage = request => chrome.runtime.sendMessage({ ...request,
+      ...((execution.policyRevision ?? this.actionPolicyRevision) === undefined ? {} : { policyRevision: execution.policyRevision ?? this.actionPolicyRevision }),
       ...(execution.taskRevision === undefined ? {} : { taskRevision: execution.taskRevision }) });
+    if (this.policyUpdate) await this.policyUpdate;
     this.toolCallsInFlight += 1;
     this.lastToolActivityAt = Date.now();
     clearTimeout(this.replyRecoveryTimer);
@@ -954,7 +980,7 @@ class LimovaVoiceSession {
       } else if (result?.knowledge) {
         response.knowledgeBase = String(result.knowledge).slice(0, 6_000);
       }
-      for (const key of ['moved', 'atStart', 'atEnd', 'unchanged', 'cancelled', 'verification', 'verificationRequired', 'retryWithFreshContext', 'matches', 'targetLabel', 'checked', 'durationMs', 'failureCode', 'dismissed']) {
+      for (const key of ['moved', 'atStart', 'atEnd', 'unchanged', 'cancelled', 'verification', 'verificationRequired', 'retryWithFreshContext', 'matches', 'targetLabel', 'checked', 'durationMs', 'failureCode', 'dismissed', 'actionPolicy']) {
         if (result?.[key] !== undefined) response[key] = result[key];
       }
       if (call.name === 'fill_fields') { response.fieldResults = result.fieldResults; response.completedFields = result.completedFields; }
@@ -1078,6 +1104,7 @@ class LimovaVoiceSession {
   }
 
   cleanupMedia() {
+    this.lastVisualCaptureData = '';
     clearTimeout(this.transcriptFlushTimer);
     this.transcriptFlushTimer = null;
     clearTimeout(this.replyRecoveryTimer);

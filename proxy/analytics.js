@@ -11,7 +11,7 @@ const IDENTIFY_CACHE_MAX = 5_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Common properties the extension attaches to every client event.
-const COMMON_CLIENT_PROPERTIES = ['extension_version', 'lang', 'chrome_version', '$session_id'];
+const COMMON_CLIENT_PROPERTIES = ['extension_version', 'lang', 'chrome_version', '$session_id', 'autonomy_mode', 'voice_session_id', 'task_revision'];
 
 // Client events (extension >= 2.2.53) and the properties each one may carry.
 const CLIENT_EVENTS = {
@@ -30,12 +30,13 @@ const CLIENT_EVENTS = {
   assistant_failed: ['engine', 'trigger', 'error_code'],
   page_analysis_requested: ['voice_active'],
   next_step_requested: [],
-  tool_executed: ['tool', 'status', 'channel', 'failure_reason', 'recovery_requested'],
-  action_executed: ['result', 'interaction_mode', 'risk'],
+  tool_attempt_started: ['tool', 'channel', 'attempt_id'],
+  tool_executed: ['tool', 'status', 'channel', 'failure_reason', 'recovery_requested', 'attempt_id', 'duration_ms'],
+  action_executed: ['result', 'interaction_mode', 'risk', 'failure_reason', 'duration_ms'],
   action_confirmation: ['decision', 'risk'],
   voice_session_started: ['training_mode', 'page_path'],
   voice_session_ended: ['duration_ms', 'end_reason', 'user_turns', 'assistant_turns', 'tools_used', 'reconnects'],
-  voice_session_failed: ['code'],
+  voice_session_failed: ['code', 'failure_reason'],
   voice_mic_muted: ['muted'],
   voice_turn: ['role'],
   voice_error: ['code'],
@@ -54,16 +55,25 @@ const CLIENT_EVENTS = {
   training_stopped: ['internal_tool', 'duration_ms'],
   evaluation_completed: ['internal_tool', 'verdict'],
   ui_clicked: ['target'],
-  extension_error: ['component', 'code', 'error_type', 'failure_reason']
+  extension_error: ['component', 'code', 'error_type', 'failure_reason', 'upstream_code', 'upstream_type', 'command', 'item_type', 'source']
 };
 
 const DIAGNOSTIC_PROPERTY_VALUES = {
+  autonomy_mode: new Set(['ask', 'balanced', 'full']),
+  source: new Set(['session', 'command']),
+  command: new Set(['response.item.create', 'response.create', 'session.thinking.append', 'session.close']),
+  item_type: new Set(['message', 'function_call_output']),
+  upstream_type: new Set(['invalid_request_error', 'server_error', 'authentication_error', 'rate_limit_error']),
   error_type: new Set(['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'AbortError', 'TimeoutError', 'NetworkError', 'NotAllowedError', 'NotFoundError', 'InvalidStateError', 'SecurityError', 'NotReadableError']),
   failure_reason: new Set([
     'framework_reverted_input', 'sensitive_field', 'ambiguous_field', 'unsupported_field_type',
     'stale_context', 'field_length_limit', 'missing_text', 'content_script_unavailable', 'field_unavailable', 'text_input_retry_failed',
     'no_relevant_article', 'knowledge_unavailable',
-    'tab_closed', 'pdf_document', 'restricted_browser_page', 'host_permission_denied', 'navigation_race', 'injection_failed'
+    'tab_closed', 'pdf_document', 'restricted_browser_page', 'host_permission_denied', 'navigation_race', 'injection_failed',
+    'invalid_field_value', 'target_missing', 'target_hidden', 'target_disabled', 'target_not_actionable', 'target_occluded',
+    'invalid_target', 'action_dispatch_failed', 'action_cancelled', 'control_state_unverified', 'content_action_failed',
+    'active_tab_missing', 'window_unavailable', 'context_lookup_failed', 'unsupported_page',
+    'not_signed_in', 'composer_not_found', 'send_unconfirmed', 'limova_unreachable'
   ])
 };
 
@@ -85,6 +95,9 @@ function sanitizeProperties(allowedKeys, properties) {
   const result = {};
   for (const key of allowedKeys) {
     const value = properties?.[key];
+    if (['attempt_id', 'voice_session_id'].includes(key) && (typeof value !== 'string' || !UUID_PATTERN.test(value))) continue;
+    if (key === 'upstream_code' && (typeof value !== 'string' || !/^[a-z][a-z0-9_]{0,79}$/i.test(value))) continue;
+    if (['task_revision', 'duration_ms'].includes(key) && (!Number.isSafeInteger(value) || value < 0)) continue;
     if (DIAGNOSTIC_PROPERTY_VALUES[key] && !DIAGNOSTIC_PROPERTY_VALUES[key].has(value)) continue;
     if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) result[key] = value;
     else if (typeof value === 'string' && value) {

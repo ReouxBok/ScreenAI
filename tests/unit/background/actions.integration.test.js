@@ -112,9 +112,14 @@ describe('controlled page actions', () => {
 
   it('never replays a mutating command until the repaired DOM target has been remapped', async () => {
     const sendOrder = [];
+    const execute = chromeMock.scripting.executeScript.getMockImplementation();
+    chromeMock.scripting.executeScript.mockImplementation(options => options.files ? Promise.resolve([]) : execute(options));
     chromeMock.tabs.sendMessage.mockImplementation(async (_tabId, message) => {
       if (message.type === 'EXECUTE_ELEMENT_ACTION') sendOrder.push(`click:${message.id}:v${message.contextVersion}`);
-      if (sendOrder.length === 1) throw new Error('Receiving end does not exist');
+      if (message.type === 'EXECUTE_ELEMENT_ACTION' && sendOrder.length === 1) {
+        document.body.insertAdjacentHTML('beforeend', '<button>Nouvelle cible</button>');
+        throw new Error('Receiving end does not exist');
+      }
       return { ok: true };
     });
 
@@ -167,7 +172,15 @@ describe('controlled page actions', () => {
   });
 
   async function cancelApproval(operation) {
-    await vi.waitFor(() => expect(sidebarMessages.some(message => message.type === 'ACTION_PROPOSAL')).toBe(true));
+    let settled;
+    operation.then(result => { settled = result; });
+    await vi.waitFor(() => expect(Boolean(settled) || sidebarMessages.some(message => message.type === 'ACTION_PROPOSAL')).toBe(true));
+    if (settled) {
+      expect(settled.ok).toBe(false);
+      expect(['blocked', 'cancelled']).toContain(settled.status);
+      expect(sidebarMessages.some(message => message.type === 'ACTION_PROPOSAL')).toBe(false);
+      return settled;
+    }
     const proposal = sidebarMessages.find(message => message.type === 'ACTION_PROPOSAL');
     await background.handleMessage({ type: 'CANCEL_ACTION', actionId: proposal.actionId });
     return operation;
@@ -176,7 +189,7 @@ describe('controlled page actions', () => {
   it('keeps a link to another site blocked when the user did not ask for it', async () => {
     await showOnlyExternalLink();
     const result = await cancelApproval(background.proposeOrExecuteAction(1, 'Que contient cette page ?'));
-    expect(result).toMatchObject({ ok: false, cancelled: true });
+    expect(result).toMatchObject({ ok: false });
     expect(chromeMock.tabs.sendMessage).not.toHaveBeenCalledWith(17, expect.objectContaining({
       type: 'EXECUTE_ELEMENT_ACTION'
     }));
@@ -215,7 +228,7 @@ describe('controlled page actions', () => {
     });
     try {
       const result = await background.proposeOrExecuteAction(1, 'Ouvre la publication Instagram');
-      expect(result).toMatchObject({ ok: false, cancelled: true });
+      expect(result).toMatchObject({ ok: false });
     } finally {
       background.lockTab(17);
     }
@@ -260,14 +273,14 @@ describe('controlled page actions', () => {
   it('never sends a form the user did not ask to send', async () => {
     const idOf = await showPage('<form><textarea aria-label="Message"></textarea><button type="submit">Envoyer</button></form>');
     const result = await cancelApproval(background.proposeOrExecuteAction(idOf('Envoyer'), 'Que contient cette page ?'));
-    expect(result).toMatchObject({ ok: false, cancelled: true });
+    expect(result).toMatchObject({ ok: false });
     notClicked();
   });
 
   it('does not treat a bare "clique" as explicit for a consequential button', async () => {
     const idOf = await showPage('<button type="button">Supprimer le brouillon</button>');
     const vague = await cancelApproval(background.proposeOrExecuteAction(idOf('Supprimer le brouillon'), 'Clique'));
-    expect(vague).toMatchObject({ ok: false, cancelled: true });
+    expect(vague).toMatchObject({ ok: false });
     notClicked();
     const named = await background.proposeOrExecuteAction(idOf('Supprimer le brouillon'), 'Clique sur Supprimer le brouillon');
     expect(named.ok).toBe(true);
@@ -317,13 +330,50 @@ describe('controlled page actions', () => {
     expect(sidebarMessages.some(message => message.type === 'ACTION_PROPOSAL')).toBe(false);
   });
 
+  it('retains the DOM version on an identical read and changes it when the page changes', async () => {
+    const original = await background.getPageContext(17);
+    expect(document.documentElement.dataset.limovaContextVersion).toBe('1');
+    expect(await background.getPageContext(17)).toBe(original);
+    expect(document.documentElement.dataset.limovaContextVersion).toBe('1');
+    document.body.insertAdjacentHTML('beforeend', '<button>Nouvelle cible</button>');
+    await background.getPageContext(17);
+    expect(document.documentElement.dataset.limovaContextVersion).toBe('2');
+  });
+
+  it('dismisses a transient selector once before remapping and retrying an occluded target', async () => {
+    let clicks = 0;
+    chromeMock.tabs.sendMessage.mockImplementation(async (_tab, message) => {
+      if (message.type === 'EXECUTE_ELEMENT_ACTION') return ++clicks === 1
+        ? { ok: false, failureCode: 'target_occluded' } : { ok: true };
+      if (message.type === 'DISMISS_TRANSIENT_POPUP') return { ok: true, dismissed: true };
+      return { ok: true };
+    });
+    expect(await background.proposeOrExecuteAction(1, 'Clique sur Documents')).toMatchObject({ ok: true });
+    expect(clicks).toBe(2);
+    expect(chromeMock.tabs.sendMessage.mock.calls.filter(([, message]) => message.type === 'DISMISS_TRANSIENT_POPUP')).toHaveLength(1);
+  });
+
+  it('observes a delayed SPA effect without clicking a second time', async () => {
+    let clicks = 0;
+    chromeMock.tabs.sendMessage.mockImplementation(async (_tab, message) => {
+      if (message.type === 'EXECUTE_ELEMENT_ACTION') {
+        clicks++;
+        setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<button>Chargement terminé</button>'), 850);
+        return { ok: true, clickDispatched: true };
+      }
+      return { ok: true };
+    });
+    expect(await background.proposeOrExecuteAction(1, 'Clique sur Documents')).toMatchObject({ ok: true, effectObserved: true });
+    expect(clicks).toBe(1);
+  });
+
   it('does not use full-mode delegation to save an unrelated billing form', async () => {
     const oldTitle = document.title; document.title = 'Facturation';
     try {
       const idOf = await showPage('<main><h1>Facturation</h1><button type="submit">Enregistrer</button></main>');
       const request = 'Crée un rendez-vous demain';
       await background.handleMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: request });
-      expect(await cancelApproval(background.proposeOrExecuteAction(idOf('Enregistrer'), request, { toolExplicitRequest: true, targetLabel: 'Enregistrer' }))).toMatchObject({ cancelled: true });
+      expect(await cancelApproval(background.proposeOrExecuteAction(idOf('Enregistrer'), request, { toolExplicitRequest: true, targetLabel: 'Enregistrer' }))).toMatchObject({ ok: false });
       notClicked();
     } finally { document.title = oldTitle; }
   });
@@ -331,7 +381,7 @@ describe('controlled page actions', () => {
   it.each(['Charly, comment créer un rendez-vous ?', 'Tu peux me dire comment créer un événement ?', 'Peux-tu m’expliquer comment enregistrer ?'])('does not turn an explanation into a full-access action: %s', async request => {
     const idOf = await showPage('<main><h1>Calendrier</h1><div role="button" tabindex="0">Enregistrer</div></main>');
     await background.handleMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: request });
-    expect(await cancelApproval(background.proposeOrExecuteAction(idOf('Enregistrer'), request, { toolExplicitRequest: true, targetLabel: 'Enregistrer' }))).toMatchObject({ cancelled: true });
+    expect(await cancelApproval(background.proposeOrExecuteAction(idOf('Enregistrer'), request, { toolExplicitRequest: true, targetLabel: 'Enregistrer' }))).toMatchObject({ ok: false });
     notClicked();
   });
 
@@ -389,8 +439,8 @@ describe('controlled page actions', () => {
     const pending = background.proposeOrExecuteAction(idOf('Enregistrer'), request, {
       toolExplicitRequest: true, targetLabel: 'Enregistrer'
     });
-    const result = /sans|ne |attends|don.t/i.test(request) ? await pending : await cancelApproval(pending);
-    expect(result).toMatchObject({ ok: false, cancelled: true });
+    const result = await cancelApproval(pending);
+    expect(result).toMatchObject({ ok: false });
     notClicked();
   });
 
@@ -398,7 +448,7 @@ describe('controlled page actions', () => {
     const idOf = await showPage('<main><h1>Facturation</h1><button type="submit">Enregistrer</button></main>');
     expect((await cancelApproval(background.proposeOrExecuteAction(idOf('Enregistrer'), 'Crée un rendez-vous demain', {
       toolExplicitRequest: true, targetLabel: 'Enregistrer'
-    }))).cancelled).toBe(true);
+    }))).ok).toBe(false);
     notClicked();
     expect(background.classifyActionRisk({ type: 'clickable', text: 'Enregistrer', section: 'Paiement par carte bancaire' }, {
       userMessage: 'Crée un rendez-vous', pageContext: 'Calendrier'
@@ -410,7 +460,7 @@ describe('controlled page actions', () => {
     const question = await cancelApproval(background.proposeOrExecuteAction(idOf('Payer maintenant'), 'C’est quoi ce bouton ?', {
       toolExplicitRequest: true, targetLabel: 'Payer maintenant'
     }));
-    expect(question).toMatchObject({ ok: false, cancelled: true });
+    expect(question).toMatchObject({ ok: false });
     notClicked();
     const confirmation = await background.proposeOrExecuteAction(idOf('Payer maintenant'), 'Oui vas-y', {
       toolExplicitRequest: true, targetLabel: 'Payer maintenant'
@@ -688,6 +738,7 @@ describe('controlled page actions', () => {
 
     expect(result).toEqual({ ok: true, clarificationRequired: false, error: undefined });
     expect(chromeMock.tabs.sendMessage).toHaveBeenCalledWith(17, {
+      policyRevision: expect.any(Number),
       type: 'TYPE_ELEMENT_TEXT',
       id: 5,
       contextVersion: 1,
@@ -762,6 +813,7 @@ describe('controlled page actions', () => {
 
     expect(result).toMatchObject({ ok: true, resolvedElementId: searchId, retargeted: true });
     expect(chromeMock.tabs.sendMessage).toHaveBeenCalledWith(17, {
+      policyRevision: expect.any(Number),
       type: 'TYPE_ELEMENT_TEXT', id: searchId, contextVersion: 2, text: 'Gmail'
     });
   });
@@ -852,6 +904,7 @@ describe('controlled page actions', () => {
 
     expect(result).toMatchObject({ callId: 'call-fill-1', status: 'ok' });
     expect(chromeMock.tabs.sendMessage).toHaveBeenCalledWith(17, {
+      policyRevision: expect.any(Number),
       type: 'TYPE_ELEMENT_TEXT', id: 5, contextVersion: 1, text: 'Prépare un résumé concis'
     });
     expect(JSON.stringify(sidebarMessages)).not.toMatch(/capture effectuée|screenshot/i);
@@ -900,8 +953,9 @@ describe('controlled page actions', () => {
 
     const result = await background.scrollVoicePage('down', 'medium', undefined, 1);
 
-    expect(result).toMatchObject({ ok: true, moved: true, contextVersion: 2 });
+    expect(result).toMatchObject({ ok: true, moved: true, contextVersion: 1 });
     expect(chromeMock.tabs.sendMessage).toHaveBeenCalledWith(17, {
+      policyRevision: expect.any(Number),
       type: 'EXECUTE_PAGE_SCROLL', direction: 'down', amount: 'medium', contextVersion: 1
     });
   });
@@ -959,6 +1013,45 @@ describe('controlled page actions', () => {
     expect(chromeMock.tabs.sendMessage).not.toHaveBeenCalledWith(17, expect.objectContaining({ type: 'TYPE_ELEMENT_TEXT' }));
   });
 
+  it('uses a fresh explicit ID to distinguish fields with identical labels', async () => {
+    document.body.innerHTML = '<label>Date<input type="date"></label><label>Date<input type="date"></label>';
+    await background.getPageContext(17);
+    const second = Number(document.querySelectorAll('input')[1].dataset.lid);
+    const version = Number(document.documentElement.dataset.limovaContextVersion);
+    chromeMock.tabs.sendMessage.mockClear();
+    expect(await background.typeVoiceText(second, '2026-12-01', version, 'Date')).toMatchObject({ ok: true });
+    expect(chromeMock.tabs.sendMessage).toHaveBeenCalledWith(17, expect.objectContaining({ type: 'TYPE_ELEMENT_TEXT', id: second }));
+  });
+
+  it('does not retry an invalid field value and preserves the actionable failure code', async () => {
+    chromeMock.tabs.sendMessage.mockImplementation(async (_tab, request) => request.type === 'TYPE_ELEMENT_TEXT'
+      ? { ok: false, clarificationRequired: true, failureCode: 'invalid_field_value', error: 'La date ne respecte pas les limites du champ.' }
+      : { ok: true });
+    const result = await background.typeVoiceText(5, 'invalid', Number(document.documentElement.dataset.limovaContextVersion), 'Instructions');
+    expect(result).toMatchObject({ ok: false, failureCode: 'invalid_field_value', clarificationRequired: true });
+    expect(chromeMock.tabs.sendMessage.mock.calls.filter(([, request]) => request.type === 'TYPE_ELEMENT_TEXT')).toHaveLength(1);
+  });
+
+  it('confirms ADK results only from observable conditions, including with an old context version', async () => {
+    const verify = conditions => background.executeCopilotTool({ id: 'verify-result', name: 'verify_expected_result',
+      args: { expectation: 'La page a changé', contextVersion: 0, ...(conditions ? { conditions } : {}) } }, 'Ouvre Documents');
+    expect(await verify()).toMatchObject({ status: 'unexpected' });
+    expect(await verify([{ kind: 'text_present', text: 'IMPOSSIBLE_MISSING_RESULT' }])).toMatchObject({ status: 'unexpected' });
+    expect(await verify([{ kind: 'text_present', text: 'Documents' }])).toMatchObject({ status: 'ok' });
+  });
+
+  it('remaps a stale voice click before returning it to the model', async () => {
+    await background.handleMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: 'Ouvre Documents' });
+    const version = Number(document.documentElement.dataset.limovaContextVersion);
+    const id = Number(document.querySelector('a').dataset.lid);
+    document.body.insertAdjacentHTML('afterbegin', '<button>Autre contrôle</button>');
+    await background.getPageContext(17);
+    const result = await background.handleMessage({ type: 'VOICE_ACTION_REQUEST', elementId: id, contextVersion: version, targetLabel: 'Documents', explicitRequest: true });
+    expect(result).toMatchObject({ ok: true });
+    const action = chromeMock.tabs.sendMessage.mock.calls.find(([, message]) => message.type === 'EXECUTE_ELEMENT_ACTION');
+    expect(action[1].id).toBe(Number(document.querySelector('a').dataset.lid));
+  });
+
   it('asks for approval for a sensitive action instead of refusing it', async () => {
     await background.handleMessage({ type: 'SET_AUTONOMY_MODE', mode: 'balanced' });
     const idOf = await showPage('<button type="button">Payer maintenant</button>');
@@ -994,4 +1087,47 @@ describe('controlled page actions', () => {
       popupChurn: true
     });
   });
+  it('does not turn an unrelated greeting into permission to save in full access', async () => {
+    const idOf = await showPage('<main><h1>Calendrier</h1><button>Enregistrer</button></main>');
+    await background.handleMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: 'Bonjour Charly' });
+    expect(await cancelApproval(background.proposeOrExecuteAction(idOf('Enregistrer'), 'Bonjour Charly', { toolExplicitRequest: true, targetLabel: 'Enregistrer' }))).toMatchObject({ ok: false });
+    notClicked();
+  });
+
+  it('announces repair only after a successful listener handshake', async () => {
+    const { default: Logger } = await import('../../../src/utils/logger.js');
+    let clicks = 0, pings = 0;
+    const execute = chromeMock.scripting.executeScript.getMockImplementation();
+    chromeMock.scripting.executeScript.mockImplementation(options => options.files ? Promise.resolve([]) : execute(options));
+    const start = Logger.logs.length;
+    chromeMock.tabs.sendMessage.mockImplementation(async (_tab, message) => {
+      if (message.type === 'EXECUTE_ELEMENT_ACTION' && ++clicks === 1) throw new Error('Receiving end does not exist');
+      if (message.type === 'DIAGNOSTIC_PING') {
+        expect(Logger.logs.slice(start).some(entry => entry.code === 'CONTENT_SCRIPT_REPAIR_SUCCEEDED')).toBe(false);
+        if (++pings === 1) throw new Error('Receiving end does not exist');
+      }
+      return { ok: true };
+    });
+    expect(await background.proposeOrExecuteAction(1, 'Clique sur Documents')).toMatchObject({ ok: true });
+    expect(pings).toBe(2);
+    expect(clicks).toBe(2);
+    expect(Logger.logs.slice(start).filter(entry => entry.code === 'CONTENT_SCRIPT_REPAIR_SUCCEEDED')).toHaveLength(1);
+  });
+
+  it('saves in full access after dictation even when the continued task began as a question', async () => {
+    const request = 'Comment est mon agenda ? Puis crée un rendez-vous demain';
+    const idOf = await showPage('<main><h1>Calendrier</h1><input aria-label="Titre"><button>Enregistrer</button></main>');
+    await background.handleMessage({ type: 'VOICE_SESSION_STATE', active: true });
+    const task = await background.handleMessage({ type: 'VOICE_TASK_BEGIN' });
+    await background.handleMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: request });
+    const field = Number(document.querySelector('input').dataset.lid);
+    expect(await background.typeVoiceText(field, 'Sport', undefined, 'Titre')).toMatchObject({ ok: true });
+    await background.handleMessage({ type: 'VOICE_TASK_UPDATE', revision: task.revision + 1, continuation: true });
+    expect(await background.proposeOrExecuteAction(idOf('Enregistrer'), request, { toolExplicitRequest: true, targetLabel: 'Enregistrer' })).toMatchObject({ ok: true });
+    expect(sidebarMessages.some(message => message.type === 'ACTION_PROPOSAL')).toBe(false);
+    await background.handleMessage({ type: 'VOICE_TASK_UPDATE', revision: task.revision + 2 });
+    expect(await cancelApproval(background.proposeOrExecuteAction(idOf('Enregistrer'), 'Analyse cet événement', { toolExplicitRequest: true, targetLabel: 'Enregistrer' }))).toMatchObject({ ok: false });
+  });
+
+
 });

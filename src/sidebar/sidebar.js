@@ -900,7 +900,12 @@ function handleBackgroundMessage(message) {
 
     case 'AUTONOMY_MODE_CHANGED':
       applyAutonomyMode(message.mode);
-      voiceSession?.setAutonomyMode?.(message.mode);
+      if (message.policy) voiceSession?.setActionPolicy?.(message.policy);
+      else voiceSession?.setAutonomyMode?.(message.mode);
+      break;
+    case 'ACTION_POLICY_CHANGED':
+      applyAutonomyMode(message.policy.mode);
+      voiceSession?.setActionPolicy?.(message.policy);
       break;
     case 'ACTION_APPROVAL_RESOLVED':
       elements.chatContainer.querySelector(`[data-pending-action="${CSS.escape(message.actionId)}"]`)?.remove();

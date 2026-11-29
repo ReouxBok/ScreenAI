@@ -107,6 +107,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     });
   }
 
+  if (request.type === 'VERIFY_VISIBLE_TEXTS') {
+    sendResponse(verifyVisibleTexts(request.contextVersion, request.texts));
+  }
+
   if (request.type === 'PREPARE_VISUAL_CAPTURE') {
     setAgentPresenceHiddenForCapture(true);
     sendResponse(prepareVisualCapture(request.contextVersion));
@@ -157,6 +161,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.type === 'ACTION_POLICY_REVISION') {
+    if (Number.isSafeInteger(request.revision)) contentPolicyRevision = Math.max(contentPolicyRevision, request.revision);
+    sendResponse({ ok: true });
+    return;
+  }
+
   if (request.type === 'VOICE_TASK_REVISION') {
     if (Number.isSafeInteger(request.revision)) voiceTaskRevision = Math.max(voiceTaskRevision, request.revision);
     sendResponse({ ok: true });
@@ -187,7 +197,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.type === 'LIMOVA_COMPOSE_AND_SEND') {
-    composeAndSendInChat(request.handoffId, request.prompt)
+    composeAndSendInChat(request.handoffId, request.prompt, request)
       .then(sendResponse)
       .catch(() => sendResponse({ ok: false, code: 'compose_failed', error: 'L’envoi dans Limova a échoué.' }));
     return true;
@@ -293,6 +303,7 @@ const SEARCH_HINT = /(recherch|search|filtr|filter)/i;
 const SEND_HINT = /(envoyer|send|submit|soumettre)/i;
 const NOT_SEND_HINT = /(joindre|attach|fichier|file|micro|voice|vocal|dict|emoji|annuler|cancel|stop)/i;
 let lastHandoff = null;
+const handoffRequests = new Map();
 
 function normalizeReadableText(value) {
   return String(value || '')
@@ -300,6 +311,30 @@ function normalizeReadableText(value) {
     .replace(/\n{3,}/g, '\n\n')
     .replace(/[ \t]{2,}/g, ' ')
     .trim();
+}
+
+function verifyVisibleTexts(contextVersion, texts) {
+  if (document.documentElement.dataset.limovaContextVersion !== String(contextVersion)
+    || !Array.isArray(texts) || texts.length < 1 || texts.length > 10
+    || texts.some(text => typeof text !== 'string' || !text.trim() || text.length > 500)) return { ok: false };
+  const root = getActiveModalSurface() || document.body;
+  const fragments = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const element = node.parentElement;
+    if (!element || element.closest('script,style,noscript,input,textarea,select,[contenteditable="true"],[data-private],[data-sensitive],[data-limova-private],#limova-agent-presence')) continue;
+    let visible = true;
+    for (let parent = element; parent; parent = parent.parentElement) {
+      const style = getComputedStyle(parent);
+      if (parent.hidden || parent.getAttribute('aria-hidden') === 'true' || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') { visible = false; break; }
+      if (parent === root) break;
+    }
+    if (visible) fragments.push(node.textContent);
+  }
+  const normalize = text => String(text).replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+  const visibleText = normalize(fragments.join(' '));
+  // Return evidence only; page text and field values stay in the page.
+  return { ok: true, matches: texts.map(text => visibleText.includes(normalize(text))) };
 }
 
 // innerText follows what is rendered, so hidden menus and field values stay out.
@@ -434,18 +469,35 @@ function writeComposerText(composer, text) {
 
 const STOPPED_BY_USER = { ok: false, code: 'stopped', error: 'Arrêté à ta demande.' };
 
-async function typeIntoComposer(composer, text) {
+async function typeIntoComposer(composer, text, current = () => true) {
   const steps = Math.min(24, Math.max(1, Math.ceil(text.length / 40)));
   for (let step = 1; step <= steps; step += 1) {
-    if (agentStopRequested) return false;
+    if (agentStopRequested || !current()) return false;
     writeComposerText(composer, text.slice(0, Math.ceil((text.length * step) / steps)));
     await waitForPointerDelay(25);
   }
   return true;
 }
 
-async function composeAndSendInChat(handoffId, rawPrompt) {
+async function composeAndSendInChat(handoffId, rawPrompt, options = {}) {
+  adoptActionPolicy(options);
+  if (!actionPolicyCurrent(options)) return interruptedCommand(options);
+  if (handoffRequests.has(handoffId)) return handoffRequests.get(handoffId);
+  if (handoffRequests.size >= 12) return { ok: false, code: 'handoff_busy', error: 'Une demande Limova est déjà en cours.' };
+  const pending = performComposeAndSendInChat(handoffId, rawPrompt, options).finally(() => handoffRequests.delete(handoffId));
+  handoffRequests.set(handoffId, pending);
+  return pending;
+}
+
+async function performComposeAndSendInChat(handoffId, rawPrompt, options = {}) {
+  const current = () => actionPolicyCurrent(options);
   if (lastHandoff?.id === handoffId) return lastHandoff.result;
+  const receiptKey = `charly_handoff_${String(handoffId).slice(0, 180)}`;
+  try {
+    const receipt = sessionStorage.getItem(receiptKey);
+    if (receipt) return receipt === 'confirmed' ? { ok: true, sent: true, deduplicated: true }
+      : { ok: false, alreadyDispatched: true, code: 'send_unconfirmed', error: 'L’envoi a déjà été déclenché. Vérifie la conversation Limova avant de réessayer.' };
+  } catch { /* Storage may be unavailable; the in-memory guard still applies. */ }
   const prompt = String(rawPrompt || '').trim();
   if (!prompt) return { ok: false, code: 'empty_prompt', error: 'Rien à envoyer.' };
   if (/\/(auth|login|sign-?in)\b/i.test(window.location.pathname)) {
@@ -453,7 +505,8 @@ async function composeAndSendInChat(handoffId, rawPrompt) {
   }
   // A stop received while Limova is still loading also cancels this send.
   agentStopRequested = false;
-  const composer = await waitForCondition(() => agentStopRequested || findChatComposer(), 25_000);
+  const composer = await waitForCondition(() => !current() || agentStopRequested || findChatComposer(), 25_000);
+  if (!current()) return interruptedCommand(options);
   if (agentStopRequested) return STOPPED_BY_USER;
   if (!composer) return { ok: false, code: 'composer_not_found', error: 'Je ne trouve pas la zone de discussion de Limova.' };
   lastHandoff = { id: handoffId, result: { ok: false, code: 'in_progress' } };
@@ -465,19 +518,25 @@ async function composeAndSendInChat(handoffId, rawPrompt) {
     const composerRect = composer.getBoundingClientRect();
     await glideAgentPointer(composerRect.left + Math.min(composerRect.width / 2, 40), composerRect.top + composerRect.height / 2 - 3);
     showAgentClickRipple(composerRect.left + Math.min(composerRect.width / 2, 40), composerRect.top + composerRect.height / 2);
-    if (!(await typeIntoComposer(composer, prompt))) return (lastHandoff = { id: handoffId, result: STOPPED_BY_USER }).result;
+    if (!(await typeIntoComposer(composer, prompt, current))) return !current() ? interruptedCommand(options) : STOPPED_BY_USER;
 
     const sendButton = await waitForCondition(() => {
-      if (agentStopRequested) return true;
+      if (!current()) return interruptedCommand(options);
+    if (!current() || agentStopRequested) return true;
       const button = findSendButton(composer);
       return button && !isControlDisabled(button) ? button : null;
     }, 15_000);
+    if (!current()) return interruptedCommand(options);
     if (agentStopRequested) return (lastHandoff = { id: handoffId, result: STOPPED_BY_USER }).result;
+    if (!current()) return interruptedCommand(options);
     const beforeUrl = window.location.href;
+    // Keep only a technical receipt across same-tab redirects; never the prompt.
+    try { sessionStorage.setItem(receiptKey, 'dispatched'); } catch { /* Optional storage. */ }
     if (sendButton) {
       const rect = sendButton.getBoundingClientRect();
       await glideAgentPointer(rect.left + rect.width / 2 - 4, rect.top + rect.height / 2 - 3);
-      if (agentStopRequested) return (lastHandoff = { id: handoffId, result: STOPPED_BY_USER }).result;
+      if (!current()) return interruptedCommand(options);
+    if (agentStopRequested) return (lastHandoff = { id: handoffId, result: STOPPED_BY_USER }).result;
       showAgentClickRipple(rect.left + rect.width / 2, rect.top + rect.height / 2);
       dispatchCompletePointerClick(sendButton, Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.height / 2));
     } else {
@@ -490,6 +549,7 @@ async function composeAndSendInChat(handoffId, rawPrompt) {
     const result = sent
       ? { ok: true, sent: true, via: sendButton ? 'button' : 'enter' }
       : { ok: false, code: 'send_unconfirmed', error: 'Le message est prêt dans Limova mais je n’ai pas pu confirmer l’envoi.' };
+    if (sent) try { sessionStorage.setItem(receiptKey, 'confirmed'); } catch { /* Optional storage. */ }
     lastHandoff = { id: handoffId, result };
     return result;
   } finally {
@@ -899,7 +959,7 @@ function resolveElementAction(id, contextVersion, options = {}) {
     'button, a[href], [role="button"], [role="tab"], [role="menuitem"], [role="link"], ' +
     'input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="radio"], [role="switch"], ' +
     'input[type="submit"], input[type="button"], [tabindex="0"], [class*="btn"], ' +
-    'input:not([type="hidden"]):not([type="password"]):not([type="file"]), textarea, [contenteditable="true"], ' +
+    'input:not([type="hidden"]):not([type="password"]):not([type="file"]), textarea, select, [contenteditable="true"], ' +
     '[onclick], [class*="cursor-pointer"], [class*="clickable"]'
   );
   if (!actionable || disabled || style.display === 'none' || style.visibility === 'hidden' || rect.width === 0 || rect.height === 0) {
@@ -920,27 +980,27 @@ function executeElementAction(id, contextVersion) {
 }
 
 function resolveTextInput(id, contextVersion, options = {}) {
-  if (!Number.isInteger(id) || id < 1) return { ok: false, error: 'Identifiant invalide.' };
+  if (!Number.isInteger(id) || id < 1) return { ok: false, failureCode: 'invalid_target', error: 'Identifiant invalide.' };
   if (document.documentElement.dataset.limovaContextVersion !== String(contextVersion)) {
-    return { ok: false, error: 'La page a changé.' };
+    return { ok: false, failureCode: 'stale_context', error: 'La page a changé.' };
   }
 
   const element = getElementByLid(id);
-  if (!(element instanceof HTMLElement)) return { ok: false, error: 'Champ introuvable.' };
+  if (!(element instanceof HTMLElement)) return { ok: false, failureCode: 'field_unavailable', error: 'Champ introuvable.' };
   const style = window.getComputedStyle(element);
   const rect = element.getBoundingClientRect();
   const supported = element.matches(
-    'textarea, [contenteditable="true"], ' +
+    'textarea, select, [contenteditable="true"], ' +
     'input:not([type="password"]):not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])'
   );
   const sensitiveDescriptor = `${element.getAttribute('type') || ''} ${element.getAttribute('name') || ''} ${element.getAttribute('autocomplete') || ''} ${element.getAttribute('aria-label') || ''}`;
   const sensitive = /password|passcode|secret|token|api.?key|credit|card|payment|iban|cvv/i.test(sensitiveDescriptor);
   if (!supported || sensitive || element.matches(':disabled, [aria-disabled="true"], [readonly]')
     || style.display === 'none' || style.visibility === 'hidden' || rect.width === 0 || rect.height === 0) {
-    return { ok: false, error: sensitive ? 'Champ sensible interdit.' : 'Champ non disponible.' };
+    return { ok: false, failureCode: sensitive ? 'sensitive_field' : !supported ? 'unsupported_field_type' : 'field_unavailable', error: sensitive ? 'Champ sensible interdit.' : 'Champ non disponible.' };
   }
   if (!isElementOnActiveSurface(element, options)) {
-    return { ok: false, status: 'unexpected', error: 'Une fenêtre au premier plan bloque ce champ.' };
+    return { ok: false, status: 'unexpected', failureCode: 'target_occluded', error: 'Une fenêtre au premier plan bloque ce champ.' };
   }
   return { ok: true, element };
 }
@@ -949,10 +1009,21 @@ function setElementText(id, contextVersion, rawText) {
   const resolved = resolveTextInput(id, contextVersion);
   if (!resolved.ok) return resolved;
   const text = String(rawText || '').trim();
-  if (!text) return { ok: false, clarificationRequired: true, error: 'Texte manquant.' };
+  if (!text) return { ok: false, clarificationRequired: true, failureCode: 'missing_text', error: 'Texte manquant.' };
   const element = resolved.element;
+  let value = text;
+  if (element instanceof HTMLSelectElement) {
+    const available = [...element.options].filter(option => !option.disabled && !option.closest('optgroup[disabled]'));
+    const exact = available.filter(option => option.value === text);
+    const normalize = input => String(input).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const matches = exact.length ? exact : available.filter(option => normalize(option.textContent) === normalize(text));
+    if (matches.length !== 1 || element.multiple) return { ok: false, clarificationRequired: true,
+      failureCode: matches.length > 1 || element.multiple ? 'ambiguous_field' : 'invalid_field_value',
+      error: 'Précise une option unique et disponible dans cette liste.' };
+    value = matches[0].value;
+  }
   if (Number.isInteger(element.maxLength) && element.maxLength >= 0 && text.length > element.maxLength) {
-    return { ok: false, clarificationRequired: true, error: `Le texte dépasse la limite de ${element.maxLength} caractères.` };
+    return { ok: false, clarificationRequired: true, failureCode: 'field_length_limit', error: `Le texte dépasse la limite de ${element.maxLength} caractères.` };
   }
   if (element instanceof HTMLInputElement && ['date', 'time', 'datetime-local'].includes(element.type)) {
     // Let the browser validate its native format and min/max/step constraints
@@ -964,7 +1035,9 @@ function setElementText(id, contextVersion, rawText) {
   }
 
   element.focus();
-  if (element instanceof HTMLInputElement) {
+  if (element instanceof HTMLSelectElement) {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set?.call(element, value);
+  } else if (element instanceof HTMLInputElement) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(element, text);
   } else if (element instanceof HTMLTextAreaElement) {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(element, text);
@@ -976,7 +1049,7 @@ function setElementText(id, contextVersion, rawText) {
     : new Event('input', { bubbles: true });
   element.dispatchEvent(inputEvent);
   element.dispatchEvent(new Event('change', { bubbles: true }));
-  return { ok: true };
+  return { ok: true, ...(element instanceof HTMLSelectElement ? { expectedValue: value } : {}) };
 }
 
 function waitForPointerFrame() {
@@ -1020,8 +1093,9 @@ function transientPopupCandidate() {
 }
 
 async function dismissTransientPopup(request = {}) {
-  const current = () => request.taskRevision === undefined || request.taskRevision === voiceTaskRevision;
-  if (!current()) return { ok: false, cancelled: true };
+  adoptActionPolicy(request);
+  const current = () => actionPolicyCurrent(request) && (request.taskRevision === undefined || request.taskRevision === voiceTaskRevision);
+  if (!current()) return interruptedCommand(request);
   if (document.documentElement.dataset.limovaContextVersion !== String(request.contextVersion)) {
     return { ok: false, failureCode: 'stale_context', error: 'La page a changé.' };
   }
@@ -1038,7 +1112,7 @@ async function dismissTransientPopup(request = {}) {
   }));
   await waitForPointerFrame();
   await waitForPointerDelay(120);
-  if (!current()) return { ok: false, cancelled: true };
+  if (!current()) return interruptedCommand(request);
   if (gone()) return { ok: true, dismissed: true, dismissalMethod: 'escape' };
 
   // Some widgets listen only for outside pointer events. Click neutral space
@@ -1056,7 +1130,7 @@ async function dismissTransientPopup(request = {}) {
       const x = Math.round(rect.left + rect.width * fx), y = Math.round(rect.top + rect.height * fy);
       const hit = document.elementFromPoint?.(x, y);
       if (!(hit instanceof HTMLElement) || !scope.contains(hit) || popup.contains(hit) || hit.closest(interactive)) continue;
-      if (!current()) return { ok: false, cancelled: true };
+      if (!current()) return interruptedCommand(request);
       dispatchCompletePointerClick(hit, x, y);
       await waitForPointerFrame();
       await waitForPointerDelay(120);
@@ -1125,6 +1199,18 @@ const AGENT_POINTER_SVG = '<span class="limova-pointer-halo"></span><svg viewBox
 let agentPresenceActive = false;
 let agentStopRequested = false;
 let voiceTaskRevision = 0;
+let contentPolicyRevision = 0;
+function adoptActionPolicy(request) {
+  if (Number.isSafeInteger(request.policyRevision)) contentPolicyRevision = Math.max(contentPolicyRevision, request.policyRevision);
+}
+function actionPolicyCurrent(request) {
+  return request.policyRevision === undefined || request.policyRevision === contentPolicyRevision;
+}
+function interruptedCommand(request) {
+  return !actionPolicyCurrent(request)
+    ? { ok: false, status: 'unexpected', failureCode: 'action_policy_changed', error: 'Les autorisations du membre ont changé.' }
+    : { ok: false, cancelled: true, error: 'Demande vocale remplacée.' };
+}
 
 // While Charly is acting, the pointer stays on screen and glides from one
 // target to the next instead of reappearing from the corner for every action.
@@ -1217,8 +1303,9 @@ function ensurePointerStyles() {
 
 async function executeElementActionWithCursor(id, contextVersion, options = {}) {
   if (Number.isSafeInteger(options.taskRevision) && options.taskRevision > voiceTaskRevision) voiceTaskRevision = options.taskRevision;
-  const current = () => options.taskRevision === undefined || options.taskRevision === voiceTaskRevision;
-  if (!current()) return { ok: false, cancelled: true, error: 'Demande vocale remplacée.' };
+  adoptActionPolicy(options);
+  const current = () => actionPolicyCurrent(options) && (options.taskRevision === undefined || options.taskRevision === voiceTaskRevision);
+  if (!current()) return interruptedCommand(options);
   let resolved = resolveElementAction(id, contextVersion, { allowOffscreen: true });
   if (!resolved.ok) return resolved;
   const target = resolved.activationElement;
@@ -1226,7 +1313,7 @@ async function executeElementActionWithCursor(id, contextVersion, options = {}) 
   target.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
   await waitForPointerFrame();
 
-  if (!current()) return { ok: false, cancelled: true, error: 'Demande vocale remplacée.' };
+  if (!current()) return interruptedCommand(options);
 
   resolved = resolveElementAction(id, contextVersion);
   if (!resolved.ok) return resolved;
@@ -1235,7 +1322,7 @@ async function executeElementActionWithCursor(id, contextVersion, options = {}) 
   const targetY = Math.round(rect.top + rect.height / 2 - 3);
   await glideAgentPointer(targetX, targetY);
 
-  if (!current()) { releaseAgentPointer(); return { ok: false, cancelled: true, error: 'Demande vocale remplacée.' }; }
+  if (!current()) { releaseAgentPointer(); return interruptedCommand(options); }
 
   resolved = resolveElementAction(id, contextVersion);
   if (!resolved.ok) {
@@ -1278,8 +1365,9 @@ async function executeElementActionWithCursor(id, contextVersion, options = {}) 
 
 async function executeElementTextInputWithCursor(id, contextVersion, text, options = {}) {
   if (Number.isSafeInteger(options.taskRevision) && options.taskRevision > voiceTaskRevision) voiceTaskRevision = options.taskRevision;
-  const current = () => options.taskRevision === undefined || options.taskRevision === voiceTaskRevision;
-  if (!current()) return { ok: false, cancelled: true, error: 'Demande vocale remplacée.' };
+  adoptActionPolicy(options);
+  const current = () => actionPolicyCurrent(options) && (options.taskRevision === undefined || options.taskRevision === voiceTaskRevision);
+  if (!current()) return interruptedCommand(options);
   let resolved = resolveTextInput(id, contextVersion, { allowOffscreen: true });
   if (!resolved.ok) return resolved;
   suppressAssistantScrollUntil = Date.now() + 1_000;
@@ -1293,25 +1381,37 @@ async function executeElementTextInputWithCursor(id, contextVersion, text, optio
   const targetY = Math.round(rect.top + rect.height / 2 - 3);
   await glideAgentPointer(targetX, targetY);
 
-  if (!current()) { releaseAgentPointer(); return { ok: false, cancelled: true, error: 'Demande vocale remplacée.' }; }
+  if (!current()) { releaseAgentPointer(); return interruptedCommand(options); }
+  const original = resolved.element;
   const result = setElementText(id, contextVersion, text);
   if (!result.ok) {
     releaseAgentPointer();
     return result;
   }
-  const inputRect = getElementByLid(id).getBoundingClientRect();
-  showAgentClickRipple(inputRect.left + Math.min(inputRect.width / 2, 30), inputRect.top + inputRect.height / 2);
+  const painted = getElementByLid(id);
+  if (painted) {
+    const inputRect = painted.getBoundingClientRect();
+    showAgentClickRipple(inputRect.left + Math.min(inputRect.width / 2, 30), inputRect.top + inputRect.height / 2);
+  }
   releaseAgentPointer();
   await waitForPointerDelay(80);
   // Check the value, not writability: some sites disable the field for a moment
   // while they look up what was typed (Banque de France postal code search).
-  const typed = getElementByLid(id);
-  if (!(typed instanceof HTMLElement) || !typed.isConnected) return { ok: false, error: 'Champ non disponible.' };
-  const currentText = typed instanceof HTMLInputElement || typed instanceof HTMLTextAreaElement
+  let typed = getElementByLid(id);
+  if (!typed && original.id && document.documentElement.dataset.limovaContextVersion === String(contextVersion)) {
+    const replacements = [...document.querySelectorAll('[id]')].filter(candidate => candidate.id === original.id
+      && candidate.tagName === original.tagName && candidate.getAttribute('type') === original.getAttribute('type')
+      && candidate.getAttribute('name') === original.getAttribute('name'));
+    // Controlled forms sometimes replace an editor after its input event.
+    // Verify the replacement instead of blindly submitting the value again.
+    if (replacements.length === 1) typed = replacements[0];
+  }
+  if (!(typed instanceof HTMLElement) || !typed.isConnected) return { ok: false, failureCode: 'field_unavailable', error: 'Champ non disponible.' };
+  const currentText = typed instanceof HTMLInputElement || typed instanceof HTMLTextAreaElement || typed instanceof HTMLSelectElement
     ? typed.value
     : typed.textContent;
-  if (String(currentText || '').trim() !== String(text || '').trim()) {
-    return { ok: false, error: 'La page a annulé la saisie.' };
+  if (String(currentText || '').trim() !== String(result.expectedValue ?? text ?? '').trim()) {
+    return { ok: false, failureCode: 'framework_reverted_input', error: 'La page a annulé la saisie.' };
   }
   return { ok: true, visualized: true, inputVerified: true };
 }
@@ -1349,6 +1449,8 @@ function primaryScrollContainer() {
 }
 
 async function executePageScroll(request = {}) {
+  adoptActionPolicy(request);
+  if (!actionPolicyCurrent(request)) return interruptedCommand(request);
   if (Number.isSafeInteger(request.taskRevision) && request.taskRevision > voiceTaskRevision) voiceTaskRevision = request.taskRevision;
   if (request.taskRevision !== undefined && request.taskRevision !== voiceTaskRevision) return { ok: false, cancelled: true, error: 'Demande vocale remplacée.' };
   const direction = ['up', 'down', 'top', 'bottom'].includes(request.direction) ? request.direction : '';

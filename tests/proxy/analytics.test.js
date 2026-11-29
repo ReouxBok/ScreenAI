@@ -41,6 +41,21 @@ afterEach(() => {
 });
 
 describe('POST /api/events (extension >= 2.2.53)', () => {
+  it('keeps correlated tool attempts and provider codes while discarding private diagnostic text', async () => {
+    const attempt = '12345678-1234-4123-8123-123456789012';
+    await post('/api/events').send({ installId: INSTALL_ID, events: [
+      { event: 'tool_attempt_started', properties: { tool: 'click_element', attempt_id: attempt, voice_session_id: attempt, task_revision: 2, autonomy_mode: 'full' } },
+      { event: 'tool_executed', properties: { tool: 'click_element', attempt_id: attempt, duration_ms: 300, failure_reason: 'target_occluded' } },
+      { event: 'extension_error', properties: { component: 'voice', code: 'VOICE_COMMAND_ERROR', upstream_code: 'invalid_command', upstream_type: 'invalid_request_error', command: 'response.create', message: 'private page contents', source: 'command' } },
+      { event: 'tool_executed', properties: { attempt_id: 'private data', duration_ms: 'private data', autonomy_mode: 'private data' } }
+    ] });
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledOnce());
+    const events = sentEvents();
+    expect(events[0].properties).toMatchObject({ attempt_id: attempt, voice_session_id: attempt, task_revision: 2, autonomy_mode: 'full' });
+    expect(events[1].properties).toMatchObject({ attempt_id: attempt, duration_ms: 300, failure_reason: 'target_occluded' });
+    expect(events[2].properties).toMatchObject({ upstream_code: 'invalid_command', command: 'response.create' });
+    expect(JSON.stringify(events)).not.toContain('private');
+  });
   it('accepts diagnostic enums and recovery flags while dropping arbitrary diagnostic text', async () => {
     const res = await post('/api/events').send({ installId: INSTALL_ID, events: [
       { event: 'extension_error', properties: { component: 'voice', code: 'VOICE_TEXT_INPUT_FAILED', error_type: 'TypeError', failure_reason: 'framework_reverted_input', message: 'private message' } },

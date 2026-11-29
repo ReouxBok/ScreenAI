@@ -129,7 +129,10 @@ export function createAnalytics({
         component,
         code,
         ...(typeof details.errorType === 'string' ? { error_type: details.errorType } : {}),
-        ...(typeof details.failureReason === 'string' ? { failure_reason: details.failureReason } : {})
+        ...(typeof details.failureReason === 'string' ? { failure_reason: details.failureReason } : {}),
+        ...Object.fromEntries(['upstream_code', 'upstream_type', 'command', 'item_type', 'source']
+          .filter(key => typeof details[key] === 'string' && /^[a-z][a-z0-9_.]{0,79}$/i.test(details[key]))
+          .map(key => [key, details[key]]))
       });
     },
 

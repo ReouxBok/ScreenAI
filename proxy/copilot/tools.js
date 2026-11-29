@@ -68,10 +68,17 @@ function createCharlyTools({ searchKnowledge }) {
     ),
     clientTool(
       'verify_expected_result',
-      'Vérifie localement la route, la modale et le DOM après une action avant d’annoncer sa réussite.',
+      'Vérifie des conditions observables après une action avant d’annoncer sa réussite. Une simple relecture de la page ne confirme pas le résultat. Fournis le texte exact, le chemin attendu ou l’état d’un contrôle unique.',
       z.object({
         expectation: z.string().min(1).max(500),
-        contextVersion: z.number().int().nonnegative()
+        contextVersion: z.number().int().nonnegative(),
+        conditions: z.array(z.object({
+          kind: z.enum(['text_present', 'url_path', 'control_checked']),
+          text: z.string().min(1).max(500).optional(),
+          path: z.string().min(1).max(500).optional(),
+          targetLabel: z.string().min(1).max(300).optional(),
+          checked: z.boolean().optional()
+        }).strict()).min(1).max(10)
       }).strict()
     ),
     new FunctionTool({

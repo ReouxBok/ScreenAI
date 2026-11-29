@@ -271,6 +271,58 @@ test('full access fills the form in one batch and validates it without a confirm
   await panel.evaluate(() => { stopVoiceSession(); window.__remote.close(); });
 });
 
+test('GPT fills repeated date labels and a native select, survives an editor replacement and saves a queued stale target once', async ({ mediaContext, mediaExtensionId }) => {
+  const { panel, web } = await setup(mediaContext, mediaExtensionId);
+  await web.evaluate(() => {
+    window.saves = 0;
+    document.body.innerHTML = '<main><h1>Formulaire de test</h1><label for="day">Date</label><input id="day" type="date"><label for="end">Date</label><input id="end" type="date"><label for="country">Pays</label><select id="country"><option value="fr">France</option><option value="be">Belgique</option></select><button id="save">Enregistrer</button><p id="saved"></p></main>';
+    document.querySelector('#day').addEventListener('input', event => {
+      const replacement = event.target.cloneNode(); replacement.removeAttribute('data-lid'); replacement.value = event.target.value;
+      event.target.replaceWith(replacement);
+    });
+    document.querySelector('#save').onclick = () => {
+      if (document.querySelector('#day').value === '2026-12-01' && document.querySelector('#end').value === '2026-12-02' && document.querySelector('#country').value === 'be') {
+        window.saves++; document.querySelector('#saved').textContent = 'Formulaire enregistré';
+      }
+    };
+  });
+  await web.bringToFront();
+  await panel.evaluate(async () => {
+    await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', mode: 'full' });
+    voiceSession.handleLiveEvent({ type: 'session.input_transcript.delta', delta: 'Remplis le formulaire du premier au deux décembre, choisis Belgique, puis enregistre le formulaire', start_ms: 0, end_ms: 100 });
+    voiceSession.handleLiveEvent({ type: 'session.delegation.created', delegation: { id: 'dynamic-form' } });
+    await voiceSession.taskUpdate;
+  });
+  const context = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST' }));
+  const fields = [];
+  for (const [id, targetLabel, text] of [['day', 'Date', '2026-12-01'], ['end', 'Date', '2026-12-02'], ['country', 'Pays', 'Belgique']]) {
+    fields.push({ elementId: Number(await web.locator('#' + id).getAttribute('data-lid')), targetLabel, text });
+  }
+  const saveId = Number(await web.locator('#save').getAttribute('data-lid'));
+  await panel.evaluate(({ fields, elementId, contextVersion }) => {
+    const event = (id, name, args) => voiceSession.handleLiveEvent({ type: 'response.event', delegation_id: 'dynamic-form', event: {
+      type: 'response.output_item.done', item: { type: 'function_call', call_id: id, name, arguments: JSON.stringify(args) }
+    } });
+    event('dynamic-fill', 'fill_fields', { fields, contextVersion });
+    event('dynamic-save', 'click_element', { elementId, contextVersion, targetLabel: 'Enregistrer', explicitRequest: true });
+    event('dynamic-save', 'click_element', { elementId, contextVersion, targetLabel: 'Enregistrer', explicitRequest: true });
+    voiceSession.handleLiveEvent({ type: 'response.event', event: { type: 'response.completed', response: { output: [] } } });
+  }, { fields, elementId: saveId, contextVersion: context.contextVersion });
+  await expect(web.locator('#saved')).toHaveText('Formulaire enregistré');
+  await expect.poll(() => panel.evaluate(() => window.__sent.some(event => event.item?.call_id === 'dynamic-save'))).toBe(true);
+  expect(await web.evaluate(() => window.saves)).toBe(1);
+  await expect(panel.locator('.action-card')).toHaveCount(0);
+  const outputs = await panel.evaluate(() => window.__sent.filter(event => ['dynamic-fill', 'dynamic-save'].includes(event.item?.call_id)).map(event => JSON.parse(event.item.output)));
+  expect(outputs).toHaveLength(2);
+  expect(outputs.every(output => output.status === 'ok')).toBe(true);
+  await panel.evaluate(() => voiceSession.handleToolCalls([{ id: 'dynamic-verify', name: 'verify_expected_result', args: {
+    expectation: 'Le formulaire a été enregistré',
+    conditions: [{ kind: 'text_present', text: 'Formulaire enregistré' }]
+  } }]));
+  expect(await panel.evaluate(() => JSON.parse(window.__sent.find(event => event.item?.call_id === 'dynamic-verify').item.output).verification?.status)).toBe('confirmed');
+  await panel.evaluate(() => { stopVoiceSession(); window.__remote.close(); });
+});
+
 test('voice clicks native time editors and visible popup controls without false blocking', async ({ mediaContext, mediaExtensionId }) => {
   const { panel, web } = await setup(mediaContext, mediaExtensionId);
   await web.evaluate(() => {
@@ -343,3 +395,175 @@ for (const method of ['escape', 'outside_pointer']) {
     await panel.evaluate(() => { stopVoiceSession(); window.__remote.close(); });
   });
 }
+
+test('large dynamic forms keep full access and request final proof without replaying Save', async ({ mediaContext, mediaExtensionId }) => {
+  const { panel, web } = await setup(mediaContext, mediaExtensionId);
+  await web.evaluate(() => {
+    window.saves = 0;
+    document.body.innerHTML = '<main><h1>Calendrier</h1><label for="title">Titre</label><input id="title"><button id="save">Enregistrer</button><p id="saved"></p><section id="slots"></section></main>';
+    document.querySelector('#title').addEventListener('input', () => {
+      document.querySelector('#slots').innerHTML = Array.from({ length: 146 }, (_, i) => `<button class="button">Créneau ${i}</button>`).join('');
+      document.querySelector('main').prepend(document.querySelector('#slots'));
+    });
+    document.querySelector('#save').onclick = () => { window.saves++; document.querySelector('#saved').textContent = 'Rendez-vous Sport enregistré'; };
+  });
+  await web.bringToFront();
+  await panel.evaluate(async () => {
+    await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', mode: 'full' });
+    voiceSession.handleLiveEvent({ type: 'session.input_transcript.delta', delta: 'Comment est mon agenda ? Puis crée un rendez-vous Sport et enregistre-le', start_ms: 0, end_ms: 100 });
+    await voiceSession.taskUpdate;
+    const user = voiceSession.transcripts.user;
+    await chrome.runtime.sendMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: user.text, utteranceId: user.id, final: false });
+  });
+  const before = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST' }));
+  const same = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST' }));
+  expect(same.contextVersion).toBe(before.contextVersion);
+  const fieldId = Number(await web.locator('#title').getAttribute('data-lid'));
+  const saveId = Number(await web.locator('#save').getAttribute('data-lid'));
+  await panel.evaluate(async ({ fieldId, saveId, contextVersion }) => {
+    await voiceSession.handleToolCalls([{ id: 'large-fill', name: 'fill_field', args: { elementId: fieldId, contextVersion, targetLabel: 'Titre', text: 'Sport' } }]);
+    await voiceSession.handleToolCalls([{ id: 'large-save', name: 'click_element', args: { elementId: saveId, contextVersion, targetLabel: 'Enregistrer', explicitRequest: true } }]);
+  }, { fieldId, saveId, contextVersion: before.contextVersion });
+  await expect(web.locator('#saved')).toHaveText('Rendez-vous Sport enregistré');
+  await expect(panel.locator('.action-card')).toHaveCount(0);
+  expect(await web.evaluate(() => window.saves)).toBe(1);
+  await panel.evaluate(async () => {
+    voiceSession.handleLiveEvent({ type: 'response.created' });
+    voiceSession.handleLiveEvent({ type: 'response.completed', response: { output: [] } });
+    await voiceSession.outgoingQueue;
+  });
+  expect(await panel.evaluate(() => window.__sent.some(event => event.item?.content?.some(part => part.text?.includes('VÉRIFICATION FINALE REQUISE'))))).toBe(true);
+  await panel.evaluate(() => voiceSession.handleToolCalls([{ id: 'large-proof', name: 'verify_expected_result', args: { conditions: [{ kind: 'text_present', text: 'Rendez-vous Sport enregistré' }] } }]));
+  expect(await panel.evaluate(() => voiceSession.task.phase)).toBe('verified');
+  expect(await web.evaluate(() => window.saves)).toBe(1);
+  await panel.evaluate(() => { stopVoiceSession(); window.__remote.close(); });
+});
+
+test('an occluded Save automatically closes only the transient picker and preserves the editor', async ({ mediaContext, mediaExtensionId }) => {
+  const { panel, web } = await setup(mediaContext, mediaExtensionId);
+  await web.evaluate(() => {
+    document.body.innerHTML = '<section role="dialog" id="editor" style="width:600px;height:500px;position:relative"><h2>Nouvel événement</h2><input aria-label="Titre" value="Sport"><button id="save" style="position:absolute;top:100px;left:150px">Enregistrer</button><p id="saved"></p></section>';
+    window.saves = 0;
+    document.querySelector('#save').onclick = () => { window.saves++; document.querySelector('#saved').textContent = 'Événement enregistré'; };
+  });
+  await web.bringToFront();
+  await panel.evaluate(async () => {
+    await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', mode: 'full' });
+    voiceSession.handleLiveEvent({ type: 'session.input_transcript.delta', delta: 'Crée un rendez-vous Sport et enregistre-le', start_ms: 0, end_ms: 100 });
+    await voiceSession.taskUpdate;
+    const user = voiceSession.transcripts.user;
+    await chrome.runtime.sendMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: user.text, utteranceId: user.id, final: false });
+  });
+  const before = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST' }));
+  const elementId = Number(await web.locator('#save').getAttribute('data-lid'));
+  await web.evaluate(() => {
+    document.querySelector('#editor').insertAdjacentHTML('beforeend', '<div role="dialog" id="picker" style="position:absolute;left:130px;top:80px;width:280px;height:200px;z-index:30;background:white"><div role="grid"><button>21</button></div></div>');
+    document.querySelector('#picker').addEventListener('keydown', event => { if (event.key === 'Escape') event.currentTarget.remove(); });
+  });
+  await panel.evaluate(({ elementId, contextVersion }) => voiceSession.handleToolCalls([{ id: 'occluded-save', name: 'click_element', args: { elementId, contextVersion, targetLabel: 'Enregistrer', explicitRequest: true } }]), { elementId, contextVersion: before.contextVersion });
+  await expect(web.locator('#picker')).toHaveCount(0);
+  await expect(web.locator('#editor')).toBeVisible();
+  await expect(web.locator('input')).toHaveValue('Sport');
+  await expect(web.locator('#saved')).toHaveText('Événement enregistré');
+  expect(await web.evaluate(() => window.saves)).toBe(1);
+  await panel.evaluate(() => { stopVoiceSession(); window.__remote.close(); });
+});
+
+test('opening a page resumes on its usable DOM while a nonessential resource is still loading', async ({ mediaContext, mediaExtensionId }) => {
+  const { panel, web } = await setup(mediaContext, mediaExtensionId);
+  let release;
+  const resourceGate = new Promise(resolve => { release = resolve; });
+  await mediaContext.route('http://slow.example/**', async route => {
+    if (route.request().url().endsWith('/slow.js')) {
+      await resourceGate;
+      return route.fulfill({ contentType: 'text/javascript', body: '' }).catch(() => {});
+    }
+    return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<main><h1>Agenda chargé</h1><button>Créer un rendez-vous</button></main><script async src="/slow.js"></script>' });
+  });
+  try {
+    await web.bringToFront();
+    const started = Date.now();
+    const result = await panel.evaluate(async () => {
+      await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', mode: 'full' });
+      return chrome.runtime.sendMessage({ type: 'VOICE_OPEN_PAGE', url: 'http://slow.example/' });
+    });
+    expect(result).toMatchObject({ ok: true });
+    expect(result.pageContext).toContain('Créer un rendez-vous');
+    expect(await web.evaluate(() => document.readyState)).toBe('interactive');
+    expect(Date.now() - started).toBeLessThan(6000);
+  } finally {
+    release();
+    await panel.evaluate(() => { stopVoiceSession(); window.__remote.close(); });
+  }
+});
+
+test('a mode change reaches both GPT components and governs the next command without replacing the goal', async ({ mediaContext, mediaExtensionId }) => {
+  const { panel, web } = await setup(mediaContext, mediaExtensionId);
+  await web.evaluate(() => {
+    document.body.innerHTML = '<main><h1>Calendrier</h1><button id="next">Afficher la semaine suivante</button><p id="state"></p></main>';
+    window.clicks = 0;
+    document.querySelector('#next').onclick = () => { window.clicks++; document.querySelector('#state').textContent = 'Semaine suivante'; };
+  });
+  await web.bringToFront();
+  await panel.evaluate(async () => {
+    await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', mode: 'full' });
+    voiceSession.handleLiveEvent({ type: 'session.input_transcript.delta', delta: 'Affiche la semaine suivante de mon agenda', start_ms: 0, end_ms: 100 });
+    await voiceSession.taskUpdate;
+    const user = voiceSession.transcripts.user;
+    await chrome.runtime.sendMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: user.text, utteranceId: user.id, final: false });
+  });
+  const revision = await panel.evaluate(() => voiceSession.taskRevision);
+  const before = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST' }));
+  const elementId = Number(await web.locator('#next').getAttribute('data-lid'));
+  await panel.evaluate(async () => { await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', mode: 'ask' }); await voiceSession.policyUpdate; });
+  const sentPolicy = await panel.evaluate(() => ({ revision: voiceSession.actionPolicyRevision, events: window.__sent }));
+  expect(sentPolicy.events.some(event => event.type === 'session.thinking.append' && event.content.includes('Demander une approbation'))).toBe(true);
+  expect(sentPolicy.events.some(event => event.item?.content?.some(part => part.text?.includes('Demander une approbation')))).toBe(true);
+  expect(await panel.evaluate(() => voiceSession.taskRevision)).toBe(revision);
+  const pending = panel.evaluate(({ elementId, contextVersion }) => voiceSession.handleToolCalls([{ id: 'mode-current-click', name: 'click_element', args: { elementId, contextVersion, targetLabel: 'Afficher la semaine suivante', explicitRequest: false } }]), { elementId, contextVersion: before.contextVersion });
+  await expect(panel.locator('.action-card')).toContainText('Afficher la semaine suivante');
+  expect(await web.evaluate(() => window.clicks)).toBe(0);
+  await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', mode: 'full' }));
+  await pending;
+  await expect(panel.locator('.action-card')).toHaveCount(0);
+  expect(await web.evaluate(() => window.clicks)).toBe(0);
+  expect(await panel.evaluate(() => JSON.parse(window.__sent.find(event => event.item?.call_id === 'mode-current-click').item.output))).toMatchObject({ status: 'unexpected', failureCode: 'action_policy_changed' });
+  const fresh = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST' }));
+  await panel.evaluate(({ elementId, contextVersion }) => voiceSession.handleToolCalls([{ id: 'mode-replanned-click', name: 'click_element', args: { elementId, contextVersion, targetLabel: 'Afficher la semaine suivante', explicitRequest: false } }]), { elementId: Number(await web.locator('#next').getAttribute('data-lid')), contextVersion: fresh.contextVersion });
+  await expect(web.locator('#state')).toHaveText('Semaine suivante');
+  expect(await web.evaluate(() => window.clicks)).toBe(1);
+  await expect(panel.locator('.action-card')).toHaveCount(0);
+  await panel.evaluate(() => { stopVoiceSession(); window.__remote.close(); });
+});
+
+test('a spoken restriction survives unrelated turns in full access and can be explicitly relaxed', async ({ mediaContext, mediaExtensionId }) => {
+  const { panel, web } = await setup(mediaContext, mediaExtensionId);
+  await web.evaluate(() => {
+    document.body.innerHTML = '<main><h1>Calendrier</h1><button id="save">Enregistrer</button><p id="state"></p></main>';
+    window.saves = 0;
+    document.querySelector('#save').onclick = () => { window.saves++; document.querySelector('#state').textContent = 'Enregistrement confirmé'; };
+  });
+  await web.bringToFront();
+  await panel.evaluate(async () => {
+    await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', mode: 'full' });
+    voiceSession.handleLiveEvent({ type: 'session.input_transcript.delta', delta: 'Crée un rendez-vous Sport mais ne l’enregistre pas', start_ms: 0, end_ms: 100 });
+    await voiceSession.taskUpdate;
+    await chrome.runtime.sendMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: 'Ne l’enregistre pas', utteranceId: 'restrictions:user:1', final: false });
+    await chrome.runtime.sendMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: 'Affiche mon agenda', utteranceId: 'restrictions:user:2', final: false });
+    await voiceSession.policyUpdate;
+  });
+  const before = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'VOICE_CONTEXT_REQUEST' }));
+  const elementId = Number(await web.locator('#save').getAttribute('data-lid'));
+  await panel.evaluate(({ elementId, contextVersion }) => voiceSession.handleToolCalls([{ id: 'restricted-save', name: 'click_element', args: { elementId, contextVersion, targetLabel: 'Enregistrer', explicitRequest: true } }]), { elementId, contextVersion: before.contextVersion });
+  expect(await web.evaluate(() => window.saves)).toBe(0);
+  expect(await panel.evaluate(() => JSON.parse(window.__sent.find(event => event.item?.call_id === 'restricted-save').item.output))).toMatchObject({ status: 'blocked', failureCode: 'user_restriction' });
+  await panel.evaluate(async () => {
+    await chrome.runtime.sendMessage({ type: 'VOICE_TRANSCRIPT', role: 'user', text: 'Tu peux maintenant enregistrer', utteranceId: 'restrictions:user:3', final: false, permissionBoundary: true });
+    await voiceSession.policyUpdate;
+  });
+  await panel.evaluate(({ elementId, contextVersion }) => voiceSession.handleToolCalls([{ id: 'authorized-save', name: 'click_element', args: { elementId, contextVersion, targetLabel: 'Enregistrer', explicitRequest: true } }]), { elementId, contextVersion: before.contextVersion });
+  await expect(web.locator('#state')).toHaveText('Enregistrement confirmé');
+  expect(await web.evaluate(() => window.saves)).toBe(1);
+  await expect(panel.locator('.action-card')).toHaveCount(0);
+  await panel.evaluate(() => { stopVoiceSession(); window.__remote.close(); });
+});

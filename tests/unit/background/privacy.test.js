@@ -165,7 +165,7 @@ describe('background privacy boundaries', () => {
     expect(missing.verification.status).toBe('not_confirmed');
     const empty = await background.handleMessage({ type: 'VOICE_CONTEXT_REQUEST', toolName: 'verify_expected_result' }, sender);
     expect(empty.verification.status).toBe('unverified');
-    const found = await background.handleMessage({ type: 'VOICE_CONTEXT_REQUEST', toolName: 'verify_expected_result', conditions: [{ kind: 'text_present', text: 'Documents' }] }, sender);
+    const found = await background.handleMessage({ type: 'VOICE_CONTEXT_REQUEST', toolName: 'verify_expected_result', expectation: 'La page Documents est affichée', conditions: [{ kind: 'text_present', text: 'Documents' }] }, sender);
     expect(found.verification.status).toBe('confirmed');
   });
 
