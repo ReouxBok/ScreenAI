@@ -21,6 +21,7 @@ import { arrangeCaseMultiBlockKnowledge, arrangeCaseScopedKnowledge, caseScopedR
 import { INCIDENT_RUNTIME_LIMIT, type IncidentContext, type IncidentRead, type IncidentReader, type TemporaryKnowledgeLookup } from "./investigation-incidents-contract";
 import { caseCustomerContextUnavailable, caseCustomerSearchText, type CaseCustomerContext } from "./investigation-customer-context";
 import { SAV_SMART_LIVE_SEARCH_LIMITATION, smartContinuationSearchText, smartProposalKnowledgeRefs } from "./smart/smart-live-search";
+import { smartSearchPrecisionOn } from "../smart-search-precision";
 
 /*
  * SAV-7 investigation in observation (local sub-lot 1). The flow only: every read, lease, model
@@ -226,7 +227,7 @@ export type CaseInvestigationPorts = {
    * `stopped` (budgeted search): the pause, the owner, a newer version, the budget or an uncertain paid call stopped it
    * before or instead of an embedding call. `context.inputKey` is the input the search is paid for.
    */
-  knowledge(snapshot: CaseSnapshot, context?: { inputKey: string; customerWords?: string | null; lexicalRecall?: boolean }): Promise<SavRetrievalCandidate[] | CaseKnowledgeRead>;
+  knowledge(snapshot: CaseSnapshot, context?: { inputKey: string; customerWords?: string | null; lexicalRecall?: boolean; deferToSmart?: boolean }): Promise<SavRetrievalCandidate[] | CaseKnowledgeRead>;
   /**
    * SAV-92: the customer's own context, read from what V1 stored (mails, CRM snapshot), masked and bounded. Must not throw; if it does, the
    * run goes on with a context that says it could not be read. Absent: no context, no customer-words query (pre-SAV-92 behaviour).
@@ -474,9 +475,11 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const customerContext = ports.customerContext
       ? await Promise.resolve().then(() => ports.customerContext!(snapshot, events)).catch(() => caseCustomerContextUnavailable()) : undefined;
     const liveSearch = smartCase && ports.smartLiveSearch?.on() === true ? ports.smartLiveSearch : null;
-    const customerWords = (liveSearch ? smartContinuationSearchText(customerContext) : null) ?? caseCustomerSearchText(customerContext);
+    const deferToSmart = Boolean(liveSearch) && smartSearchPrecisionOn();
+    const customerWords = deferToSmart ? null : (liveSearch ? smartContinuationSearchText(customerContext) : null) ?? caseCustomerSearchText(customerContext);
     // 25/11: the smart brain's case (no block scope) keeps the cards its words hold when the floor would leave it none (`selectCaseKnowledge`).
-    const fetched = await ports.knowledge(snapshot, { inputKey, ...(customerWords ? { customerWords } : {}), ...(smartCase ? { lexicalRecall: true } : {}) });
+    const fetched = await ports.knowledge(snapshot, { inputKey, ...(customerWords ? { customerWords } : {}),
+      ...(deferToSmart ? { deferToSmart: true } : smartCase ? { lexicalRecall: true } : {}) });
     if (!Array.isArray(fetched) && fetched.status === "stopped") {
       const stop = fetched.stop;
       switch (stop.reason) {

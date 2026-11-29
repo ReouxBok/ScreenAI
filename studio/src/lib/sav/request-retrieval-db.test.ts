@@ -6,8 +6,13 @@ const vector = () => [1, ...new Array<number>(767).fill(0)];
 const state = vi.hoisted(() => ({ db: null as unknown, embed: vi.fn() }));
 vi.mock("@/db", () => ({ requireDb: () => state.db }));
 vi.mock("@/lib/embeddings", () => ({ embedTexts: state.embed }));
+vi.mock("@/lib/knowledge/contracts", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/knowledge/contracts")>(), assertKnowledgeUgoApproval: vi.fn(),
+}));
 import { searchSavKnowledgeByRequest, createSavKnowledgeVectorIndex } from "./request-retrieval-db";
 import { runWithSavRetrievalCardSizeFix } from "./request-retrieval";
+import { writeSavSearchIndex } from "./search-index-store";
+import { publish } from "@/lib/workflow";
 const now = new Date("2026-10-15T12:00:00Z");
 let f: Awaited<ReturnType<typeof createSavTestDb>>;
 async function seed(slug: string, options: { active?: boolean; published?: boolean; locale?: string; audience?: string; verifiedAt?: Date; validUntil?: string; aiEnabled?: boolean; content?: string } = {}) {
@@ -39,6 +44,36 @@ describe("SAV72 production query against an isolated database", () => {
     expect(result.sources[0].grounding).toBe("unassessed");
     expect(result.sources[0].resolution).toMatchObject({ prerequisites: [], expectedResult: "Résultat fictif" });
   });
+  it("SAV-162: la recherche précise lit les vecteurs enrichis et la recherche historique reste identique", async () => {
+    const { item, version } = await seed("calendrier orme");
+    const index = createSavKnowledgeVectorIndex({ now });
+    const args = [["Calendrier fictif"], [vector()], 24] as const;
+    const original = await index.searchByVectors(...args);
+    await f.db.transaction(tx => writeSavSearchIndex(tx, { versionId: version.id, title: item.title, chunks: [{ ordinal: 0 }],
+      vectors: [[0, 1, ...new Array<number>(766).fill(0)]] }));
+    expect(await index.searchByVectors(...args)).toEqual(original);
+    expect(await index.readRevision()).toBe("kb-initial");
+    const precise = createSavKnowledgeVectorIndex({ now, precision: true });
+    expect((await precise.searchByVectors(...args))[0]).toMatchObject([{ id: item.id, semanticScore: 0 }]);
+    expect(await precise.readRevision()).toMatch(/^kb-initial:[0-9a-f-]{36}$/);
+  });
+  it.each([["sav", "off", false], ["sav", "on", true], ["charly", "on", false]] as const)(
+    "SAV-162: publication %s avec précision %s, seul le texte SAV activé est enrichi", async (agentKey, flag, enriched) => {
+      vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", flag);
+      try {
+        const { item, version } = await seed("fiche fictive");
+        if (!("intents" in version.metadata)) throw Error("Synthetic article required");
+        await f.db.update(contentVersions).set({ metadata: { ...version.metadata, intents: ["Terme orme"], resolution: { ...version.metadata.resolution!, symptoms: ["Symptôme azur"] } } })
+          .where(eq(contentVersions.id, version.id));
+        await f.db.update(contentItems).set({ agentKey, status: "in_review", currentDraftVersionId: version.id }).where(eq(contentItems.id, item.id));
+        await publish(item.id, "validation@exemple.invalid");
+        const calls = state.embed.mock.calls;
+        expect(calls).toHaveLength(enriched ? 2 : 1);
+        expect(calls[0][0][0]).toBe(`fiche fictive\n\n${version.bodyMarkdown}`);
+        if (enriched) expect(calls[1]).toEqual([[calls[0][0][0] + "\nSymptôme azur\nTerme orme"], "RETRIEVAL_DOCUMENT", { scope: "sav" }]);
+        else expect(calls[0][2]).toEqual({ scope: agentKey === "sav" ? "sav" : "extension" });
+      } finally { vi.unstubAllEnvs(); }
+    });
   it("excludes inactive, unpublished, disabled, stale, wrong audience and malformed dates", async () => {
     await seed("inactive", { active: false }); await seed("unpublished", { published: false });
     await seed("disabled", { aiEnabled: false }); await seed("stale", { verifiedAt: new Date("2026-01-01") });

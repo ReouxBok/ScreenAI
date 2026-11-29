@@ -249,7 +249,7 @@ export function caseCustomerContextUnavailable(): CaseCustomerContext {
  * The customer's own words as a retrieval query: the masked latest message, on one line, cut at the summary query's bound.
  * Null when there is no message or nothing searchable. Deterministic for one stored mail, so a resumed run re-uses the embedding it paid.
  */
-export function caseCustomerSearchText(context: CaseCustomerContext | null | undefined): string | null {
+export function caseCustomerSearchText(context: { latestMessage: { subject: string; text: string } | null } | null | undefined): string | null {
   const latest = context?.latestMessage;
   if (!latest) return null;
   const text = `${latest.subject} ${latest.text}`.replace(/\[[^\]]{0,40}masqu[ée]e?s?\]/g, " ").replace(/\s+/g, " ").trim();

@@ -85,7 +85,11 @@ _À remplir par le lot A (SAV-161)._
 
 ## Lot B : recherche
 
-_À remplir par le lot B (SAV-162)._
+- Avec `SAV_V2_SMART_SEARCH_PRECISION=on` et `SAV_V2_SMART_LIVE_SEARCH=on`, la première recherche utilise `need.search` pour chaque besoin. Le corps courant, sans signature ni historique cité, sert de secours pour un besoin non couvert. Le seuil est de 0,65. Sans résultat sémantique admissible, le rappel lexical exige deux termes forts dans le titre ou les symptômes.
+- Les symptômes et les mots de recherche (`intents`) des articles SAV enrichissent un index distinct. Les vecteurs existants restent disponibles quand la précision est éteinte. Avec `SAV_RETRIEVAL_CARD_SIZE_FIX=on`, la taille seule n'écarte plus une fiche dans les limites de lecture et de contexte existantes.
+- `verify_fiche_search` vérifie deux ou trois questions avec le tour « recherche seule » et renvoie les rangs sans le texte des questions. Les trois réglages existants `SAV_V2_SMART_LIVE_SEARCH`, `SAV_RETRIEVAL_CARD_SIZE_FIX` et `SAV_V2_SMART_ATTACHMENT_IMAGES` gardent leur activation exacte à `on`.
+- Sans lancer de réindexation, examiner le nombre de révisions SAV à reprendre depuis `studio/` avec `NODE_OPTIONS=--conditions=react-server npx tsx scripts/reindex-sav-search.ts`. Une reprise autorisée exige `--apply` et `SAV_V2_SMART_SEARCH_PRECISION=on`.
+- Le corpus privé est un fichier JSONL, une question par ligne, avec `question` et `expected` (liste d'identifiants d'élément de connaissance ou chaîne `"aucune"`). Exemple fictif dans `fixtures/sav-search-questions.synthetic.jsonl`. Depuis `studio/`, exécuter `NODE_OPTIONS=--conditions=react-server npx tsx scripts/measure-sav-search.ts <corpus.jsonl>` avec les réglages de référence, puis avec les réglages de la nouvelle recherche sur le même catalogue. La référence utilise les mots du mail, seuls disponibles dans ce format. Comparer le taux de questions positives avec une fiche attendue en tête ou dans les trois premières, la part de fiches transmises hors des attendues et le taux de « aucune » sans fiche. Les recherches indisponibles sont comptées à part.
 
 ## Lot C : règles du serveur et investigation
 

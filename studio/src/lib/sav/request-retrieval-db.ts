@@ -4,6 +4,7 @@ import { sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { embedTexts } from "@/lib/embeddings";
 import { retrieveSavKnowledgeByRequest, savRetrievalCardSizeFixOn, savRetrievalTokens, SAV_RETRIEVAL_LIMITS, type SavRetrievalBackend, type SavRetrievalCandidate } from "./request-retrieval";
+import { SAV_SEARCH_INDEX_PREFIX, SAV_SEARCH_INDEX_REVISION_KEY } from "./search-index-text";
 
 function rowsOf(result: unknown): Record<string, unknown>[] {
   return Array.isArray(result) ? result : (result as { rows: Record<string, unknown>[] }).rows;
@@ -36,7 +37,7 @@ const validVectors = (queries: readonly string[], vectors: readonly (readonly nu
  * vector + lexical search given query vectors obtained elsewhere. Same SQL, filters, language, revision and limits as
  * the V1 backend below, which is now a wrapper over it. V2 passes vectors it paid through its own budget gate.
  */
-export function createSavKnowledgeVectorIndex(options: { locale?: string; audience?: "support" | "lead"; now?: Date; compact?: boolean } = {}) {
+export function createSavKnowledgeVectorIndex(options: { locale?: string; audience?: "support" | "lead"; now?: Date; compact?: boolean; precision?: boolean } = {}) {
   const locale = options.locale ?? "fr-FR", audience = options.audience ?? "support", now = options.now ?? new Date();
   const db = requireDb();
   // SAV_RETRIEVAL_CARD_SIZE_FIX=on: a fiche's size is never a reason to leave it out; body and resolution are read up to
@@ -58,7 +59,10 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
   return {
     dimension: SAV_RETRIEVAL_EMBEDDING_DIMENSION,
     async readRevision() {
-      const rows = rowsOf(await db.execute(sql`SELECT revision_id FROM active_knowledge WHERE singleton = true LIMIT 1`));
+      const rows = rowsOf(await db.execute(options.precision ? sql`
+        SELECT COALESCE((SELECT revision_id FROM active_knowledge WHERE singleton = true), 'kb_empty')
+          || ':' || COALESCE((SELECT cursor FROM sav.sync_state WHERE key = ${SAV_SEARCH_INDEX_REVISION_KEY}), 'legacy') AS revision_id
+      ` : sql`SELECT revision_id FROM active_knowledge WHERE singleton = true LIMIT 1`));
       return String(rows[0]?.revision_id ?? "kb_empty");
     },
     async available() {
@@ -80,6 +84,12 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
         const fullTextQuery = terms.map(term => `"${term}"`).join(" OR ");
         const half = Math.ceil(limit / 2);
         const resolution = RESOLUTION, verification = VERIFICATION;
+        const embedding = options.precision ? sql`COALESCE(
+          CASE WHEN enriched.cursor::jsonb ->> 'title' = activation.title
+            THEN (enriched.cursor::jsonb -> 'vectors' ->> chunk.ordinal::text)::vector END, chunk.embedding)` : sql`chunk.embedding`;
+        const lexicalText = options.precision
+          ? sql`activation.title || ' ' || COALESCE(version.metadata -> 'resolution' ->> 'symptoms', '')`
+          : sql`activation.title || ' ' || chunk.heading || ' ' || chunk.content`;
         const response = await db.execute(sql`
           WITH scored AS (
             SELECT item.id, version.id AS "contentVersionId", activation.title AS title, item.slug AS source,
@@ -88,8 +98,8 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
               CASE WHEN octet_length(${resolution}::text) <= ${readBytes} THEN ${resolution} ELSE NULL END AS resolution,
               (octet_length(version.body_markdown) > ${readBytes} OR octet_length(COALESCE(${resolution}::text, '')) > ${readBytes}) AS "sourceTooLarge",
               COALESCE(version.metadata -> 'resolution' ->> 'audience', 'support') AS audience,
-              (1 - (chunk.embedding <=> ${vector}::vector))::float AS "semanticScore",
-              ts_rank_cd(to_tsvector('french', activation.title || ' ' || chunk.heading || ' ' || chunk.content), websearch_to_tsquery('french', ${fullTextQuery}))::float AS lexical
+              (1 - (${embedding} <=> ${vector}::vector))::float AS "semanticScore",
+              ts_rank_cd(to_tsvector('french', ${lexicalText}), websearch_to_tsquery('french', ${fullTextQuery}))::float AS lexical
             FROM content_items item
             JOIN sav_knowledge_activations activation ON activation.item_id = item.id
             JOIN content_versions version ON version.id = activation.version_id AND version.item_id = item.id
@@ -99,6 +109,7 @@ export function createSavKnowledgeVectorIndex(options: { locale?: string; audien
                 AND event.action IN ('approved', 'emergency_published')
             ) version_review ON TRUE
             JOIN content_chunks chunk ON chunk.item_id = item.id AND chunk.version_id = activation.version_id
+            ${options.precision ? sql`LEFT JOIN sav.sync_state enriched ON enriched.key = ${SAV_SEARCH_INDEX_PREFIX} || version.id::text` : sql.empty()}
             WHERE item.agent_key = 'sav' AND item.slug <> 'sav-master-playbook' AND item.type = 'article' AND item.status <> 'archived'
               AND item.ai_enabled = true AND item.published_version_id IS NOT NULL AND item.locale = ${locale}
               AND COALESCE(version.metadata -> 'resolution' ->> 'audience', 'support') = ${audience}

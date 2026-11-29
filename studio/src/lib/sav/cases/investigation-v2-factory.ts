@@ -28,6 +28,7 @@ import { caseAttachmentMediaMode } from "./investigation-customer-attachments-re
 import { caseCustomerContextReader } from "./investigation-customer-context-reader";
 import { runtimeTemporaryKnowledgeLookup } from "@/lib/knowledge/temporary-incidents-runtime";
 import { temporaryKnowledgeEnabled } from "@/lib/knowledge/temporary-knowledge";
+import { smartSearchPrecisionOn } from "../smart-search-precision";
 
 /*
  * B (4/11, LOCAL and OFF): the concrete factory of the V2 investigation, for A's trigger and the wake. One real adapter per port, nothing
@@ -112,7 +113,8 @@ export function createCaseInvestigationV2Deps(input: CaseInvestigationV2Input): 
    * of `readCase` is read by that fence. The cards found go from the provider to the runner of the same run by call key.
    */
   const liveFound = createSmartLiveFoundRegistry();
-  const liveSearch = smartCaseLiveSearch({ holder, leaseSeconds, vectors, embed, spend: embeddingSpend, ledger: caseCallLedgerOnStore, pauseState, readTicketOwner, scope, now,
+  const liveVectors = caseKnowledgeVectorSearch({ ...scope, now, env: input.env, precision: smartSearchPrecisionOn });
+  const liveSearch = smartCaseLiveSearch({ holder, leaseSeconds, vectors: liveVectors, embed, spend: embeddingSpend, ledger: caseCallLedgerOnStore, pauseState, readTicketOwner, scope, now,
     readCase: async caseId => { const snapshot = await readCase(caseId); return snapshot ? { snapshot, events: [] } : null; } });
   const v1Qualify = caseInvestigationQualify({ readConfirmedContext: readConfirmedV1Context, adapterPolicy: input.adapterPolicy ?? (async () => null), readPolicyRecord, now,
     ...(input.approvedRules ? { approvedRules: input.approvedRules } : {}) });

@@ -13,6 +13,8 @@ import { smartCaseDecisionProvider } from "./smart/smart-case-provider";
 import { createSmartLiveFoundRegistry, savV2SmartLiveSearchOn, type SmartLiveSearch } from "./smart/smart-live-search";
 import { SMART_CONFORME, smartGoodDecision, smartReading, smartScriptedModel, type SmartScript } from "./smart/smart-test-doubles";
 import type { SmartCaseTrace } from "./smart/smart-trace";
+import { searchSmartKnowledge } from "./smart/smart-knowledge";
+import { selectCaseKnowledge } from "./investigation-knowledge";
 
 // Wave 2 (a): the real `savRetrievalModelCard`, observed (a pass-through: every other test of this file runs the unchanged function).
 vi.mock("../request-retrieval", async importOriginal => {
@@ -80,7 +82,7 @@ async function runCase(options: { live: boolean; search?: SmartLiveSearch; prove
   progress?: Map<string, CaseInvestigationProgress>; crashOnRecord?: boolean; known?: unknown; outputs?: unknown[] }) {
   const env: Record<string, string> = { ...BASE_ENV, ...(options.live ? { SAV_V2_SMART_LIVE_SEARCH: "on" } : {}) };
   const brain = smartScriptedModel(script()), registry = createSmartLiveFoundRegistry(), traces: SmartCaseTrace[] = [];
-  const searched: string[] = [], customerWords: Array<string | undefined> = [], exactReads: string[][] = [];
+  const searched: string[] = [], customerWords: Array<string | undefined> = [], exactReads: string[][] = [], deferred: boolean[] = [];
   const search: SmartLiveSearch = options.search ?? (async needs => {
     searched.push(needs[0]!.search ?? "");
     const cards = [MIGRATION, AGENT];
@@ -103,6 +105,9 @@ async function runCase(options: { live: boolean; search?: SmartLiveSearch; prove
     // `selection`: the production shape (`selectCaseKnowledge`), each open request with the cards retrieved for it (`knowledge_not_linked_to_request`).
     knowledge: async (_snapshot, context) => {
       customerWords.push(context?.customerWords ?? undefined);
+      deferred.push(Boolean(context?.deferToSmart));
+      if (context?.deferToSmart) return selectCaseKnowledge(snapshot, { readRevision: async () => "kb-fixture", search: async () => { throw Error("EARLY_SEARCH_FORBIDDEN"); } },
+        { locale: "fr-FR", audience: "support", now: NOW, deferToSmart: true });
       return options.selection ? { status: "ready", selection: { revision: null, cards: [MIGRATION], alerts: [],
         coverage: [{ requestId: "r1", family: "other", status: "covered", knowledge: [{ knowledgeId: MIGRATION.id, contentVersionId: "v4" }], limitations: ["customer_words_searched"] }] } } : [MIGRATION];
     },
@@ -129,9 +134,43 @@ async function runCase(options: { live: boolean; search?: SmartLiveSearch; prove
   };
   const report = await runCaseInvestigation("case-1", "observe", ports);
   const toolPayload = brain.calls.filter(call => call.kind === "decide")[1]?.payload as { toolResults?: Array<{ status: string; cards?: Array<{ cardId: string }> }> } | undefined;
-  return { report, records, brainCalls: brain.calls.length, searched, customerWords, exactReads, traces, toolResults: toolPayload?.toolResults ?? [], geminiCalls: network.mock.calls.length };
+  return { report, records, brainCalls: brain.calls.length, searched, customerWords, deferred, exactReads, traces, toolResults: toolPayload?.toolResults ?? [], geminiCalls: network.mock.calls.length };
 }
 const accepted = (record: CaseInvestigationRecord | undefined) => record?.validation.outcome === "accepted" ? record.validation.decision : null;
+
+describe("SAV-162: première recherche précise dans le circuit smart", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("cherche la formulation de la lecture en premier, écarte la fiche sous 0,65 et prouve la fiche citée", async () => {
+    vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "on");
+    const queries: string[][] = [];
+    const search = searchSmartKnowledge({ readRevision: async () => "kb-fixture", search: async words => {
+      queries.push([...words]);
+      return words.map(() => [{ ...MIGRATION, semanticScore: 0.64 }, { ...AGENT, semanticScore: 0.65 }]);
+    } }, { locale: "fr-FR", audience: "support", now: NOW }, { precision: true });
+    const run = await runCase({ live: true, search });
+    expect(run.deferred).toEqual([true]);
+    expect(run.customerWords).toEqual([undefined]);
+    expect(queries[0]).toEqual(["agents disparus Limova 3"]);
+    expect(run.traces[0]?.searches[0]?.found[0]?.cards.map(row => row.id)).toEqual([AGENT.id]);
+    expect(run.exactReads).toEqual([[AGENT.id]]);
+    expect(accepted(run.records[0])).not.toBeNull();
+  });
+
+  it("précision allumée et recherche live éteinte : même déroulé et même décision", async () => {
+    vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "off");
+    const off = await runCase({ live: false });
+    vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "on");
+    expect(await runCase({ live: false })).toEqual(off);
+  });
+
+  it("une valeur autre que on conserve le circuit historique avec la recherche live", async () => {
+    vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", undefined);
+    const absent = await runCase({ live: true });
+    vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "ON");
+    expect(await runCase({ live: true })).toEqual(absent);
+  });
+});
 
 describe("Recherche réelle — chercher_fiches cherche vraiment en production (SAV_V2_SMART_LIVE_SEARCH=on)", () => {
   it("cas réel fictif : au tour 2, la recherche du modèle trouve la fiche attendue (distincte de la fiche initiale), il la cite et le circuit l'accepte", async () => {

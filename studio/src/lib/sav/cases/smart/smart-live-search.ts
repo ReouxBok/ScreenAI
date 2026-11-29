@@ -2,6 +2,7 @@ import type { SavRetrievalCandidate } from "../../request-retrieval";
 import type { KnowledgeRef } from "../case-types";
 import type { CaseCustomerContext } from "../investigation-customer-context";
 import type { SmartKnowledgePort, SmartKnowledgeResult } from "./smart-agent";
+import { smartSearchPrecisionOn } from "../../smart-search-precision";
 
 /*
  * Live search (26/11, behind `SAV_V2_SMART_LIVE_SEARCH=on`): in production, `chercher_fiches` really searches with the words the model wrote.
@@ -29,14 +30,15 @@ export type SmartLiveSearchResult = SmartKnowledgeResult & Readonly<{ cards: rea
 export type SmartLiveSearch = (needs: Parameters<SmartKnowledgePort>[0]) => Promise<SmartLiveSearchResult>;
 
 /**
- * The brain's knowledge port with live search: its first call (the turn's initial search) gives the circuit's cards, unchanged; each later call
- * (`chercher_fiches`) runs the live search within the turn's bounds. Live searches run one at a time (one live ledger subject per input).
+ * The first call uses the circuit's cards, or the live search with precision on. Later calls (`chercher_fiches`) run within the turn's bounds.
  */
 export function smartLiveKnowledge(input: Readonly<{
   circuit: SmartKnowledgePort; circuitCards: readonly SavRetrievalCandidate[]; search: SmartLiveSearch;
+  precision?: boolean;
   limits?: Partial<Readonly<Record<keyof typeof SAV_SMART_LIVE_SEARCH_LIMITS, number>>>;
 }>): Readonly<{ port: SmartKnowledgePort; found: () => SavRetrievalCandidate[] }> {
   const limits = { ...SAV_SMART_LIVE_SEARCH_LIMITS, ...input.limits };
+  const precision = input.precision ?? smartSearchPrecisionOn();
   const found: SavRetrievalCandidate[] = [];
   const held = (id: string, version: string) => [...input.circuitCards, ...found].some(card => card.id === id && card.contentVersionId === version);
   let calls = 0, searches = 0, queue: Promise<unknown> = Promise.resolve();
@@ -44,17 +46,20 @@ export function smartLiveKnowledge(input: Readonly<{
     const base = await input.circuit(needs);
     return { ...base, codes: [...new Set([...base.codes, ...codes])] };
   };
-  const live = async (needs: Parameters<SmartKnowledgePort>[0]): Promise<SmartKnowledgeResult> => {
-    if (searches >= limits.searchesPerTurn) return fallback(needs, ["live_search_limit"]);
-    searches += 1;
+  let timedOut = false;
+  const live = async (needs: Parameters<SmartKnowledgePort>[0], initial: boolean): Promise<SmartKnowledgeResult> => {
+    if (timedOut || searches >= limits.searchesPerTurn || (precision && found.length >= limits.foundPerTurn)) return fallback(needs, ["live_search_limit"]);
+    if (!initial) searches += 1;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let result: SmartLiveSearchResult | "timeout";
     try {
       result = await Promise.race([input.search(needs), new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), limits.timeoutMs); })]);
     } catch { return fallback(needs, ["live_search_failed"]); } finally { if (timer) clearTimeout(timer); }
-    if (result === "timeout") return fallback(needs, ["live_search_timeout"]);
-    if (result.status !== "ok") return fallback(needs, ["live_search_unavailable", ...result.codes]);
-    const fresh = result.sources.filter(source => !held(source.cardId, source.version)).slice(0, limits.cardsPerSearch);
+    if (result === "timeout") { timedOut = precision; return fallback(needs, ["live_search_timeout"]); }
+    if (result.status !== "ok") return precision
+      ? { status: "unavailable", sources: [], codes: ["live_search_unavailable", ...result.codes.filter(code => code !== "knowledge_search_unavailable")] }
+      : fallback(needs, ["live_search_unavailable", ...result.codes]);
+    const fresh = result.sources.filter(source => !held(source.cardId, source.version)).slice(0, initial ? limits.foundPerTurn : limits.cardsPerSearch);
     for (const source of fresh) {
       const card = result.cards.find(row => row.id === source.cardId && row.contentVersionId === source.version);
       if (card && found.length < limits.foundPerTurn) found.push(card);
@@ -64,8 +69,9 @@ export function smartLiveKnowledge(input: Readonly<{
   };
   const port: SmartKnowledgePort = needs => {
     calls += 1;
-    if (calls === 1) return input.circuit(needs);
-    const next = queue.then(() => live(needs));
+    const initial = calls === 1;
+    if (initial && !precision) return input.circuit(needs);
+    const next = queue.then(() => live(needs, initial));
     queue = next.catch(() => undefined);
     return next;
   };
