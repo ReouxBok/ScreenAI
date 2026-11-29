@@ -67,6 +67,7 @@ export type SmartTurnPorts = Readonly<{
   academy?: readonly AcademyTool[];
   /** The reply is really delivered (bench; later the live agent): its question and trials are recorded in the memory. False in the shadow. */
   recordOwn?: boolean;
+  smartClose?: boolean;
   /** `smartMaxExchanges(env)`: 4 or 5. */
   maxExchanges?: number;
   /**
@@ -219,6 +220,9 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   let commercialAsks: string[] = [], commercialIds = new Set<string>();
   // `SAV_V2_SMART_NO_REPEAT` (26/11): off, `noRepeat` is null and `prompts` are exactly the prompt set's (`smartTurnPrompts(false, promptSet)`).
   const noRepeat = ports.noRepeat ? smartNoRepeatContext(ports.noRepeat, input.thread, input.body) : null, prompts = smartTurnPrompts(Boolean(noRepeat), promptSet);
+  const understandPrompt = ports.smartClose ? `${prompts.understand}
+
+Seulement si le dernier mail ne contient AUCUN besoin : ajoute "closure": {"kind":"close","quote":"citation exacte du dernier mail"} pour un remerciement sans réserve ou une confirmation de résolution. Ne le fais pas pour un merci lié à un transfert ou à une réponse à venir. Si le client annonce qu'il va regarder et revenir, ajoute "closure": {"kind":"wait"}. Une nouvelle demande l'emporte toujours sur la politesse. Omet "closure" dans les autres cas.` : prompts.understand;
   const alreadySent = noRepeat ? { alreadySent: noRepeat.view } : {};
 
   const end = (outcome: SmartTurnOutcome, reasons: readonly string[], extra: Readonly<{ sensitiveStop?: "net" | "understand"; replyWithFooter?: string | null; note?: SmartTeamNote | null; noteText?: string | null }> = {}): SmartTurnResult => {
@@ -262,15 +266,16 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   // Smart images: the files go with the reading only when the turn's reservation covers it and the view and the instruction keep the text body
   // under the call's cap; else text only, with the reason.
   const understandBudget = filesFitBudget();
-  const understandFiles = understandBudget && smartWireBytes(withFilesInstruction(prompts.understand), { customer, ...filesView, ...alreadySent }) <= ports.maxInputBytes;
+  const understandFiles = understandBudget && smartWireBytes(withFilesInstruction(understandPrompt), { customer, ...filesView, ...alreadySent }) <= ports.maxInputBytes;
   if (files && !understandFiles) filesDropped.push(understandBudget ? "understand:input_budget" : "understand:turn_budget");
   const understood = understandFiles
-    ? await call("understand", withFilesInstruction(prompts.understand), { customer, ...filesView, ...alreadySent }, 0, true)
-    : await call("understand", prompts.understand, { customer, ...alreadySent }, 0);
+    ? await call("understand", withFilesInstruction(understandPrompt), { customer, ...filesView, ...alreadySent }, 0, true)
+    : await call("understand", understandPrompt, { customer, ...alreadySent }, 0);
   if (understood.status === "failed") return understood.problem === "deadline" ? end("interrupted", ["understand:deadline"]) : end("failed", [`understand:${understood.problem}`]);
   const parsedReading = parseSmartOutput(smartReadingSchema, understood.output);
   if (!parsedReading.ok) return end("failed", ["understand:output_invalid"]);
-  reading = parsedReading.value;
+  const { closure, ...legacyReading } = parsedReading.value;
+  reading = ports.smartClose && closure ? parsedReading.value : legacyReading;
   // Switch off: a `commercial` mark the model would write anyway is dropped, so the reading is exactly today's.
   if (!promptSet.commercialSplit) reading = { ...reading, needs: reading.needs.map(smartWithoutCommercial) };
   // The sensitive barrier, imposed by the server (Astra, 20/11, simplified after the third review): the three fields must ALL say « nothing
@@ -298,6 +303,10 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   // over. The model writes a short courtesy reply (`noNeed: true`, no card, no tool, no fact), checked and counter-read like any reply; the progress
   // rule does not apply (closing a case is not going round in circles). The contract has no « close without reply » outcome: a reply it is.
   const courtesy = !reading.needs.length;
+  if (ports.smartClose && courtesy && closure) {
+    if (closure.kind === "wait") return end("wait", [...hints, "understand:no_need"]);
+    if (customer.mail.includes(closure.quote)) return end("close", [...hints, "understand:no_need"]);
+  }
   const searchNeeds = reading.needs.filter(need => !commercialIds.has(need.id));
 
   // 2. Search: the existing search, through the port; expired temporary cards are never given.

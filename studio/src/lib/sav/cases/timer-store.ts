@@ -61,6 +61,7 @@ export async function listDueScheduledJ2Timers(now: Date, limit: number): Promis
 
 export type J2Ports = Readonly<{
   /** Effect ledger state of THIS timer's reminder (SAV-10). Simulated in tests; unknown values are treated as uncertain by the revalidation. */
+  smartClose?: boolean;
   reminderEffect: (timer: J2Timer) => Promise<J2ReminderEffect>;
   /** The budget gate (SAV-6/coordinator). False defers, it never cancels. */
   budgetAvailable: () => Promise<boolean>;
@@ -98,7 +99,7 @@ export async function revalidateJ2Timer(input: Readonly<{ timerId: string; caseI
   if (!(await input.ports.budgetAvailable())) holds.push("budget_unavailable");
   const pauses = j2PausesFromAgentPause(await readSavAgentPause(requireDb(), "v2"));
   const reminderEffect = await input.ports.reminderEffect(timer);
-  const result = revalidateFiredJ2({ timer, view: snapshot, events, activeHolds: holds, pauses, reminderEffect, now: input.now });
+  const result = revalidateFiredJ2({ timer, view: snapshot, events, activeHolds: holds, pauses, reminderEffect, now: input.now, smartClose: input.ports.smartClose });
   // Planned once: a reminder that already has any effect row (planned or beyond) is never planned again.
   if (result.status === "timer_conditions_met" && reminderEffect === "none") await input.ports.onConditionsMet?.({ timer, caseVersion: result.caseVersion });
   return result;

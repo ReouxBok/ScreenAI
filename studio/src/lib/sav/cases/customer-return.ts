@@ -1,4 +1,4 @@
-import { closingHandoffReplyEnabled, isTerminalReply } from "./case-terminal-reply";
+import { terminalReplyEnabled, isTerminalReply } from "./case-terminal-reply";
 // V2 customer return (LOCAL, OFF): the PURE part of the joint between a new customer mail and the V2 case it may continue. No database, clock, network or model.
 //   route     which path a new inbound mail takes: continue the SAME case, reopen it (same incident still present), normal admission (new subject, no or
 //             ambiguous link), keep it closed (a thanks or an automatic reply), leave it to the person or the team who owns it, or wait (owner unread, pause)
@@ -256,7 +256,7 @@ export function decideAccessAutoApproval(input: Readonly<{ config: AccessAutoApp
   if (config.mode !== "on") return { allowed: false, reason: `auto_${config.why}` };
   if (input.action !== "approve") return { allowed: false, reason: "action_not_auto" };
   if (input.approverId.toLowerCase() !== config.approverId) return { allowed: false, reason: "approver_not_rule" };
-  const terminal = closingHandoffReplyEnabled(input.env ?? {}) && isTerminalReply(input.purpose);
+  const terminal = isTerminalReply(input.purpose) && terminalReplyEnabled(input.env ?? {}, input.purpose);
   if (!["answer", "question", "reminder"].includes(input.purpose) && !terminal) return { allowed: false, reason: "purpose_not_auto" };
   if (!facts) return { allowed: false, reason: "facts_unread" };
   if (facts.case.owner !== "agent" || !facts.case.admitted) return { allowed: false, reason: "case_not_admitted" };

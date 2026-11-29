@@ -70,9 +70,8 @@ export function buildCaseDecisionContext(input: CaseDecisionContextInput): CaseD
     else return fail("source_duplicate", key);
   }
 
-  // Every owner change counts as a human intervention, whatever its direction: a conservative reading,
-  // since the event detail is not part of the contract.
-  const handoffs: CaseDecisionValidationContext["handoffs"] = ordered.filter(event => event.kind === "owner_changed").map(event => ({ at: event.occurredAt, order: event.caseVersion }));
+  // Preserve all owner changes for existing closure checks. Smart closure distinguishes automatic attribution.
+  const handoffs: CaseDecisionValidationContext["handoffs"] = ordered.filter(event => event.kind === "owner_changed").map(event => ({ at: event.occurredAt, order: event.caseVersion, ...(event.detail?.transition === "v2_attribution" ? { v2Attribution: true as const } : {}) }));
   const humanSince = body.data.handoff?.humanSince;
   if (humanSince && !handoffs.some(row => row.at === humanSince)) handoffs.push({ at: humanSince, order: null });
 

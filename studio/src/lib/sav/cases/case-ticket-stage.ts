@@ -18,6 +18,7 @@ export type TicketStagePayload = Readonly<{
   trigger: CaseTicketStageTrigger;
   /** SAV-92 (16/11): « closed » only, the families of the requests the proof resolved, sealed by the closure for its note. Absent (older row): the generic label. */
   closureFamilies?: readonly string[];
+  smartClosure?: { caseVersion: number };
 }>;
 
 const fault = (code: string): never => { throw new Error(`SAV_TICKET_STAGE_${code}`); };

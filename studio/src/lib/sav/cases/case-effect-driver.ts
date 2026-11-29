@@ -4,7 +4,7 @@
 // acknowledges or verifies anything itself. Not wired to any route, cron or action: OFF until `SAV_CASE_EFFECTS=supervised` AND a person approved a payload.
 import "server-only";
 import { closeAfterConfirmedJ2 } from "./j2-confirmed-closure";
-import { isTerminalReply, closingHandoffReplyEnabled } from "./case-terminal-reply";
+import { isTerminalReply, smartCloseEnabled, terminalReplyEnabled } from "./case-terminal-reply";
 import { j2AutoGate } from "./j2-auto-reminder";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, lte, notLike, or } from "drizzle-orm";
@@ -202,8 +202,8 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
   async function eligibility(tx: ExecutionTx, lease: ExecutionLease, phase: Phase, policyRevision: string | null, pauses: readonly [SavAgentPauseState, SavAgentPauseState]) {
     const payload = payloads.get(lease)!;
     const { proposal } = payload;
-    if (phase === "reply" && isTerminalReply(proposal.purpose) && !closingHandoffReplyEnabled(deps.env())) return fault("HOLD_EFFECTS_OFF");
-    const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true });
+    if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
+    const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()) });
     // SAV-123: the reminder's gate reads the case's admission (a smart case is gated by the smart switches and block, any other by the Access block).
     if (phase === "reply" && proposal.purpose === "reminder") {
       const blocked = await j2AutoGate(deps.env(), tx, facts.admissionRecord as Parameters<typeof j2AutoGate>[2]);

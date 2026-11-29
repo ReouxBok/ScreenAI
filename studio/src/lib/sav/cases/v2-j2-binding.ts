@@ -1,5 +1,6 @@
 import { savSharedSpendAvailable } from "../shared-spend";
 import "server-only";
+import { smartCloseEnabled } from "./case-terminal-reply";
 import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCaseReplyValidations, savIntakeEffects } from "@/db/schema";
@@ -137,7 +138,7 @@ export async function reconcileCaseJ2({env,deadlineMs,network,sendNow}:Tick) {
     readTicketOwner:createCaseTicketOwnerPort({env:()=>env,network}),pilotProvenance:pilotProvenanceGate(provenance)};
   const outcomes: {timerId:string;status:string}[] = [];
   const observed = new Set<string>(), queued: string[] = [];
-  const ports:J2Ports={reminderEffect:readJ2ReminderEffect,budgetAvailable,
+  const ports:J2Ports={smartClose:smartCloseEnabled(env),reminderEffect:readJ2ReminderEffect,budgetAvailable,
     onConditionsMet:async ({timer,caseVersion})=>{
       const produced = expired() ? "deadline" : await produceAutoJ2(timer, caseVersion, deps);
       const status=produced === "approved" ? await enqueueApprovedJ2(timer,caseVersion,{id:config.policyId,hash:config.policyHash},deps,id=>queued.push(id)) : produced;

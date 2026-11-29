@@ -1,5 +1,5 @@
 import "server-only";
-import { closingHandoffReplyEnabled, isTerminalReply, pendingHandoffReply, terminalReplyInput } from "./case-terminal-reply";
+import { closingHandoffReplyEnabled, isTerminalReply, pendingHandoffReply, terminalReplyEnabled, terminalReplyInput } from "./case-terminal-reply";
 import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseReplyValidations } from "@/db/schema";
@@ -212,7 +212,7 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
       if (facts.case.sensitivity !== "none") reasons.push("sensitive");
       const family = facts.smartSupport ? "other" : "access";
       if (!facts.openFamilies.length || facts.openFamilies.some(open => open !== family)) reasons.push("not_access_only");
-      if (!["answer", "ask"].includes(latest.nextAction) && !(closingHandoffReplyEnabled(deps.store.env()) && isTerminalReply(draft.reply.purpose))) reasons.push("decision_not_reply");
+      if (!["answer", "ask"].includes(latest.nextAction) && !(isTerminalReply(draft.reply.purpose) && terminalReplyEnabled(deps.store.env(), draft.reply.purpose, draft.reply.text))) reasons.push("decision_not_reply");
       if (!facts.decision?.scopeCurrent) reasons.push("scope_not_current");
       if (facts.ownerNow !== "v2") reasons.push(facts.ownerNow === "unknown" ? "owner_unread" : "owner_not_v2");
     }

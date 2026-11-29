@@ -611,7 +611,7 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
     // by its date counts as an intervention unless its date is strictly after the evidence (ambiguous => no closure).
     const answeredAt = at(source.at), answeredOrder = source.order;
     const humanBefore = (after: (row: { at: string }) => boolean) =>
-      context.handoffs.some(row => after(row) && (row.order === null ? at(row.at) <= answeredAt : row.order < answeredOrder))
+      context.handoffs.some(row => !(proposal.smartClosure && row.v2Attribution) && after(row) && (row.order === null ? at(row.at) <= answeredAt : row.order < answeredOrder))
       || context.sources.some(row => row.direction === "human_outbound" && after(row) && row.order < answeredOrder);
     if (evidence.trialId === null) {
       // Spontaneous resolution: the opening message cannot be its own resolution, and any human involvement may explain it.

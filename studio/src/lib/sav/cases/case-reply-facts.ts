@@ -1,6 +1,8 @@
 // SAV-10 (pole C): the facts that make a prepared reply stale, read the same way by the submission, the decision and the executor's gate (one rule, one reader).
 import "server-only";
-import { pendingHandoffReply, provenClosingReply, isTerminalReply } from "./case-terminal-reply";
+import { pendingHandoffReply, provenClosingReply, isTerminalReply, SMART_CLOSING_REPLY } from "./case-terminal-reply";
+import { caseReplyEditableBody } from "./case-reply-outbound";
+import { caseTeamPartPending } from "./case-ticket-stage-queue";
 import type { CaseSnapshot, CaseEvent } from "./case-types";
 import { and, asc, eq, gt } from "drizzle-orm";
 import { savCaseEvents, savCases, savMessages, savCaseTimers } from "@/db/schema";
@@ -26,7 +28,7 @@ export type CaseReplyFacts = Readonly<{
   admissionRecord?: unknown;
 }>;
 
-export async function readCaseReplyFacts(tx: ExecutionTx, proposal: CaseReplyProposal, policyRevision: string | null, options: Readonly<{ lockCase: boolean }>): Promise<CaseReplyFacts> {
+export async function readCaseReplyFacts(tx: ExecutionTx, proposal: CaseReplyProposal, policyRevision: string | null, options: Readonly<{ lockCase: boolean; smartClose?: boolean }>): Promise<CaseReplyFacts> {
   const query = tx.select().from(savCases).where(eq(savCases.id, proposal.caseId));
   const [row] = options.lockCase ? await query.for("update") : await query;
   // A customer message recorded after the version the person saw makes the prepared reply stale, even though the case was re-admitted for that
@@ -36,9 +38,11 @@ export async function readCaseReplyFacts(tx: ExecutionTx, proposal: CaseReplyPro
   const terminalRows = row && isTerminalReply(proposal.purpose) ? await tx.select().from(savCaseEvents).where(eq(savCaseEvents.caseId, proposal.caseId)).orderBy(asc(savCaseEvents.caseVersion)).limit(5001) : [];
   const terminalEvents = terminalRows.map(e => ({ ...e, kind: e.kind as CaseEvent["kind"], direction: e.direction as CaseEvent["direction"], occurredAt: e.occurredAt.toISOString(), createdAt: e.createdAt.toISOString(),
     ...decryptSavPayload<{ sourceRef: CaseEvent["sourceRef"]; detail: CaseEvent["detail"] }>(e.payloadCiphertext) }));
-  const snapshot = row && isTerminalReply(proposal.purpose) ? { caseId: row.id, ticketId: row.ticketId, owner: row.owner, phase: row.phase, sensitivity: row.sensitivity, body: decryptSavPayload(row.payloadCiphertext) } as CaseSnapshot : null;
+  const snapshot = row && isTerminalReply(proposal.purpose) ? { caseId: row.id, ticketId: row.ticketId, owner: row.owner, phase: row.phase, sensitivity: row.sensitivity, admission: row.admissionCiphertext ? decryptSavPayload(row.admissionCiphertext) : null, body: decryptSavPayload(row.payloadCiphertext) } as CaseSnapshot : null;
   const pending = snapshot && terminalRows.length <= 5000 && proposal.purpose === "handoff" && pendingHandoffReply(snapshot, terminalEvents, proposal.triggerEventId);
-  const closing = snapshot && terminalRows.length <= 5000 && proposal.purpose === "closing" && provenClosingReply(snapshot, terminalEvents, proposal.triggerEventId);
+  const smartClosing = proposal.purpose === "closing" && caseReplyEditableBody(proposal.text) === SMART_CLOSING_REPLY;
+  const closing = snapshot && terminalRows.length <= 5000 && proposal.purpose === "closing" &&
+    provenClosingReply(snapshot, terminalEvents, proposal.triggerEventId, smartClosing) && (!smartClosing || !await caseTeamPartPending(tx, snapshot));
   const admissionRecord: unknown = row?.admissionCiphertext ? decryptSavPayload(row.admissionCiphertext) : null;
   const status = !row ? { admitted: false as const, reason: "no_admission" }
     : caseAdmissionStatus({ owner: pending ? "agent" : row.owner as "agent", admission: admissionRecord as never, admissionInputVersion: row.admissionInputVersion }, policyRevision);
@@ -54,7 +58,7 @@ export async function readCaseReplyFacts(tx: ExecutionTx, proposal: CaseReplyPro
       timer: { ...timer, sentAt: timer.sentAt.toISOString(), dueAt: timer.dueAt.toISOString(), firedAt: timer.firedAt?.toISOString() ?? null, cancelledAt: timer.cancelledAt?.toISOString() ?? null } as CaseTimer,
       view: { caseId: row.id, version: row.version, owner: row.owner, phase: row.phase, sensitivity: row.sensitivity, body: decryptSavPayload<J2CaseView["body"]>(row.payloadCiphertext) },
       events: events.map(e => ({ ...e, occurredAt: e.occurredAt.toISOString(), detail: decryptSavPayload<{ detail: J2CaseEventView["detail"] }>(e.payloadCiphertext).detail })),
-      pauses: [], activeHolds: [], reminderEffect: "none", now: new Date(),
+      pauses: [], activeHolds: [], reminderEffect: "none", now: new Date(), smartClose: options.smartClose,
     }) : null;
     if (result?.status !== "timer_conditions_met") admission = { admitted: false, reason: "j2_obsolete_or_deferred" };
   }

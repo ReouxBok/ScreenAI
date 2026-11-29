@@ -8,7 +8,7 @@ import { caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } 
 // the executor's gate re-reads the validation row under a lock in the same transaction as the marker. OFF unless `SAV_CASE_EFFECTS=supervised`
 // (a revocation is a safety action and works in every mode). No validity duration is imposed: a stale reply is cancelled by what changed, not by a clock.
 import "server-only";
-import { CLOSING_REPLY, HANDOFF_REPLY, isTerminalReply, closingHandoffReplyEnabled } from "./case-terminal-reply";
+import { CLOSING_REPLY, HANDOFF_REPLY, SMART_CLOSING_REPLY, isTerminalReply, smartCloseEnabled, terminalReplyEnabled } from "./case-terminal-reply";
 import { createHash } from "node:crypto";
 import { and, eq, ne } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -90,7 +90,9 @@ function proposalProblem(proposal: CaseReplyProposal): string | null {
     // authorization basis of the approval (`case-reply-mode.ts`), checked at the approval, the queue and every marker.
     const notFinal = caseReplyStoredTextProblem(proposal.text);
     if (notFinal) return notFinal;
-    if (isTerminalReply(proposal.purpose) && caseReplyEditableBody(proposal.text) !== (proposal.purpose === "closing" ? CLOSING_REPLY : HANDOFF_REPLY)) return "terminal_text";
+    const body = isTerminalReply(proposal.purpose) ? caseReplyEditableBody(proposal.text) : null;
+    if (proposal.purpose === "closing" && body !== CLOSING_REPLY && body !== SMART_CLOSING_REPLY) return "terminal_text";
+    if (proposal.purpose === "handoff" && body !== HANDOFF_REPLY) return "terminal_text";
     if (typeof proposal.subject !== "string" || !proposal.subject.trim() || /[\r\n]/.test(proposal.subject)) return "subject";
     if (typeof proposal.recipient !== "string" || !ADDRESS.test(proposal.recipient.trim())) return "recipient";
     if (proposal.ticketSource || proposal.inboundMessageId === null) {
@@ -144,7 +146,7 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
   supersedes?: Readonly<{ validationId: string; payloadHash: string }>;
 }> = {}): Promise<SubmitCaseReplyResult> {
   if (!isSupervised(deps)) return refuse("effects_off");
-  if (isTerminalReply(requested.purpose) && !closingHandoffReplyEnabled(deps.env())) return refuse("effects_off");
+  if (isTerminalReply(requested.purpose) && !terminalReplyEnabled(deps.env(), requested.purpose, requested.text)) return refuse("effects_off");
   if (requested.ticketSource && !savV2NewThreadEnabled(deps.env())) return refuse("effects_off");
   const problem = proposalProblem(requested);
   if (problem) return refuse("proposal_invalid", problem);
@@ -155,7 +157,7 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
   if (!owner.ok) return refuse(owner.code);
   const revision = await deps.currentPolicyRevision();
   return requireDb().transaction(async (tx): Promise<SubmitCaseReplyResult> => {
-    const facts = await readCaseReplyFacts(tx, requested, revision, { lockCase: true });
+    const facts = await readCaseReplyFacts(tx, requested, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()) });
     if (facts.caseVersion === null) return refuse("case_unknown");
     if (requested.caseVersion > facts.caseVersion) return refuse("version_unknown");
     let proposal = requested;
@@ -222,7 +224,7 @@ export async function decideCaseReply(input: Readonly<{
   if (seenCheck !== "ok") return refuse(seenCheck);
   const proposal = proposalOf(row);
   if (action === "approve" && proposal.ticketSource && !savV2NewThreadEnabled(deps.env())) return refuse("effects_off");
-  if (action === "approve" && isTerminalReply(proposal.purpose) && !closingHandoffReplyEnabled(deps.env())) return refuse("effects_off");
+  if (action === "approve" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return refuse("effects_off");
   // A row stored before the contract can still be declined, never approved: nobody validates a text that cannot be sent as written.
   if (action === "approve") { const notFinal = caseReplyStoredTextProblem(proposal.text); if (notFinal) return refuse("proposal_invalid", notFinal); }
   // Pilot: no proof of where this reply comes from, no validation. It can still be declined.
@@ -253,7 +255,7 @@ export async function decideCaseReply(input: Readonly<{
   try {
     return await requireDb().transaction(async (tx): Promise<DecideCaseReplyResult> => {
       // Case first, validation second (see the lock order above). An approval reads the facts under that same case lock.
-      const facts = action === "approve" ? await readCaseReplyFacts(tx, proposal, revision, { lockCase: true }) : null;
+      const facts = action === "approve" ? await readCaseReplyFacts(tx, proposal, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()) }) : null;
       const lockedVersion = facts ? facts.caseVersion : await lockCase(tx, row.caseId);
       const [locked] = await tx.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId)).for("update");
       if (!locked) return refuse("unknown");
@@ -352,7 +354,7 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
       return { ok: true, executionId: row.executionId, created: false };
     }
     const proposal = proposalOf(row);
-    if (isTerminalReply(proposal.purpose) && !closingHandoffReplyEnabled(deps.env())) return refuse("effects_off");
+    if (isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return refuse("effects_off");
     // The last fence before an execution exists also re-reads the text: an approval stored before the contract is never queued (nothing is planned, hashed or sent for it).
     { const notFinal = caseReplyTextProblemForBasis(proposal.text, row.authorizationBasis); if (notFinal) return refuse("proposal_invalid", notFinal); }
     // B-7: the last fence before an execution exists. A situation that another approved reply already queued (or sent) is never queued a second time, even if a database
@@ -360,7 +362,7 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
     if (await findCaseReplySituationTaker(tx, { caseId: row.caseId, replyKey: row.replyKey, triggerEventId: proposal.triggerEventId, scope: "queue" })) return refuse("situation_already_answered");
     if (proposal.ticketSource) {
       if (!savV2NewThreadEnabled(deps.env()) || note) return refuse("effects_off");
-      const facts = await readCaseReplyFacts(tx, proposal, await deps.currentPolicyRevision(), { lockCase: false });
+      const facts = await readCaseReplyFacts(tx, proposal, await deps.currentPolicyRevision(), { lockCase: false, smartClose: smartCloseEnabled(deps.env()) });
       if (!facts.admission.admitted || facts.storedSender !== row.recipient) return refuse("not_admitted");
       const [created] = await tx.insert(savCaseEffectExecutions).values({
         caseId: row.caseId, replyKey: row.replyKey, threadId: null, policyId: policy.id, policyHash: policy.hash,

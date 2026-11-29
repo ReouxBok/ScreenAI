@@ -89,6 +89,8 @@ export const caseDecisionModelProposalSchema = z.object({
 }).strict();
 /** The proposal the validator accepts: the model's, plus, from the smart brain only, its commercial part. */
 export const caseDecisionProposalSchema = caseDecisionModelProposalSchema.extend({
+  smartClosure: z.enum(["acknowledge", "silent"]).optional(),
+  smartWait: z.literal(true).optional(),
   /**
    * 26/11 (smart brain, `SAV_V2_SMART_COMMERCIAL_FORWARD=on` only; absent otherwise): the commercial questions of this mail (which plan, a demo) that the
    * reply deliberately leaves out. The reply passage forwards them to sales before proposing the reply, never to the customer. Grants no effect by itself.
@@ -151,7 +153,7 @@ export type CaseDecisionValidationContext = {
   smartNoRepeat?: true;
   trials: Array<{ id: string; requestId: string; knowledge: CaseDecisionKnowledgeRef; askedAt: string; outcome: CaseTrial["outcome"]; resultAt: string | null }>;
   /** `order` null: known only by its date (body handoff), so it cannot be placed safely against a message. */
-  handoffs: Array<{ at: string; order: number | null }>;
+  handoffs: Array<{ at: string; order: number | null; v2Attribution?: true }>;
   knowledge: SavRetrievalCandidate[];
   usesTemporaryKnowledge?: true;
   /**
