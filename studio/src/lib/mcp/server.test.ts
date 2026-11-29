@@ -82,7 +82,7 @@ it("SAV-24 refuses browsers: cross-origin requests and preflights", async () => 
   expect(preflight.status).toBe(403); expect(preflight.headers.get("access-control-allow-origin")).toBeNull();
 });
 it("SAV-24 lists read tools only while writes are off; with writes on, write tools carry write annotations", async () => {
-  const read = ["app_tickets_report", "get_agent_pause", "get_budget", "get_diagnostics", "get_dossier", "get_fiche", "list_dossiers", "list_v2_cases", "search_fiches", "v2_daily_report", "v2_shadow_replay_report", "v2_shadow_report", "whoami"];
+  const read = ["app_tickets_report", "get_agent_pause", "get_budget", "get_diagnostics", "get_dossier", "get_fiche", "get_sav_flags", "list_dossiers", "list_v2_cases", "search_fiches", "v2_daily_report", "v2_shadow_replay_report", "v2_shadow_report", "whoami"];
   const write = ["classify_invalid_source_other", "classify_other", "close_handled_outside", "continue_dossier", "reconcile_effect", "reconcile_identification", "reconcile_note",
     "propose_fiche", "propose_fiche_update", "publish_fiche", "record_choice", "release_hold", "request_reinvestigation", "set_agent_pause"];
   const list = async (flags: Record<string, string>) => ((await (await rpc("tools/list", {}, { env: flags })).json()) as { result: { tools: { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[] } }).result.tools;
@@ -353,4 +353,18 @@ describe("v2_shadow_replay_report", () => {
     const shadow = await callTool("v2_shadow_report", { from: "2026-11-24", until: "2026-11-25" });
     for (const marker of LEAK) expect(JSON.stringify(shadow)).not.toContain(marker);
   });
+});
+
+it("SAV-165 exposes only sanitized settings through the read-only MCP endpoint", async () => {
+  vi.stubEnv("SAV_INTAKE_THREAD_ALWAYS_LINK", "on");
+  vi.stubEnv("SAV_V2_SMART_AUTONOMY", "synthetic-token-that-must-not-leave");
+  vi.stubEnv("SAV_GEMINI_API_KEY", "synthetic-non-allowlisted-key");
+  try {
+    const { result } = await callTool("get_sav_flags");
+    expect(result?.structuredContent).toMatchObject({ outcome: "done", data: { flags: expect.arrayContaining([
+      { name: "SAV_INTAKE_THREAD_ALWAYS_LINK", lot: "Agent de tri", value: "on" },
+      { name: "SAV_V2_SMART_AUTONOMY", lot: "Agent SAV, smart", value: "autre valeur" },
+    ]) } });
+    expect(JSON.stringify(result)).not.toMatch(/synthetic-token-that-must-not-leave|synthetic-non-allowlisted-key|SAV_GEMINI_API_KEY/);
+  } finally { vi.unstubAllEnvs(); }
 });

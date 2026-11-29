@@ -1,5 +1,6 @@
 import "server-only";
 import { z } from "zod";
+import { studioMcpSavFlagsTool } from "./sav-flags";
 import { v2DailyReport, v2DailyReportInput } from "@/lib/sav/cases/v2-daily-report";
 import { listV2Cases, v2InventoryInput } from "@/lib/sav/cases/v2-inventory";
 import { readSmartTraceSummaries, readSmartTracesForThread } from "@/lib/sav/cases/smart/smart-trace-store";
@@ -189,4 +190,4 @@ const whoami = { name: "whoami", title: "Identité Studio", write: false,
   async run(context: StudioMcpContext) { return done({ email: context.staff.email, role: context.staff.role, name: context.staff.name }); } };
 
 /** Read-only tools of this lot. Write tools (SAV-27 to SAV-30) register with write: true. */
-export const studioMcpTools: StudioMcpTool[] = [whoami, listDossiers, listV2CasesTool, v2DailyReportTool, v2ShadowReportTool, v2ShadowReplayReportTool, appTicketsReportTool, getDossier, getDiagnostics, getBudget] as unknown as StudioMcpTool[];
+export const studioMcpTools: StudioMcpTool[] = [whoami, listDossiers, listV2CasesTool, v2DailyReportTool, v2ShadowReportTool, v2ShadowReplayReportTool, appTicketsReportTool, getDossier, getDiagnostics, getBudget, studioMcpSavFlagsTool] as unknown as StudioMcpTool[];
