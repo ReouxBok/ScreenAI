@@ -8,6 +8,7 @@ import { SAV_TICKET_RETURN_NOTE_VERSION, savTicketReturnNote } from "../ticket-r
 import { SAV_ACK_TICKET_NOTE_VERSION, savAckTicketNote, type SavAckTicketOutcome, type SavAckTicketReason } from "./ack-ticket";
 import { savEvidenceContains } from "../evidence-text";
 import { savIntakeAccountConflict, savIntakeDeclaredAccount } from "./registration-declaration";
+import { intakeCrmTransientFailure } from "./read-recovery";
 import { savIntakeDecideTicketChoice, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
 import {
   intakeMessageSchema, intakeContactSchema, intakeAssociationSchema, intakeTicketSchema, intakeHistorySchema,
@@ -17,8 +18,8 @@ import {
 } from "./engine-types";
 
 type ContextReason = Extract<SavIntakeDecision["disposition"], { kind: "collect_context" }>["reasons"][number];
-class ContextFault extends Error { constructor(readonly reason: ContextReason) { super(reason); } }
-const fail = (reason: ContextReason): never => { throw new ContextFault(reason); };
+class ContextFault extends Error { constructor(readonly reason: ContextReason, readonly failureCode?: string) { super(reason); } }
+const fail = (reason: ContextReason, failureCode?: string): never => { throw new ContextFault(reason, failureCode); };
 const normalizeEmail = (email: string) => email.trim().toLowerCase();
 const sha = (value: string) => createHash("sha256").update(value).digest("base64url");
 function canonical(value: unknown): string {
@@ -149,6 +150,7 @@ export async function planSavIntake(
   // SAV-128: set once an acknowledgement goes to the CRM path for the ticket of its thread; any refusal on that path keeps today's acknowledgement_only.
   let acknowledgementTicketId: string | null = null;
   let acknowledgementOutcome: SavAckTicketOutcome | undefined;
+  let acknowledgementV2: IntakePlan["acknowledgementV2"];
   // SAV-139: switches and facts of `to-validate-rules.ts`; absent, none of the code below them runs.
   const toValidate = policy.toValidate;
   const zero = toValidate?.zeroToValidate && !input.humanResolution && !policy.manualSupportOverride && !input.priorRequestReview
@@ -189,7 +191,8 @@ export async function planSavIntake(
       progress: savIntakeProgressSchema.parse(progress), noteText: finalNote, ...(supervisedResource ? { supervisedResource } : {}),
       ...(finalCreation ? { newTicket: finalCreation } : {}), ...((candidateContactIds ?? selectedEquivalent) ? { candidateContactIds:candidateContactIds ?? selectedEquivalent } : {}),
       originalThreadId: message.threadId, originalRecipientEmails: [message.fromEmail], referenceMode: input.mode,
-      readCalls: calls, ...(acknowledgementOutcome ? { acknowledgementTicket: acknowledgementOutcome } : {}), ...(senderContact ? { senderContact } : {}), effects: "not_connected",
+      readCalls: calls, ...(acknowledgementOutcome ? { acknowledgementTicket: acknowledgementOutcome } : {}),
+      ...(acknowledgementV2 ? { acknowledgementV2 } : {}), ...(senderContact ? { senderContact } : {}), effects: "not_connected",
     };
   };
   function senderTicket(reason: string): IntakePlan {
@@ -236,7 +239,7 @@ export async function planSavIntake(
     finally { if (timer) clearTimeout(timer); }
   }
   function complete<T>(result: ReadResult<unknown>, schema: z.ZodType<T>, reason: ContextReason, temporal = false): T {
-    if (!result || result.status !== "complete" || !observationTimeSchema.safeParse(result.observedAt).success || Date.parse(result.observedAt) > readTime()) fail(reason);
+    if (!result || result.status !== "complete" || !observationTimeSchema.safeParse(result.observedAt).success || Date.parse(result.observedAt) > readTime()) fail(reason, result?.failureCode);
     if (temporal && input.mode === "at_receipt" && result.reconstructedAsOf !== message.receivedAt) fail("history_incomplete");
     const parsed = schema.safeParse(result.data);
     if (!parsed.success) return fail(reason);
@@ -369,10 +372,12 @@ export async function planSavIntake(
     requests = analysis.requests.map(({ id, kind, originMessageId }) => ({ id, kind,
       evidenceIds: unique([current, ...(humanProof ? [humanProof] : []), ...(originMessageId && initialProof ? [initialProof] : [])]) }));
     if (zero && (analysis.routing?.class === "finance" || analysis.routing?.class === "cancellation")
-      && requests.length < 15 && !requests.some(request => request.kind === analysis.routing!.class)) {
+      && !requests.some(request => request.kind === analysis.routing!.class)) {
       let id = "triage-sensitive";
       while (requests.some(request => request.id === id)) id += "-1";
       requests.push({ id, kind: analysis.routing.class, evidenceIds: [current] });
+      analysis.requests.push({ id, kind: analysis.routing.class, currentMessageId: message.id });
+      if (analysis.ticketSummary) analysis.ticketSummary.requestIds.push(id);
     }
     const kinds = unique(requests.map(r => r.kind));
     /** SAV-139 (SAV_INTAKE_SUPPORT_DEFAULT): « Quelle demande ? » on a real customer mail becomes one support family: the routing class says support,
@@ -403,7 +408,10 @@ export async function planSavIntake(
     const supportThread = Boolean(threadTicketId || toValidate?.threadV2Case || policy.quotedMailboxReply
       || conversation.some(row => row.direction === "outbound" && row.id !== message.id));
     if (classification === "acknowledgement" && (alwaysLink || zero) && toValidate?.threadV2Case) {
-      return acknowledgementOnly();
+      if (!adapters.verifyAcknowledgementCase) return acknowledgementOnly();
+      acknowledgementV2 = await bounded(signal => adapters.verifyAcknowledgementCase!(signal).catch(() => null), "contact_lookup_failed") ?? undefined;
+      if (acknowledgementV2) return acknowledgementOnly();
+      if (!zero) return context("contact_lookup_incomplete", "request_scope_uncertain");
     }
     if (classification === "acknowledgement" && !zero && !input.humanResolution?.classification
       && (analysis.nature === "request" || savIntakeActiveRequestSignal(message.currentText))) {
@@ -488,9 +496,10 @@ export async function planSavIntake(
     }
     if (zero && classification === "other") qualifySupport("Demande à qualifier.");
     const ackFact = classification === "acknowledgement" ? policy.acknowledgementTicket : undefined;
+    const threadCommercial = Boolean(alwaysLink && threadTicketId && classification === "commercial");
     if (ackFact && !(ackFact.ticketId && /^\d{1,30}$/.test(ackFact.ticketId))) return acknowledgementOnly("no_thread_ticket");
     if (ackFact) acknowledgementTicketId = ackFact.ticketId;
-    if (!acknowledgementTicketId && ["other", "acknowledgement", "partnership", "commercial", "investor"].includes(classification)) {
+    if (!acknowledgementTicketId && !threadCommercial && ["other", "acknowledgement", "partnership", "commercial", "investor"].includes(classification)) {
       const outside = classification as "other" | "acknowledgement" | "partnership" | "commercial" | "investor";
       let ruleId: string | undefined;
       if (outside === "other") {
@@ -545,7 +554,7 @@ export async function planSavIntake(
     const identityEvidenceIds = [current];
     // SAV-46 R7: a current message that admits two distinct accounts is a conflict, whatever the
     // reader declared (one of them, an earlier declaration, or none): no lookup, no sender fallback.
-    const senderOnly = Boolean((zero || alwaysLink && threadTicketId) && !continuation);
+    const senderOnly = Boolean(zero || alwaysLink && !input.humanResolution);
     const accountConflict = savIntakeAccountConflict(message.currentText, { continuation: Boolean(continuation) });
     if (accountConflict && !senderOnly) return context("contact_lookup_incomplete");
     if (accountConflict && zero) triageNote.push("Plusieurs comptes déclarés ; vérification sur l’adresse d’expédition.");
@@ -560,7 +569,8 @@ export async function planSavIntake(
       if (source.id !== message.id) identityEvidenceIds.push(addEvidence("registration-declaration", "customer_history", source.id, source, input.conversation.observedAt));
     }
     const lookup = await bounded(signal => adapters.findContactsByEmail(address, signal), "contact_lookup_failed");
-    if (lookup.status === "failed") return zero && toValidate?.crmRetriesExhausted ? senderTicket("Recherche HubSpot indisponible après trois échecs.") : context("contact_lookup_failed");
+    if (lookup.status === "failed") return zero && toValidate?.crmRetriesExhausted && intakeCrmTransientFailure(lookup.failureCode)
+      ? senderTicket("Recherche HubSpot indisponible après trois échecs.") : context("contact_lookup_failed");
     let contacts = complete(lookup, z.array(intakeContactSchema).max(limits.contacts), "contact_lookup_incomplete", true);
     // An email search can return a different primary email. Require the full alias list.
     if (senderOnly) contacts = contacts.filter(c => c.emails.some(e => normalizeEmail(e) === address));
@@ -578,6 +588,7 @@ export async function planSavIntake(
     if (expectedHumanCandidates?.some(id => !contacts.some(contact => contact.id === id))) return context("contact_ambiguous");
     if (!contacts.length) {
       if (zero) return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
+      if (threadCommercial) return context("contact_lookup_incomplete", "request_scope_uncertain");
       // SAV-128: never an identification email in answer to a thank-you (the thread's ticket was identified before).
       if (acknowledgementTicketId) return acknowledgementOnly("contact_not_found");
       if (input.previousIdentification?.messageId === message.id && normalizeEmail(input.previousIdentification.address) === address) return context("history_incomplete");
@@ -742,10 +753,13 @@ export async function planSavIntake(
           : { operation: "link", ...binding(selected, targetContactId), alreadyNew: selected.stage === "new" }
         : { operation: "create", contactId: primary.id, predecessor, selection: selectedEquivalent && humanProof ? { kind: "human_equivalent_contacts", equivalentContactIds: selectedEquivalent, choiceEvidenceId: humanProof } : { kind: "retained_email_match" } };
       if (target.operation === "create") {
-        if (zero && !analysis.ticketSummary && !triageNote.length) triageNote.push("Demande à qualifier.");
-      const summary = triageNote.length ? { title: "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte", requestIds: requests.map(r => r.id) } : analysis.ticketSummary;
-        if (!summary || summary.title.split(/\s+/).length > 6 || summary.requestIds.length !== requests.length
-          || unique(summary.requestIds).length !== requests.length || requests.some(r => !summary.requestIds.includes(r.id))) return context("classification_incomplete");
+        const modelSummary = analysis.ticketSummary;
+        const summaryComplete = modelSummary && modelSummary.title.split(/\s+/).length <= 6 && modelSummary.requestIds.length === requests.length
+          && unique(modelSummary.requestIds).length === requests.length && requests.every(r => modelSummary.requestIds.includes(r.id));
+        if (!summaryComplete && zero && !triageNote.length) triageNote.push("Demande à qualifier.");
+        const summary = triageNote.length ? { title: "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte", requestIds: requests.map(r => r.id) }
+          : summaryComplete ? modelSummary : undefined;
+        if (!summary) return context("classification_incomplete");
         // Unread files ride with the associated email; the team is told they were not read.
         // SAV-43: a sent file the reader found unreadable (accessory) was not read either.
         const unread = (message.unreadAttachments?.length ?? 0) + (message.attachmentInputs?.length ? analysis.attachmentObservations?.filter(o => o.status === "unreadable").length ?? 0 : 0);
@@ -781,7 +795,7 @@ export async function planSavIntake(
       if (ticket.id === provenThread?.id && requests.some(r => r.kind === "finance" || r.kind === "cancellation")) triageNote.push("Nouveau message sensible (facturation/résiliation) dans ce fil");
       const closedAt = ticket.closedAt ? Date.parse(ticket.closedAt) : NaN;
       const closedBeforeMail = closedAt >= Date.parse(ticket.createdAt!) && closedAt <= Date.parse(message.receivedAt);
-      if (zero && ticket.ownerId === undefined && (!alwaysLink || ticket.stage === "closed")) {
+      if (zero && ticket.ownerId === undefined && (ticket.id !== provenThread?.id || ticket.stage === "closed")) {
         triageNote.push(`Propriétaire inconnu sur le ticket précédent #${ticket.id}.`);
         return buildTicket(undefined, ticket, ticketProofs(ticket));
       }
@@ -795,7 +809,13 @@ export async function planSavIntake(
         if (!closedBeforeMail) triageNote.push(`Date de fermeture à vérifier sur le ticket #${ticket.id}.`);
         return buildTicket(undefined, ticket, ticketProofs(ticket));
       }
+      if (threadCommercial) classification = "commercial";
       return context(ticket.stage === "unknown" ? "ticket_stage_unknown" : ticket.ownerId === undefined ? "ticket_owner_unknown" : "ticket_closure_date_unknown");
+    }
+    if (threadCommercial) {
+      if (!provenThread) return context("classification_incomplete", "request_scope_uncertain");
+      triageNote.push("Demande commerciale dans un échange existant.");
+      classification = "support";
     }
     if (provenThread && (alwaysLink || zero && triageNote.length)) return resolveTicket(provenThread);
     function unresolvedComparison(plausibleIds: string[] = []) {
@@ -809,7 +829,10 @@ export async function planSavIntake(
     if (zero && triageNote.length && (!candidateTickets.length || !parsedAnalysis?.success)) return buildTicket(undefined, undefined, []);
     let rawAssessment: unknown;
     try {
-      rawAssessment = await bounded(signal => adapters.assessIssues({ message, requests: analysis.requests, tickets: collected, evidence: [...evidence],
+      const comparisonRequests = zero ? requests.map(({ id, kind }) => ({
+        ...analysis.requests.find(request => request.id === id), id, kind, currentMessageId: message.id,
+      })) : analysis.requests;
+      rawAssessment = await bounded(signal => adapters.assessIssues({ message, requests: comparisonRequests, tickets: collected, evidence: [...evidence],
         ...(initialProof ? { requestContext: initial } : {}) }, signal), "same_issue_unresolved", modelTimeoutMs);
     } catch (error) {
       if (!zero || !(error instanceof ContextFault)) throw error;
@@ -916,7 +939,7 @@ export async function planSavIntake(
     return buildTicket(selected, oldPredecessor, assessment.tickets.filter(m => m.relation === "same").flatMap(m => m.evidenceIds));
   } catch (error) {
     if (error instanceof ContextFault) {
-      if (zero && toValidate?.crmRetriesExhausted && ["contact_lookup_failed", "contact_lookup_incomplete", "association_incomplete",
+      if (zero && toValidate?.crmRetriesExhausted && intakeCrmTransientFailure(error.failureCode) && ["contact_lookup_failed", "contact_lookup_incomplete", "association_incomplete",
         "ticket_search_incomplete", "history_incomplete"].includes(error.reason)) return senderTicket("Lecture HubSpot indisponible après trois échecs.");
       return context(error.reason);
     }

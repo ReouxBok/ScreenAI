@@ -58,7 +58,7 @@ export function isSavIntakeHubspotRead(path: string, method: string): boolean {
 
 export function createSavIntakeHubspotReaders(options: {
   network: typeof fetch; now?: () => Date; onRead?: (trace: IntakeReadTrace) => void;
-  includeContactCreatedAt?: boolean;
+  includeContactCreatedAt?: boolean; includeFailureCode?: boolean;
   maxPages?: number; maxNetworkRequests?: number; bodylessHistory?: boolean;
 }): SavIntakeCrmReaders {
   const now = options.now ?? (() => new Date());
@@ -90,7 +90,7 @@ export function createSavIntakeHubspotReaders(options: {
       const reason = error instanceof ReadFault ? error.code : error instanceof SavCrmReadError ? error.diagnostic.code : error instanceof Error && /^HUBSPOT_HTTP_\d{3}$/.test(error.message) ? error.message : "read_unavailable";
       options.onRead?.({ operation, status, reason, observedAt, requests: requests - before, ...(error instanceof SavCrmReadError ? { transport: error.diagnostic } : {}) });
       // An incomplete response never becomes an empty successful search.
-      return { status, data: empty, observedAt };
+      return { status, data: empty, observedAt, ...(options.includeFailureCode ? { failureCode: reason } : {}) };
     }
   }
   async function pages(path: string, signal: AbortSignal, body?: Record<string, unknown>) {

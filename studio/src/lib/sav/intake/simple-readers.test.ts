@@ -22,7 +22,7 @@ type Answer = Record<string, unknown>;
 
 function bench(options: { text?: string; subject?: string; contacts?: IntakeContact[]; tickets?: IntakeTicket[]; edges?: IntakeAssociation[];
   newsletterRule?: boolean; threadTicketId?: string; conversation?: EngineInput["message"][]; continuation?: EngineInput["identificationContinuation"]; unread?: EngineInput["message"]["unreadAttachments"];
-  onValidatedEvidence?: (evidence: IntakeValidatedEvidence) => void } = {}) {
+  zeroToValidate?: boolean; onValidatedEvidence?: (evidence: IntakeValidatedEvidence) => void } = {}) {
   const contacts = options.contacts ?? [{ id: "101", emails: ["sender@example.test"] }];
   const tickets = options.tickets ?? [];
   const crmCalls: string[] = [];
@@ -42,7 +42,8 @@ function bench(options: { text?: string; subject?: string; contacts?: IntakeCont
   const policy: EnginePolicy = { relationRevision: "synthetic-relation-v1", admittedRelations: [{ typeId: 449, category: "HUBSPOT_DEFINED" }],
     resources: { identification: resource, registrationNotFound: resource, partnership: resource, commercial: resource, investor: resource,
       multiTicketWarning: { ...resource, text: warning, sha256: createHash("sha256").update(warning).digest("hex") } },
-    ...(options.newsletterRule ? { qualifiedOther: { family: "authenticated_newsletter" as const, resource, evidenceSource: "private_rule" as const } } : {}) };
+    ...(options.newsletterRule ? { qualifiedOther: { family: "authenticated_newsletter" as const, resource, evidenceSource: "private_rule" as const } } : {}),
+    ...(options.zeroToValidate ? { toValidate: { zeroToValidate: true } } : {}) };
   const seen: Data[] = [], phases: string[] = [], systems: string[] = [], traces: IntakeModelTrace[] = [];
   const judgements: { tickets: { ticketId: string }[] }[] = [];
   let script: (data: Data, n: number) => Answer = () => ({});
@@ -55,6 +56,7 @@ function bench(options: { text?: string; subject?: string; contacts?: IntakeCont
   const shared = memoizeIntakeCrmReaders(crm);
   const provenance = new Map([[mid, { subject: options.subject ?? "Synchronisation agenda" } as never]]);
   const semantic = createSavIntakeSimpleReaders({ model: "gemini-fixture", call, crm: shared, policy, provenance, ...(options.threadTicketId ? { threadTicketId: options.threadTicketId } : {}), onTrace: t => traces.push(t), onJudgement: judgement => judgements.push(judgement),
+    ...(options.zeroToValidate ? { zeroToValidate: true, routing: true } : {}),
     ...(options.onValidatedEvidence ? { onValidatedEvidence: options.onValidatedEvidence } : {}) });
   const run = (answer: (data: Data, n: number) => Answer) => { script = answer; return planSavIntake(input, { ...shared, ...semantic }, policy); };
   const resumeIssues = async () => {
@@ -93,6 +95,19 @@ describe("single call, plan unchanged for the executor", () => {
     const d = disposition(await b.run(data => judgement(data, { tickets: same(data, ["202"]) })));
     expect(d.target).toMatchObject({ operation: "link", ticketId: "202" });
     expect(b.seen).toHaveLength(1);
+  });
+  it("SAV-164 rechecks a ticket comparison when an accepted routing signal adds a sensitive request", async () => {
+    const b = bench({ tickets: [ticket("201")], zeroToValidate: true });
+    const plan = await b.run((data, call) => call === 1
+      ? judgement(data, { tickets: same(data, ["201"]), routing: { class: "finance", confidence: "high", justification: "Facture synthétique." } })
+      : judgement(data));
+    expect(b.phases).toEqual(["understanding", "ticket_matching"]);
+    expect(b.seen[1].decidedRequests).toEqual([
+      { id: "r1", kind: "support", currentMessageId: mid },
+      { id: "triage-sensitive", kind: "finance", currentMessageId: mid },
+    ]);
+    expect(disposition(plan).target.operation).toBe("create");
+    expect(plan.newTicket?.requestIds).toEqual(["r1", "triage-sensitive"]);
   });
   it("chooses the most recent of two relevant open tickets", async () => {
     const b = bench({ tickets: [ticket("201", { createdAt: days(9) }), ticket("202", { createdAt: days(2) })] });

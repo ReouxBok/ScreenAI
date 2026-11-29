@@ -12,7 +12,7 @@ import { qualifyCrmHistoryAdditions } from "./crm-continuation";
 import type { ExecutorAdapters, EffectAck, EffectIntent } from "./execution-types";
 const id = (s: string | undefined) => z.string().regex(/^\d{1,30}$/).parse(s);
 const object = (v: unknown) => z.object({
-    id: z.string(), properties: z.record(z.string(), z.string().nullable())
+    id: z.string(), archived: z.boolean().optional(), properties: z.record(z.string(), z.string().nullable())
 }).parse(v);
 const plain = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 export const renderIntakeNote = (text: string, marker: string) => `<p>${plain(text).replace(/\n/g, "<br>")}</p><p>[Studio intake: ${plain(marker)}]</p>`;
@@ -202,6 +202,11 @@ export function createIntakeExecutorAdapters(options: {
         return matches.length === 1 ? matches[0] : null;
     }
     const adapters: ExecutorAdapters = {
+        async verifySenderFallback(ticketId, marker, signal) {
+            const ticket = await read("tickets", ticketId, signal);
+            return ticket.id === ticketId && !ticket.archived && ticket.properties.hs_pipeline === SAV_HUBSPOT_SUPPORT.pipelineId
+                && Boolean(ticket.properties.content?.includes(`[Studio intake: ${marker}]`)) && await ticketHasNoContacts(ticketId, signal);
+        },
         prepareTicketHistory: (contactId, signal) => collectTicketCreationHistory(id(contactId), (path, body) => hub(path, body === undefined ? "GET" : "POST", signal, body)),
         async v2OwnerAtCreation(input) {
             const current = env();
@@ -236,7 +241,8 @@ export function createIntakeExecutorAdapters(options: {
                     throw Error(`SAV_INTAKE_EXECUTION_CRM_READ_${reason}`);
                 }
             },
-        }), signal), scope: executionScopeKeys,
+        }), signal, (savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()))
+            && !plan.decision.evidence.some(evidence => evidence.id === "association-search")), scope: executionScopeKeys,
         gmailPermissions: options.gmailPermissions ?? (async (mailbox) => {
             const p = await readSavGmailPermissions();
             if (!p.ok || p.mailboxEmail !== mailbox || p.sendScopeGranted !== true)

@@ -32,7 +32,10 @@ vi.mock("@clerk/nextjs/server", () => ({
 import { encryptSavPayload, decryptSavPayload } from "../crypto";
 import { planSavIntake } from "./engine";
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
-import { savIntakeRuntimeConfig, intakeRuntimeHash, SAV_INTAKE_RUNTIME_REVISION } from "./runtime-contract";
+import { savIntakeRuntimeConfig, intakeRuntimeHash, SAV_INTAKE_RUNTIME_REVISION, type IntakeRuntimePayload } from "./runtime-contract";
+import type { MessageAnalysis } from "./engine-types";
+import { listIntakeConsole, projectIntakeThread } from "./console-store";
+import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { executionPolicySchema, executionAdministrator, intakeExecutionConfig, approveIntakeExecutionPolicy, revokeIntakeExecutionPolicy, readIntakeExecutionAuthority, type ExecutionPolicy } from "./execution-policy";
 import { enqueueSavIntakeMessage, claimSavIntakeRun, saveSavIntakeResult, catchupSavIntake, pendingSavIntakeRuns } from "./runtime-store";
 import { createIntakeExecutorAdapters } from "./execution-adapters";
@@ -53,13 +56,13 @@ async function storedMessage(thread = threadId, at = new Date()) {
         }), receivedAt: at
     }).returning())[0];
 }
-async function observed(mid = messageId, registration = false, policy = options.runtime.policy) {
+async function observed(mid = messageId, registration = false, policy = options.runtime.policy, analysis?: MessageAnalysis) {
     const runtime = options.runtime, id = (await enqueueSavIntakeMessage(mid, runtime))!, lease = (await claimSavIntakeRun(id, runtime))!;
     const crm = createSavIntakeHubspotReaders({
-        network: p.network
+        network: p.network, includeContactCreatedAt: Boolean(policy.toValidate?.zeroToValidate || policy.toValidate?.threadAlwaysLink)
     });
     const plan = await planSavIntake(lease.input, {
-        ...crm, analyseMessage: async () => ({
+        ...crm, analyseMessage: async () => analysis ?? ({
             messageId: mid, ...(registration ? { registration: { address: "registered@example.invalid", sourceMessageId: mid, quote: "registered@example.invalid" } } : {}), requests: [{
                     ...(registration && lease.input.identificationContinuation ? { originMessageId: lease.input.identificationContinuation.initialMessageId } : {}),
                     id: "r1", kind: "support", currentMessageId: mid
@@ -2368,7 +2371,7 @@ describe("12/11 follow-up scan: new confirmed dossiers are bound promptly, once"
 });
 
 // SAV-92: real stores/executor, synthetic CRM/Gmail only.
-async function originalRequestJourney(setting: string | undefined, originalBody = "La connexion initiale échoue.") {
+async function originalRequestJourney(setting: string | undefined, originalBody = "La connexion initiale échoue.", beforeReply?: () => Parameters<typeof observed>[2]) {
     environment.SAV_INTAKE_ORIGINAL_REQUEST_TICKET = setting;
     await f.db.update(savMessages).set({bodyCiphertext: encryptSavPayload({text: "La connexion initiale échoue.", headers: {"message-id": "<initial@example.invalid>"}, attachments: []})}).where(eq(savMessages.id,messageId));
     p.setContacts([]);
@@ -2380,7 +2383,7 @@ async function originalRequestJourney(setting: string | undefined, originalBody 
     await f.db.update(savMessages).set({subject:"Adresse d'inscription", bodyCiphertext:encryptSavPayload({text:"registered@example.invalid",headers:{"message-id":"<reply@example.invalid>"},attachments:[]})}).where(eq(savMessages.id,reply.id));
     p.setContacts([{id:"101",emails:["registered@example.invalid"]}]);
     p.setGmail(reply.gmailMessageId!, "gmail-thread");
-    const nextRun = await observed(reply.id, true);
+    const nextRun = await observed(reply.id, true, beforeReply?.());
     const row = (await admitIntakeExecution(nextRun, options))!;
     return {initialId, reply, row, nextRun};
 }
@@ -2519,10 +2522,7 @@ it("SAV-92 resumes the stored original-email intent after interruption before it
     expect(p.calls.filter(c => c.method !== "GET")).toHaveLength(writes);
 });
 
-it("SAV-164 confirms a sender-only ticket with its email and note, without a CRM contact association", async () => {
-    environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
-    options.runtime = savIntakeRuntimeConfig(environment)!;
-    p.setContacts([]);
+function senderFallbackProvider() {
     const created = vi.fn();
     const network: typeof fetch = async (url, init) => {
         if (new URL(String(url)).pathname === "/crm/v3/objects/tickets" && init?.method === "POST") {
@@ -2536,6 +2536,33 @@ it("SAV-164 confirms a sender-only ticket with its email and note, without a CRM
         return p.network(url, init);
     };
     options.adapters = createIntakeExecutorAdapters({ network, gmailRequest: p.gmail, gmailPermissions: async () => {}, env: () => environment });
+    return created;
+}
+
+it("SAV-164 never associates an identification reply to either ticket of the email declared by another sender", async () => {
+    const journey = await originalRequestJourney(undefined, undefined, () => {
+        environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
+        environment.SAV_INTAKE_THREAD_ALWAYS_LINK = "on";
+        options.runtime = savIntakeRuntimeConfig(environment)!;
+        for (const id of ["201", "202"])
+            p.seedTicket({ id, contactIds: ["101"], stage: "open", createdAt: new Date(Date.now() - 60_000).toISOString(),
+                subject: "Demande synthétique", content: "Demande synthétique" });
+        senderFallbackProvider();
+        return { ...options.runtime.policy, toValidate: { zeroToValidate: true, threadAlwaysLink: true, threadTicketId: "202" } };
+    });
+    expect(await executeIntakePass(journey.row.id, options)).toMatchObject({ state: "confirmed" });
+    expect(await readIntakeExecutionProgress(journey.reply.id)).toMatchObject({ confirmed: true, ticketId: "99801" });
+    expect(p.links.get("tickets:99801:emails")).toHaveLength(1);
+    expect(p.links.get("tickets:201:emails") ?? []).toHaveLength(0);
+    expect(p.links.get("tickets:202:emails") ?? []).toHaveLength(0);
+    expect(p.links.get("tickets:99801:contacts")).toBeUndefined();
+});
+
+it("SAV-164 confirms one fallback ticket and two email associations for two replies from the same sender, including replays", async () => {
+    environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
+    options.runtime = savIntakeRuntimeConfig(environment)!;
+    p.setContacts([]);
+    const created = senderFallbackProvider();
     const id = await observed(messageId, false, { ...options.runtime.policy, toValidate: { zeroToValidate: true } });
     const execution = await admitIntakeExecution(id, options);
     expect(execution).not.toBeNull();
@@ -2545,5 +2572,49 @@ it("SAV-164 confirms a sender-only ticket with its email and note, without a CRM
     expect(p.links.get("tickets:99801:contacts")).toBeUndefined();
     expect(p.links.get("tickets:99801:emails")).toHaveLength(1);
     expect(p.links.get("tickets:99801:notes")).toHaveLength(1);
+    const reply = await storedMessage();
+    p.setGmail(reply.gmailMessageId!, "gmail-thread");
+    const replyRun = await observed(reply.id, false, { ...options.runtime.policy, toValidate: { zeroToValidate: true, threadTicketId: "99801" } });
+    const second = (await admitIntakeExecution(replyRun, options))!;
+    expect(await executeIntakePass(second.id, options)).toMatchObject({ state: "confirmed" });
+    for (const [row, mid] of [[execution!, messageId], [second, reply.id]] as const) {
+        expect(await executeIntakePass(row.id, options)).toMatchObject({ skipped: "occupied" });
+        expect(await readIntakeExecutionProgress(mid)).toMatchObject({ confirmed: true, ticketId: "99801" });
+    }
+    expect(created).toHaveBeenCalledOnce();
+    expect(Object.values(p.objects.tickets)).toHaveLength(1);
+    expect(Object.values(p.objects.emails)).toHaveLength(2);
+    expect(new Set(p.links.get("tickets:99801:emails")).size).toBe(2);
+    expect(p.links.get("tickets:99801:contacts")).toBeUndefined();
     expect(p.sent).toEqual({});
 });
+
+it.each([["finance", 1], ["finance", 15], ["cancellation", 1], ["cancellation", 15]] as const)(
+    "SAV-164 preserves a %s routing signal alongside %i support requests through ticket creation and the sensitive console",
+    async (kind, count) => {
+        vi.stubEnv("SAV_INTAKE_ZERO_TO_VALIDATE", "on");
+        environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
+        options.runtime = savIntakeRuntimeConfig(environment)!;
+        const requests = Array.from({ length: count }, (_, i) => ({ id: `supp-${i}`, kind: "support" as const, currentMessageId: messageId }));
+        const id = await observed(messageId, false, { ...options.runtime.policy, toValidate: { zeroToValidate: true } }, {
+            messageId, requests, ticketSummary: { title: "Demande synthétique", description: "Demande synthétique", requestIds: requests.map(r => r.id) },
+            routing: { class: kind, confidence: "high", justification: "Demande sensible synthétique." },
+        });
+        const [run] = await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, id));
+        const { plan } = decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext);
+        expect(plan?.decision.disposition.kind).toBe("ticket");
+        expect(plan?.decision.requests.filter(request => request.kind === "support")).toHaveLength(count);
+        expect(plan?.decision.requests.filter(request => request.kind === kind)).toHaveLength(1);
+        expect(plan?.newTicket?.requestIds).toEqual(plan?.decision.requests.map(request => request.id).sort());
+        const execution = (await admitIntakeExecution(id, options))!;
+        const pass = await executeIntakePass(execution.id, options);
+        expect(pass, JSON.stringify(await readIntakeExecutionProgress(messageId))).toMatchObject({ state: "confirmed" });
+        const [ticket] = Object.values(p.objects.tickets);
+        expect(Object.values(p.objects.tickets)).toHaveLength(1);
+        expect(ticket.properties.hs_ticket_category).toBe(kind === "finance" ? SAV_HUBSPOT_SUPPORT.categories.billing : SAV_HUBSPOT_SUPPORT.categories.cancellation);
+        expect(await projectIntakeThread(threadId)).toBe(true);
+        expect((await listIntakeConsole({ view: "sensitive" })).rows).toEqual([
+            expect.objectContaining({ threadId, messageId, view: "sensitive" }),
+        ]);
+    },
+);

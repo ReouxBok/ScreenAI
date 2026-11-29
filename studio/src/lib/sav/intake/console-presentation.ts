@@ -17,6 +17,7 @@ const statuses: Record<string, string> = {
   sensitive_team: "Dossier sensible : décision de l’équipe",
   // V1 routing (23/11, live only).
   routed_forwarded: "Transféré automatiquement à l’équipe", routed_archived: "Archivé automatiquement", routing_uncertain: "Transfert automatique à vérifier",
+  routing_not_applied: "Routage automatique abandonné",
 };
 const reasons: Array<[RegExp, string]> = [
   [/FORWARDED_ORIGIN_UNVERIFIED/, "Mail transféré sans instruction de l’expéditeur. Identifier la demande originale et vérifier son ticket dans HubSpot."],
@@ -272,4 +273,21 @@ export function intakeSensitiveRoute(result: { view: string | null; status: stri
   const why = intakeReasonLabel(result.reason) ?? "";
   return { view: "sensitive", status: "sensitive_team",
     reason: `Dossier sensible (résiliation ou facturation) : décision de l’équipe, jamais en attente technique. État : ${intakeStatusLabel(result.status)}.${why ? ` ${why}` : ""}` };
+}
+
+const routingRefusalReasons: Readonly<Record<string, string>> = {
+  SAV_INTAKE_ROUTING_ORIGINAL_TOO_LARGE: "Le message d’origine est trop volumineux pour être transféré.",
+  SAV_INTAKE_ROUTING_FORWARD_INVALID: "La destination du transfert n’a pas pu être vérifiée.",
+  SAV_INTAKE_ROUTING_BOUNDARY_COLLISION: "Le message d’origine n’a pas pu être joint au transfert.",
+  SAV_INTAKE_ROUTING_ARCHIVE_UNCONFIRMED: "Le retrait de la boîte de réception n’a pas été confirmé.",
+  reply_to_team: "L’équipe participe déjà à ce fil.",
+  newer_message: "Un nouveau message est arrivé.",
+  thread_ticket: "Ce fil est lié à un ticket.",
+  handled_externally: "Le message a été traité hors Studio.",
+  decision_changed: "La décision de routage a changé avant l’envoi.",
+};
+
+export function intakeRoutingNotAppliedRoute(reason: unknown): IntakeTeamRoute {
+  const cause = typeof reason === "string" && Object.hasOwn(routingRefusalReasons, reason) ? routingRefusalReasons[reason] : "Le routage n’a pas pu être appliqué.";
+  return { view: "to_validate", status: "routing_not_applied", reason: `${cause} Dossier à reprendre par l’équipe.` };
 }

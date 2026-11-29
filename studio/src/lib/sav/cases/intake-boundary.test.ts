@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { createSavTestDb } from "../../../../test/sav-db";
+import { executionProvider } from "../../../../test/sav-intake-execution-provider";
 import { savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
@@ -12,7 +13,9 @@ import { claimCaseForDecision, listCaseEvents, openCaseEvent, readCase, readCase
 import { caseAdmissionStatus } from "./admission-policy";
 import { caseDedupeKey, caseRequestSearchText, caseRequestSubject, emptyCaseBody, type CaseAdmissionQualification } from "./case-types";
 import { intakeSemanticInputHash, SAV_INTAKE_SEMANTIC_RECORD_REVISION } from "../intake/semantic-records";
-import { savIntakeEvidenceContentHash } from "../intake/engine";
+import { planSavIntake, savIntakeEvidenceContentHash } from "../intake/engine";
+import { intakeThreadV2CaseFact, verifyIntakeAcknowledgementCase } from "../intake/ack-ticket-store";
+import { createSavIntakeHubspotReaders } from "../intake/hubspot-readers";
 import { SAV_INTAKE_MODEL_REVISION } from "../intake/model-readers";
 import { SAV_INTAKE_SIMPLE_REVISION } from "../intake/simple-revision";
 import { classifyCaseExit } from "./case-outcomes";
@@ -236,6 +239,40 @@ describe("durable catch-up after a crash between V1 confirmation and the wake", 
 });
 
 describe("readIntakeAcknowledgement, against V1 tables", () => {
+  it("SAV-164 records one V2 event for a thank-you on a new thread linked to the case ticket, after exact contact verification", async () => {
+    const { source, c } = await agentCase();
+    const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: `thread-${randomUUID()}`,
+      customerEmail: "client@example.invalid", hubspotTicketId: source.ticketId }).returning();
+    const messageId = await bareMessage(thread.id);
+    const [message] = await f.db.select().from(savMessages).where(eq(savMessages.id, messageId));
+    const { savIntakeSourceSnapshot } = await import("../intake/runtime-store");
+    const snapshot = await f.db.transaction(async tx => savIntakeSourceSnapshot(tx as never, message, new Date()));
+    const fake = executionProvider(message.fromEmail);
+    fake.seedTicket({ id: source.ticketId, contactIds: ["101"], stage: "open", subject: "Dossier synthétique", content: "Dossier synthétique", createdAt: RECEIVED });
+    const readers = createSavIntakeHubspotReaders({ network: fake.network });
+    const threadV2Case = await intakeThreadV2CaseFact({ threadId: thread.id, threadTicketId: source.ticketId });
+    if (!threadV2Case) throw Error("SYNTHETIC_CASE_TICKET_NOT_FOUND");
+    const plan = await planSavIntake(snapshot.input, { ...readers,
+      verifyAcknowledgementCase: signal => verifyIntakeAcknowledgementCase(message, readers, signal),
+      analyseMessage: async () => ({ messageId, requests: [{ id: "thanks", kind: "acknowledgement", currentMessageId: messageId }] }),
+      assessIssues: async () => { throw Error("UNEXPECTED_COMPARISON"); },
+    }, { relationRevision: "synthetic", admittedRelations: [], resources: {},
+      toValidate: { threadAlwaysLink: true, threadV2Case, threadTicketId: source.ticketId } });
+    expect(plan.acknowledgementV2).toEqual({ caseId: c.caseId, ticketId: source.ticketId, via: "ticket" });
+    expect(plan.steps).toEqual([]);
+    await f.db.insert(savIntakeRuns).values({ threadId: thread.id, messageId, version: 1, isCurrent: true, state: "observed",
+      configHash: "synthetic", policyHash: "synthetic", sourceHash: snapshot.sourceHash, payloadCiphertext: encryptSavPayload({ plan }) });
+    expect(await recordCaseAfterConfirmedIntake(messageId, noProgress)).toEqual({ skipped: "no_case_for_thread" });
+    const deps = { ...noProgress, env: { SAV_CASE_RECORDING: "on", SAV_INTAKE_THREAD_ALWAYS_LINK: "on" }, acknowledgementContacts: readers };
+    fake.setContacts([{ id: "102", emails: [message.fromEmail] }]);
+    expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toEqual({ skipped: "no_case_for_thread" });
+    expect((await listCaseEvents(c.caseId)).filter(event => event.dedupeKey === `inbound:gm-${messageId}`)).toHaveLength(0);
+    fake.setContacts([{ id: "101", emails: [message.fromEmail] }]);
+    expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toMatchObject({ appended: true, caseId: c.caseId, created: false });
+    expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toMatchObject({ appended: false, caseId: c.caseId });
+    expect((await listCaseEvents(c.caseId)).filter(event => event.dedupeKey === `inbound:gm-${messageId}`)).toHaveLength(1);
+  });
+
   it("accepts only the latest accepted acknowledgement analysis whose sources still match", async () => {
     const { savIntakeSourceSnapshot } = await import("../intake/runtime-store");
     const { source } = await agentCase(), messageId = await bareMessage(source.threadId);

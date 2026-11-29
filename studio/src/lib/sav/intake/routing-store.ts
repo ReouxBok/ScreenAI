@@ -128,6 +128,7 @@ export async function readIntakeRoutingFacts(messageId: string): Promise<IntakeR
         humanContext: Boolean(thread.aiPaused || thread.humanRequestedAt || run?.humanChoiceCiphertext || input?.message?.operatorInformation || input?.humanResolution || input?.priorRequestReview),
         // Checked on the analysed mail (its quote headers); a stored routed decision proves it passed.
         quotedReply: stored?.reason === "reply_to_team",
+        ...(zero ? { supportReply: all.some(row => row.direction === "outbound") } : {}),
         v2Case: Boolean(v2), newerMessage: latestInbound?.id !== messageId, handledExternally: Boolean(await readSavExternalCompletion(message)) } },
     source: { mailboxEmail: mailbox.email.toLowerCase(), gmailMessageId: message.gmailMessageId, gmailThreadId: thread.gmailThreadId, fromEmail: message.fromEmail,
       subject: message.subject, receivedAt: message.receivedAt.toISOString(), text: decryptSavPayload<{ text: string }>(message.bodyCiphertext).text },
@@ -169,6 +170,12 @@ export function createIntakeRoutingGmail(gmail: GmailRequest = requestSavGmail):
       await gmail(mailbox(email), `${path}/modify`, { method: "POST", signal, body: JSON.stringify({ removeLabelIds: ["INBOX"] }) });
       const after = threadLabels.parse(await gmail<unknown>(email, `${path}?format=minimal`, { signal }));
       return after.id === threadId && after.messages.every(m => !m.labelIds?.includes("INBOX"));
+    },
+    async archiveMessage(email, messageId, signal) {
+      const path = `messages/${gmailId(messageId)}`;
+      await gmail(mailbox(email), `${path}/modify`, { method: "POST", signal, body: JSON.stringify({ removeLabelIds: ["INBOX"] }) });
+      const after = sentMetadata.parse(await gmail<unknown>(email, `${path}?format=minimal`, { signal }));
+      return after.id === messageId && !after.labelIds?.includes("INBOX");
     },
   };
 }

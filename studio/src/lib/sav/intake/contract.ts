@@ -200,11 +200,12 @@ export const savIntakeDecisionSchema = z.object({
   messageId: z.uuid(), threadId: z.uuid(), latestInboundMessageId: z.uuid(),
   receivedAt: z.iso.datetime(),
   classification: savIntakeClassificationSchema,
+  // Triage can preserve one sensitive routing signal in addition to 15 detailed requests.
   requests: z.array(z.object({
     id: ref,
     kind: z.enum(["support", "finance", "cancellation", "partnership", "commercial", "investor", "other", "acknowledgement", "unknown"]),
     evidenceIds: refs,
-  }).strict()).max(15),
+  }).strict()).max(16),
   evidence: z.array(savIntakeEvidenceSchema).min(1).max(100),
   disposition: z.discriminatedUnion("kind", [noTicket, needsContext, identification, ticket, senderTicket]),
 }).strict().superRefine((decision, ctx) => {

@@ -7,7 +7,8 @@ import type { ExecutionPayload } from "./execution-types";
 import { readSavExternalCompletion } from "../external-completion";
 import { requireDb } from "@/db";
 import { savIntakeExecutions, savIntakeRuns, savMessages } from "@/db/schema";
-import { savIntakeRuntimeConfig, type IntakeRuntimeConfig } from "./runtime-contract";
+import { savIntakeRuntimeConfig, type IntakeRuntimeConfig, type IntakeRuntimePayload } from "./runtime-contract";
+import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import { intakeExecutionConfig, readIntakeExecutionAuthority } from "./execution-policy";
 import { readSavAgentPause, savAgentPauseCode } from "./agent-pause";
 import { createIntakeExecutorAdapters } from "./execution-adapters";
@@ -150,9 +151,14 @@ async function v2EntryRelayDeps(env: Record<string, string | undefined>) {
 
 /** Step 3: targeted console projection and stage timings, ids only.
  * analysedToConfirmedMs exists only for a fully confirmed execution. */
-export async function finishSavIntakeWake(runId: string) {
+export async function finishSavIntakeWake(runId: string, deps: SavIntakeWakeDeps = {}) {
   const [run] = await requireDb().select().from(savIntakeRuns).where(eq(savIntakeRuns.id, runId));
   if (!run) return { projected: false, timings: null };
+  const env = deps.env?.() ?? process.env;
+  if (run.state === "observed" && env.SAV_CASE_RECORDING === "on"
+    && (savIntakeThreadAlwaysLinkEnabled(env) || savIntakeZeroToValidateEnabled(env))
+    && decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext).plan?.acknowledgementV2)
+    await relayToCase(run.messageId, env, deps.v2ImmediateDeadlineMs);
   // V1 routing (23/11): forward or archive a routed mail before the projection shows it. Nothing unless SAV_INTAKE_ROUTING_MODE=live; never throws.
   if (process.env.SAV_INTAKE_ROUTING_MODE === "live") await (await import("./routing-store")).syncIntakeRouting(run.messageId).catch(() => undefined);
   const projected = await projectIntakeThread(run.threadId).catch(() => false);
@@ -180,6 +186,6 @@ export async function finishSavIntakeWake(runId: string) {
 export async function processSavIntakeWake(runId: string, deps: SavIntakeWakeDeps = {}) {
   const analysis = await analyseSavIntakeWake(runId, deps);
   const execution = analysis.state === "observed" || analysis.state === "done" ? await executeSavIntakeWake(runId, deps) : null;
-  const finish = await finishSavIntakeWake(runId);
+  const finish = await finishSavIntakeWake(runId, deps);
   return { analysis, execution, ...finish };
 }

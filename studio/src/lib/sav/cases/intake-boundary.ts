@@ -10,6 +10,8 @@ import type { SavIntakeDecision } from "../intake/contract";
 import type { ExecutionPayload } from "../intake/execution-types";
 import type { IntakeRuntimePayload } from "../intake/runtime-contract";
 import { readSavAgentPause } from "../intake/agent-pause";
+import { acknowledgementCaseContactReaders, readLocalAcknowledgementCase, verifyIntakeAcknowledgementCase, type IntakeAcknowledgementCase } from "../intake/ack-ticket-store";
+import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "../intake/to-validate-rules";
 import { decideCaseAdmission } from "./admission-policy";
 import { savV2OwnerHandoverEnabled } from "./owner-handover-config";
 import { isSmartSupportProvenance, savV2EntrySmartOn } from "./smart-entry-switch";
@@ -24,12 +26,13 @@ import {
  * intake effect to be confirmed, not merely a plan or a succeeded run. */
 type IntakeProgress = { state: string; ticketId: string | null; confirmed: boolean; effects?: unknown[] } | null;
 /** A current V1 analysis that classified the message as an acknowledgement needing no CRM effect. */
-export type IntakeAcknowledgement = { runId: string; runVersion: number; sourceHash: string; decision: Pick<SavIntakeDecision, "classification" | "requests"> };
+export type IntakeAcknowledgement = { runId: string; runVersion: number; sourceHash: string; decision: Pick<SavIntakeDecision, "classification" | "requests">; acknowledgementV2?: IntakeAcknowledgementCase };
 export type CaseBoundaryDeps = {
   env?: Record<string, string | undefined>; readProgress?: (messageId: string) => Promise<IntakeProgress>;
   /** Current approved admission policy. None is stored yet, so the default admits nobody. */
   readAdmissionPolicy?: () => Promise<unknown>;
   readAcknowledgement?: (messageId: string) => Promise<IntakeAcknowledgement | null>;
+  acknowledgementContacts?: ReturnType<typeof acknowledgementCaseContactReaders>;
   /** Qualification of the message's requests proven by a human or an approved rule (v8). Not
    * injected in production: without it the relay has intake hints only, which never admit. */
   readQualification?: (input: { messageId: string; gmailMessageId: string; requests: CaseRelayRequest[]; target?: CaseQualificationTarget }) => Promise<CaseAdmissionQualification | null>;
@@ -300,7 +303,8 @@ export async function readIntakeAcknowledgement(messageId: string): Promise<Inta
   const { savIntakeSourceSnapshot, intakeSourceMatches } = await import("../intake/runtime-store");
   const local = await db.transaction(async tx => savIntakeSourceSnapshot(tx, message, new Date()));
   if (!intakeSourceMatches(local, run.sourceHash)) return null;
-  return { runId: run.id, runVersion: run.version, sourceHash: run.sourceHash, decision: plan.decision };
+  return { runId: run.id, runVersion: run.version, sourceHash: run.sourceHash, decision: plan.decision,
+    ...(plan.acknowledgementV2 ? { acknowledgementV2: plan.acknowledgementV2 } : {}) };
 }
 
 export type CaseRelayResult =
@@ -332,6 +336,10 @@ export async function recordCaseAfterConfirmedIntake(messageId: string, deps: Ca
   }
   // An execution with effects is the only proof for this message: confirmed or nothing.
   const engaged = progress && (progress.ticketId || progress.effects === undefined || progress.effects.length > 0);
+  if (!engaged && (savIntakeThreadAlwaysLinkEnabled(deps.env) || savIntakeZeroToValidateEnabled(deps.env))) {
+    const acknowledgement = await (deps.readAcknowledgement ?? readIntakeAcknowledgement)(messageId);
+    if (acknowledgement?.acknowledgementV2) return relayAcknowledgement(messageId, deps, acknowledgement);
+  }
   if (deps.routeReturn && (!engaged || (progress.confirmed && progress.state === "confirmed" && progress.ticketId))) {
     const routed = await deps.routeReturn(messageId);
     if (routed) return routed;
@@ -399,26 +407,39 @@ async function readOwnerForOrdinaryRelay(ticketId: string, env: CaseBoundaryDeps
   return ticket.latestOwner?.sourceType === "INTEGRATION" && ticket.latestOwner.value === current ? current : undefined;
 }
 
-async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps): Promise<CaseRelayResult> {
+async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps, accepted?: IntakeAcknowledgement): Promise<CaseRelayResult> {
   const db = requireDb();
   const [message] = await db.select().from(savMessages).where(eq(savMessages.id, messageId));
   if (!message || message.direction !== "inbound" || !message.gmailMessageId) return { skipped: "source_missing" };
-  const acknowledgement = await (deps.readAcknowledgement ?? readIntakeAcknowledgement)(messageId);
+  const acknowledgement = accepted ?? await (deps.readAcknowledgement ?? readIntakeAcknowledgement)(messageId);
   if (!acknowledgement) return { skipped: "intake_not_confirmed" };
-  // The thread is the only link V1 gives an acknowledgement: it must lead to exactly one case.
-  const cases = await db.select({ id: savCases.id, ticketId: savCases.ticketId }).from(savCases).where(sql`${message.threadId} = any(${savCases.threadIds})`).limit(2);
-  if (!cases.length) return { skipped: "no_case_for_thread" };
-  if (cases.length > 1) return { skipped: "thread_case_ambiguous" };
+  const env = deps.env ?? process.env;
+  const proof = savIntakeThreadAlwaysLinkEnabled(env) || savIntakeZeroToValidateEnabled(env) ? acknowledgement.acknowledgementV2 : undefined;
+  let target: { id: string; ticketId: string };
+  if (proof) {
+    const verified = await verifyIntakeAcknowledgementCase(message, deps.acknowledgementContacts ?? acknowledgementCaseContactReaders(env), AbortSignal.timeout(10_000));
+    if (!verified || verified.caseId !== proof.caseId || verified.ticketId !== proof.ticketId) return { skipped: "no_case_for_thread" };
+    target = { id: proof.caseId, ticketId: proof.ticketId };
+  } else {
+    const cases = await db.select({ id: savCases.id, ticketId: savCases.ticketId }).from(savCases).where(sql`${message.threadId} = any(${savCases.threadIds})`).limit(2);
+    if (!cases.length) return { skipped: "no_case_for_thread" };
+    if (cases.length > 1) return { skipped: "thread_case_ambiguous" };
+    target = cases[0];
+  }
   // A thank-you older than the case's first message belongs to an earlier exchange.
   const [first] = await db.select({ at: min(savCaseEvents.occurredAt) }).from(savCaseEvents)
-    .where(and(eq(savCaseEvents.caseId, cases[0]!.id), eq(savCaseEvents.kind, "inbound_confirmed")));
+    .where(and(eq(savCaseEvents.caseId, target.id), eq(savCaseEvents.kind, "inbound_confirmed")));
   if (!first?.at || message.receivedAt < new Date(first.at)) return { skipped: "before_case" };
   const relay: CaseRelayProof = { kind: "acknowledgement_on_case_thread", messageId, intakeRunId: acknowledgement.runId, intakeRunVersion: acknowledgement.runVersion, sourceHash: acknowledgement.sourceHash };
-  return relayToCase({ ticketId: cases[0]!.ticketId, threadId: message.threadId, gmailMessageId: message.gmailMessageId, receivedAt: message.receivedAt, decision: acknowledgement.decision, relay, deps, confirmedTicket: false, attribution: "pending",
+  return relayToCase({ ticketId: target.ticketId, threadId: message.threadId, gmailMessageId: message.gmailMessageId, receivedAt: message.receivedAt, decision: acknowledgement.decision, relay, deps, confirmedTicket: false, attribution: "pending",
     assertFresh: async tx => {
       const [run] = await tx.select({ state: savIntakeRuns.state, version: savIntakeRuns.version }).from(savIntakeRuns)
         .where(eq(savIntakeRuns.id, acknowledgement.runId)).for("share");
       if (run?.state !== "observed" || run.version !== acknowledgement.runVersion) throw Error("SAV_CASE_INTAKE_NOT_CONFIRMED");
+      if (proof) {
+        const current = await readLocalAcknowledgementCase(message, tx);
+        if (current?.caseId !== target.id || current.ticketId !== target.ticketId) throw Error("SAV_CASE_INTAKE_NOT_CONFIRMED");
+      }
     } });
 }
 
@@ -532,9 +553,9 @@ const smartQualification = (qualification: CaseAdmissionQualification) => qualif
 
 /** Durable catch-up after a crash between V1 confirmation and the wake: the V1 records are
  * the source of truth, the wake is only a hint. Finds confirmed executions, and accepted
- * acknowledgements on a case's thread, whose case has no event for that message yet, and
- * relays them. Reads the database only: no CRM, Gmail or model call, and each relay is
- * idempotent per (case, message). */
+ * acknowledgements on a case's thread or ticket whose case has no event for that message yet.
+ * A ticket-only acknowledgement checks the contact in HubSpot before recording the event.
+ * Each relay is idempotent per (case, message). */
 export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoundaryDeps } = {}) {
   const deps = options.deps ?? {};
   if (!savCaseRecordingEnabled(deps.env)) return { skipped: "recording_off" as const };
@@ -546,7 +567,12 @@ export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoun
     .where(and(eq(savIntakeExecutions.state, "confirmed"), isNotNull(savIntakeExecutions.ticketId), eq(savMessages.direction, "inbound"), isNotNull(savMessages.gmailMessageId),
       sql`(${savCases.id} is null or ${noEvent(savCases.id)})`))
     .orderBy(asc(savIntakeExecutions.updatedAt), asc(savIntakeExecutions.id)).limit(limit);
-  const acknowledgements = await db.select({ id: savMessages.id }).from(savMessages).innerJoin(savCases, sql`${savMessages.threadId} = any(${savCases.threadIds})`)
+  const ticketAcknowledgements = savIntakeThreadAlwaysLinkEnabled(deps.env) || savIntakeZeroToValidateEnabled(deps.env);
+  const onThread = sql`${savMessages.threadId} = any(${savCases.threadIds})`;
+  const acknowledgementTarget = ticketAcknowledgements
+    ? sql`${onThread} or exists(select 1 from sav.threads t where t.id = ${savMessages.threadId} and t.hubspot_ticket_id = ${savCases.ticketId})`
+    : onThread;
+  const acknowledgements = await db.select({ id: savMessages.id }).from(savMessages).innerJoin(savCases, acknowledgementTarget)
     .where(and(eq(savMessages.direction, "inbound"), isNotNull(savMessages.gmailMessageId), noEvent(savCases.id),
       sql`not exists (select 1 from sav.intake_executions e where e.message_id = ${savMessages.id} and e.ticket_id is not null)`,
       sql`exists (select 1 from sav.intake_runs r where r.message_id = ${savMessages.id} and r.state = 'observed')`,

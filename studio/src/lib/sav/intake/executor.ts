@@ -6,7 +6,7 @@ import { releaseNeverDispatchedIntakeScopes } from "./execution-store";
 import { intakeRunConfigurationBound } from "./human-binding";
 import { intakeExecutionConfigurationBound } from "./execution-continuity";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lte, ne, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savIntakeExecutions, savIntakeExecutionBudget, savIntakeEffects, savIntakeRuns, savMessages, savThreads, savMailboxes, savSyncState } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
@@ -17,6 +17,7 @@ import { assertSavAgentActionsAllowed, readSavAgentPause, savAgentPauseCode, SAV
 import { savIntakeRuntimeConfig, intakeRuntimeHash, type IntakeRuntimeConfig } from "./runtime-contract";
 import { createIntakeExecutorAdapters, renderIntakeNote } from "./execution-adapters";
 import { intakeTicketDescription, intakeUnreadAttachmentNotice } from "./ticket-description";
+import { savEffectiveReceivedAt } from "../message-order";
 import { assertOriginalExecutionCrm, assertExecutionCrmUnchanged, IntakeCrmDeltaError, publicIntakeCrmDelta } from "./execution-context";
 import { publicCrmRecheck } from "./execution-diagnostic";
 import { crmRecheckDecision } from "./crm-recheck";
@@ -32,7 +33,7 @@ export function requiredExecutionKinds(payload: ExecutionPayload): EffectKind[] 
     if (d.kind === "request_identification")
         return ["identity_send"];
     if (d.kind === "sender_ticket")
-        return ["ticket_create", "note_create", "note_associate", "email_create", "email_associate"];
+        return [...(payload.senderFallback ? [] : ["ticket_create" as const]), "note_create", "note_associate", "email_create", "email_associate"];
     if (d.kind !== "ticket")
         return [];
     return [...(d.target.operation === "create" ? ["ticket_create" as const] : []), ...(payload.plan.noteText || payload.originalRequestTicket ? ["note_create" as const, "note_associate" as const] : []), "email_create", "email_associate", ...(d.target.operation === "reopen" || d.target.operation === "link" && !d.target.alreadyNew ? ["stage_new" as const] : [])];
@@ -44,7 +45,7 @@ function finalTicket(lease: ExecutionLease, effects: Effect[]) {
     if (d.kind === "ticket" && d.target.operation !== "create")
         return d.target.ticketId;
     const create = effects.find(e => e.kind === "ticket_create" && e.state === "confirmed");
-    return create ? ack(create)?.id ?? null : null;
+    return create ? ack(create)?.id ?? null : d.kind === "sender_ticket" ? lease.payload.senderFallback?.ticketId ?? null : null;
 }
 async function source(lease: ExecutionLease, sourceMessageId = lease.row.messageId) {
     const db = requireDb();
@@ -59,6 +60,26 @@ async function source(lease: ExecutionLease, sourceMessageId = lease.row.message
             headers?: Record<string, string>;
         }>(m.bodyCiphertext)
     };
+}
+/** A confirmed creation for this exact sender in the same occupied thread can be reused even
+ * when the thread's latest ticket pointer was subsequently changed by another participant. */
+async function readSenderFallback(lease: ExecutionLease): Promise<ExecutionPayload["senderFallback"]> {
+    const { message } = await source(lease);
+    const rows = await requireDb().select({ effect: savIntakeEffects, messageId: savMessages.id })
+        .from(savIntakeEffects)
+        .innerJoin(savIntakeExecutions, eq(savIntakeExecutions.id, savIntakeEffects.executionId))
+        .innerJoin(savMessages, eq(savMessages.id, savIntakeExecutions.messageId))
+        .where(and(eq(savIntakeExecutions.threadId, message.threadId), eq(savMessages.threadId, message.threadId),
+            eq(savMessages.mailboxId, message.mailboxId), eq(savMessages.direction, "inbound"), ne(savMessages.id, message.id),
+            sql`lower(btrim(${savMessages.fromEmail})) = ${message.fromEmail.trim().toLowerCase()}`,
+            eq(savIntakeEffects.kind, "ticket_create"), eq(savIntakeEffects.state, "confirmed")))
+        .orderBy(asc(savEffectiveReceivedAt), asc(savMessages.createdAt), asc(savMessages.id));
+    for (const { effect, messageId } of rows) {
+        const intent = effectIntent(effect), ticketId = ack(effect)?.id;
+        if (effect.dispatchedAt && ticketId && intent.senderOnlyTicket && intent.sourceMessageId === messageId
+            && intent.key === `create:${messageId}` && intent.marker === intakeRuntimeHash(intent.key) && intakeRuntimeHash(intent) === effect.intentHash)
+            return { ticketId, sourceMessageId: messageId };
+    }
 }
 function privateTemplate(runtime: IntakeRuntimeConfig, reference: {
     resourceId: string;
@@ -111,6 +132,13 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
     }
     if (d.kind !== "ticket" && d.kind !== "sender_ticket")
         return null;
+    if (d.kind === "sender_ticket" && options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on" && !effects.length && !lease.payload.senderFallback) {
+        const fallback = await readSenderFallback(lease);
+        if (fallback) {
+            lease.payload.senderFallback = fallback;
+            await saveExecutionPayload(lease);
+        }
+    }
     // Resolve only before the first creation intent. Existing tickets/effect receipts are never upgraded.
     if (d.kind === "ticket" && d.target.operation === "create" && !effects.some(e => e.kind === "ticket_create") && !lease.payload.originalRequestTicket) {
         const original = await readOriginalRequestTicket(messageId, options.env());
@@ -126,7 +154,7 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
         }
     }
     const original = lease.payload.originalRequestTicket;
-    if ((d.kind === "sender_ticket" || d.target.operation === "create") && !confirmed("ticket_create")) {
+    if ((d.kind === "sender_ticket" ? !lease.payload.senderFallback : d.target.operation === "create") && !confirmed("ticket_create")) {
         if (!plan.newTicket)
             return fault("CREATION_INTENT_MISSING");
         // SAV-72: the description is the stored incoming email, not the planner summary.
@@ -281,6 +309,16 @@ async function preflight(lease: ExecutionLease, options: ExecutionOptions, inten
     if (intent?.kind === "ticket_create" && intent.properties?.hubspot_owner_id && !authority.mutations.includes("create_ticket_v2_owner"))
         return fault("MUTATION_NOT_GRANTED");
     const snapshot = await options.adapters.readCrm(lease.payload.plan, lease.payload.input, options.runtime, options.signal);
+    const human = (lease.payload.input as { humanResolution?: unknown } | undefined)?.humanResolution;
+    if (d.kind === "ticket" && !human && (options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on" || options.env().SAV_INTAKE_THREAD_ALWAYS_LINK === "on")) {
+        const sender = s.message.fromEmail.trim().toLowerCase();
+        if (!snapshot.contacts[d.target.contactId]?.emails.some(email => email.trim().toLowerCase() === sender))
+            return fault("ADDRESS_PROOF_UNRESOLVED");
+    }
+    const fallback = lease.payload.senderFallback;
+    if (d.kind === "sender_ticket" && fallback && (!options.adapters.verifySenderFallback
+        || !await options.adapters.verifySenderFallback(fallback.ticketId, intakeRuntimeHash(`create:${fallback.sourceMessageId}`), options.signal)))
+        return fault("CRM_CHANGED");
     await expandExecutionScope(lease, options.adapters.scope(snapshot, lease.row.threadId, finalTicket(lease, await getExecutionEffects(lease.row.id))));
     if (!lease.payload.baseline) {
         const ignored = assertOriginalExecutionCrm(lease.payload.plan, snapshot, lease.payload.originalCrm);
@@ -292,7 +330,7 @@ async function preflight(lease: ExecutionLease, options: ExecutionOptions, inten
         await live(lease,options,intent?.permission);
         const effects = await getExecutionEffects(lease.row.id);
         const destination = finalTicket(lease, effects);
-        if (d.kind === "sender_ticket" && destination) {
+        if (d.kind === "sender_ticket" && destination && !fallback) {
             const created = effects.find(effect => effect.kind === "ticket_create" && effect.state === "confirmed");
             if (!created?.dispatchedAt || ack(created)?.id !== destination) return fault("FINAL_TICKET_MISSING");
             const proof = await options.adapters.verify(effectIntent(created), ack(created), created.dispatchedAt, options.signal);

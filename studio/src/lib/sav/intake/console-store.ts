@@ -16,13 +16,14 @@ import { SAV_INTAKE_ATTEMPT_POLICY, SAV_INTAKE_BLOCKED_AFTER_MINUTES, intakeActi
 import { readSavAgentPause, type SavAgentPauseState } from "./agent-pause";
 import { savIntakeSourceSnapshot, intakeSourceMatches } from "./runtime-store";
 import { intakeDossierSensitive } from "./observation-binding";
-import { intakeBlockedSubCause, intakeContextRequiredRoute, intakeExecutionDecisionRoute, intakeSensitiveRoute } from "./console-presentation";
+import { intakeBlockedSubCause, intakeContextRequiredRoute, intakeExecutionDecisionRoute, intakeRoutingNotAppliedRoute, intakeSensitiveRoute } from "./console-presentation";
 import { observationConsoleCoverage, observationLimitsLabel, publicObservationSourceCodes } from "../observation-coverage";
 import { readIntakeExecutionProgress } from "./executor";
 import { invalidIntakeAddressMetadata, SAV_INTAKE_INVALID_SOURCE } from "./source-validation";
 import { savEffectiveReceivedAt } from "@/lib/sav/message-order";
 import { intakeRoutingShadowLabel, savIntakeRoutingClassLabels } from "./routing-rules";
-import { savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { intakeAcknowledgementEventRecorded } from "./ack-ticket-store";
 import { savAckTicketConsoleReason } from "./ack-ticket";
 export type ConsoleProjection = { view: SavIntakeView | null; status: string; reason: string | null };
 /** Runs only in the worker. CAS against the monotone source epoch means a new
@@ -71,6 +72,7 @@ export async function projectIntakeThread(threadId: string, beforePublish?: () =
       reason: `Archivé automatiquement (${routingLabel}) ; aucune réponse envoyée à l’expéditeur.` };
     else if (routingFinal?.step === "uncertain") result = { view: "to_validate", status: "routing_uncertain",
       reason: "Transfert automatique incertain : vérifier la boîte d’envoi de contact@limova.ai avant toute action ; aucun renvoi automatique." };
+    else if (zero && routingFinal?.step === "not_applied") result = intakeRoutingNotAppliedRoute(routingFinal.metadata?.reason);
     // An initial queued run has no recorded source to compare yet. Preserve
     // waiting/pending; a stored source or any plan/result still uses the guards below.
     else if (!run.sourceHash && run.attempts === 0 && !plan && !progress && ["pending", "waiting"].includes(run.state))
@@ -105,8 +107,12 @@ export async function projectIntakeThread(threadId: string, beforePublish?: () =
     else if (plan?.progress.view === "to_validate") result = { view: "to_validate", status: "human_choice", reason: payload.reason ?? null };
     else if (plan?.progress.kind === "qualified_other") result = { view: "other", status: "qualified_other", reason: payload.other ? `${payload.other.label} · règle ${payload.other.ruleId}`
       : plan.decision.disposition.kind === "no_ticket" && plan.decision.disposition.qualifiedInformation === "automated_noise" ? `Mail automatique · ${payload.noise?.reason ?? "filtre déterministe"}` : "Classement confirmé par un opérateur" };
-    else if (plan?.decision.disposition.kind === "no_ticket" && plan.decision.disposition.reason === "acknowledgement_only")
-      result = {view:"completed",status:"acknowledgement_only",reason:savAckTicketConsoleReason(plan.acknowledgementTicket)};
+    else if (plan?.decision.disposition.kind === "no_ticket" && plan.decision.disposition.reason === "acknowledgement_only") {
+      const relay = (zero || savIntakeThreadAlwaysLinkEnabled()) && plan.acknowledgementV2;
+      result = relay && (!message.gmailMessageId || !await intakeAcknowledgementEventRecorded(relay.caseId, message.gmailMessageId, db))
+        ? { view: null, status: "observed", reason: "Remerciement en attente d’enregistrement sur le dossier Agent SAV." }
+        : { view: "completed", status: "acknowledgement_only", reason: savAckTicketConsoleReason(plan.acknowledgementTicket) };
+    }
     // SAV-92 (B): a V1 request for context the team must give is a team decision, not a technical wait.
     else result = intakeContextRequiredRoute({ disposition: plan?.decision.disposition, progressKind: plan?.progress.kind, runState: run.state,
       readRetryScheduled: payload.readRecovery?.state === "scheduled",

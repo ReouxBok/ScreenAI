@@ -449,7 +449,7 @@ export function createSavIntakeSemanticReaders(options: {
       const histories = tickets.map(t => t.history);
       const catalogue = catalogueFor("ticket_matching", sources, histories, true);
       const wireSchema = issueSchema.extend({ tickets: z.array(issueSchema.shape.tickets.element.extend({
-        ticketId: referenceIds(tickets.map(t => t.ticket.id)), requestIds: z.array(referenceIds(input.requests.map(r => r.id))).max(15),
+        ticketId: referenceIds(tickets.map(t => t.ticket.id)), requestIds: z.array(referenceIds(input.requests.map(r => r.id))).max(Math.max(15, input.requests.length)),
         evidenceIds: z.array(referenceIds(input.evidence.map(e => e.id))).min(1).max(100),
         // Separate source slots prevent an otherwise schema-valid single current anchor
         // from standing in for the ticket and its history. Server containment and
