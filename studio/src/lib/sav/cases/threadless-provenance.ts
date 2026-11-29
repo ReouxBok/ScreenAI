@@ -1,4 +1,3 @@
-import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { requireDb } from "@/db";
 import { caseEffectHash, type CaseReplyProposal } from "./case-effects";
@@ -6,7 +5,7 @@ import { finalizeCaseReplyProposal } from "./case-reply-outbound";
 import { readCaseThreadlessSource } from "./case-store";
 import { readPilotReplyProvenance, type PilotProvenanceDeps } from "./pilot-passage-provenance";
 import { savV2NewThreadAutoEnabled, savV2NewThreadEnabled, THREADLESS_ACCESS_DRAFT, threadlessReplyShape } from "./threadless-config";
-import { appTicketSmartFirstMail, threadlessExpectedReplySubject } from "./app-tickets-config";
+import { threadlessSmartFirstMail, threadlessExpectedReplySubject } from "./app-tickets-config";
 import { isSmartSupportProvenance } from "./case-types";
 import { threadlessAccessRevision } from "./threadless-guard";
 import { qualifyThreadlessTicket, threadlessAccessQualified } from "./threadless-source";
@@ -27,7 +26,7 @@ export async function readThreadlessReplyProvenance(proposal: CaseReplyProposal,
       || caseEffectHash(row.source) !== proposal.ticketSource?.version) return "threadless_source_changed";
   // SAV-138 (Ugo 25/11): the smart first mail of an app ticket (mode `live`, smart entry on, read now): the ticket still qualifies smart, and only a model
   // draft, proven like a thread reply (its smart stamp in force, every shown source active and fresh). Never the Access checks below.
-  if (appTicketSmartFirstMail(env, row.ownerTransitionKey) || smartAutonomyEnabled(env) && env.SAV_V2_ENTRY_SMART === "on") {
+  if (threadlessSmartFirstMail(env, row.ownerTransitionKey)) {
     const qualification = await qualifyThreadlessTicket(row.source, env);
     if (qualification.status !== "admitted" || !qualification.admission.qualification.requests.some(request => isSmartSupportProvenance(request.provenance))) return "threadless_smart_unproven";
     if (proposal.ticketSource?.origin !== "model" || !deps) return "threadless_model_draft_unproven";

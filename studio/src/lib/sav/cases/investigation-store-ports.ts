@@ -1,11 +1,13 @@
 import { smartCloseEnabled } from "./case-terminal-reply";
 import { smartAdmission } from "./smart/smart-send-fence";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
+import { caseReplyTriggerOf } from "./investigation-intent";
 import { hasMultiQuestionWait, reconcileCaseQuestionAnswers } from "./case-question-followup";
 import { requireDb } from "@/db";
 import type { CaseAdmissionInput } from "./admission-policy";
 import {
   CaseVersionStaleError, claimCaseForDecision, listCaseEvents, listCaseIdsForPolicyRevalidation, readCase, recordCaseObservation, reevaluateCaseAdmission,
-  releaseCaseClaim, revalidateCaseAdmissionForPolicy, transitionCaseOwner,
+  recordSmartTeamTask, releaseCaseClaim, revalidateCaseAdmissionForPolicy, transitionCaseOwner,
 } from "./case-store";
 import type { CaseEvent, CaseSnapshot, SourceRef } from "./case-types";
 import { caseInvestigationObservationRecord, caseTechnicalHandoffWait, investigationHandoffCommand, readCaseInvestigationProgress } from "./investigation-record";
@@ -148,6 +150,17 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
             if (saved.applied && !saved.replayed) {
               await transitionCaseOwner({ caseId, expectedVersion: saved.case.version, transition: "handoff",
                 actor: { type: "agent" }, commandKey: investigationHandoffCommand(saved.case.version), reason: handoffReason }, tx);
+              if (smartAutonomyEnabled(process.env) && smartAdmission(saved.case.admission)) {
+                const events = await listCaseEvents(caseId, undefined, tx);
+                const trigger = caseReplyTriggerOf(events, kept.inputKey);
+                const source = events.find(row => row.id === kept.inputKey.slice(kept.inputKey.indexOf(":") + 1));
+                const waitForModelReply = Boolean(accepted?.reply && trigger?.startsWith("inbound:") && saved.case.sensitivity === "none");
+                await recordSmartTeamTask(tx, caseId, {
+                  kind: "customer_notice", inputKey: trigger ?? kept.inputKey,
+                  need: "Reprendre la demande. Vérifier si le client a été prévenu par e-mail et lui annoncer la reprise par l'équipe si nécessaire.",
+                  ...(waitForModelReply ? { waitForModelReply: true as const } : {}),
+                }, source?.sourceRef ?? { type: "hubspot_object", id: saved.case.ticketId });
+              }
             }
           });
         } else {

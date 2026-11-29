@@ -13,6 +13,7 @@ import { caseAskBeforeHandoffEnabled, caseReaskBeforeHandoff } from "./ask-befor
 import { accessSkillKernelHits } from "./access-skill/access-skill-kernel";
 import { readAccessSkillMode } from "./access-skill/access-skill-mode";
 import { temporaryKnowledgePromise } from "./temporary-knowledge-promise";
+import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
 
 /*
  * Pure and deterministic: no model, network, database, clock or effect. `now` is an argument.
@@ -466,6 +467,8 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
   const transfer = autonomy ? proposal.smartAutonomy?.transfer : undefined;
   if (proposal.smartAutonomy && !autonomy) reject("proposal_schema_invalid", "smartAutonomy", "autonomy_off");
   if (transfer && action.kind !== "ask" && action.kind !== "answer") reject("proposal_schema_invalid", "smartAutonomy.transfer", "reply_required");
+  if (transfer && !proposal.reply?.text.includes(SMART_PARTIAL_TRANSFER_MENTION))
+    reject("proposal_schema_invalid", "reply.text", "smart_transfer_mention_missing");
   if (action.kind === "answer" && !action.steps.length && (!autonomy || !proposal.smartAutonomy?.source))
     reject("proposal_schema_invalid", "nextAction.steps", "too_small");
   // SAV-92 (Ugo 17/11): a repeat without new facts is not handed over before ONE re-ask, composed from the case's records and checked like any other

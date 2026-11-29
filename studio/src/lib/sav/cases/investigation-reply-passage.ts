@@ -1,4 +1,4 @@
-import { smartAutonomyEnabled, smartSensitiveParts } from "./smart/smart-autonomy";
+import { smartAutonomyEnabled, smartSensitivePartsTaken } from "./smart/smart-autonomy";
 import "server-only";
 import { isTerminalReply, pendingHandoffReply, terminalReplyEnabled, terminalReplyInput } from "./case-terminal-reply";
 import { and, eq } from "drizzle-orm";
@@ -116,7 +116,7 @@ async function autoFacts(caseId: string, deps: CaseReplyPassageDeps, decision: {
     decision: decision ? { accepted: true, scopeCurrent: decision.draft.replyLimit !== "access_scope_unknown" && decision.draft.replyLimit !== "access_scope_changed",
       shownSourcesVerified: proven, nextAction: decision.nextAction } : null,
     ownerNow,
-    ...(smartAutonomyEnabled(deps.store.env()) && decision?.draft.smartAutonomy?.transfer && smartSensitiveParts(snapshot) ? { smartMixedReply: true } : {}),
+    ...(smartAutonomyEnabled(deps.store.env()) && decision?.draft.smartAutonomy?.transfer && smartSensitivePartsTaken(snapshot, events) ? { smartMixedReply: true } : {}),
     ...(decision && isSmartSupportStamp(decision.draft.accessScope) && caseSmartSupportOpen(snapshot) && savV2EntrySmartOn(deps.store.env()) ? { smartSupport: true } : {}),
   };
   // SAV-123 (N8): the smart send fence on the text the rule would approve (the effect driver looks again before sending).

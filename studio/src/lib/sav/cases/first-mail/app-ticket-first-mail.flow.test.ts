@@ -6,13 +6,20 @@ const state = vi.hoisted(() => ({ db: null as unknown, user: null as unknown }))
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }));
 
-import { savCaseReplyValidations, savCases, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
+import { savCaseEffectExecutions, savCaseReplyValidations, savCases, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
 import { decryptSavPayload } from "../../crypto";
 import { ingestInboundMessage } from "../../service";
 import { createIntakeExecutorAdapters, type GmailRequest } from "../../intake/execution-adapters";
+import type { EffectIntent } from "../../intake/execution-types";
 import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../../intake/execution-policy";
 import type { SavRetrievalCandidate } from "../../request-retrieval";
 import { APP_TICKET_TRANSITION_PREFIX } from "../app-tickets-config";
+import { SAV_HUBSPOT_SUPPORT } from "../../hubspot-mapping";
+import { SAV_CASE_EFFECT_PERMISSIONS } from "../case-effects";
+import { runCaseTicketStagePass } from "../case-ticket-stage-store";
+import { enqueueHandoffNotice, runHandoffNoticePass } from "../case-handoff-notice-store";
+import { SMART_PARTIAL_TRANSFER_MENTION } from "../smart/smart-autonomy";
+import { threadlessReplySubject } from "../threadless-config";
 import type { CaseReplyProposal } from "../case-effects";
 import { readCaseReplyDisclosure } from "../case-reply-outbound";
 import { runCaseEffectsPass } from "../case-runtime-effects";
@@ -66,7 +73,7 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => { state.db = null; await f?.client.close(); });
 
-type Mode = Readonly<{ app?: "live" | "shadow" | "off" }>;
+type Mode = Readonly<{ app?: "live" | "shadow" | "off"; transfer?: boolean }>;
 async function configure(mode: Mode = {}) {
   vi.stubEnv("SAV_ENCRYPTION_KEY_V1", "synthetic-app-ticket-fixture-key-32-chars");
   vi.spyOn(console, "info").mockImplementation(() => {});
@@ -74,7 +81,8 @@ async function configure(mode: Mode = {}) {
   executionPolicy = {
     revision: "sav-intake-execution-2026-10-21.v1", mailboxId, codeRevision: CODE_REVISION, enginePolicyHash: "b".repeat(64), resourcesHash: "c".repeat(64),
     receivedAfter: before, createdAfter: before, expiresAt: after, maxDossiers: 40,
-    mutations: [THREADLESS_ADMIT_PERMISSION, THREADLESS_SEND_PERMISSION, THREADLESS_CRM_PERMISSION], admission: { kind: "automatic" },
+    mutations: [THREADLESS_ADMIT_PERMISSION, THREADLESS_SEND_PERMISSION, THREADLESS_CRM_PERMISSION,
+      ...(mode.transfer ? [SAV_CASE_EFFECT_PERMISSIONS.stage, SAV_CASE_EFFECT_PERMISSIONS.note, SAV_CASE_EFFECT_PERMISSIONS.handoff] : [])], admission: { kind: "automatic" },
   };
   grant = await approveIntakeExecutionPolicy(executionPolicy);
   for (const [key, value] of Object.entries({
@@ -111,11 +119,12 @@ function fixture(ticketInput: Ticket = {}) {
       ...(ticketInput.categories ? { hs_ticket_category: ticketInput.categories } : {}) } };
   const controls = { contacts: ticketInput.contacts ?? [CONTACT] };
   const counts = { crmPosts: 0, gmailPosts: 0, network: 0 };
+  let holdCrmLog = false;
   let storedCrmProperties: unknown, sentMail: { to: string; subject: string; rfcId: string; body: string; at: string } | undefined;
   const hubspot: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname;
     const ticketPath = `/crm/v4/objects/tickets/${ticketId}/associations`;
-    if (path === `/crm/v3/objects/tickets/${ticketId}`) return Response.json(ticket);
+    if (path === `/crm/v3/objects/tickets/${ticketId}`) return sentMail && holdCrmLog ? Response.json({}, { status: 503 }) : Response.json(ticket);
     if (path === `${ticketPath}/emails`) return Response.json({ results: [] });
     if (path === `${ticketPath}/contacts`) return Response.json({ results: controls.contacts.map(toObjectId => ({ toObjectId })) });
     if (path === `${ticketPath}/notes`) return Response.json({ results: [] });
@@ -159,11 +168,11 @@ function fixture(ticketInput: Ticket = {}) {
     adapters: createIntakeExecutorAdapters({ env: () => process.env, gmailRequest, network: hubspot, gmailPermissions }),
     threadless: { transport, gmailPermissions }, pilotProvenance: pilotProvenanceGate(provenanceDeps),
   });
-  return { input, ack, crmId, counts, run, sentMail: () => sentMail };
+  return { input, ack, crmId, counts, run, sentMail: () => sentMail, holdCrmLog: (value: boolean) => { holdCrmLog = value; } };
 }
 
 /** The smart decision model: what it receives, and its decision (a fictional answer by default, or a hand-over to the team). */
-function decisionModel(kind: "answer" | "team" = "answer") {
+function decisionModel(kind: "answer" | "team" | "partial" = "answer") {
   const requests: CaseInvestigationModelRequest[] = [];
   const provider: NonNullable<CaseInvestigationRuntimeDeps["model"]["provider"]> = async request => {
     requests.push(request);
@@ -174,7 +183,11 @@ function decisionModel(kind: "answer" | "team" = "answer") {
         trialIds: [], hypotheses: [], missingInformation: [], expectedIntervention: "Vérifier le paiement.", knowledge: [] } } } };
     return { status: "ok" as const, output: { caseVersion: request.snapshot.version, understanding,
       nextAction: { kind: "answer", requestIds: [open[0]!.id], steps: [{ text: "Relancer l’export depuis l’onglet Intégrations.", knowledge: ref }], expectedResult: "L’export se remplit." },
-      reply: { text: FIRST_MAIL, citations: [ref], impossibilityClaims: [], accountAdvice: "none" } } };
+      reply: { text: kind === "partial" ? `${FIRST_MAIL}\n\n${SMART_PARTIAL_TRANSFER_MENTION}` : FIRST_MAIL, citations: [ref], impossibilityClaims: [], accountAdvice: "none" },
+      ...(kind === "partial" ? { smartAutonomy: { revision: "sav-smart-autonomy.v2", transfer: {
+        parts: [{ requestIds: [], reason: "blocked", need: "Vérifier le second problème d'export." }], note: "Contrôler la tâche d'export."
+      } } } : {}),
+    } };
   };
   return { provider, requests };
 }
@@ -186,7 +199,7 @@ function firstMailDeps(model = decisionModel()): ThreadlessFirstMailDeps {
   const spend: CaseEmbeddingSpendPort = { reserve: async () => ({ status: "allowed", reservationId: `res-${Date.now()}` }), settle: async () => undefined, release: async () => undefined };
   const investigation: CaseInvestigationRuntimeDeps = {
     mode: "observe", holder: "sav-v2-investigation", scope: { locale: "fr-FR", audience: "support" }, now: () => new Date(Date.now() + 6 * 60_000), leaseSeconds: 60,
-    pauseState: async () => "running", readTicketOwner: async () => "v2", smartSupport: () => process.env.SAV_V2_ENTRY_SMART === "on",
+    pauseState: async () => "running", readTicketOwner: async () => "v2", smartSupport: () => process.env.SAV_V2_ENTRY_SMART === "on", smartAutonomy: () => process.env.SAV_V2_SMART_AUTONOMY === "on",
     accessScope: (async () => null) as CaseInvestigationRuntimeDeps["accessScope"], admissionPolicyRevision: async () => "no-policy",
     qualify: async () => null, customerTexts: async () => ({}),
     revisions: async () => ({ rules: "rules-r1", playbookId: "playbook-1", model: "model-fixture", prompt: "prompt-r1" }),
@@ -207,7 +220,7 @@ describe("SAV-138 : le premier mail d'un ticket créé depuis l'app, écrit par 
     const s = fixture(), model = decisionModel();
     const started = await startV2FromThreadlessTicket(s.input, { firstMail: port(firstMailDeps(model)) });
     expect(started).toMatchObject({ status: "queued" });
-    if (started.status !== "queued") throw Error("NOT_QUEUED");
+    if (started.status !== "queued") throw Error(JSON.stringify(started));
     expect(model.requests).toHaveLength(1);
     expect(model.requests[0]!.customerContext?.latestMessage).toMatchObject({ text: QUESTION, subject: SUBJECT });
     expect(await readCase(started.caseId)).toMatchObject({ owner: "agent", admission: { admission: "smart_support" } });
@@ -330,6 +343,68 @@ describe("SAV-138 : le premier mail d'un ticket créé depuis l'app, écrit par 
     expect(firstMail).not.toHaveBeenCalled();
     expect(model.requests).toHaveLength(0);
     expect(s.counts).toMatchObject({ gmailPosts: 0, crmPosts: 0 });
+  });
+
+  it.each(["answer", "partial"] as const)("envoie le premier mail hors app et applique le reçu (%s)", async kind => {
+    await configure({ app: "off", transfer: true });
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
+    vi.stubEnv("SAV_V2_TICKET_STAGES", kind === "partial" ? "on" : "off");
+    vi.stubEnv("SAV_V2_STAGE_WAITING_CUSTOMER", SAV_HUBSPOT_SUPPORT.stages.awaitingContact);
+    vi.stubEnv("SAV_V2_STAGE_CLOSED", SAV_HUBSPOT_SUPPORT.stages.closed);
+    vi.stubEnv("SAV_V2_HANDOFF_STAGE", "on");
+    vi.stubEnv("SAV_V2_REPLY_NOTE", "on");
+    vi.stubEnv("SAV_V2_HANDOFF_STAGE_SINCE", new Date(Date.now() - 60_000).toISOString());
+    vi.stubEnv("SAV_HANDOFF_SLACK_CHANNEL_ID", "C00000000");
+    vi.stubEnv("SAV_HANDOFF_SLACK_BOT_TOKEN", "xoxb-fixture0000");
+    const s = fixture({ app: false }), model = decisionModel(kind);
+    const started = await startV2FromThreadlessTicket(s.input, { firstMail: port(firstMailDeps(model)) });
+    expect(started).toMatchObject({ status: "queued" });
+    if (started.status !== "queued") throw Error("NOT_QUEUED");
+    expect(model.requests).toHaveLength(1);
+    const [approved] = await validations(started.caseId);
+    const proposal = decryptSavPayload<CaseReplyProposal>(approved!.proposalCiphertext);
+    expect(proposal.subject).toBe(threadlessReplySubject(s.input.ticketId));
+    s.holdCrmLog(kind === "partial");
+    expect((await s.run(started.executionId)).supervised).toMatchObject([{ state: kind === "partial" ? "waiting" : "confirmed" }]);
+    expect(s.counts).toMatchObject({ gmailPosts: 1, crmPosts: kind === "partial" ? 0 : 1 });
+    expect((await threadFor(s))?.subject).toBe(proposal.subject);
+    expect(await readCase(started.caseId)).toMatchObject({ owner: kind === "partial" ? "human" : "agent",
+      phase: kind === "partial" ? "handoff_pending" : "awaiting_customer" });
+    if (kind !== "partial") return;
+
+    const policy = { id: grant.id, hash: grant.policyHash }, env = () => process.env;
+    const context = { runtime: {} as never, policy: executionPolicy };
+    const dashboardInput = { env, context, network: fetch, deadlineMs: Date.now() + 30_000 };
+    const stageDispatch = vi.fn<(intent: EffectIntent, signal: AbortSignal) => Promise<{ id: string }>>(async () => ({ id: s.input.ticketId }));
+    const stageVerify = async () => ({ confirmed: true, attributed: true, ack: { id: s.input.ticketId } });
+    const noteDispatch = vi.fn<(intent: EffectIntent, signal: AbortSignal) => Promise<{ id: string }>>(async () => ({ id: "700163" }));
+    const noteVerify = async () => ({ confirmed: true, attributed: true, ack: { id: "700163" } });
+    const stage = { ...dashboardInput, readTicketOwner: async () => "v2" as const,
+      adapters: { dispatch: stageDispatch, verify: stageVerify }, hubspotNotes: { dispatch: noteDispatch, verify: noteVerify } };
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "off");
+    expect(await runCaseTicketStagePass(stage)).toMatchObject({ processed: [{ state: "waiting", reason: expect.stringContaining("HOLD_FIRST_MAIL_CRM_PENDING") }] });
+    expect(stageDispatch).not.toHaveBeenCalled();
+    s.holdCrmLog(false);
+    expect((await s.run(started.executionId)).supervised).toMatchObject([{ state: "confirmed" }]);
+    await s.run(started.executionId);
+    expect(s.counts).toMatchObject({ gmailPosts: 1, crmPosts: 1 });
+    expect(await runCaseTicketStagePass(stage)).toMatchObject({ processed: [{ state: "confirmed" }] });
+    await runCaseTicketStagePass(stage);
+    expect(stageDispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: "ticket_stage",
+      properties: { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" } }), expect.anything());
+    expect(noteDispatch.mock.calls.filter(([intent]) => intent.kind === "note_create")).toHaveLength(1);
+    expect(noteDispatch).toHaveBeenCalledWith(expect.objectContaining({ kind: "note_create",
+      text: expect.stringContaining("Vérifier le second problème") }), expect.anything());
+    expect(await enqueueHandoffNotice({ caseId: started.caseId, policy, env })).toMatchObject({ ok: true, created: true });
+    expect(await enqueueHandoffNotice({ caseId: started.caseId, policy, env })).toMatchObject({ ok: true, created: false });
+    const slackDispatch = vi.fn(async () => ({ id: "1700000000.123456", ts: "1700000000.123456", channel: "C00000000" }));
+    const slack = { ...dashboardInput, crm: async () => ({ ticket: null, contacts: [] }),
+      adapters: { dispatch: slackDispatch, verify: async () => ({ confirmed: true, attributed: true, ack: { id: "1700000000.123456", ts: "1700000000.123456", channel: "C00000000" } }) } };
+    expect(await runHandoffNoticePass(slack)).toMatchObject({ processed: [{ state: "confirmed" }] });
+    await runHandoffNoticePass(slack);
+    expect(slackDispatch).toHaveBeenCalledTimes(1);
+    expect((await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, started.caseId)))
+      .filter(row => row.replyKey.startsWith("case-stage:"))).toHaveLength(1);
   });
 
   it("ticket sans fil attribué par une personne (pas le marqueur app) : inchangé, smart_no_thread, aucun mail", async () => {

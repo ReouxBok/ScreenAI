@@ -1,6 +1,7 @@
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { savV2EntrySmartOn } from "./smart-entry-switch";
 import { threadlessReplySubject } from "./threadless-config";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 
 /*
  * SAV-138 (Ugo 25/11): HubSpot tickets created from the Limova app (no mail thread) are picked up by the existing reconcile pass (`app-tickets.ts`).
@@ -55,6 +56,10 @@ export const isAppTicketTransition = (key: string | null | undefined) => typeof 
 /** Whether the smart brain may write the first mail of this ticket case NOW: an app ticket case, the mode `live`, the smart entry on. Read at every step. */
 export const appTicketSmartFirstMail = (env: Env, ownerTransitionKey: string | null | undefined) =>
   isAppTicketTransition(ownerTransitionKey) && savAppTicketsMode(env) === "live" && savV2EntrySmartOn(env);
+
+export const threadlessSmartFirstMail = (env: Env, ownerTransitionKey: string | undefined) =>
+  Boolean(ownerTransitionKey) && (isAppTicketTransition(ownerTransitionKey) ? appTicketSmartFirstMail(env, ownerTransitionKey)
+    : savV2EntrySmartOn(env) && smartAutonomyEnabled(env));
 
 /** The first mail's subject: the ticket's own (one clean line, no « Re: », 200 characters at most), else « Votre demande Limova ». */
 export const APP_TICKET_DEFAULT_SUBJECT = "Votre demande Limova";

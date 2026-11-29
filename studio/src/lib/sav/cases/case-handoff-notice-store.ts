@@ -12,12 +12,14 @@
 // Nothing here is called by a route, a cron or an action: the caller injects the clock, the network and the policy. OFF until `SAV_HANDOFF_NOTICE=on` AND the execution
 // policy grants `notify_case_handoff`; `SAV_CASE_EFFECTS` (reply and note effects) is neither read nor needed.
 import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER, SMART_UNSENT_TRANSFER } from "./smart/smart-autonomy";
+import { readSmartTeamTask, SMART_TEAM_TASK_KEY_PREFIX } from "./case-smart-team-tasks";
+import { handoffReplyTrigger } from "./case-terminal-reply";
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, like, lt, lte, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, like, lt, lte, notExists, notLike, or, sql } from "drizzle-orm";
 import { after } from "next/server";
 import { requireDb } from "@/db";
-import { savCaseEffectExecutions, savCaseEvents, savIntakeEffectJournal, savIntakeEffects, savMessages, savThreads } from "@/db/schema";
+import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations, savIntakeEffectJournal, savIntakeEffects, savMessages, savThreads } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { readSavAgentPause, SAV_AGENT_PAUSE_CODES, savAgentPauseCode } from "../intake/agent-pause";
 import { intakeExecutionConfig, readIntakeExecutionAuthority } from "../intake/execution-policy";
@@ -33,14 +35,15 @@ import { createHandoffCrmReader, type HandoffCrmReader } from "./case-handoff-cr
 import { nextSweepPage } from "./case-sweep-cursor";
 import {
   buildHandoffNoticeIntent, CONVERSATION_LINE_PREFIX, HANDOFF_NOTICE_CONTRACT, handoffNoteText, HANDOFF_NOTICE_KEY_PREFIX, awaitingHandoff, staleHandoffEventKinds, handoffNoticeFacts, handoffNoticeKey, handoffNoticeTrigger,
-  agentNotTakenNoticeTrigger, entryRefusalNotice, judgeHandoffCrm, readHandoffNoticeConfig, renderHandoffNotice, teamPartNoticeTriggers, type HandoffNoticeFacts, type HandoffNoticeTrigger,
+  agentNotTakenNoticeTrigger, entryRefusalNotice, HANDOFF_REASON_LABELS, judgeHandoffCrm, readHandoffNoticeConfig, renderHandoffNotice, teamPartNoticeTriggers, type HandoffNoticeFacts, type HandoffNoticeTrigger,
 } from "./case-handoff-notice";
+import type { CaseEvent } from "./case-types";
 import { createHandoffSlackAdapters, SLACK_NOT_POSTED_PREFIX, type HandoffSlackAdapters } from "./case-handoff-slack";
 import { handoffConversationId, type CaseHandoffReceived } from "./case-handoff-summary";
 import { caseReceivedAttachments, type CaseStoredMailBody } from "./investigation-customer-attachments";
 import { caseCustomerOwnText } from "./investigation-customer-context";
 import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, type CaseNoteCreateIntent } from "./case-effect-intents";
-import { caseNoteAssociationKey, caseNoteKey, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { caseNoteAssociationKey, caseNoteKey, caseReplyKey, readCaseEffectsMode, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
 import { createIntakeExecutorAdapters } from "../intake/execution-adapters";
 import { investigationHandoffCommand, readCaseInvestigationProgress } from "./investigation-record";
 import { lockCaseForWrite, listCaseEvents, readCase } from "./case-store";
@@ -114,10 +117,13 @@ async function readReceivedAttachments(threadIds: readonly string[]): Promise<Ca
  */
 export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; policy: Readonly<{ id: string; hash: string }>; env: () => Record<string, string | undefined>;
   /** SAV-92 (review of batch 2, finding 1): only the notice of this input (the reply passage proving the team part of the mail it answers is queued). */ inputKey?: string }>): Promise<EnqueueHandoffNoticeResult> {
-  const config = readHandoffNoticeConfig(input.env());
-  if (config.mode !== "on") return { ok: false, code: "notice_off", why: config.why };
+  const env = input.env();
+  const regularConfig = readHandoffNoticeConfig(env);
+  const config = readHandoffNoticeConfig(env, true);
+  if (config.mode !== "on") return { ok: false, code: "notice_off", why: regularConfig.mode === "off" ? regularConfig.why : config.why };
   const snapshot = await readCase(input.caseId);
-  if (!snapshot) return { ok: false, code: "case_unknown" };
+  if (!snapshot) return regularConfig.mode === "off"
+    ? { ok: false, code: "notice_off", why: regularConfig.why } : { ok: false, code: "case_unknown" };
   const events = await readJournal(snapshot.caseId), trigger = handoffNoticeTrigger(snapshot, events);
   // SAV-92 (review of batch 2, finding 1): the latest decision's notice, then every team part an earlier input still owes the team (same key per input: idempotent).
   const parts = teamPartNoticeTriggers(snapshot, events).filter(part => !trigger.ok || part.inputKey !== trigger.inputKey);
@@ -132,20 +138,48 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
     const at = events.find(event => event.caseVersion === one.recordedAtVersion)?.occurredAt;
     return at !== undefined && Date.parse(at) >= since;
   };
-  const triggered = [...(trigger.ok ? [trigger] : []), ...parts, ...(notTaken?.ok ? [notTaken] : [])]
+  const teamTasks = events.flatMap(event => {
+    const task = readSmartTeamTask(event);
+    return task ? [{ event, task }] : [];
+  });
+  const tasks = [];
+  for (const { event, task } of teamTasks) {
+    if (task.kind === "customer_notice" && task.waitForModelReply) {
+      const replyKey = caseReplyKey(snapshot.caseId, task.inputKey), db = requireDb();
+      const [effect] = await db.select({ state: savIntakeEffects.state }).from(savIntakeEffects).where(eq(savIntakeEffects.businessKey, replyKey));
+      if (effect && ["dispatched", "acked", "uncertain", "confirmed"].includes(effect.state)) continue;
+      if (readCaseEffectsMode(env).mode === "supervised" && handoffReplyTrigger(snapshot, events, env) === task.inputKey) {
+        const [parent] = await db.select({ state: savCaseEffectExecutions.state }).from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.replyKey, replyKey));
+        const validations = await db.select({ state: savCaseReplyValidations.state }).from(savCaseReplyValidations).where(eq(savCaseReplyValidations.replyKey, replyKey));
+        if (parent ? parent.state !== "refused" : !validations.length || validations.some(row => row.state === "proposed" || row.state === "approved")) continue;
+      }
+    }
+    const reason = task.kind === "sensitive_request" ? "smart_sensitive_task" as const
+      : task.kind === "customer_notice" ? "smart_customer_notice" as const : "smart_transferred_task" as const;
+    tasks.push({ ok: true as const, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey: `task:${event.id}`, recordedAtVersion: event.caseVersion, reason,
+      report: { need: task.need, expected: null, observed: null, trialIds: [], hypotheses: [], missingInformation: [], expectedIntervention: HANDOFF_REASON_LABELS[reason] } });
+  }
+  const coveredByTask = trigger.ok && (trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER) &&
+    teamTasks.some(({ task }) => trigger.reason === SMART_PARTIAL_TRANSFER ? task.kind === "transferred_request" && task.inputKey === trigger.inputKey
+      : task.kind === "customer_notice");
+  const triggered = [...(trigger.ok && !coveredByTask ? [trigger] : []), ...parts, ...(notTaken?.ok ? [notTaken] : []), ...tasks]
     .filter(one => input.inputKey === undefined || one.inputKey === input.inputKey);
-  const all = triggered.filter(recordedSince).filter(row => {
-    const autonomy = row.reason === SMART_PARTIAL_TRANSFER || row.reason === SMART_UNSENT_TRANSFER;
-    if (autonomy) return smartAutonomyEnabled(input.env());
+  const all = triggered.filter(row => {
+    if (row.inputKey.startsWith("task:")) return true;
+    if (row.reason === SMART_PARTIAL_TRANSFER || row.reason === SMART_UNSENT_TRANSFER) return smartAutonomyEnabled(env);
+    if (!recordedSince(row)) return false;
     if (input.env().SAV_HANDOFF_NOTICE === "on") return true;
     const read = readCaseInvestigationProgress(events, row.inputKey);
     return smartAutonomyEnabled(input.env()) && read.state === "found" && read.record.decision?.validation.outcome === "accepted"
       && Boolean(read.record.decision.validation.decision.smartAutonomy);
   });
-  if (triggered.length && !all.length) return { ok: false, code: "no_trigger", why: since === null ? "handoff_since_missing" : "handoff_before_since" };
-  if (!all.length) return { ok: false, code: "no_trigger", why: trigger.ok ? "input_other" : notTaken?.ok === false && notTaken.why !== "not_handoff" ? notTaken.why : trigger.why };
+  if (!all.length) {
+    if (regularConfig.mode === "off") return { ok: false, code: "notice_off", why: regularConfig.why };
+    if (triggered.length) return { ok: false, code: "no_trigger", why: since === null ? "handoff_since_missing" : "handoff_before_since" };
+    return { ok: false, code: "no_trigger", why: trigger.ok ? "input_other" : notTaken?.ok === false && notTaken.why !== "not_handoff" ? notTaken.why : trigger.why };
+  }
   const threadId = snapshot.threadIds.at(-1) ?? null;
-  if (!threadId && !(all.length === 1 && notTaken?.ok)) return { ok: false, code: "no_thread" };
+  if (!threadId && !all.every(row => row.inputKey.startsWith("task:") || row === notTaken)) return { ok: false, code: "no_thread" };
   if (!threadId && !await ticketHandbackSchemaInstalled(requireDb())) return { ok: false, code: "no_thread", why: "schema_v11_missing" };
   const attachments = await readReceivedAttachments(snapshot.threadIds);
   const conversationId = config.analysisEmoji ? handoffConversationId(snapshot.body, attachments) : null;
@@ -182,10 +216,10 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
   let first: EnqueueHandoffNoticeResult | null = null;
   for (const one of all) {
     const stored = readCaseInvestigationProgress(events, one.inputKey);
-    const smart = one.reason === SMART_PARTIAL_TRANSFER || one.reason === SMART_UNSENT_TRANSFER ||
-      stored.state === "found" && stored.record.decision?.validation.outcome === "accepted" && Boolean(stored.record.decision.validation.decision.smartAutonomy);
+    const durable = one.inputKey.startsWith("task:") || one.reason === SMART_PARTIAL_TRANSFER || one.reason === SMART_UNSENT_TRANSFER;
+    const smart = stored.state === "found" && stored.record.decision?.validation.outcome === "accepted" && Boolean(stored.record.decision.validation.decision.smartAutonomy);
     const result = await admitHandoffNotice(one, snapshot, threadId, attachments, config.teamOwnerId, input.policy,
-      { modelReason: one === trigger ? modelReason : undefined, conversationId, ...(smart && smartAutonomyEnabled(input.env()) ? { smartAutonomy: true } : {}) });
+      { modelReason: one === trigger ? modelReason : undefined, conversationId, ...(durable || smart && smartAutonomyEnabled(env) ? { smartAutonomy: true } : {}) });
     first ??= result;
   }
   return first!;
@@ -197,7 +231,8 @@ async function admitHandoffNotice(trigger: Extract<HandoffNoticeTrigger, { ok: t
   // SAV-99: a ticket the agent did not take already gets its one short note from its hand-over stage (`case-ticket-stage-store.ts`): no second note here.
   const { modelReason, conversationId } = analysis;
   const facts = { ...handoffNoticeFacts(trigger, snapshot.body, attachments), ...(modelReason ? { modelReason } : {}), ...(conversationId ? { conversationId } : {}) };
-  const note = trigger.reason === "agent_not_taken" || trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER ? undefined : handoffNoteOf(facts, new Date().toISOString());
+  const note = trigger.reason === "agent_not_taken" || trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER ||
+    trigger.reason === "smart_transferred_task" && snapshot.body.handoff?.smartTransfer?.sent ? undefined : handoffNoteOf(facts, new Date().toISOString());
   const payload: HandoffNoticePayload = { contract: HANDOFF_NOTICE_CONTRACT, key, facts, teamOwnerId, ...(analysis.smartAutonomy ? { smartAutonomy: true } : {}), ...(note ? { note } : {}) };
   return requireDb().transaction(async (tx): Promise<EnqueueHandoffNoticeResult> => {
     const [created] = await tx.insert(savCaseEffectExecutions).values({
@@ -264,27 +299,35 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
     // Ugo (25/11, firm): an entry-refusal notice (created by PR #365's sweep, before its withdrawal) is never posted. Checked first, before any hold, so it ends
     // for good (`refused`, no retry, no alert) at its first plan or its last look before Slack, whatever the switches.
     if (entryRefusalNotice(payloads.get(lease)!.key, payloads.get(lease)!.facts.reason)) return fault("CANCELLED_ENTRY_REFUSAL");
-    if (readHandoffNoticeConfig(deps.env()).mode !== "on") return fault("HOLD_NOTICE_OFF");
+    const payload = payloads.get(lease)!, caseId = caseIds.get(lease)!;
+    const task = payload.facts.inputKey.startsWith("task:");
+    const smartTransfer = payload.facts.reason === SMART_PARTIAL_TRANSFER || payload.facts.reason === SMART_UNSENT_TRANSFER;
+    const durable = task || smartTransfer;
+    if (readHandoffNoticeConfig(deps.env(), durable).mode !== "on") return fault("HOLD_NOTICE_OFF");
     for (const agent of ["intake", "v2"] as const) {
       const pause = savAgentPauseCode(await readSavAgentPause(tx, agent));
       if (pause) return fault(`HOLD_PAUSED_${agent.toUpperCase()}`);
     }
-    const payload = payloads.get(lease)!, caseId = caseIds.get(lease)!;
     const locked = await lockCaseForWrite(tx, caseId);
-    if (locked.body.handoff?.humanSince) return fault("CANCELLED_TAKEN_BY_PERSON");
-    const smartTransfer = payload.facts.reason === SMART_PARTIAL_TRANSFER || payload.facts.reason === SMART_UNSENT_TRANSFER;
-    if (smartTransfer && !smartAutonomyEnabled(deps.env()) ||
-        deps.env().SAV_HANDOFF_NOTICE !== "on" && !(payload.smartAutonomy && smartAutonomyEnabled(deps.env()))) return fault("HOLD_NOTICE_OFF");
+    if (!task && locked.body.handoff?.humanSince) return fault("CANCELLED_TAKEN_BY_PERSON");
+    if (!durable && deps.env().SAV_HANDOFF_NOTICE !== "on" && !(payload.smartAutonomy && smartAutonomyEnabled(deps.env()))) return fault("HOLD_NOTICE_OFF");
     const recordedVersion = payload.facts.recordedAtVersion;
+    if (task) {
+      const [event] = await tx.select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId),
+        eq(savCaseEvents.id, payload.facts.inputKey.slice(5)), eq(savCaseEvents.caseVersion, recordedVersion)));
+      if (!event || !readSmartTeamTask({ ...event, kind: event.kind as CaseEvent["kind"],
+        detail: decryptSavPayload<{ detail: CaseEvent["detail"] }>(event.payloadCiphertext).detail })) return fault("CANCELLED_STALE_INPUT");
+    }
     // Verify the transfer from the journal under the case lock. This also fences
     // sealed executions created before durable transfers existed.
     const transfer = awaitingHandoff(locked, payload.facts.reason) && (await tx.select({ id: savCaseEvents.id }).from(savCaseEvents)
       .where(and(eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.caseVersion, recordedVersion), eq(savCaseEvents.kind, "owner_changed"),
         eq(savCaseEvents.dedupeKey, "cmd:" + investigationHandoffCommand(recordedVersion - 1)))).limit(1))[0];
     // SAV-92 (review of batch 2, finding 1): a team part is never cancelled by a later event; only a person taking the case (above) cancels it.
-    const staleKinds = staleHandoffEventKinds(Boolean(transfer), payload.facts.reason);
+    const staleKinds = task ? [] : staleHandoffEventKinds(Boolean(transfer), payload.facts.reason);
     const [later] = staleKinds.length ? await tx.select({ kind: savCaseEvents.kind }).from(savCaseEvents)
-      .where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, payload.facts.recordedAtVersion), inArray(savCaseEvents.kind, staleKinds))).limit(1) : [];
+      .where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, payload.facts.recordedAtVersion),
+        notLike(savCaseEvents.dedupeKey, `${SMART_TEAM_TASK_KEY_PREFIX}%`), inArray(savCaseEvents.kind, staleKinds))).limit(1) : [];
     if (later) return fault("CANCELLED_STALE_INPUT");
     // Counter-review of 66e648a: a partial "team part" notice whose wait reached its bound never leaves (the whole mail went to the team, the agent sent
     // nothing): the fixed whole-mail notice, under its own key, carries the case. The detail is encrypted: the transfer is found by its command key.
@@ -389,7 +432,8 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
       if (existing) return nextNoteIntent(lease, effects, options);
       // Ugo (25/11, firm): nothing planned yet for an entry-refusal notice: it ends here for good, before the CRM reading (see `fence`).
       if (entryRefusalNotice(payload.key, payload.facts.reason)) return fault("CANCELLED_ENTRY_REFUSAL");
-      const config = readHandoffNoticeConfig(deps.env());
+      const config = readHandoffNoticeConfig(deps.env(), payload.facts.inputKey.startsWith("task:") ||
+        payload.facts.reason === SMART_PARTIAL_TRANSFER || payload.facts.reason === SMART_UNSENT_TRANSFER);
       if (config.mode !== "on") return fault("HOLD_NOTICE_OFF");
       // SAV-99: a notice without thread (a ticket without mail the agent did not take) has no customer address to verify the contact with.
       const [thread] = lease.row.threadId ? await requireDb().select({ customerEmail: savThreads.customerEmail }).from(savThreads).where(eq(savThreads.id, lease.row.threadId)) : [];
@@ -494,13 +538,14 @@ const ENGAGED = ["dispatched", "acked", "uncertain"] as const;
  * Open notices a pass may take now, oldest first: the lease is free, and either nothing is engaged yet (a plan, a marker and a send are due) or an engaged effect is due for
  * its read-only verification (fewer than five reads, its schedule reached). An engaged effect that used its five reads is not listed: nothing resets it, a person looks.
  */
-export async function pendingHandoffNoticeExecutions(limit = 5, now = new Date()) {
+export async function pendingHandoffNoticeExecutions(limit = 5, now = new Date(), smartTasksOnly = false) {
   const e = savCaseEffectExecutions, db = requireDb();
   const engaged = db.select({ one: sql`1` }).from(savIntakeEffects).where(and(eq(savIntakeEffects.executionId, e.id), inArray(savIntakeEffects.state, [...ENGAGED])));
   const engagedDue = db.select({ one: sql`1` }).from(savIntakeEffects).where(and(eq(savIntakeEffects.executionId, e.id), inArray(savIntakeEffects.state, [...ENGAGED]),
     lt(savIntakeEffects.reconcileAttempts, 5), or(isNull(savIntakeEffects.nextReconcileAt), lte(savIntakeEffects.nextReconcileAt, now))));
   return db.select({ id: e.id }).from(e).where(and(
-    like(e.replyKey, `${HANDOFF_NOTICE_KEY_PREFIX}%`), inArray(e.state, [...OPEN]), or(isNull(e.leaseUntil), lte(e.leaseUntil, now)),
+    like(e.replyKey, smartTasksOnly ? `${HANDOFF_NOTICE_KEY_PREFIX}%:task:%` : `${HANDOFF_NOTICE_KEY_PREFIX}%`),
+    inArray(e.state, [...OPEN]), or(isNull(e.leaseUntil), lte(e.leaseUntil, now)),
     or(notExists(engaged), sql`exists ${engagedDue}`),
   )).orderBy(asc(e.updatedAt), asc(e.id)).limit(Math.min(Math.max(Math.trunc(limit), 1), 20));
 }
@@ -527,11 +572,17 @@ export type HandoffNoticePassResult =
  * granted HubSpot handoff note (SAV-92), the existing executor's HubSpot dispatch/verify. No CRM read, no Gmail. */
 export async function runHandoffNoticePass(deps: HandoffNoticeRuntimeDeps): Promise<HandoffNoticePassResult> {
   const env = deps.env();
-  if (readHandoffNoticeConfig(env).mode !== "on") return { skipped: "notice_off" };
+  const regular = readHandoffNoticeConfig(env).mode === "on";
+  if (!regular && readHandoffNoticeConfig(env, true).mode !== "on") return { skipped: "notice_off" };
+  const limit = Math.min(Math.max(Math.trunc(deps.limit ?? 3), 1), 5);
+  const schemaInstalled = deps.schemaInstalled ?? caseEffectSchemaInstalled;
+  if (!regular && !await schemaInstalled()) return { skipped: "notice_off" };
+  const durable = regular ? null : await pendingHandoffNoticeExecutions(limit, new Date(), true);
+  if (durable?.length === 0) return { skipped: "notice_off" };
   let config: ReturnType<typeof intakeExecutionConfig>;
   try { config = intakeExecutionConfig(env); } catch (error) { return { skipped: code(error) }; }
   if (!config) return { skipped: "execution_off" };
-  if (!await (deps.schemaInstalled ?? caseEffectSchemaInstalled)()) return { skipped: "schema_absent" };
+  if (regular && !await schemaInstalled()) return { skipped: "schema_absent" };
   const db = requireDb();
   for (const agent of ["intake", "v2"] as const) {
     const pause = savAgentPauseCode(await readSavAgentPause(db, agent));
@@ -555,7 +606,7 @@ export async function runHandoffNoticePass(deps: HandoffNoticeRuntimeDeps): Prom
     scope: (() => { throw Error("SAV_HANDOFF_NOTICE_FORBIDDEN_PORT_SCOPE"); }) as ExecutorAdapters["scope"],
   };
   const crm = deps.crm ?? createHandoffCrmReader({ network: deps.network, env: deps.env });
-  const due = await pendingHandoffNoticeExecutions(Math.min(Math.max(Math.trunc(deps.limit ?? 3), 1), 5));
+  const due = durable ?? await pendingHandoffNoticeExecutions(limit);
   if (!due.length) return { skipped: "nothing_due" };
   const processed: Array<{ executionId: string; state: string; reason: string | null }> = [];
   for (const { id } of due) {

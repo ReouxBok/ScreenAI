@@ -93,7 +93,9 @@ _À remplir par le lot B (SAV-162)._
 
 `SAV_V2_SMART_AUTONOMY=on` demande à l'Agent SAV de traiter toutes les questions ouvertes et d'enquêter sur les besoins sans fiche. Il peut reprendre des éléments du client ou proposer une étape de diagnostic générique. Les faits sur Limova restent sourcés. Un retour après une question reprend l'enquête. Le plafond se déclenche au huitième mail avec demande. Les tours enregistrés sans demande ne comptent pas.
 
-Pour un transfert partiel, la réponse vérifiée traite la partie support et annonce le passage du reste à l'équipe. À la confirmation d'envoi, le dossier passe à l'équipe. La file HubSpot ajoute la note puis place le ticket en « Nouveau », sans propriétaire. Une alerte Slack est produite pour le même transfert. Une partie sensible conserve son type, reste réservée à l'équipe et ne reçoit aucun conseil. La sensibilité du dossier est conservée.
+Chaque demande sensible connue à l'entrée donne lieu à une tâche d'équipe durable avant toute investigation. Sur un dossier existant, le rattachement du mail mixte enregistre la nouvelle sensibilité et les tâches dans la même transaction. L'Agent SAV enquête sur les autres besoins une fois cette prise en charge vérifiée.
+
+La réponse partielle annonce le transfert des autres demandes et la contre-lecture contrôle cette mention. À la confirmation d'envoi, le dossier passe à l'équipe, y compris après un mail croisé, après l'extinction du réglage ou au reçu d'un premier mail sans fil. Si une personne a pris le dossier, la tâche rejoint l'équipe et la personne garde le dossier. La file HubSpot ajoute la note puis place le ticket en « Nouveau », sans propriétaire lorsque le ticket est encore à l'agent. L'alerte Slack suit le transfert confirmé. Si aucun avis n'a été envoyé, une tâche d'équipe demande de prévenir le client. Une partie sensible conserve son type et reste réservée à l'équipe.
 
 ## Lot D : Agent de tri
 

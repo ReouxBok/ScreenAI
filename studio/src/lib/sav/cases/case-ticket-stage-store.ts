@@ -29,8 +29,7 @@ import { lockCaseForWrite, readCase } from "./case-store";
 import { readCaseTicketId, type CaseTicketOwnerPort } from "./case-ticket-owner";
 import { caseHandoffStageEnabled, decideCaseTicketStage, planCaseTicketStage, readCaseTicketStageConfig, type CustomerReturnOwnerNow } from "./customer-return";
 import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, type CaseNoteCreateIntent } from "./case-effect-intents";
-import { caseNoteAssociationKey, caseNoteKey, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
-import { smartAutonomyEnabled } from "./smart/smart-autonomy";
+import { caseNoteAssociationKey, caseNoteKey, caseReplyKey, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
 import { SMART_CLOSURE_NOTE, smartCloseEnabled } from "./case-terminal-reply";
 import { caseClosureNoteInteractionId, caseClosureNoteText, caseHandoffNoteInteractionId, caseReplyNoteEnabled, caseThreadlessHandoffNoteText } from "./case-reply-summary-note";
 import { createIntakeExecutorAdapters } from "../intake/execution-adapters";
@@ -100,7 +99,6 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     const pause = { intake: level(await readSavAgentPause(tx, "intake")), v2: level(await readSavAgentPause(tx, "v2")) };
     const snapshot = await lockCaseForWrite(tx, caseId);
     const { intent } = payload;
-    if (payload.smartHandoffNote && !smartAutonomyEnabled(deps.env())) return fault("HOLD_SMART_AUTONOMY_OFF");
     if (payload.smartClosure) {
       if (!smartCloseEnabled(deps.env())) return fault("HOLD_SMART_CLOSE_OFF");
       const [newInput] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(
@@ -112,6 +110,14 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     // SAV-92 (17/11): the hand-over stage's own switch, turned off since the plan: held, nothing lost (never cancelled by the switch alone).
     const handoff = payload.trigger.kind === "handoff_recorded";
     if (handoff && !caseHandoffStageEnabled(deps.env())) return fault("HOLD_HANDOFF_STAGE_OFF");
+    const transfer = snapshot.body.handoff?.smartTransfer;
+    if (handoff && ownerNow === "v2" && transfer?.sent && transfer.inputKey.startsWith("ticket:")) {
+      // Logging the confirmed first mail in HubSpot still requires the V2 owner.
+      const [firstMail] = await tx.select({ state: savCaseEffectExecutions.state }).from(savCaseEffectExecutions)
+        .where(eq(savCaseEffectExecutions.replyKey, caseReplyKey(caseId, transfer.inputKey)));
+      if (firstMail && firstMail.state !== "confirmed" && firstMail.state !== "refused")
+        return fault("HOLD_FIRST_MAIL_CRM_PENDING");
+    }
     // What the execution was sealed for must still be what A's rule plans now (same ticket, same key, same stage): otherwise the case or the configuration moved.
     let still = false;
     try {

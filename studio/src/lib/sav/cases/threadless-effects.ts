@@ -9,6 +9,8 @@ import { intakeAdmissionUsage, SAV_INTAKE_OPERATIONAL_PROFILE } from "../intake/
 import { admissionLock, confirmExecutionEffect, deferExecutionEffect, executionJournal, recordEffectAck, type ExecutionTx } from "../intake/execution-store";
 import type { Effect } from "../intake/execution-types";
 import { lockCaseForWrite, hasLocalThreadForTicket, readCase, readCaseThreadlessSource, appendCaseEvent, updateCaseRecord, transitionCaseOwner } from "./case-store";
+import { finalizeSmartTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
+import { enqueueCaseHandoffStage } from "./case-handoff-stage";
 import { caseEffectHash, caseReplyKey, checkCaseReplyApproval, type CaseReplyProposal } from "./case-effects";
 import { readCaseReplyFacts } from "./case-reply-facts";
 import { caseReplyTextProblemForBasis, caseReplyModeForBasis } from "./case-reply-mode";
@@ -18,7 +20,7 @@ import { readThreadlessAuthority, threadlessAccessRevision, threadlessActionAllo
 import { isSmartSupportProvenance, SAV_SMART_ENTRY_POLICY_REVISION, SAV_SMART_REQUALIFIED } from "./case-types";
 import { qualifyThreadlessTicket, readThreadlessTicket, threadlessAccessQualified } from "./threadless-source";
 import { smartFirstMailAutoProblem, threadlessAutoSendProblem } from "./first-mail/first-mail-rights";
-import { appTicketSmartFirstMail, isAppTicketTransition } from "./app-tickets-config";
+import { threadlessSmartFirstMail, isAppTicketTransition } from "./app-tickets-config";
 import { caseReplyEditableBody } from "./case-reply-outbound";
 import { smartAdmission, smartSendProblem } from "./smart/smart-send-fence";
 import { buildNewThreadSendIntent, THREADLESS_MAILBOX, type createThreadlessTransport, type NewThreadAck, type NewThreadReceipt, type NewThreadSendIntent, type ThreadlessCrmAck } from "./threadless-transport";
@@ -36,8 +38,8 @@ const MAX_READS = 5;
 const RECOVERY_DELAY_MS = 60_000;
 
 type Parent = typeof parents.$inferSelect;
-type Payload = { validationId: string; proposal: CaseReplyProposal };
-type SendIntent = NewThreadSendIntent & { mailboxId: string };
+type Payload = { validationId: string; proposal: CaseReplyProposal; smartReply?: SmartReplyObligation };
+type SendIntent = NewThreadSendIntent & { mailboxId: string; smartTransferHash?: string };
 type CrmIntent = { kind: typeof CRM_KIND; key: string; permission: typeof THREADLESS_CRM_PERMISSION; sent: SendIntent; receipt: NewThreadReceipt; contactId: string };
 type Transport = ReturnType<typeof createThreadlessTransport>;
 export type ThreadlessEffectPorts = {
@@ -59,7 +61,9 @@ async function waitBeforeSend(parent: Parent, reason: string, human: boolean) {
     if (engaged) return; // Another pass already wrote the marker. It alone owns the outcome.
     if (human) {
       const snapshot = await lockCaseForWrite(tx, parent.caseId);
-      if (snapshot.owner === "agent" && snapshot.phase === "queued" && !snapshot.threadIds.length)
+      const payload = decryptSavPayload<Payload>(locked.payloadCiphertext);
+      if (payload.smartReply) await finalizeSmartTransfer(tx, payload.proposal, payload.smartReply, false);
+      else if (snapshot.owner === "agent" && snapshot.phase === "queued" && !snapshot.threadIds.length)
         await transitionCaseOwner({
           caseId: snapshot.caseId, expectedVersion: snapshot.version, transition: "handoff", actor: { type: "agent" },
           commandKey: `new-thread-wait.${parent.id}`, reason,
@@ -115,10 +119,16 @@ async function verifyAndPersist(parent: Parent, effect: Effect, deps: PassDeps, 
     }
     const payload = decryptSavPayload<Payload>(parent.payloadCiphertext);
     if (intent.kind === SEND_KIND && proof.kind === SEND_KIND) {
-      const threadId = await persistVerifiedThread(tx, payload.proposal, intent, proof.receipt, current.id);
+      if (intent.smartTransferHash !== smartReplyTransferHash(payload.smartReply)) throw Error("SAV_THREADLESS_TRANSFER_CHANGED");
+      const threadId = await persistVerifiedThread(tx, payload.proposal, intent, proof.receipt, current.id, Boolean(payload.smartReply?.transfer));
       await confirmExecutionEffect(current, proof.receipt, proof.receipt, tx);
       await updateParent(tx, parent.id, "waiting", CRM_PENDING);
-      await queueWaitingCustomerStage(tx, parent, payload.proposal, threadId, proof.receipt.sentAt, deps.env);
+      const transferred = await finalizeSmartTransfer(tx, payload.proposal, payload.smartReply, true);
+      if (transferred) {
+        await enqueueCaseHandoffStage(tx, { snapshot: transferred, policy: { id: parent.policyId, hash: parent.policyHash }, env: deps.env, threadId });
+      } else {
+        await queueWaitingCustomerStage(tx, parent, payload.proposal, threadId, proof.receipt.sentAt, deps.env);
+      }
     } else if (intent.kind === CRM_KIND && proof.kind === CRM_KIND) {
       const [message] = await tx.update(savMessages).set({ hubspotEmailId: proof.receipt.id }).where(and(
         eq(savMessages.mailboxId, intent.sent.mailboxId), eq(savMessages.gmailMessageId, intent.receipt.id), eq(savMessages.direction, "outbound"),
@@ -139,7 +149,7 @@ async function verifyAndPersist(parent: Parent, effect: Effect, deps: PassDeps, 
   }
 }
 
-async function persistVerifiedThread(tx: ExecutionTx, proposal: CaseReplyProposal, intent: SendIntent, receipt: NewThreadReceipt, effectId: string) {
+async function persistVerifiedThread(tx: ExecutionTx, proposal: CaseReplyProposal, intent: SendIntent, receipt: NewThreadReceipt, effectId: string, transfers: boolean) {
   const snapshot = await lockCaseForWrite(tx, proposal.caseId);
   const at = new Date(receipt.sentAt);
   const identity = and(eq(savThreads.mailboxId, intent.mailboxId), eq(savThreads.gmailThreadId, receipt.threadId));
@@ -164,7 +174,7 @@ async function persistVerifiedThread(tx: ExecutionTx, proposal: CaseReplyProposa
     sourceRef: { type: "email", id: receipt.id }, occurredAt: receipt.sentAt,
     detail: { effectId, purpose: proposal.purpose, triggerEventId: proposal.triggerEventId, gmailThreadId: receipt.threadId },
   }, tx);
-  if (snapshot.owner === "agent" && snapshot.phase === "queued" && snapshot.version === proposal.caseVersion)
+  if (!transfers && snapshot.owner === "agent" && snapshot.phase === "queued" && snapshot.version === proposal.caseVersion)
     await updateCaseRecord({
       caseId: snapshot.caseId, expectedVersion: logged.version, actor: { type: "agent" }, phase: "awaiting_customer",
       body: { ...snapshot.body, waiting: { kind: "customer", reasonCode: "threadless_first_contact", since: receipt.sentAt } },
@@ -205,7 +215,11 @@ async function passOne(parent: Parent, deps: PassDeps) {
   }
   if (!await threadlessActionAllowed(env, db)) return;
 
-  const { proposal, validationId } = decryptSavPayload<Payload>(parent.payloadCiphertext);
+  const { proposal, validationId, smartReply } = decryptSavPayload<Payload>(parent.payloadCiphertext);
+  if (!gmail && smartReply?.transfer && !smartAutonomyEnabled(env)) {
+    await waitBeforeSend(parent, "smart_autonomy_off", true);
+    return;
+  }
   const input = await readCaseThreadlessSource(db, parent.caseId, proposal.triggerEventId);
   if (!input?.source.contact || caseEffectHash(input.source) !== proposal.ticketSource?.version
       || parent.replyKey !== caseReplyKey(proposal.caseId, proposal.triggerEventId)) return;
@@ -238,7 +252,7 @@ async function passOne(parent: Parent, deps: PassDeps) {
   const smartQualified = qualification?.status === "admitted" && qualification.admission.qualification.requests.some(row => isSmartSupportProvenance(row.provenance));
   // SAV-138 (Ugo 25/11): the smart first mail of an app ticket (the case's key marker, mode `live`, smart entry on) needs the smart qualification NOW; the mode
   // or the switch changed after the queue, or the ticket no longer qualifies smart: nothing leaves, the case goes to the team once (same hand-over).
-  const appSmart = !gmail && (appTicketSmartFirstMail(env, input.ownerTransitionKey) || smartAutonomyEnabled(env) && env.SAV_V2_ENTRY_SMART === "on") && smartAdmission((await readCase(parent.caseId))?.admission);
+  const appSmart = !gmail && threadlessSmartFirstMail(env, input.ownerTransitionKey) && smartAdmission((await readCase(parent.caseId))?.admission);
   if (smartQualified && !appSmart) {
     await waitBeforeSend(parent, SAV_SMART_REQUALIFIED, true);
     return;
@@ -281,12 +295,13 @@ async function passOne(parent: Parent, deps: PassDeps) {
     }
   }
 
+  const transferHash = smartReplyTransferHash(smartReply);
   const intent: SendIntent | CrmIntent = gmail
     ? { kind: CRM_KIND, key: `crm-email:${parent.replyKey}`, permission: THREADLESS_CRM_PERMISSION,
       sent: decryptSavPayload<SendIntent>(gmail.intentCiphertext), receipt: decryptSavPayload<NewThreadReceipt>(gmail.verificationCiphertext!),
       contactId: input.source.contact.id }
     : { ...buildNewThreadSendIntent({ key: parent.replyKey, ticketId: input.source.ticketId, recipient: proposal.recipient, subject: proposal.subject, text: proposal.text }),
-      mailboxId: authority.mailboxId };
+      mailboxId: authority.mailboxId, ...(transferHash ? { smartTransferHash: transferHash } : {}) };
 
   const dispatched = await db.transaction(async tx => {
     if (kind === SEND_KIND) await admissionLock(tx);
@@ -301,8 +316,9 @@ async function passOne(parent: Parent, deps: PassDeps) {
       const [approval] = await tx.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId)).for("share");
       // SAV-96 B: an automated first mail is sent only while every right it was approved under still holds, read now under the same locks.
       const automated = caseReplyModeForBasis(approval?.authorizationBasis) === "automated";
+      const sendFacts = { proposal, decidedBy: approval?.decidedBy ?? null, admissionRecord: facts.admissionRecord, ownerTransitionKey: input.ownerTransitionKey };
       if (approval?.state !== "approved" || approval.executionId !== parent.id || !approval.decidedAt || !approval.decidedBy
-          || (automated ? await (appSmart ? smartFirstMailAutoProblem : threadlessAutoSendProblem)(tx, deps.env(), { proposal, decidedBy: approval.decidedBy, admissionRecord: facts.admissionRecord }) !== null
+          || (automated ? await (appSmart ? smartFirstMailAutoProblem : threadlessAutoSendProblem)(tx, deps.env(), sendFacts) !== null
             : caseReplyModeForBasis(approval.authorizationBasis) !== "manual_reviewed")
           || caseReplyTextProblemForBasis(proposal.text, approval.authorizationBasis)
           || checkCaseReplyApproval(proposal, { payloadHash: approval.payloadHash, caseVersion: approval.caseVersion, recipient: approval.recipient,
@@ -313,7 +329,8 @@ async function passOne(parent: Parent, deps: PassDeps) {
         return null;
       }
     }
-    if (signal.aborted || !savV2NewThreadEnabled(deps.env())) return null;
+    if (signal.aborted || !savV2NewThreadEnabled(deps.env()) ||
+        kind === SEND_KIND && smartReply?.transfer && !smartAutonomyEnabled(deps.env())) return null;
     return mark(tx, locked, intent);
   });
   if (!dispatched) return;

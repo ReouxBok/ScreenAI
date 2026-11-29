@@ -1,4 +1,5 @@
 import { savReplyFooter } from "../../reply-format";
+import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart-autonomy";
 import { savRetrievalCardSizeFixOn, SAV_RETRIEVAL_TRUNCATION_MARKER, truncateSavRetrievalText } from "../../request-retrieval";
 import { smartRelevanceView, smartRepairFactSources, smartServerChecks, type SmartCheckResult, type SmartSource } from "./smart-checks";
 import {
@@ -71,6 +72,7 @@ export type SmartTurnPorts = Readonly<{
   smartClose?: boolean;
   autonomy?: boolean;
   caseRequests?: ReadonlyArray<{ id: string; summary: string; family: string; status: string }>;
+  requiredTeamParts?: ReadonlyArray<{ requestIds: readonly string[]; need: string }>;
   /** `smartMaxExchanges(env)`: 4 or 5. */
   maxExchanges?: number;
   /**
@@ -386,6 +388,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     const last = courtesy || pass >= SAV_SMART_MAX_DECIDE_PASSES || tools.used() >= SAV_SMART_TOOL_LIMITS.maxCallsPerMail;
     return {
       customer: { ...customer, thread }, ...(decideFiles ? filesView : {}), ...caseRequests,
+      ...(ports.requiredTeamParts?.length ? { requiredTeamParts: ports.requiredTeamParts } : {}),
       ...(autonomy && (reading!.instructionInMail || hints.includes("instruction_in_mail")) ? { instructionInMail: true } : {}), needs: reading!.needs, resources, memory: memoryView, ...(askedBefore.length ? { askedBefore } : {}),
       ...(noRepeat ? { alreadySent: noRepeat.viewWithCards(allCards) } : {}),
       exchange: gate.exchange, mustHandOff: gate.mustHandOff, noProgressLastTurn: gate.noProgressLastTurn,
@@ -479,6 +482,11 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     }
     if (autonomy && !result.teamNote && (result.outcome === "handoff" || result.coverage.some(row => row.status === "handed")))
       result = { ...result, teamNote: smartFallbackNote({ reason: "other", reading, memory: memoryBefore }) };
+    if (autonomy && result.outcome !== "handoff" && result.reply &&
+        (ports.requiredTeamParts?.length || result.coverage.some(row => row.status === "handed" && !commercialIds.has(row.needId))) &&
+        !result.reply.includes(SMART_PARTIAL_TRANSFER_MENTION)) {
+      result = { ...result, reply: `${result.reply.trimEnd()}\n\n${SMART_PARTIAL_TRANSFER_MENTION}` };
+    }
     return result;
   };
   decision = bind(decision);
@@ -495,8 +503,14 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       ...(commercialIds.size ? { commercial: reading!.needs.filter(need => commercialIds.has(need.id)).map(need => ({ id: need.id, ask: need.ask })) } : {}) });
     const server = noRepeat ? smartWithRepeatCheck(checked, current, noRepeat.sentTexts) : checked;
     if (current.outcome === "handoff" && !current.reply?.trim()) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: null, unknownCodes: false };
-    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE), {
+    const requiredTransfer = autonomy && current.outcome !== "handoff" &&
+      (ports.requiredTeamParts?.length || current.coverage.some(row => row.status === "handed" && !commercialIds.has(row.needId)));
+    const transferInstruction = requiredTransfer
+      ? "\n\nVérifie la mention de transfert et que le texte ne répond à aucune des parts transmises (requiredTeamParts et coverage=handed)."
+      : "";
+    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + transferInstruction, {
       customer: { subject: customer.subject, mail: customer.mail }, ...filesSummary(), ...caseRequests,
+      ...(requiredTransfer ? { requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
       needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
       // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.
       reply: current.reply, facts: current.facts.map(fact => ({ type: fact.type, source: fact.cardId ?? fact.toolCallId ?? fact.sourceKind, excerpt: fact.excerpt,

@@ -1,5 +1,6 @@
-import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
+import { sealSmartReplyObligation, type SmartReplyObligation } from "./case-smart-transfer-store";
+import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
 // SAV-10 (pole C): the DURABLE human validation of a prepared reply, and its idempotent hand-off to the executor's queue.
 //   submit  -> `proposed`   what the agent prepared, stored exactly as the person will read it (B produces the proposal, this stores it, it never sends it)
 //   decide  -> `approved` | `declined`   a person, authorized by an INJECTED port that refuses by default, for THIS payload, case version and recipient
@@ -20,7 +21,7 @@ import { assertSavOutboundRecipientAllowed } from "../policy";
 import type { CaseReplyContext } from "./case-effect-intents";
 import { caseReplyModeForBasis } from "./case-reply-mode";
 import { savV2NewThreadAutoEnabled, savV2NewThreadEnabled, threadlessReplyShape } from "./threadless-config";
-import { appTicketSmartFirstMail } from "./app-tickets-config";
+import { threadlessSmartFirstMail } from "./app-tickets-config";
 import { readCaseThreadlessSource } from "./case-store";
 import { caseReplyKey, caseReplyPayloadHash, caseReplyQuestions, readCaseEffectsMode, type CaseReplyProposal } from "./case-effects";
 import { readCaseReplyFacts } from "./case-reply-facts";
@@ -47,7 +48,7 @@ export type CaseReplyStoreDeps = CaseReplyDecideDeps & Readonly<{ readTicketOwne
 /** The internal note of an interaction (text supplied by the caller, never invented here). One note per `interactionId`. */
 export type CaseEffectNote = Readonly<{ interactionId: string; text: string; at: string }>;
 /** Everything the executor needs, sealed in the parent row. The approval is NOT in it: the executor reads the validation row. */
-export type CaseEffectPayload = Readonly<{ validationId: string; proposal: CaseReplyProposal; context: CaseReplyContext; note?: CaseEffectNote }>;
+export type CaseEffectPayload = Readonly<{ validationId: string; proposal: CaseReplyProposal; context: CaseReplyContext; note?: CaseEffectNote; smartReply?: SmartReplyObligation }>;
 
 export type CaseReplyRefusal = Readonly<{ ok: false; code: string; detail?: string }>;
 const refuse = (code: string, detail?: string): CaseReplyRefusal => ({ ok: false, code, ...(detail ? { detail } : {}) });
@@ -248,7 +249,7 @@ export async function decideCaseReply(input: Readonly<{
   // may grant the automated basis (`threadless-first-mail.ts`), and the send gate re-reads it (`threadless-effects.ts`).
   // SAV-138 (Ugo 25/11): the smart first mail of an app ticket rests on the smart reply's rights instead (`smartFirstMailAutoProblem`), never on that switch.
   if (action === "approve" && proposal.ticketSource && caseReplyModeForBasis(authorization.basis) !== "manual_reviewed" && !savV2NewThreadAutoEnabled(deps.env())
-    && !appTicketSmartFirstMail(deps.env(), (await readCaseThreadlessSource(requireDb(), proposal.caseId, proposal.triggerEventId))?.ownerTransitionKey))
+    && !threadlessSmartFirstMail(deps.env(), (await readCaseThreadlessSource(requireDb(), proposal.caseId, proposal.triggerEventId))?.ownerTransitionKey))
     return refuse("proposal_invalid", "ticket_review_required");
   // The mention the text carries must be the one THIS authority allows: the automated mention only under the automatic rule's basis, the reviewed one only under a human's.
   if (action === "approve") { const wrongMode = caseReplyTextProblemForBasis(proposal.text, authorization.basis); if (wrongMode) return refuse("proposal_invalid", wrongMode); }
@@ -361,13 +362,17 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
     // B-7: the last fence before an execution exists. A situation that another approved reply already queued (or sent) is never queued a second time, even if a database
     // written before the guard holds two approvals for it.
     if (await findCaseReplySituationTaker(tx, { caseId: row.caseId, replyKey: row.replyKey, triggerEventId: proposal.triggerEventId, scope: "queue" })) return refuse("situation_already_answered");
+    const smartReply = await sealSmartReplyObligation(tx, proposal, deps.env());
+    if (smartReply?.transfer && !smartAutonomyEnabled(deps.env())) return refuse("effects_off");
+    if (smartAutonomyEnabled(deps.env()) && Boolean(smartReply?.transfer) !== proposal.text.includes(SMART_PARTIAL_TRANSFER_MENTION))
+      return refuse("provenance_unproven", "smart_transfer_mention_unproven");
     if (proposal.ticketSource) {
       if (!savV2NewThreadEnabled(deps.env()) || note) return refuse("effects_off");
       const facts = await readCaseReplyFacts(tx, proposal, await deps.currentPolicyRevision(), { lockCase: false, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
       if (!facts.admission.admitted || facts.storedSender !== row.recipient) return refuse("not_admitted");
       const [created] = await tx.insert(savCaseEffectExecutions).values({
         caseId: row.caseId, replyKey: row.replyKey, threadId: null, policyId: policy.id, policyHash: policy.hash,
-        payloadCiphertext: encryptSavPayload({ validationId, proposal }),
+        payloadCiphertext: encryptSavPayload({ validationId, proposal, ...(smartReply ? { smartReply } : {}) }),
       }).onConflictDoNothing().returning({ id: savCaseEffectExecutions.id });
       if (!created) return refuse("trigger_already_planned");
       await tx.update(savCaseReplyValidations).set({ executionId: created.id }).where(eq(savCaseReplyValidations.id, validationId));
@@ -385,7 +390,7 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
     const context: CaseReplyContext = {
       mailboxEmail: mailbox.email, gmailThreadId: thread.gmailThreadId, priorRfcMessageId, ...(headers.references ? { priorReferences: headers.references } : {}), inboundFromEmail: message.fromEmail,
     };
-    const payload: CaseEffectPayload = { validationId, proposal, context, ...(note ? { note } : {}) };
+    const payload: CaseEffectPayload = { validationId, proposal, context, ...(smartReply ? { smartReply } : {}), ...(note && !smartReply?.transfer ? { note } : {}) };
     const [created] = await tx.insert(savCaseEffectExecutions).values({
       caseId: row.caseId, replyKey: row.replyKey, threadId: thread.id, policyId: policy.id, policyHash: policy.hash, payloadCiphertext: encryptSavPayload(payload),
     }).onConflictDoNothing().returning({ id: savCaseEffectExecutions.id });

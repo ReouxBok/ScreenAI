@@ -1,5 +1,5 @@
 import { caseAskBeforeHandoffEnabled } from "./ask-before-handoff";
-import { smartSensitiveParts } from "./smart/smart-autonomy";
+import { smartSensitivePartsTaken } from "./smart/smart-autonomy";
 import { smartNoRepeatOn } from "./smart-entry-switch";
 import type { SavRetrievalCandidate } from "../request-retrieval";
 import {
@@ -95,6 +95,6 @@ export function buildCaseDecisionContext(input: CaseDecisionContextInput): CaseD
     // SAV-92: only when part of the mail is the team's, so every other context keeps its exact shape.
     ...(teamParts.length ? { teamParts: teamParts.map(row => ({ id: row.id })) } : {}),
     ...((autonomy || smartNoRepeatOn(process.env) && snapshot.admission?.admission === SAV_SMART_ENTRY_ADMISSION) ? { smartNoRepeat: true as const } : {}),
-    ...(autonomy ? { smartAutonomy: true as const, ...(smartSensitiveParts(snapshot) ? { smartSensitiveParts: true as const } : {}) } : {}),
+    ...(autonomy ? { smartAutonomy: true as const, ...(smartSensitivePartsTaken(snapshot, events) ? { smartSensitiveParts: true as const } : {}) } : {}),
   } };
 }
