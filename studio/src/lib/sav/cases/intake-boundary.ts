@@ -13,6 +13,7 @@ import { readSavAgentPause } from "../intake/agent-pause";
 import { acknowledgementCaseContactReaders, readLocalAcknowledgementCase, verifyIntakeAcknowledgementCase, type IntakeAcknowledgementCase } from "../intake/ack-ticket-store";
 import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "../intake/to-validate-rules";
 import { decideCaseAdmission } from "./admission-policy";
+import { customerMailOrder } from "./customer-return";
 import { savV2OwnerHandoverEnabled } from "./owner-handover-config";
 import { isSmartSupportProvenance, savV2EntrySmartOn } from "./smart-entry-switch";
 import { listCaseEvents, openCaseEvent, readCaseByTicket, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
@@ -426,6 +427,8 @@ async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps): 
   const [first] = await db.select({ at: min(savCaseEvents.occurredAt) }).from(savCaseEvents)
     .where(and(eq(savCaseEvents.caseId, target.id), eq(savCaseEvents.kind, "inbound_confirmed")));
   if (!first?.at || message.receivedAt < new Date(first.at)) return { skipped: "before_case" };
+  const olderThanLatest = new Error("SAV_CASE_ACKNOWLEDGEMENT_OLDER_THAN_LATEST");
+  const inboundKey = caseDedupeKey.inbound(message.gmailMessageId);
   const relay: CaseRelayProof = { kind: "acknowledgement_on_case_thread", messageId, intakeRunId: acknowledgement.runId, intakeRunVersion: acknowledgement.runVersion, sourceHash: acknowledgement.sourceHash };
   return relayToCase({ ticketId: target.ticketId, threadId: message.threadId, gmailMessageId: message.gmailMessageId, receivedAt: message.receivedAt, decision: acknowledgement.decision, relay, deps, confirmedTicket: false, attribution: "pending",
     assertFresh: async tx => {
@@ -435,8 +438,22 @@ async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps): 
       if (proof) {
         const current = await readLocalAcknowledgementCase(message, tx);
         if (current?.caseId !== target.id || current.ticketId !== target.ticketId) throw Error("SAV_CASE_INTAKE_NOT_CONFIRMED");
+        if (proof.via === "ticket") {
+          // V2's thread lookup can miss this case. Compare its recorded inbound mails under the ticket lock.
+          const recorded = await tx.select({ key: savCaseEvents.dedupeKey, at: savCaseEvents.occurredAt,
+            mail: { id: savMessages.id, receivedAt: savMessages.receivedAt, createdAt: savMessages.createdAt } }).from(savCaseEvents)
+            .innerJoin(savCases, eq(savCases.id, savCaseEvents.caseId))
+            .leftJoin(savMessages, and(eq(savMessages.gmailMessageId, sql`split_part(${savCaseEvents.dedupeKey}, ':', 2)`),
+              sql`${savMessages.threadId} = any(${savCases.threadIds})`))
+            .where(and(eq(savCaseEvents.caseId, target.id), eq(savCaseEvents.kind, "inbound_confirmed"), eq(savCaseEvents.direction, "customer_inbound")));
+          if (!recorded.some(event => event.key === inboundKey) && recorded.some(event =>
+            event.mail ? customerMailOrder(event.mail, message) > 0 : event.at > message.receivedAt)) throw olderThanLatest;
+        }
       }
-    } });
+    } }).catch(error => {
+      if (error === olderThanLatest) return { skipped: "customer_return_not_consumed" as const };
+      throw error;
+    });
 }
 
 async function relayToCase(input: {

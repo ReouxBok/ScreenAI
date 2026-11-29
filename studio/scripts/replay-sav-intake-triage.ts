@@ -5,8 +5,9 @@
  * From studio/: node_modules/.bin/tsx scripts/replay-sav-intake-triage.ts /abs/private/snapshot.jsonl
  * Each row supplies the captured engine input, policy and complete read results as
  * they were observed, and observed outcomes from the execution ledger and console
- * if available. Outcome evidence must come from the code version being measured.
- * Keep raw provider data outside the repository.
+ * if available. Supply the current run and the businessKey of each confirmed
+ * email_associate effect from the ledger. Outcome evidence must come from the code
+ * version being measured. Keep raw provider data outside the repository.
  */
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -42,7 +43,7 @@ export type TriageReplaySnapshot = {
   labels: z.infer<typeof labels>;
   observed?: z.input<typeof observedOutcome>;
 };
-const receipt = z.object({ kind: z.string(), state: z.string(), ack: z.object({ id: z.string().nullable().optional() }).nullable().optional() });
+const receipt = z.object({ kind: z.string(), state: z.string(), businessKey: z.string().optional(), ack: z.object({ id: z.string().nullable().optional() }).nullable().optional() });
 const observedOutcome = z.object({
   run: z.object({ id: z.uuid(), messageId: z.uuid(), version: z.number().int().positive(), state: z.string(),
     requests: z.array(z.object({ id: z.string(), kind: z.string() })).max(16) }),
@@ -61,20 +62,29 @@ const labels = z.object({
 }).strict();
 const invalid = () => { throw Error("SAV_TRIAGE_REPLAY_INVALID_SNAPSHOT"); };
 
-export function replayTriageObservedOutcome(raw: unknown, messageId: string, label: Pick<z.infer<typeof labels>, "sensitive" | "executionSuperseded">) {
-  const result = { missing: false, creationReceipts: [] as string[], sensitive: 0, currentProjection: false, acknowledgementRelayed: false, toValidateReason: null as string | null };
+export function replayTriageObservedOutcome(raw: unknown, messageId: string, label: Pick<z.infer<typeof labels>, "sensitive" | "executionSuperseded" | "expectedThreadTicketId">) {
+  const result = { missing: false, creationReceipts: [] as string[], sensitive: 0, archived: false, linkedToExpectedThread: false,
+    currentProjection: false, acknowledgementRelayed: false, toValidateReason: null as string | null, simulatedToValidateReason: null as string | null };
   if (raw === undefined) return { ...result, missing: true };
-  const { run, execution, projection } = observedOutcome.parse(raw);
-  if (run.messageId !== messageId || execution && execution.messageId !== messageId) return { ...result, missing: true };
+  const { run, execution: reportedExecution, projection } = observedOutcome.parse(raw);
+  if (run.messageId !== messageId) return { ...result, missing: true };
+  const execution = reportedExecution?.messageId === messageId ? reportedExecution : null;
   const currentProjection = projection?.messageId === messageId && projection.runId === run.id && projection.version === run.version
     && projection.projectedEpoch === projection.epoch ? projection : null;
   result.currentProjection = Boolean(currentProjection);
+  result.archived = currentProjection?.status === "routed_archived";
+  if (label.expectedThreadTicketId) {
+    const key = `email-association:${messageId}:${label.expectedThreadTicketId}`;
+    result.linkedToExpectedThread = execution?.effects.some(effect => effect.kind === "email_associate" && effect.state === "confirmed"
+      && effect.businessKey === key && Boolean(effect.ack?.id)) ?? false;
+  }
   result.acknowledgementRelayed = currentProjection?.view === "completed" && currentProjection.status === "acknowledgement_only"
     || currentProjection?.status === "v2_customer_return";
   if (currentProjection?.view === "to_validate") result.toValidateReason = currentProjection.status;
   const creations = execution?.effects.filter(effect => effect.kind === "ticket_create" && effect.state === "confirmed") ?? [];
   result.creationReceipts = creations.flatMap(effect => effect.ack?.id ? [effect.ack.id] : []);
-  result.missing = !currentProjection || creations.length !== result.creationReceipts.length || Boolean(label.executionSuperseded && !execution);
+  result.missing = !currentProjection || execution !== reportedExecution || creations.length !== result.creationReceipts.length || Boolean(label.executionSuperseded && !execution)
+    || Boolean(label.expectedThreadTicketId && !result.linkedToExpectedThread);
   if (currentProjection?.view === "sensitive") {
     const visible = [...new Map(run.requests.map(request => [request.id, request.kind])).values()];
     for (const expected of label.sensitive) {
@@ -82,37 +92,45 @@ export function replayTriageObservedOutcome(raw: unknown, messageId: string, lab
       if (index !== -1) { visible.splice(index, 1); result.sensitive++; }
     }
   }
-  if (!currentProjection && label.executionSuperseded && execution)
-    result.toValidateReason = intakeExecutionDecisionRoute({ run, progress: execution, rerunUndispatched: true })?.status ?? null;
+  if (label.executionSuperseded && execution)
+    result.simulatedToValidateReason = intakeExecutionDecisionRoute({ run, progress: execution, rerunUndispatched: true })?.status ?? null;
   return result;
 }
 
 export async function replayTriageSnapshots(rows: TriageReplaySnapshot[]) {
   const result = { scanned: rows.length, missingEvidence: 0, missingOutcomeEvidence: 0, toValidate: {} as Record<string, number>, routingUncertain: 0,
-    supportDossiersCreated: 0, archives: 0, customerMailLost: 0, customerMailArchived: 0, sensitiveExpected: 0, sensitiveVisible: 0,
-    expectedThreadLinks: 0, linkedToExpectedThread: 0, otherContactLinks: 0 };
+    supportDossiersCreated: 0, archives: 0, customerMailArchived: 0, sensitiveExpected: 0, sensitiveVisible: 0,
+    expectedThreadLinks: 0, linkedToExpectedThread: 0,
+    simulated: { toValidate: {} as Record<string, number>, routingUncertain: 0, supportDossiersPlanned: 0, archives: 0,
+      customerMailArchived: 0, customerMailLost: 0, linkedToExpectedThread: 0, otherContactLinks: 0 } };
   const creations = new Set<string>();
   const reasons = new Map<string, Set<string>>();
+  const simulatedReasons = new Map<string, Set<string>>();
   for (const row of rows) {
     const messageId = row.input?.message?.id;
     if (!messageId || !row.policy || !row.lookup || !row.contacts || !row.associations || !row.tickets || !row.histories) invalid();
-    const countReason = (reason: string) => {
-      const messages = reasons.get(reason) ?? new Set<string>();
+    const countReason = (counts: typeof reasons, reason: string) => {
+      const messages = counts.get(reason) ?? new Set<string>();
       messages.add(messageId);
-      reasons.set(reason, messages);
+      counts.set(reason, messages);
     };
     const label = labels.parse(row.labels);
     result.sensitiveExpected += label.sensitive.length;
-    const observed = replayTriageObservedOutcome(row.observed, row.input?.message?.id, label);
+    const observed = replayTriageObservedOutcome(row.observed, messageId, label);
     if (observed.missing) result.missingOutcomeEvidence++;
+    if (label.expectedThreadTicketId) result.expectedThreadLinks++;
+    if (observed.linkedToExpectedThread) result.linkedToExpectedThread++;
+    if (observed.archived) {
+      result.archives++;
+      if (label.customer) result.customerMailArchived++;
+    }
     observed.creationReceipts.forEach(receiptId => creations.add(receiptId));
-    if (observed.toValidateReason) countReason(observed.toValidateReason);
+    if (observed.toValidateReason) countReason(reasons, observed.toValidateReason);
     result.sensitiveVisible += observed.sensitive;
     if (label.hold) {
-      if (!observed.currentProjection) countReason(label.hold);
+      countReason(simulatedReasons, label.hold);
       continue;
     }
-    if (label.expectedThreadTicketId) result.expectedThreadLinks++;
     let missing = row.threadTicketId === undefined || row.threadV2Case === undefined;
     const find = <T>(map: Record<string, T>, key: string) => {
       if (!Object.hasOwn(map, key)) { missing = true; throw Error("SAV_TRIAGE_REPLAY_MISSING_READ"); }
@@ -147,7 +165,8 @@ export async function replayTriageSnapshots(rows: TriageReplaySnapshot[]) {
     }, { ...row.policy, toValidate: { ...row.policy.toValidate, ...toValidate, threadTicketLink: undefined,
       threadV2Case: toValidate?.threadV2Case,
       ...(row.crmRetriesExhausted ? { crmRetriesExhausted: true } : {}) } });
-    if (missing || plan.acknowledgementV2 && !observed.acknowledgementRelayed) { result.missingEvidence++; continue; }
+    if (missing) { result.missingEvidence++; continue; }
+    if (plan.acknowledgementV2 && !observed.acknowledgementRelayed && !observed.missing) result.missingOutcomeEvidence++;
     const { disposition } = plan.decision;
     const message = row.input.message;
     const model = savIntakeRoutingAnalysisSchema.safeParse((row.analysis as { routing?: unknown } | undefined)?.routing);
@@ -159,27 +178,31 @@ export async function replayTriageSnapshots(rows: TriageReplaySnapshot[]) {
         supportReply: Boolean(row.policy.quotedMailboxReply || row.input.conversation.data.some(message => message.direction === "outbound")),
         humanContext: Boolean(row.input.humanResolution || row.input.priorRequestReview), v2Case: row.threadV2Case } });
     const archived = route.action === "archive";
-    if (archived) result.archives++;
-    if (archived && label.customer) result.customerMailArchived++;
+    const simulated = result.simulated;
+    if (archived) simulated.archives++;
+    if (archived && label.customer) simulated.customerMailArchived++;
     if (label.customer && (archived || disposition.kind === "no_ticket" && route.action !== "forward"
-      && !plan.acknowledgementV2)) result.customerMailLost++;
-    if (!observed.currentProjection) {
-      if (disposition.kind === "collect_context" && !archived) disposition.reasons.forEach(countReason);
-      if (plan.progress.kind === "supervised_action" && route.action !== "forward") countReason("supervised_action");
-    }
-    if (disposition.kind === "ticket" && disposition.target.operation !== "create") {
+      && !plan.acknowledgementV2)) simulated.customerMailLost++;
+    if (observed.simulatedToValidateReason) countReason(simulatedReasons, observed.simulatedToValidateReason);
+    if (disposition.kind === "collect_context" && !archived) disposition.reasons.forEach(reason => countReason(simulatedReasons, reason));
+    if (plan.progress.kind === "supervised_action" && route.action !== "forward") countReason(simulatedReasons, "supervised_action");
+    if (route.action === "keep" && (disposition.kind === "sender_ticket" || disposition.kind === "ticket" && disposition.target.operation === "create"))
+      simulated.supportDossiersPlanned++;
+    if (route.action === "keep" && disposition.kind === "ticket" && disposition.target.operation !== "create") {
       const { ticketId, contactId } = disposition.target;
-      if (ticketId === label.expectedThreadTicketId) result.linkedToExpectedThread++;
+      if (ticketId === label.expectedThreadTicketId) simulated.linkedToExpectedThread++;
       const sender = message.fromEmail.trim().toLowerCase();
       if (!Object.values(row.lookup).some(read => read.status === "complete" &&
         read.data.some(contact => contact.id === contactId && contact.emails.some(email => email.trim().toLowerCase() === sender))))
-        result.otherContactLinks++;
+        simulated.otherContactLinks++;
     }
   }
   result.supportDossiersCreated = creations.size;
-  result.routingUncertain = reasons.get("routing_uncertain")?.size ?? 0;
-  reasons.delete("routing_uncertain");
-  result.toValidate = Object.fromEntries([...reasons].sort(([a], [b]) => a.localeCompare(b)).map(([reason, messages]) => [reason, messages.size]));
+  for (const [summary, counts] of [[result, reasons], [result.simulated, simulatedReasons]] as const) {
+    summary.routingUncertain = counts.get("routing_uncertain")?.size ?? 0;
+    counts.delete("routing_uncertain");
+    summary.toValidate = Object.fromEntries([...counts].sort(([a], [b]) => a.localeCompare(b)).map(([reason, messages]) => [reason, messages.size]));
+  }
   return result;
 }
 
