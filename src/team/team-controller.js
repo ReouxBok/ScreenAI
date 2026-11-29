@@ -1,0 +1,421 @@
+// team-controller.js — The « Limova » connection's rules: the person's approval on this
+// device, autonomy, pause, take-over and « Tout arrêter » (TEAM-724, DEL-2348).
+//
+// The socket (device-socket.js) hands every `call`, `set_autonomy` and
+// `browser_control` to this controller. The controller decides, the engine
+// (browser-engine.js) acts:
+//
+// - paused: every call answers `paused`; the person resumes from Charly's side panel
+//   (« Reprendre »);
+// - taken over (« Prendre la main »): new calls are held (`progress` `taken_over`) and
+//   run in order on « Rendre la main »; a call still held at its deadline answers
+//   `taken_over`;
+// - otherwise reads run at once, and actions run once the person's level allows them.
+//   The engine still checks every action (sensitive fields, blocked sites, stale ids).
+//   `browser.press_key` and `browser.upload` are actions like the others (Enter on
+//   « Payer » is `pay`); a key pressed on the focused element names no element;
+// - « Tout arrêter » cancels running and held calls (`paused`), sets paused and sends
+//   `state`.
+//
+// The person approves on this device, in the extension's own window (approvals.js).
+// Before an action or `browser.request_tab` that the level set by the server requires
+// (`needsDeviceApproval`, judged on the stricter of the server's and the extension's
+// readings), the window asks, with `progress` `waiting_approval`; « Refuser » answers
+// `denied_by_owner`, no answer `approval_timeout`. « Accès complet » asks nothing. A
+// payment is refused at every level (`payment_confirmation_required`, Reouven
+// 2026-11-29: Limova pays nothing yet). The window lists every step and the whole text
+// that will be typed. After « Autoriser », the element is read again: a stricter
+// reading, or a change in what the window showed (the element renamed, another site),
+// asks again. `browser.request_tab` names the tab before asking, and joins that very
+// tab only if it is still on that page. The Limova api also sends `needs_approval: true`
+// when it wants the person's yes (a page warned of hidden instructions in that turn, or
+// its own level; never at « Accès complet »): the window then asks whatever the level,
+// before an action, `browser.request_tab`, `browser.open_tab` or `browser.navigate`. It
+// can only add a question, never remove one. The model's own words (`reason`) are shown
+// as the agent's.
+//
+// `set_autonomy` applies at once, in both directions (only the signed-in owner can send
+// it, from the Limova app). It sends `state` before answering and never resumes a paused
+// app.
+
+import { DEFAULT_AUTONOMY, isAutonomyLevel } from './products.js';
+import {
+  classifyAction, isPaymentClass, needsDeviceApproval, readServerRisk, stricterRisk, toolKind
+} from './risk.js';
+import { BATCH_MAX_STEPS, toolError } from './browser-engine.js';
+
+const DEFAULT_READ_DEADLINE_MS = 40_000;
+const DEFAULT_ACTION_DEADLINE_MS = 115_000;
+// What the approval window shows (DEL-2348): every step (a batch has at most
+// BATCH_MAX_STEPS), names cut at APPROVAL_MAX_TEXT, the text to type in full (the
+// engine caps it at 5000 characters).
+const APPROVAL_MAX_TEXT = 120;
+// Invisible format characters (bidi overrides, zero-width) never reach the window.
+const FORMAT_CHARACTERS = /\p{Cf}/gu;
+// Control characters, except the tab and the line break a typed text may hold.
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000B-\u001F\u007F]/g;
+// A reading still changing after this many « Autoriser » ends the call.
+const APPROVAL_MAX_ROUNDS = 3;
+// `browser.request_tab` hands the person's own tab to the agent: risky by itself.
+const ACCESS_RISK = Object.freeze({ risk: 'risky', reason: null });
+// The reads the api may ask the person about (`needs_approval`), and what the window says.
+const ASKED_READ_STEPS = Object.freeze({ 'browser.open_tab': 'open', 'browser.navigate': 'navigate' });
+const NO_RISK = Object.freeze({ risk: 'write', reason: null });
+
+function hostOf(url) {
+  try {
+    return new URL(String(url || '')).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+// What the window shows before a page opens: its address, or back, forward or reload.
+function readApprovalStep(call) {
+  const args = call.args || {};
+  const action = args.url ? ASKED_READ_STEPS[call.tool] : String(args.action || 'navigate');
+  return { kind: 'action', domain: hostOf(args.url), steps: [{ action, target: approvalText(args.url || ''), value: '', key: '', files: 0 }] };
+}
+
+function approvalText(value) {
+  const text = String(value ?? '').replace(FORMAT_CHARACTERS, '').replace(/\s+/g, ' ').trim();
+  return text.length > APPROVAL_MAX_TEXT ? `${text.slice(0, APPROVAL_MAX_TEXT - 1)}…` : text;
+}
+
+// The text that will be typed, whole, with its line breaks.
+function typedText(value) {
+  return String(value ?? '').replace(FORMAT_CHARACTERS, '').replace(CONTROL_CHARACTERS, '');
+}
+
+function approvalStep(step) {
+  return {
+    action: step.action,
+    target: approvalText(step.element?.name || step.target),
+    value: step.action === 'fill' ? typedText(step.value) : step.action === 'select' ? approvalText(step.option) : '',
+    key: step.action === 'key' ? String(step.key || '') : '',
+    files: step.action === 'upload' && Array.isArray(step.files) ? step.files.length : 0
+  };
+}
+
+// The steps the person approves, in order: a batch's steps, or the one action.
+function approvalSteps(call, plan) {
+  const args = call.args || {};
+  const steps = plan.kind === 'batch'
+    ? plan.steps
+    : [{ ...args, action: String(call.tool).replace('browser.', '').replace('press_key', 'key'), element: plan.element }];
+  return { steps: steps.slice(0, BATCH_MAX_STEPS).map(approvalStep) };
+}
+
+// What the window shows about an action: its site and its steps.
+function approvalView(call, plan) {
+  return { domain: plan.domain || '', ...approvalSteps(call, plan) };
+}
+
+function sameView(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+// Does `next` ask for more than `current` (riskier, or a weightier reason)?
+function isStricter(current, next) {
+  const merged = stricterRisk(current, next);
+  return merged.risk !== current.risk || merged.reason !== current.reason;
+}
+
+export function createTeamController({
+  product,
+  initial = {},
+  store,
+  browser,
+  // approvals.js manager: the person's yes or no in the extension's window.
+  approvals = null,
+  timers = globalThis,
+  now = () => Date.now(),
+  onStateChange = () => {},
+  onBusyChange = () => {}
+}) {
+  const state = {
+    autonomy: isAutonomyLevel(initial.autonomy) ? initial.autonomy : DEFAULT_AUTONOMY,
+    paused: initial.paused === true,
+    control: 'agent'
+  };
+  const running = new Map();
+  const held = [];
+  let socket = null;
+
+  function getState() {
+    return { ...state };
+  }
+
+  function sendState() {
+    socket?.sendState?.();
+    onStateChange(getState());
+  }
+
+  function busyChanged() {
+    onBusyChange({ running: running.size, held: held.length, control: state.control });
+    Promise.resolve(browser?.setGroupTitle?.(running.size > 0)).catch(() => {});
+  }
+
+  function deadlineOf(call, kind) {
+    const deadline = Number(call.deadline_ms);
+    if (Number.isFinite(deadline) && deadline > now()) return deadline;
+    return now() + (kind === 'read' ? DEFAULT_READ_DEADLINE_MS : DEFAULT_ACTION_DEADLINE_MS);
+  }
+
+  // Ask on the device; anything but « Autoriser » is the call's answer.
+  // `deadlineKind`: the call's own kind, so a read (`browser.open_tab`) waits no longer
+  // than the server waits for a read.
+  async function approveOnDevice(call, ctx, signal, risk, details, forced = false, deadlineKind = 'action') {
+    if (!forced && !needsDeviceApproval(state.autonomy, risk)) return null;
+    ctx.progress?.('waiting_approval');
+    const outcome = approvals
+      ? await approvals.request({
+        productId: product.id,
+        productLabel: product.label,
+        productColor: product.color,
+        reason: risk.reason,
+        ...details
+      }, { deadlineMs: deadlineOf(call, deadlineKind), signal })
+      : { decision: 'deny' };
+    if (outcome.decision === 'approve') {
+      return state.paused || signal.aborted ? toolError('paused', 'Paused by the person.') : null;
+    }
+    if (outcome.decision === 'deny') return toolError('denied_by_owner', 'The person refused on this device.');
+    if (outcome.decision === 'timeout') return toolError('approval_timeout', 'The person did not answer in time.');
+    return toolError('paused', 'Stopped by the person.');
+  }
+
+  // The tab is named before asking; after « Autoriser », that very tab joins
+  // the group, only if it is still on the page the person saw.
+  async function requestTabOnDevice(call, ctx, signal) {
+    const found = await browser.findActiveTab();
+    if (found.error) return found.error;
+    const refused = await approveOnDevice(call, ctx, signal, stricterRisk(readServerRisk(call.args || {}), ACCESS_RISK), {
+      kind: 'request_tab',
+      domain: found.domain || '',
+      explanation: approvalText(call.args?.reason)
+    }, isAsked(call));
+    if (refused) return refused;
+    return await browser.adoptTab(found.tab.id, true, { expectedUrl: found.tab.url || '' });
+  }
+
+  // An approval can wait up to 90 s. After « Autoriser » the element is read
+  // again; a stricter reading (it now pays, sends, deletes…), or anything the window
+  // showed that changed (an element renamed, another site), asks again.
+  async function approveActionOnDevice(call, ctx, signal, firstPlan, firstRisk) {
+    const args = call.args || {};
+    let plan = firstPlan;
+    let risk = firstRisk;
+    const forced = isAsked(call);
+    for (let round = 0; round < APPROVAL_MAX_ROUNDS; round += 1) {
+      if (isPaymentClass(risk)) return { error: paymentRefused() };
+      const asked = forced || needsDeviceApproval(state.autonomy, risk);
+      const shown = approvalView(call, plan);
+      const refused = await approveOnDevice(call, ctx, signal, risk, { kind: 'action', ...shown }, forced);
+      if (refused) return { error: refused };
+      if (!asked) return { plan };
+      const again = await browser.prepareAction(call.tool, args);
+      if (again.error) return { error: again.error };
+      const next = stricterRisk(readServerRisk(args), again.plan.local || classifyAction(call.tool, again.plan.element || {}));
+      plan = again.plan;
+      if (!isStricter(risk, next) && sameView(shown, approvalView(call, plan))) return { plan };
+      risk = stricterRisk(risk, next);
+    }
+    return { error: toolError('stale_snapshot', 'The page kept changing while the person decided. Read it again.') };
+  }
+
+  // Limova pays nothing yet, at any level.
+  function paymentRefused() {
+    return toolError('payment_confirmation_required', 'Limova does not pay or buy anything yet: the person finishes it.');
+  }
+
+  // The Limova api wants the person's yes for this call (`needs_approval`).
+  function isAsked(call) {
+    return call.args?.needs_approval === true;
+  }
+
+  async function execute(call, ctx, signal) {
+    const kind = toolKind(call.tool);
+    const args = call.args || {};
+    if (kind === 'read') {
+      if (isAsked(call) && ASKED_READ_STEPS[call.tool]) {
+        const refused = await approveOnDevice(call, ctx, signal, NO_RISK, readApprovalStep(call), true, 'read');
+        if (refused) return refused;
+      }
+      return await browser.runRead(call.tool, args, { signal, busy: true });
+    }
+
+    if (kind === 'access') {
+      if (typeof args.reason !== 'string' || !args.reason.trim() || args.reason.length > 200) {
+        return toolError('invalid_args', 'reason must be 1 to 200 characters');
+      }
+      if (state.paused || signal.aborted) return toolError('paused', 'Paused by the person.');
+      return await requestTabOnDevice(call, ctx, signal);
+    }
+
+    // Actions: check, judge, ask as the person's level requires, then act.
+    const prepared = await browser.prepareAction(call.tool, args);
+    if (prepared.error) return prepared.error;
+    const { plan } = prepared;
+    // The engine reads each action (a batch: the strictest of its steps).
+    const local = plan.local || classifyAction(call.tool, plan.element || {});
+    const approved = await approveActionOnDevice(call, ctx, signal, plan, stricterRisk(readServerRisk(args), local));
+    if (approved.error) return approved.error;
+    return await browser.executeAction(approved.plan, { signal, busy: true });
+  }
+
+  async function run(call, ctx) {
+    const abort = new AbortController();
+    let cancel;
+    const cancelled = new Promise(resolve => {
+      cancel = () => {
+        abort.abort();
+        resolve(toolError('paused', 'Stopped by the person.'));
+      };
+    });
+    running.set(call.call_id, { cancel });
+    busyChanged();
+    try {
+      return await Promise.race([
+        execute(call, ctx, abort.signal).catch(error => toolError('internal', String(error?.message || 'internal').slice(0, 200))),
+        cancelled
+      ]);
+    } finally {
+      running.delete(call.call_id);
+      busyChanged();
+    }
+  }
+
+  function hold(call, ctx) {
+    return new Promise(resolve => {
+      const item = { call, ctx, resolve, timer: null };
+      const kind = toolKind(call.tool);
+      item.timer = timers.setTimeout(() => {
+        const index = held.indexOf(item);
+        if (index >= 0) held.splice(index, 1);
+        busyChanged();
+        resolve(toolError('taken_over', 'The person is driving the browser. Ask them to hand back with « Rendre la main ».'));
+      }, Math.max(0, deadlineOf(call, kind) - now()));
+      held.push(item);
+      ctx.progress?.('taken_over');
+      busyChanged();
+    });
+  }
+
+  async function drainHeld() {
+    while (held.length) {
+      if (state.control === 'owner') return;
+      if (state.paused) {
+        for (const item of held.splice(0)) {
+          timers.clearTimeout(item.timer);
+          item.resolve(toolError('paused', 'Limova is paused in this browser.'));
+        }
+        busyChanged();
+        return;
+      }
+      const item = held.shift();
+      timers.clearTimeout(item.timer);
+      busyChanged();
+      item.resolve(await run(item.call, item.ctx));
+    }
+  }
+
+  async function handleCall(call, ctx = {}) {
+    if (!toolKind(call.tool)) return toolError('unsupported', `This version does not know ${String(call.tool).slice(0, 60)}.`);
+    if (state.paused) return toolError('paused', 'Limova is paused in this browser.');
+    if (state.control === 'owner') return hold(call, ctx);
+    return run(call, ctx);
+  }
+
+  async function applyAutonomy(level) {
+    // Apply and announce before persisting: two quick changes must each send their own
+    // `state` before their own answer, never the other one's level.
+    state.autonomy = level;
+    sendState();
+    await store?.update(product.id, { autonomy: level }).catch(() => null);
+  }
+
+  // From the Limova app: applied at once, either way, without a window.
+  async function handleSetAutonomy(message) {
+    const level = message?.autonomy;
+    if (!isAutonomyLevel(level)) return { status: 'rejected' };
+    if (level !== state.autonomy) await applyAutonomy(level);
+    return { status: 'applied' };
+  }
+
+  function takeOver() {
+    if (state.control !== 'owner') {
+      state.control = 'owner';
+      sendState();
+      busyChanged();
+    }
+    return { status: 'applied', control: state.control, paused: state.paused };
+  }
+
+  function handBack() {
+    if (state.control !== 'agent') {
+      state.control = 'agent';
+      sendState();
+      busyChanged();
+      drainHeld();
+    }
+    return { status: 'applied', control: state.control, paused: state.paused };
+  }
+
+  function stopAll() {
+    state.paused = true;
+    for (const entry of [...running.values()]) entry.cancel();
+    for (const item of held.splice(0)) {
+      timers.clearTimeout(item.timer);
+      item.resolve(toolError('paused', 'Stopped by the person.'));
+    }
+    store?.update(product.id, { paused: true }).catch(() => null);
+    sendState();
+    busyChanged();
+    return { status: 'applied', control: state.control, paused: true };
+  }
+
+  function resume() {
+    if (!state.paused) return getState();
+    state.paused = false;
+    store?.update(product.id, { paused: false }).catch(() => null);
+    sendState();
+    drainHeld();
+    return getState();
+  }
+
+  function handleBrowserControl(message) {
+    switch (message?.action) {
+      case 'take_over': return takeOver();
+      case 'hand_back': return handBack();
+      case 'stop_all': return stopAll();
+      default: return { status: 'rejected', control: state.control, paused: state.paused };
+    }
+  }
+
+  // The connection is going away (Déconnecter, 4401): nothing may keep running.
+  function dispose() {
+    for (const entry of [...running.values()]) entry.cancel();
+    for (const item of held.splice(0)) {
+      timers.clearTimeout(item.timer);
+      item.resolve(toolError('paused', 'Disconnected.'));
+    }
+    socket = null;
+    busyChanged();
+  }
+
+  return {
+    product,
+    getState,
+    attachSocket(next) { socket = next; },
+    handleCall,
+    handleSetAutonomy,
+    handleBrowserControl,
+    takeOver,
+    handBack,
+    stopAll,
+    resume,
+    dispose,
+    counts: () => ({ running: running.size, held: held.length })
+  };
+}
