@@ -1,6 +1,6 @@
 # Essai local GPT Live en français
 
-La version candidate est **2.2.66**. Elle conserve **GPT Live 1.1**, la voix **marin** et une consigne de français de France. Le moteur de raisonnement associé reste celui du proxy.
+La version candidate est **2.2.67**. Elle conserve **GPT Live 1.1**, la voix **marin** et une consigne de français de France. Le moteur de raisonnement associé reste celui du proxy.
 
 ## Préparation
 
