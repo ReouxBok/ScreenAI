@@ -1,8 +1,10 @@
 import { createSavKnowledgeVectorIndex, SAV_RETRIEVAL_EMBEDDING_DIMENSION } from "../../request-retrieval-db";
-import { retrieveSavKnowledgeByRequest, savCustomerProcedureSteps, savRetrievalCardSizeFixOn, type SavRetrievalBackend, type SavRequestRetrievalResult } from "../../request-retrieval";
-import type { SmartKnowledgePort, SmartKnowledgeResult } from "./smart-agent";
+import { retrieveSavKnowledgeByRequest, savCustomerProcedureSteps, savRetrievalCardSizeFixOn, SAV_RETRIEVAL_LIMITS, type SavRetrievalBackend, type SavRetrievalCandidate, type SavRequestRetrievalResult } from "../../request-retrieval";
+import type { SmartKnowledgePort } from "./smart-agent";
 import type { SmartSource } from "./smart-checks";
 import type { SmartEmbedPort } from "./smart-model";
+import { smartLiveSearchPrecisionOn } from "../../smart-search-precision";
+import type { SmartLiveSearch } from "./smart-live-search";
 
 /*
  * Agent SAV intelligent, lot C (20/11): the knowledge of one turn through the EXISTING search, unchanged (`retrieveSavKnowledgeByRequest` and the
@@ -14,6 +16,22 @@ import type { SmartEmbedPort } from "./smart-model";
 /** The search requests of a reading: each need's search words (its ask when it has none), bounded like V1's. */
 export function smartRetrievalRequests(needs: Parameters<SmartKnowledgePort>[0]) {
   return needs.map(need => ({ id: need.id, summary: (need.search?.trim() || need.ask.trim()).slice(0, 600) })).filter(request => request.summary.length >= 3);
+}
+
+export function preciseSmartRetrievalInput(needs: Parameters<SmartKnowledgePort>[0], fallback?: string) {
+  const requests = needs.flatMap(need => {
+    const summary = need.search?.trim().slice(0, 600) ?? "";
+    return summary.length >= 3 ? [{ id: need.id, summary }] : [];
+  });
+  let fallbackRequestId: string | undefined;
+  if (fallback && fallback.length >= 3 && requests.length < SAV_RETRIEVAL_LIMITS.requests) {
+    const missing = needs.find(need => !requests.some(request => request.id === need.id));
+    if (missing) {
+      fallbackRequestId = requests.length ? missing.id : undefined;
+      requests.push({ id: missing.id, summary: fallback });
+    }
+  }
+  return { requests, smartPrecision: { fallback, fallbackRequestId } };
 }
 
 /** The cards of a retrieval result, with the needs each one was found for (a card of need A never supports need B). */
@@ -34,28 +52,58 @@ export function smartRetrievalCodes(result: SavRequestRetrievalResult): string[]
     ...result.alerts.map(alert => alert.code)])].slice(0, 30);
 }
 
-/** The production port: the existing index and search, the query embedding through `embed` (the shadow's ledger). */
-export function smartDbKnowledge(deps: Readonly<{ now: () => Date; embed: SmartEmbedPort }>): SmartKnowledgePort {
+type SmartDbSearchOptions = Readonly<{ now: () => Date; embed: SmartEmbedPort; precision?: boolean; fallback?: string; compact?: boolean;
+  env?: Readonly<Record<string, string | undefined>>;
+}>;
+
+export function smartDbRetrievalBackend(deps: SmartDbSearchOptions, now: Date): SavRetrievalBackend {
+  const index = createSavKnowledgeVectorIndex({ locale: "fr-FR", audience: "support", now, compact: deps.compact ?? !deps.precision, precision: deps.precision });
+  return {
+    readRevision: () => index.readRevision(),
+    async search(queries, limit) {
+      if (!queries.length) return [];
+      if (!(await index.available())) return queries.map(() => []);
+      const embedded = await deps.embed(queries);
+      if (embedded.status !== "ok") throw Error(`SMART_EMBED_${embedded.problem}`);
+      if (embedded.vectors.some(vector => vector.length !== SAV_RETRIEVAL_EMBEDDING_DIMENSION)) throw Error("SMART_EMBED_INVALID");
+      return index.searchByVectors(queries, embedded.vectors, limit);
+    },
+  };
+}
+
+/** The production index and search, with query embedding through the caller's port. */
+export function searchSmartKnowledge(backend: SavRetrievalBackend, scope: { locale: string; audience: "support" | "lead"; now: Date },
+  options: { precision?: boolean; fallback?: string } = {}): SmartLiveSearch {
   return async needs => {
-    const requests = smartRetrievalRequests(needs);
-    if (!requests.length) return { status: "ok", sources: [], codes: ["no_searchable_need"] } satisfies SmartKnowledgeResult;
-    const now = deps.now(), index = createSavKnowledgeVectorIndex({ locale: "fr-FR", audience: "support", now, compact: true });
-    const backend: SavRetrievalBackend = {
-      readRevision: () => index.readRevision(),
+    const plan = options.precision ? preciseSmartRetrievalInput(needs, options.fallback) : { requests: smartRetrievalRequests(needs) };
+    if (!plan.requests.length) return { status: "ok", sources: [], cards: [], codes: ["no_searchable_need"] };
+    const keyOf = (card: Pick<SavRetrievalCandidate, "id" | "contentVersionId">) => `${card.id}:${card.contentVersionId}`;
+    const returned = new Map<string, SavRetrievalCandidate>();
+    const result = await retrieveSavKnowledgeByRequest({ ...plan, ...scope }, {
+      readRevision: () => backend.readRevision(),
       async search(queries, limit) {
-        if (!queries.length) return [];
-        if (!(await index.available())) return queries.map(() => []);
-        const embedded = await deps.embed(queries);
-        if (embedded.status !== "ok") throw Error(`SMART_EMBED_${embedded.problem}`);
-        if (embedded.vectors.some(vector => vector.length !== SAV_RETRIEVAL_EMBEDDING_DIMENSION)) throw Error("SMART_EMBED_INVALID");
-        return index.searchByVectors(queries, embedded.vectors, limit);
+        const batches = await backend.search(queries, limit);
+        for (const batch of batches) for (const card of batch) returned.set(keyOf(card), card);
+        return batches;
       },
-    };
+    });
+    const sources = smartSourcesOf(result);
+    return { status: result.revision === null ? "unavailable" : "ok", sources, codes: smartRetrievalCodes(result),
+      cards: result.sources.flatMap(source => {
+        const card = returned.get(keyOf(source));
+        return card ? [card] : [];
+      }) };
+  };
+}
+
+export function smartDbKnowledge(deps: SmartDbSearchOptions): SmartKnowledgePort {
+  const options = { ...deps, precision: deps.precision ?? smartLiveSearchPrecisionOn(deps.env) };
+  return async needs => {
     try {
-      const result = await retrieveSavKnowledgeByRequest({ requests, locale: "fr-FR", audience: "support", now }, backend);
-      return { status: result.revision === null ? "unavailable" : "ok", sources: smartSourcesOf(result), codes: smartRetrievalCodes(result) };
-    } catch {
-      return { status: "unavailable", sources: [], codes: ["search_failed"] };
-    }
+      const now = deps.now();
+      if (!smartRetrievalRequests(needs).length) return { status: "ok", sources: [], codes: ["no_searchable_need"] };
+      const { status, sources, codes } = await searchSmartKnowledge(smartDbRetrievalBackend(options, now), { locale: "fr-FR", audience: "support", now }, options)(needs);
+      return { status, sources, codes };
+    } catch { return { status: "unavailable", sources: [], codes: ["search_failed"] }; }
   };
 }

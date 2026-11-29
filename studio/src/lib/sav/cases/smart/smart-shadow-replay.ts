@@ -248,7 +248,7 @@ async function runSmartReplayPassUnsafe(deps: SmartReplayDeps, config: Exclude<S
     let turn: SmartTurnResult;
     try {
       const play = () => runSmartTurn({ subject: mail.subject, body: mail.body, thread: mail.thread },
-        { model: modelPort, knowledge: (deps.knowledge ?? (embed => smartDbKnowledge({ now: deps.now, embed })))(embedPort), maxInputBytes: cap, today: day,
+        { model: modelPort, knowledge: (deps.knowledge ?? (embed => smartDbKnowledge({ now: deps.now, embed, env })))(embedPort), maxInputBytes: cap, today: day,
           academy: deps.academy ?? getAcademyTools(), recordOwn: false, maxExchanges: smartMaxExchanges(env), ...smartCommercialSet(turnEnv), ...(noRepeat ? { noRepeat } : {}) });
       // `card_size_fix`: forced on for this turn's async work only (AsyncLocalStorage), never for a concurrent request.
       turn = flags.includes("card_size_fix") ? await runWithSavRetrievalCardSizeFix(true, play) : await play();

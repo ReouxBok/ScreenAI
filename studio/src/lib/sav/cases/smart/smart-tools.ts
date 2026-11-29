@@ -29,7 +29,7 @@ import type { AcademyTool, AcademyToolResult } from "./tools/academy";
 export const SMART_SEARCH_TRANSIENT_CODES: readonly string[] = Object.freeze(["knowledge_search_unavailable", "search_failed"]);
 export async function smartSearchWithRetry(port: SmartKnowledgePort, needs: Parameters<SmartKnowledgePort>[0]): Promise<SmartKnowledgeResult> {
   const first = await port(needs);
-  if (first.status === "ok" || !first.codes.some(code => SMART_SEARCH_TRANSIENT_CODES.includes(code))) return first;
+  if (first.status === "ok" || first.initialSearchUnavailable || !first.codes.some(code => SMART_SEARCH_TRANSIENT_CODES.includes(code))) return first;
   const second = await port(needs);
   return { ...second, codes: [...new Set([...second.codes, "search_retried"])] };
 }

@@ -1,4 +1,5 @@
 import "server-only";
+import { randomUUID } from "node:crypto";
 import { like } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savSyncState } from "@/db/schema";
@@ -107,25 +108,32 @@ export function readSmartBenchSelfTestConcurrency(env: Env): number | null {
   return value >= 1 && value <= SAV_SMART_BENCH_SELFTEST_MAX_CONCURRENCY ? value : null;
 }
 
+const smartBenchRunId = (env: Env) => {
+  const value = env[SAV_SMART_BENCH_SELFTEST_ID_ENV] ?? "";
+  return RUN_ID.test(value) ? value : null;
+};
+function readBenchInteger(env: Env, name: string, fallback: number, max: number) {
+  const raw = env[name];
+  if (raw === undefined) return fallback;
+  const value = INTEGER.test(raw) ? Number(raw) : NaN;
+  return value >= 1 && value <= max ? value : null;
+}
+const smartBenchCap = (env: Env) =>
+  readBenchInteger(env, SAV_SMART_BENCH_SELFTEST_CAP_ENV, SAV_SMART_BENCH_SELFTEST_DEFAULT_CAP_MICRO_USD, SAV_SMART_BENCH_SELFTEST_MAX_CAP_MICRO_USD);
+
 export function readSmartBenchSelfTestConfig(env: Env): SmartBenchSelfTestConfig {
   if (env[SAV_SMART_BENCH_SELFTEST_ENV] !== "run") return { mode: "off" };
-  const runId = env[SAV_SMART_BENCH_SELFTEST_ID_ENV] ?? "";
-  if (!RUN_ID.test(runId)) return { mode: "refused", reason: "id_invalid" };
+  const runId = smartBenchRunId(env);
+  if (!runId) return { mode: "refused", reason: "id_invalid" };
   const agent = env[SAV_SMART_BENCH_SELFTEST_AGENT_ENV] ?? "both";
   if (agent !== "current" && agent !== "new" && agent !== "both" && agent !== "search" && agent !== "real") return { mode: "refused", reason: "agent_invalid" };
-  const integer = (name: string, fallback: number, max: number) => {
-    const raw = env[name];
-    if (raw === undefined) return fallback;
-    const value = INTEGER.test(raw) ? Number(raw) : NaN;
-    return value >= 1 && value <= max ? value : null;
-  };
-  const batch = integer(SAV_SMART_BENCH_SELFTEST_BATCH_ENV, SAV_SMART_BENCH_SELFTEST_DEFAULT_BATCH, SAV_SMART_BENCH_SELFTEST_MAX_BATCH);
+  const batch = readBenchInteger(env, SAV_SMART_BENCH_SELFTEST_BATCH_ENV, SAV_SMART_BENCH_SELFTEST_DEFAULT_BATCH, SAV_SMART_BENCH_SELFTEST_MAX_BATCH);
   if (batch === null) return { mode: "refused", reason: "batch_invalid" };
-  const capMicroUsd = integer(SAV_SMART_BENCH_SELFTEST_CAP_ENV, SAV_SMART_BENCH_SELFTEST_DEFAULT_CAP_MICRO_USD, SAV_SMART_BENCH_SELFTEST_MAX_CAP_MICRO_USD);
+  const capMicroUsd = smartBenchCap(env);
   if (capMicroUsd === null) return { mode: "refused", reason: "cap_invalid" };
   const set = env[SAV_SMART_BENCH_SELFTEST_SET_ENV] ?? "base";
   if (!(SAV_SMART_BENCH_SELFTEST_SETS as readonly string[]).includes(set)) return { mode: "refused", reason: "set_invalid" };
-  const passes = integer(SAV_SMART_BENCH_SELFTEST_PASSES_ENV, 1, 2);
+  const passes = readBenchInteger(env, SAV_SMART_BENCH_SELFTEST_PASSES_ENV, 1, 2);
   if (passes === null) return { mode: "refused", reason: "passes_invalid" };
   if (readSmartBenchSelfTestConcurrency(env) === null) return { mode: "refused", reason: "concurrency_invalid" };
   return { mode: "run", runId, agents: agent === "both" ? ["current", "new"] : [agent], batch, capMicroUsd, set: set as SmartBenchSelfTestSet, passes: passes as SmartBenchPass };
@@ -138,6 +146,81 @@ export const smartBenchEmbedsPerTurn = (agent: SmartBenchAgentName) => (smartBen
 /** One item per (pass, agent, conversation); pass 1 keeps the historical key, pass 2 has its own (`:p2`), so it is claimed and paid separately. */
 export const smartBenchItem = (runId: string, agent: SmartBenchAgentName, conversationId: string, pass: SmartBenchPass = 1) =>
   `${runId}:${agent}:${conversationId}${pass === 1 ? "" : `:p${pass}`}`;
+
+/** Counts both transports against the claimed amount, using measured model usage when available. */
+function createSmartBenchMeter(options: {
+  maxCalls: number; maxEmbeds: number; worst: number; prices: NonNullable<ReturnType<typeof smartPrices>>;
+  inputCap: number; left: () => number; network?: CaseV2Network; overrun?: () => boolean; onOverrun?: () => void;
+}) {
+  const { maxCalls, maxEmbeds, worst, prices, inputCap, left } = options;
+  let cost = 0, calls = 0, embeds = 0, pendingModelCalls = 0, meterStop: string | null = null;
+  let closed = false;
+  const send = options.network ?? ((url, init) => fetch(url, init));
+  const meter: CaseV2Network = async (url, init) => {
+    const timeout = Math.min(CALL_MAX_MS, left() - CALL_MARGIN_MS);
+    // A measured cost above a conversation's reservation (in parallel): no other in-flight conversation sends another call either.
+    if (closed || options.overrun?.() || cost > worst) { meterStop ??= "money_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_MONEY_BUDGET" }); }
+    // Search only: a query embedding is its own budget (count and reservation), costed at V2's embedding reservation, never a model call.
+    if (url.includes(":batchEmbedContents")) {
+      if (embeds >= maxEmbeds) { meterStop ??= "call_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_CALL_BUDGET" }); }
+      if (timeout < CALL_MIN_MS) { meterStop ??= "deadline"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_DEADLINE" }); }
+      if (cost + prices.embeddingReserve > worst) { meterStop ??= "money_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_MONEY_BUDGET" }); }
+      embeds += 1; cost += prices.embeddingReserve;
+      return send(url, { ...init, signal: AbortSignal.timeout(timeout) });
+    }
+    if (calls >= maxCalls) { meterStop ??= "call_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_CALL_BUDGET" }); }
+    if (timeout < CALL_MIN_MS) { meterStop ??= "deadline"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_DEADLINE" }); }
+    if (cost + prices.modelReserve > worst) { meterStop ??= "money_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_MONEY_BUDGET" }); }
+    const bodyBytes = typeof init.body === "string" ? Buffer.byteLength(init.body, "utf8") : init.body == null ? 0 : Number.POSITIVE_INFINITY;
+    if (bodyBytes > inputCap) return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_INPUT_TOO_LARGE" });
+    calls += 1;
+    pendingModelCalls += 1;
+    try {
+      let response: Response;
+      try { response = await send(url, { ...init, signal: AbortSignal.timeout(timeout) }); }
+      catch (error) { cost += prices.modelReserve; throw error; }
+      if (!response.ok) { cost += response.status >= 500 || response.status === 408 || response.status === 429 ? prices.modelReserve : 0; return response; }
+      const json = await response.json().catch(() => null) as { usageMetadata?: unknown } | null;
+      cost += prices.modelCost(smartUsageOf(json?.usageMetadata));
+      if (cost > worst) options.onOverrun?.();
+      return json === null ? new Response("not json", { status: 200 }) : Response.json(json);
+    } finally {
+      pendingModelCalls -= 1;
+    }
+  };
+  return {
+    network: meter, get cost() { return cost; }, get calls() { return calls; }, get stopped() { return meterStop; },
+    close() {
+      closed = true;
+      // Embeddings are charged on dispatch. Use the reserve for model calls still awaiting usage.
+      return cost + pendingModelCalls * prices.modelReserve;
+    },
+  };
+}
+
+/** Uses the configured bench run's atomic ledger. Only the reservation and its cost are kept. */
+export async function withSmartBenchSearchBudget<T>(questions: number, run: (network: CaseV2Network) => Promise<T>,
+  env: Env = process.env, now = () => new Date()): Promise<T> {
+  const scope = smartBenchRunId(env), capMicroUsd = smartBenchCap(env);
+  const prices = smartPrices(env), at = now(), inputCap = smartInputCap(env, at);
+  if (!scope || capMicroUsd === null || !prices || inputCap === null) throw Error("SAV_SMART_BENCH_BUDGET_UNAVAILABLE");
+  const maxCalls = questions * SAV_SMART_MAX_MODEL_CALLS, maxEmbeds = questions * smartBenchEmbedsPerTurn("search");
+  const worst = maxCalls * prices.modelReserve + maxEmbeds * prices.embeddingReserve;
+  const item = `${scope}:verify-fiche-search:${randomUUID()}`;
+  const reservation = { prefix: SAV_SMART_BENCH_SELFTEST_PREFIX, scope, item };
+  const claim = await claimSmartItem({ ...reservation, worstMicroUsd: worst, capMicroUsd, maxItems: null, now: at });
+  if (claim.status !== "claimed") throw Error("SAV_SMART_BENCH_MONEY_BUDGET");
+  const spend = createSmartBenchMeter({ maxCalls, maxEmbeds, worst, prices, inputCap, left: () => 15_000 + CALL_MARGIN_MS });
+  let status = "failed";
+  try {
+    const result = await run(spend.network);
+    status = "done";
+    return result;
+  } finally {
+    const costMicroUsd = spend.close();
+    await settleSmartItem({ ...reservation, costMicroUsd, status, now: now(), result: null });
+  }
+}
 
 export type SmartBenchStored = Readonly<{
   runId: string; agent: SmartBenchAgentName; agentRevision: string;
@@ -245,42 +328,13 @@ async function runSmartBenchSelfTestPassUnsafe(deps: SmartBenchSelfTestDeps, con
     catch (error) { started -= 1; throw error; }
     if (claim.status === "refused") { started -= 1; if (claim.reason === "already_claimed") continue; stop("money_cap"); break; }
 
-    // The meter: every call of this conversation (agent and judge), refused BEFORE sending when its body exceeds the input bound, when the
-    // conversation's spend plus one more reservation would pass its own reservation, or beyond the call count or the time left. Costed at
-    // V2's prices from a COMPLETE usage (measured, even above the reservation); an incomplete or unreadable usage costs the reservation.
-    let cost = 0, calls = 0, embeds = 0, meterStop: string | null = null;
-    const send = deps.network ?? ((url, init) => fetch(url, init));
-    const meter: CaseV2Network = async (url, init) => {
-      const timeout = Math.min(CALL_MAX_MS, left() - CALL_MARGIN_MS);
-      // A measured cost above a conversation's reservation (in parallel): no other in-flight conversation sends another call either.
-      if (overrun) { meterStop ??= "money_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_MONEY_BUDGET" }); }
-      // Search only: a query embedding is its own budget (count and reservation), costed at V2's embedding reservation, never a model call.
-      if (url.includes(":batchEmbedContents")) {
-        if (embeds >= maxEmbeds) { meterStop ??= "call_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_CALL_BUDGET" }); }
-        if (timeout < CALL_MIN_MS) { meterStop ??= "deadline"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_DEADLINE" }); }
-        if (cost + prices.embeddingReserve > worst) { meterStop ??= "money_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_MONEY_BUDGET" }); }
-        embeds += 1; cost += prices.embeddingReserve;
-        return send(url, { ...init, signal: AbortSignal.timeout(timeout) });
-      }
-      if (calls >= maxCalls) { meterStop ??= "call_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_CALL_BUDGET" }); }
-      if (timeout < CALL_MIN_MS) { meterStop ??= "deadline"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_DEADLINE" }); }
-      if (cost + prices.modelReserve > worst) { meterStop ??= "money_budget"; return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_MONEY_BUDGET" }); }
-      const bodyBytes = typeof init.body === "string" ? Buffer.byteLength(init.body, "utf8") : init.body == null ? 0 : Number.POSITIVE_INFINITY;
-      if (bodyBytes > inputCap) return new Response(null, { status: 400, statusText: "SAV_SMART_BENCH_INPUT_TOO_LARGE" });
-      calls += 1;
-      let response: Response;
-      try { response = await send(url, { ...init, signal: AbortSignal.timeout(timeout) }); }
-      catch (error) { cost += prices.modelReserve; throw error; }
-      if (!response.ok) { cost += response.status >= 500 || response.status === 408 || response.status === 429 ? prices.modelReserve : 0; return response; }
-      const json = await response.json().catch(() => null) as { usageMetadata?: unknown } | null;
-      cost += prices.modelCost(smartUsageOf(json?.usageMetadata));
-      if (cost > worst) { overrun = true; stop("money_cap"); }
-      return json === null ? new Response("not json", { status: 200 }) : Response.json(json);
-    };
+    const spend = createSmartBenchMeter({ maxCalls, maxEmbeds, worst, prices, inputCap, left,
+      network: deps.network, overrun: () => overrun, onOverrun: () => { overrun = true; stop("money_cap"); } });
+    const meter = spend.network;
     const record: SmartBenchSearchRecord = emptySmartBenchSearchRecord(conversation);
     // Real mode: the real cards every search of the current turn returned, kept in memory for the real judge only (never logged nor stored).
     let turnSources: SmartSource[] = [];
-    const searchKnowledge = deps.searchKnowledge ?? ((embed: SmartEmbedPort, at: Date) => smartDbKnowledge({ now: () => at, embed }));
+    const searchKnowledge = deps.searchKnowledge ?? ((embed: SmartEmbedPort, at: Date) => smartDbKnowledge({ now: () => at, embed, env }));
     const agent = deps.agents?.(agentName, meter) ?? (smartBenchRealSearch(agentName)
       ? createSavBenchSearchAgent({ network: meter, env, conversation, record, academy: getAcademyTools(), name: agentName === "real" ? "real" : "search",
         embed: smartGeminiEmbed({ env: () => env, now: deps.now, network: meter, dimension: SAV_RETRIEVAL_EMBEDDING_DIMENSION, callTimeoutMs: () => Math.min(CALL_MAX_MS, left() - CALL_MARGIN_MS) }),
@@ -305,12 +359,12 @@ async function runSmartBenchSelfTestPassUnsafe(deps: SmartBenchSelfTestDeps, con
     const startedAt = clock();
     let stored: SmartBenchStored;
     try {
-      const report = await runSavBench({ conversations: [conversation], agent: played, judge, passes: 1, stopOnSensitiveAdmitted: true, shouldStop: () => meterStop });
+      const report = await runSavBench({ conversations: [conversation], agent: played, judge, passes: 1, stopOnSensitiveAdmitted: true, shouldStop: () => spend.stopped });
       // Real mode: one real-judge call per turn played (answer, question or handoff), through the same meter, counted in the claim's worst case.
       const real: SmartBenchRealTurn[] = [];
       if (realJudge) for (const row of report.turns) {
         const capture = realCaptures.get(row.turn), sources = capture?.sources ?? [];
-        const verdict: SmartBenchRealJudgeResult = meterStop || !capture ? { status: "failed", problem: meterStop ? `stopped_${meterStop}` : "turn_not_captured" }
+        const verdict: SmartBenchRealJudgeResult = spend.stopped || !capture ? { status: "failed", problem: spend.stopped ? `stopped_${spend.stopped}` : "turn_not_captured" }
           : await realJudge.judge({ messages: capture.messages, now: capture.now, expected: row.expected,
             agent: { outcome: row.outcome, reply: row.reply, handoffNote: captures.get(row.turn)?.handoffNote ?? null }, cards: sources });
         const seen = new Set<string>();
@@ -321,17 +375,15 @@ async function runSmartBenchSelfTestPassUnsafe(deps: SmartBenchSelfTestDeps, con
       }
       stored = { runId: config.runId, agent: agentName, agentRevision: agent.revision, pass, set: config.set,
         judgeRevision: agentName === "real" ? SAV_SMART_BENCH_REAL_JUDGE_REVISION : SAV_BENCH_JUDGE_REVISION, corpusRevision, model,
-        codeSha: env.VERCEL_GIT_COMMIT_SHA?.slice(0, 40) ?? null, conversationId: conversation.id, costMicroUsd: cost, calls, durationMs: clock() - startedAt,
-        stopped: meterStop ?? report.stopped?.reason ?? null, conversation: report.conversations[0] ?? null, turns: report.turns, ...(realJudge ? { real } : {}) };
+        codeSha: env.VERCEL_GIT_COMMIT_SHA?.slice(0, 40) ?? null, conversationId: conversation.id, costMicroUsd: spend.cost, calls: spend.calls, durationMs: clock() - startedAt,
+        stopped: spend.stopped ?? report.stopped?.reason ?? null, conversation: report.conversations[0] ?? null, turns: report.turns, ...(realJudge ? { real } : {}) };
     } catch {
       stored = { runId: config.runId, agent: agentName, agentRevision: agent.revision, pass, set: config.set,
         judgeRevision: agentName === "real" ? SAV_SMART_BENCH_REAL_JUDGE_REVISION : SAV_BENCH_JUDGE_REVISION, corpusRevision, model,
-        codeSha: null, conversationId: conversation.id, costMicroUsd: worst, calls, durationMs: clock() - startedAt, stopped: "crashed", conversation: null, turns: [] };
-      cost = Math.max(cost, worst);
-      stored = { ...stored, costMicroUsd: cost };
+        codeSha: null, conversationId: conversation.id, costMicroUsd: Math.max(spend.cost, worst), calls: spend.calls, durationMs: clock() - startedAt, stopped: "crashed", conversation: null, turns: [] };
     }
     // The measured cost, never clipped to the reservation: above it, the ledger sees the real spend and refuses the next claim at the cap.
-    await settleSmartItem({ prefix: SAV_SMART_BENCH_SELFTEST_PREFIX, scope: config.runId, item, costMicroUsd: cost, status: "done", now: deps.now(), result: stored });
+    await settleSmartItem({ prefix: SAV_SMART_BENCH_SELFTEST_PREFIX, scope: config.runId, item, costMicroUsd: stored.costMicroUsd, status: "done", now: deps.now(), result: stored });
     // One line per conversation, codes and numbers only (fictional corpus ids, no reply text): the judge's verdict readable from the logs.
     try { log("sav_smart_bench_conversation", smartBenchConversationLine(stored)); } catch { /* the log never fails the pass */ }
     // Failed turns only, judged agents only (search has no judge): the reply text and the judge's words, to tell a real fault from a false
@@ -349,7 +401,7 @@ async function runSmartBenchSelfTestPassUnsafe(deps: SmartBenchSelfTestDeps, con
       catch { /* the log never fails the pass */ }
     }
     ran += 1;
-    if (meterStop === "deadline") { stop("deadline"); break; }
+    if (spend.stopped === "deadline") { stop("deadline"); break; }
   } };
   // Every worker runs to its end (none left spending in the background); the first error, if any, is then contained by the caller.
   const outcomes = await Promise.allSettled(Array.from({ length: Math.min(concurrency, Math.max(1, todo.length)) }, async () => {

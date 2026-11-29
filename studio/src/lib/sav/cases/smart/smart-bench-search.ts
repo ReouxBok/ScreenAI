@@ -4,7 +4,7 @@ import { runSmartTurn, type SmartKnowledgePort, type SmartKnowledgeResult } from
 import { smartBenchInput, smartBenchTurn } from "./smart-bench-agent";
 import { smartEmptyMemory, smartMaxExchanges, type SmartCaseMemory } from "./smart-memory";
 import { smartCommercialSet } from "./smart-switch";
-import { smartGeminiModel, smartInputCap, type SmartEmbedPort } from "./smart-model";
+import { smartGeminiModel, smartInputCap, type SmartEmbedPort, type SmartModelPort } from "./smart-model";
 import { SAV_SMART_PROMPT_REVISION, smartPromptSha256 } from "./smart-prompt";
 import type { AcademyTool } from "./tools/academy";
 
@@ -47,6 +47,16 @@ export function recordSmartKnowledge(port: SmartKnowledgePort, sink: SmartBenchS
 /** A free judge: the search-only mode judges nothing (the expected facts are about fictional cards). Never calls the model. */
 export const smartBenchNoJudge: SavBenchJudge = { name: "none", revision: "search-only", judge: async () => ({ status: "failed", problem: "judge_off" }) };
 
+/** Shared search-only turn. Its caller decides which results, if any, may be recorded. */
+export function runSmartBenchSearchTurn(input: Parameters<typeof runSmartTurn>[0], deps: {
+  now: Date; today?: string; env: Readonly<Record<string, string | undefined>>; model: SmartModelPort; knowledge: SmartKnowledgePort; academy?: readonly AcademyTool[];
+}) {
+  return runSmartTurn(input, {
+    model: deps.model, knowledge: deps.knowledge, maxInputBytes: smartInputCap(deps.env, deps.now) ?? 100_000,
+    today: deps.today ?? deps.now.toISOString().slice(0, 10), academy: deps.academy ?? [], recordOwn: true, maxExchanges: smartMaxExchanges(deps.env), ...smartCommercialSet(deps.env),
+  });
+}
+
 /**
  * The search-only agent of one conversation. `knowledge(embed)` is the real search (production: `smartDbKnowledge`); `embed` and the model go
  * through the bench's meter (`network`). The record of every turn lands in `record`.
@@ -66,9 +76,8 @@ export function createSavBenchSearchAgent(context: Readonly<{
       const now = new Date(input.now), searches: SmartBenchSearchCall[] = [];
       const model = smartGeminiModel({ env: () => context.env, now: () => now, network: context.network, timeoutMs: 60_000 });
       if (input.turn <= 1) memory = smartEmptyMemory();
-      const result = await runSmartTurn({ ...smartBenchInput(input), memory }, {
-        model, knowledge: recordSmartKnowledge(context.knowledge(context.embed, now), searches), maxInputBytes: smartInputCap(context.env, now) ?? 100_000,
-        today: input.now.slice(0, 10), academy: context.academy ?? [], recordOwn: true, maxExchanges: smartMaxExchanges(context.env), ...smartCommercialSet(context.env),
+      const result = await runSmartBenchSearchTurn({ ...smartBenchInput(input), memory }, {
+        env: context.env, now, today: input.now.slice(0, 10), model, knowledge: recordSmartKnowledge(context.knowledge(context.embed, now), searches), academy: context.academy,
       });
       memory = result.memory;
       const turn = smartBenchTurn(result);

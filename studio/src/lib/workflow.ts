@@ -23,6 +23,9 @@ import { parseContentInput } from "./content";
 import { embedTexts } from "./embeddings";
 import { assertKnowledgeUgoApproval, canReviewKnowledgeCandidate, requiresKnowledgeUgoApproval } from "./knowledge/contracts";
 import { assertOnboardingPublicationSource } from "./knowledge/onboarding-import";
+import { savSearchIndexText } from "./sav/search-index-text";
+import { writeSavSearchIndex } from "./sav/search-index-store";
+import { smartLiveSearchPrecisionOn } from "./sav/smart-search-precision";
 
 function revisionId() {
   const now = new Date();
@@ -161,7 +164,10 @@ async function prepareVersion(itemId: string, actorEmail: string, expectedVersio
     return terms.length > 0 && !terms.some((term) => normalized.includes(term));
   });
   if (failed.length) throw new Error(`QUALITY_TESTS_FAILED:${failed.map((test) => test.id).join(",")}`);
-  return { item, version, chunks, embeddings, intents, limovaPaths, publicationTitle };
+  const savSearchVectors = item.agentKey === "sav" && item.type === "article" && smartLiveSearchPrecisionOn()
+    ? await embedTexts(chunks.map(chunk => savSearchIndexText(publicationTitle, chunk, "intents" in version.metadata ? version.metadata : undefined)), "RETRIEVAL_DOCUMENT", { scope: "sav" })
+    : null;
+  return { item, version, chunks, embeddings, intents, limovaPaths, publicationTitle, savSearchVectors };
 }
 
 export async function publish(itemId: string, actorEmail: string, options: { emergency?: boolean; reason?: string; expectedVersionId?: string } = {}) {
@@ -188,6 +194,10 @@ export async function publish(itemId: string, actorEmail: string, options: { eme
       limovaPaths: prepared.limovaPaths,
       embedding: prepared.embeddings[index],
     })));
+    if (prepared.savSearchVectors) {
+      if (current.agentKey !== "sav" || current.type !== "article") throw new Error("KNOWLEDGE_REVIEW_STALE");
+      await writeSavSearchIndex(tx, { versionId: prepared.version.id, title: prepared.publicationTitle, chunks: prepared.chunks, vectors: prepared.savSearchVectors });
+    }
     await tx.update(contentItems).set({
       title: prepared.publicationTitle,
       publishedVersionId: prepared.version.id,

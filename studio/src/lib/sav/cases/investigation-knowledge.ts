@@ -121,9 +121,20 @@ const lexicalRecall = (words: string, candidates: readonly SavRetrievalCandidate
     symptoms: Array.isArray(card.resolution?.symptoms) ? card.resolution.symptoms.filter((value): value is string => typeof value === "string") : [] }),
   { limit: SAV_RETRIEVAL_LIMITS.sourcesPerRequest, minStrong: 1 });
 
-export async function selectCaseKnowledge(snapshot: CaseSnapshot, backend: SavRetrievalBackend,
-  scope: { locale: string; audience: "support" | "lead"; now: Date; customerWords?: string | null; lexicalRecall?: boolean }, subjectOf: CaseSubjectPort = caseRequestSearchText): Promise<CaseKnowledgeRead> {
+export async function selectCaseKnowledge(snapshot: Pick<CaseSnapshot, "body">, backend: SavRetrievalBackend,
+  scope: { locale: string; audience: "support" | "lead"; now: Date; customerWords?: string | null; lexicalRecall?: boolean; deferToSmart?: boolean }, subjectOf: CaseSubjectPort = caseRequestSearchText): Promise<CaseKnowledgeRead> {
   const open = snapshot.body.openRequests.filter(row => row.status === "open" && !sensitive(row.family));
+  if (scope.deferToSmart) {
+    // Keep the runner's revision fence and coverage shape before the smart reading, without paying for a mail-derived query.
+    try {
+      const revision = await backend.readRevision();
+      return { status: "ready", selection: { revision, cards: [], alerts: [],
+        coverage: open.map(row => ({ requestId: row.id, family: row.family, status: "not_searched", knowledge: [], limitations: ["search_deferred_to_smart"] })) },
+      currentRevision: () => backend.readRevision() };
+    } catch {
+      return { status: "unavailable", reason: "search_unavailable" };
+    }
+  }
   const subjects = new Map(open.map(row => [row, subjectOf(row)?.trim().slice(0, SUMMARY_MAX) ?? null]));
   // The relay's label is never a subject, whatever the port says (contract v10 §9.2).
   const searchable = (row: OpenRequest) => { const text = subjects.get(row) ?? null; return text !== null && text !== row.summary.trim() ? text : ""; };

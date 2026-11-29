@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import { diagnosticKnowledgeSchema } from "@/lib/knowledge/diagnostic-contract";
 import { savDeliveryGroups, savSupportDeliveryProjectionSchema } from "@/lib/knowledge/support-delivery";
+import { savCardPassesSemanticFloor } from "./smart-search-precision";
 
 export const SAV_REQUEST_RETRIEVAL_REVISION = "sav-request-retrieval-2026-10-15.v1";
 export const SAV_RETRIEVAL_LIMITS = Object.freeze({
@@ -253,6 +254,7 @@ export function assertSavRequestCandidateLinks(result: SavRequestRetrievalResult
 
 export async function retrieveSavKnowledgeByRequest(input: {
   requests: SavRetrievalRequest[]; primaryRequestId?: string | null; locale?: string; audience?: "support" | "lead"; now?: Date;
+  smartPrecision?: { fallback?: string; fallbackRequestId?: string };
 }, backend: SavRetrievalBackend): Promise<SavRequestRetrievalResult> {
   const requests = z.array(requestSchema).max(15).parse(input.requests);
   if (new Set(requests.map(request => request.id)).size !== requests.length) throw new Error("SAV_RETRIEVAL_REQUEST_IDS_INVALID");
@@ -266,7 +268,7 @@ export async function retrieveSavKnowledgeByRequest(input: {
   const chosen = ordered.slice(0, SAV_RETRIEVAL_LIMITS.requests);
   const planned = chosen.map(request => ({ request, query: [request.product, request.feature, request.summary].filter(Boolean).join(" — ") }));
   const queryable = planned.filter(plan => plan.query.length <= SAV_RETRIEVAL_LIMITS.queryCharacters);
-  const queries = [...new Set(queryable.map(plan => plan.query))];
+  const queries = [...new Set(queryable.filter(plan => plan.request.id !== input.smartPrecision?.fallbackRequestId).map(plan => plan.query))];
   const metrics = { attempts: 0, queryCount: 0, embeddingBatchesUpperBound: 0, serializedBytes: 0, contextTextTokensUpperBound: 0 };
   const finish = (revision: string | null, rows: RequestResult[], sources: SavRequestRetrievalSource[], alerts: SavRequestRetrievalResult["alerts"]) => {
     const result = { contractRevision: SAV_REQUEST_RETRIEVAL_REVISION, revision, requests: rows, sources, alerts, metrics };
@@ -287,8 +289,26 @@ export async function retrieveSavKnowledgeByRequest(input: {
       const revision = await backend.readRevision();
       metrics.queryCount += queries.length;
       if (queries.length) metrics.embeddingBatchesUpperBound++;
-      const batches = queries.length ? await backend.search(queries, SAV_RETRIEVAL_LIMITS.candidatesPerQuery) : [];
-      if (batches.length !== queries.length || batches.some(batch => batch.length > SAV_RETRIEVAL_LIMITS.candidatesPerQuery)) throw new Error("SAV_RETRIEVAL_BACKEND_CONTRACT_INVALID");
+      const search = async (texts: readonly string[]) => {
+        const batches = await backend.search(texts, SAV_RETRIEVAL_LIMITS.candidatesPerQuery);
+        if (batches.length !== texts.length || batches.some(batch => batch.length > SAV_RETRIEVAL_LIMITS.candidatesPerQuery)) throw new Error("SAV_RETRIEVAL_BACKEND_CONTRACT_INVALID");
+        return batches;
+      };
+      const batches = await search(queries);
+      const plans = queryable.map(plan => ({ ...plan, candidates: batches[queries.indexOf(plan.query)] ?? [] }));
+      const precision = input.smartPrecision;
+      if (precision?.fallback && precision.fallback.length >= 3) {
+        const fallback = precision.fallback;
+        const target = plans.find(plan => plan.request.id === precision.fallbackRequestId)
+          ?? plans.find(plan => !plan.candidates.some(card => assessSavKnowledgeValidity(card, locale, audience, now).eligible
+            && savCardPassesSemanticFloor(card)));
+        if (target && (target.request.id === precision.fallbackRequestId || target.query !== fallback)) {
+          const reused = queries.indexOf(fallback);
+          if (reused < 0) { metrics.queryCount++; metrics.embeddingBatchesUpperBound++; }
+          target.candidates = reused >= 0 ? batches[reused]! : (await search([fallback]))[0]!;
+          target.query = fallback;
+        }
+      }
       if (await backend.readRevision() !== revision) {
         if (attempt + 1 < SAV_RETRIEVAL_LIMITS.attempts) continue;
         return unavailable("revision_unstable", "knowledge_revision_unstable");
@@ -296,7 +316,7 @@ export async function retrieveSavKnowledgeByRequest(input: {
       const alerts: SavRequestRetrievalResult["alerts"] = [];
       const versionSets = new Map<string, Set<string>>();
       const payloads = new Map<string, string>(), inconsistent = new Set<string>();
-      for (const batch of batches) for (const candidate of batch) {
+      for (const { candidates } of plans) for (const candidate of candidates) {
         const versions = versionSets.get(candidate.id) ?? new Set<string>();
         versions.add(candidate.contentVersionId); versionSets.set(candidate.id, versions);
         const key = `${candidate.id}:${candidate.contentVersionId}`;
@@ -308,15 +328,16 @@ export async function retrieveSavKnowledgeByRequest(input: {
       for (const id of conflicted) alerts.push({ code: "multiple_versions_for_active_card", sourceKey: id });
       for (const key of inconsistent) alerts.push({ code: "inconsistent_version_payload", sourceKey: key });
       const selections = new Map<string, Array<{ candidate: SavRetrievalCandidate; signals: ReturnType<typeof savRetrievalRanking> }>>();
-      for (const plan of queryable) {
-        const candidates = batches[queries.indexOf(plan.query)];
-        const sorted = candidates.filter(candidate => {
+      for (const plan of plans) {
+        const valid = plan.candidates.filter(candidate => {
           if (conflicted.has(candidate.id) || inconsistent.has(`${candidate.id}:${candidate.contentVersionId}`)) return false;
           const validity = assessSavKnowledgeValidity(candidate, locale, audience, now);
           if (!validity.eligible) { alerts.push({ code: validity.reason, sourceKey: `${candidate.id}:${candidate.contentVersionId}` }); return false; }
           if (validity.revalidationDue) alerts.push({ code: "revalidation_due", sourceKey: `${candidate.id}:${candidate.contentVersionId}` });
           return true;
-        }).map(candidate => ({ candidate, signals: savRetrievalRanking(plan.query, candidate) }))
+        });
+        const eligible = precision ? valid.filter(savCardPassesSemanticFloor) : valid;
+        const sorted = eligible.map(candidate => ({ candidate, signals: savRetrievalRanking(plan.query, candidate) }))
           .sort((a, b) => b.signals.rankingScore - a.signals.rankingScore || a.candidate.id.localeCompare(b.candidate.id));
         const unique = new Map<string, typeof sorted[number]>();
         for (const row of sorted) if (!unique.has(`${row.candidate.id}:${row.candidate.contentVersionId}`)) unique.set(`${row.candidate.id}:${row.candidate.contentVersionId}`, row);
@@ -325,7 +346,7 @@ export async function retrieveSavKnowledgeByRequest(input: {
       const rows: RequestResult[] = requests.map(request => ({ requestId: request.id,
         status: queryable.some(plan => plan.request.id === request.id) ? "no_source" : "budget_exceeded", candidateKeys: [],
         limitations: queryable.some(plan => plan.request.id === request.id) ? [] : ["request_or_query_budget"] }));
-      for (const plan of queryable) if (batches[queries.indexOf(plan.query)].length === SAV_RETRIEVAL_LIMITS.candidatesPerQuery) {
+      for (const plan of plans) if (plan.candidates.length === SAV_RETRIEVAL_LIMITS.candidatesPerQuery) {
         rows.find(row => row.requestId === plan.request.id)!.limitations.push("candidate_population_bounded");
       }
       const sources = new Map<string, SavRequestRetrievalSource>();

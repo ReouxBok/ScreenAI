@@ -1,13 +1,28 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, like } from "drizzle-orm";
 import { createSavTestDb } from "../../../test/sav-db";
-import { activeKnowledge, contentChunks, contentItems, contentVersions, knowledgeRevisions, reviewEvents, savKnowledgeActivations } from "@/db/schema";
+import { activeKnowledge, contentChunks, contentItems, contentVersions, knowledgeRevisions, reviewEvents, savKnowledgeActivations, savSyncState } from "@/db/schema";
+import { ACCESS_SKILL_TEST_PROVIDER_ENV } from "../../../test/sav-access-skill-double";
 const vector = () => [1, ...new Array<number>(767).fill(0)];
 const state = vi.hoisted(() => ({ db: null as unknown, embed: vi.fn() }));
 vi.mock("@/db", () => ({ requireDb: () => state.db }));
 vi.mock("@/lib/embeddings", () => ({ embedTexts: state.embed }));
+vi.mock("@/lib/knowledge/contracts", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/knowledge/contracts")>(), assertKnowledgeUgoApproval: vi.fn(),
+}));
 import { searchSavKnowledgeByRequest, createSavKnowledgeVectorIndex } from "./request-retrieval-db";
 import { runWithSavRetrievalCardSizeFix } from "./request-retrieval";
+import { writeSavSearchIndex } from "./search-index-store";
+import { publish } from "@/lib/workflow";
+import { smartDbKnowledge } from "./cases/smart/smart-knowledge";
+import { smartReading } from "./cases/smart/smart-test-doubles";
+import { accessSkillWireAnswer } from "./cases/access-skill/access-skill-wire";
+import { SAV_SMART_BENCH_SELFTEST_PREFIX, smartBenchRunPattern } from "./cases/smart/smart-bench-selftest";
+import { readSmartLedger, type SmartItemRow } from "./cases/smart/smart-ledger";
+import { decryptSavPayload } from "./crypto";
+import { SAV_SMART_LIVE_SEARCH_LIMITS } from "./cases/smart/smart-live-search";
+import { verifyFicheSearchTools } from "@/lib/mcp/verify-fiche-search";
+import type { StudioMcpContext } from "@/lib/mcp/tools";
 const now = new Date("2026-10-15T12:00:00Z");
 let f: Awaited<ReturnType<typeof createSavTestDb>>;
 async function seed(slug: string, options: { active?: boolean; published?: boolean; locale?: string; audience?: string; verifiedAt?: Date; validUntil?: string; aiEnabled?: boolean; content?: string } = {}) {
@@ -39,6 +54,97 @@ describe("SAV72 production query against an isolated database", () => {
     expect(result.sources[0].grounding).toBe("unassessed");
     expect(result.sources[0].resolution).toMatchObject({ prerequisites: [], expectedResult: "Résultat fictif" });
   });
+  it("SAV-162: la recherche précise lit les vecteurs enrichis et la recherche historique reste identique", async () => {
+    const { item, version } = await seed("calendrier orme");
+    const index = createSavKnowledgeVectorIndex({ now });
+    const args = [["Calendrier fictif"], [vector()], 24] as const;
+    const original = await index.searchByVectors(...args);
+    await f.db.transaction(tx => writeSavSearchIndex(tx, { versionId: version.id, title: item.title, chunks: [{ ordinal: 0 }],
+      vectors: [[0, 1, ...new Array<number>(766).fill(0)]] }));
+    expect(await index.searchByVectors(...args)).toEqual(original);
+    expect(await index.readRevision()).toBe("kb-initial");
+    const precise = createSavKnowledgeVectorIndex({ now, precision: true });
+    expect((await precise.searchByVectors(...args))[0]).toMatchObject([{ id: item.id, semanticScore: 0 }]);
+    expect(await precise.readRevision()).toMatch(/^kb-initial:[0-9a-f-]{36}$/);
+  });
+  it("SAV-162: le port commun au banc et au shadow applique le seuil seulement avec les deux réglages", async () => {
+    const { item } = await seed("connexion code");
+    const queryVector = [0.64, Math.sqrt(1 - 0.64 ** 2), ...new Array<number>(766).fill(0)];
+    const options = { now: () => now, embed: async () => ({ status: "ok" as const, vectors: [queryVector] }) };
+    const needs = smartReading().needs;
+    const matched = await smartDbKnowledge({ ...options, env: { SAV_V2_SMART_SEARCH_PRECISION: "on", SAV_V2_SMART_LIVE_SEARCH: "off" } })(needs);
+    expect(matched.sources).toMatchObject([{ cardId: item.id }]);
+    expect(await smartDbKnowledge({ ...options, env: { SAV_V2_SMART_SEARCH_PRECISION: "on", SAV_V2_SMART_LIVE_SEARCH: "on" } })(needs))
+      .toMatchObject({ status: "ok", sources: [] });
+  });
+  it("SAV-162: la vérification solde les appels partis et bloque le secours après son retour", async () => {
+    const scope = "verify-funded";
+    for (const [name, value] of Object.entries({ ...ACCESS_SKILL_TEST_PROVIDER_ENV, SAV_V2_SMART_SEARCH_PRECISION: "on",
+      SAV_V2_SMART_LIVE_SEARCH: "on", SAV_V2_SMART_BENCH_SELFTEST_ID: scope, SAV_ENCRYPTION_KEY_V1: "verify-funded-fixture-key-32-chars!" }))
+      vi.stubEnv(name, value);
+    const delayed = Promise.withResolvers<Response>();
+    const network = vi.fn(async (url: string) => {
+      if (url.endsWith(":generateContent")) return Response.json(accessSkillWireAnswer(smartReading()));
+      return network.mock.calls.length === 4 ? delayed.promise : new Response(null, { status: 503 });
+    });
+    vi.stubGlobal("fetch", network);
+    const smartKnowledge = await import("./cases/smart/smart-knowledge");
+    const { searchSmartKnowledge } = smartKnowledge;
+    let latestSearch: ReturnType<ReturnType<typeof searchSmartKnowledge>> | undefined;
+    const searchSpy = vi.spyOn(smartKnowledge, "searchSmartKnowledge").mockImplementation((...args) => {
+      const search = searchSmartKnowledge(...args);
+      return needs => {
+        latestSearch = search(needs);
+        return latestSearch;
+      };
+    });
+    try {
+      const { item } = await seed("calendrier orme", { verifiedAt: new Date(Date.now() - 86_400_000) });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const [tool] = verifyFicheSearchTools();
+      const args = { itemId: item.id, questions: ["Question fictive orme", "Question fictive azur"] };
+      const run = tool.run({ staff: { role: "admin" } } as StudioMcpContext, args);
+      await vi.waitFor(() => expect(network).toHaveBeenCalledTimes(4));
+      await vi.advanceTimersByTimeAsync(SAV_SMART_LIVE_SEARCH_LIMITS.timeoutMs);
+      const result = await run;
+      expect(result.data?.results.map(row => row.status)).toEqual(["unavailable", "unavailable"]);
+      expect(network.mock.calls.map(([url]) => url.split(":").at(-1))).toEqual(["generateContent", "batchEmbedContents", "generateContent", "batchEmbedContents"]);
+      expect(await readSmartLedger(SAV_SMART_BENCH_SELFTEST_PREFIX, scope)).toMatchObject({ items: 1, settledMicroUsd: 4, open: {} });
+
+      const orthogonalVector = [0, 1, ...vector().slice(2)];
+      delayed.resolve(Response.json({ embeddings: [{ values: orthogonalVector }] }));
+      expect(latestSearch).toBeDefined();
+      await latestSearch;
+      expect(network).toHaveBeenCalledTimes(4);
+      expect(await readSmartLedger(SAV_SMART_BENCH_SELFTEST_PREFIX, scope)).toMatchObject({ items: 1, settledMicroUsd: 4, open: {} });
+      const [entry] = await f.db.select().from(savSyncState).where(like(savSyncState.key, smartBenchRunPattern(scope)));
+      expect(decryptSavPayload<SmartItemRow<null>>(entry.cursor!)).toMatchObject({ costMicroUsd: 4, result: null });
+    } finally {
+      delayed.resolve(new Response(null, { status: 503 }));
+      vi.useRealTimers();
+      searchSpy.mockRestore();
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+  it.each([["sav", "off", "on", false], ["sav", "on", "off", false], ["sav", "on", "on", true], ["charly", "on", "on", false]] as const)(
+    "SAV-162: publication %s avec précision %s et live %s", async (agentKey, flag, live, enriched) => {
+      vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", flag);
+      vi.stubEnv("SAV_V2_SMART_LIVE_SEARCH", live);
+      try {
+        const { item, version } = await seed("fiche fictive");
+        if (!("intents" in version.metadata)) throw Error("Synthetic article required");
+        await f.db.update(contentVersions).set({ metadata: { ...version.metadata, intents: ["Terme orme"], resolution: { ...version.metadata.resolution!, symptoms: ["Symptôme azur"] } } })
+          .where(eq(contentVersions.id, version.id));
+        await f.db.update(contentItems).set({ agentKey, status: "in_review", currentDraftVersionId: version.id }).where(eq(contentItems.id, item.id));
+        await publish(item.id, "validation@exemple.invalid");
+        const calls = state.embed.mock.calls;
+        expect(calls).toHaveLength(enriched ? 2 : 1);
+        expect(calls[0][0][0]).toBe(`fiche fictive\n\n${version.bodyMarkdown}`);
+        if (enriched) expect(calls[1]).toEqual([[calls[0][0][0] + "\nSymptôme azur\nTerme orme"], "RETRIEVAL_DOCUMENT", { scope: "sav" }]);
+        else expect(calls[0][2]).toEqual({ scope: agentKey === "sav" ? "sav" : "extension" });
+      } finally { vi.unstubAllEnvs(); }
+    });
   it("excludes inactive, unpublished, disabled, stale, wrong audience and malformed dates", async () => {
     await seed("inactive", { active: false }); await seed("unpublished", { published: false });
     await seed("disabled", { aiEnabled: false }); await seed("stale", { verifiedAt: new Date("2026-01-01") });

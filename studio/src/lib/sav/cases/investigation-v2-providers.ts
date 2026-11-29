@@ -87,8 +87,12 @@ export function caseV2ProviderConfigProblems(env: Env): string[] {
 }
 
 /** The SAV vector index V2 already has (`createSavKnowledgeVectorIndex`), as the budgeted search's port; built at each call with the clock now. */
-export function caseKnowledgeVectorSearch(options: Readonly<{ locale: string; audience: "support" | "lead"; now: () => Date; env?: () => Env }>): CaseKnowledgeVectorSearch {
-  const index = () => createSavKnowledgeVectorIndex({ locale: options.locale, audience: options.audience, now: options.now(), compact: casePromptCompactOn(options.env?.() ?? {}) });
+export function caseKnowledgeVectorSearch(options: Readonly<{ locale: string; audience: "support" | "lead"; now: () => Date; env?: () => Env; precision?: () => boolean }>): CaseKnowledgeVectorSearch {
+  const index = () => {
+    const precision = options.precision?.() === true;
+    return createSavKnowledgeVectorIndex({ locale: options.locale, audience: options.audience, now: options.now(),
+      compact: !precision && casePromptCompactOn(options.env?.() ?? {}), precision });
+  };
   return {
     dimension: SAV_RETRIEVAL_EMBEDDING_DIMENSION,
     readRevision: () => index().readRevision(),

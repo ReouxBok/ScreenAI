@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { createSavTestDb } from "../../../test/sav-db";
+import { ACCESS_SKILL_TEST_PROVIDER_ENV } from "../../../test/sav-access-skill-double";
 import { savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown, diagnostics: vi.fn(), list: vi.fn() }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
@@ -12,6 +13,8 @@ import { StudioMcpAuthError } from "./identity";
 import { studioMcpConfig } from "./config";
 import { encryptSavPayload } from "@/lib/sav/crypto";
 import { aggregateSmartShadow, SAV_SMART_SHADOW_PREFIX, type SmartShadowStored } from "@/lib/sav/cases/smart/smart-shadow";
+import { SAV_SMART_BENCH_SELFTEST_PREFIX } from "@/lib/sav/cases/smart/smart-bench-selftest";
+import { smartLedgerKey } from "@/lib/sav/cases/smart/smart-ledger";
 
 /** SAV-23/24/26: the MCP applies the console's staff checks to a token identity. Synthetic users only. */
 let f: Awaited<ReturnType<typeof createSavTestDb>>;
@@ -97,6 +100,41 @@ it("SAV-23 whoami returns the staff row resolved from the token", async () => {
   expect((await callTool("whoami")).result?.structuredContent).toMatchObject({ outcome: "done", data: { email: "ugo@limova.ai", role: "admin" } });
   current = contact;
   expect((await callTool("whoami")).result?.structuredContent).toMatchObject({ outcome: "done", data: { email: "contact@limova.ai", role: "member" } });
+});
+describe("SAV-162 verify_fiche_search", () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+
+  it("apparaît dans tools/list uniquement avec les deux réglages à on", async () => {
+    vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "on");
+    vi.stubEnv("SAV_V2_SMART_LIVE_SEARCH", "off");
+    const list = async () => ((await (await rpc("tools/list")).json()) as { result: { tools: { name: string }[] } }).result.tools.map(tool => tool.name);
+    expect(await list()).not.toContain("verify_fiche_search");
+    vi.stubEnv("SAV_V2_SMART_LIVE_SEARCH", "on");
+    expect(await list()).toContain("verify_fiche_search");
+    vi.stubEnv("SAV_V2_SMART_SEARCH_PRECISION", "off");
+    expect(await list()).not.toContain("verify_fiche_search");
+  });
+
+  it("refuse le budget épuisé du banc sans appel réseau ni texte des questions dans le journal MCP", async () => {
+    for (const [name, value] of Object.entries({ ...ACCESS_SKILL_TEST_PROVIDER_ENV, SAV_V2_SMART_SEARCH_PRECISION: "on",
+      SAV_V2_SMART_LIVE_SEARCH: "on", SAV_V2_SMART_BENCH_SELFTEST_ID: "verify-exhausted",
+      SAV_V2_SMART_BENCH_SELFTEST_MAX_MICRO_USD: "1000000" })) vi.stubEnv(name, value);
+    const key = smartLedgerKey(SAV_SMART_BENCH_SELFTEST_PREFIX, "verify-exhausted");
+    await f.db.insert(savSyncState).values({ key, status: "open", cursor: JSON.stringify({ version: 1, items: 1, settledMicroUsd: 1_000_000, open: {} }) });
+    const network = vi.fn(() => { throw Error("UNEXPECTED_NETWORK"); });
+    vi.stubGlobal("fetch", network);
+    const args = { itemId: "10000000-0000-4000-8000-000000000001", questions: ["Question fictive orme", "Question fictive azur"] };
+    current = reouven;
+    expect((await callTool("verify_fiche_search", args)).result?.structuredContent).toMatchObject({ outcome: "refused", code: "SAV_KNOWLEDGE_MCP_FORBIDDEN" });
+    current = ugo;
+    const result = await callTool("verify_fiche_search", args);
+    expect(result.result?.structuredContent).toMatchObject({ outcome: "refused", code: "SAV_SMART_BENCH_MONEY_BUDGET" });
+    expect(network).not.toHaveBeenCalled();
+    for (const question of args.questions) {
+      expect(JSON.stringify(vi.mocked(console.info).mock.calls)).not.toContain(question);
+      expect(JSON.stringify(result)).not.toContain(question);
+    }
+  });
 });
 it("SAV-24 unknown tools and schema violations are refused without running anything", async () => {
   const unknown = await callTool("reset_budget");

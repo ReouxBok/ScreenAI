@@ -85,7 +85,11 @@ _À remplir par le lot A (SAV-161)._
 
 ## Lot B : recherche
 
-_À remplir par le lot B (SAV-162)._
+- Avec `SAV_V2_SMART_SEARCH_PRECISION=on` et `SAV_V2_SMART_LIVE_SEARCH=on`, la première recherche utilise `need.search` pour chaque besoin. Le corps courant, sans signature ni historique cité, sert de secours pour un besoin non couvert. Le seuil de 0,65 s'applique à toutes les fiches transmises, y compris dans le banc et le shadow. Le rappel lexical exige deux termes forts dans le titre ou les symptômes. Une première recherche indisponible place le dossier en attente technique.
+- Avec les deux réglages de recherche allumés, la publication d'un article SAV enrichit un index distinct avec ses symptômes et mots de recherche (`intents`). Avec `SAV_RETRIEVAL_CARD_SIZE_FIX=on`, la taille seule n'écarte plus une fiche dans les limites de lecture et de contexte existantes.
+- Avec les deux réglages de recherche allumés, `verify_fiche_search` vérifie deux ou trois questions avec le tour « recherche seule » et renvoie les rangs. L'outil utilise le budget du banc (`SAV_V2_SMART_BENCH_SELFTEST_ID` et plafond `SAV_V2_SMART_BENCH_SELFTEST_MAX_MICRO_USD`) pour la génération et les embeddings. Le texte des questions reste en mémoire le temps du tour.
+- Sans lancer de réindexation, examiner le nombre de révisions SAV à reprendre depuis `studio/` avec `NODE_OPTIONS=--conditions=react-server npx tsx scripts/reindex-sav-search.ts`. Une reprise autorisée exige `--apply` et `SAV_V2_SMART_SEARCH_PRECISION=on`.
+- Le corpus privé est un fichier JSONL, une question par ligne, avec `question` et `expected` (liste d'identifiants d'élément de connaissance ou chaîne `"aucune"`). Exemple fictif dans `fixtures/sav-search-questions.synthetic.jsonl`. Depuis `studio/`, exécuter `NODE_OPTIONS=--conditions=react-server npx tsx scripts/measure-sav-search.ts <corpus.jsonl>` avec les réglages de référence, puis avec les réglages de la nouvelle recherche sur le même catalogue. La référence utilise les mots du mail, seuls disponibles dans ce format. Comparer le taux de questions positives avec une fiche attendue en tête ou dans les trois premières, la part de fiches transmises hors des attendues et le taux de « aucune » sans fiche. Les recherches indisponibles sont comptées à part.
 
 ## Lot C : règles du serveur et investigation
 

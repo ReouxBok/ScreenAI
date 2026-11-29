@@ -2,6 +2,7 @@ import { assessSavKnowledgeValidity, savRetrievalCardSizeFixOn, savRetrievalRank
 import { SAV_CASE_ACCESS_BLOCK_ID, type KnowledgeRef } from "./case-types";
 import type { CaseKnowledgeCoverage } from "./decision-contract";
 import type { CaseBlockScope } from "./investigation-access-scope";
+import { SAV_CASE_RELEVANCE_SEMANTIC_FLOOR } from "../smart-search-precision";
 
 /*
  * Scope-first, ranked knowledge (11/11), filtered by relevance (K3, 12/11). On a pilot block (Access or another block with its approved
@@ -32,7 +33,7 @@ export type CaseScopeLeftOut = KnowledgeRef & { code: "below_floor" | "not_retri
  * card is never read, whatever its rank. Provisional value: the 11/11 off-topic integration cards scored about 0.6 and the login card 0.8 in
  * the synthetic replay; the evaluation set (K6) calibrates it before any widening. A card without a score is not judged by the floor.
  */
-export const SAV_CASE_RELEVANCE_SEMANTIC_FLOOR = 0.65;
+export { SAV_CASE_RELEVANCE_SEMANTIC_FLOOR };
 /** Fewer scored, valid candidates than this for a request: no population to judge against, every card is kept (`unscored`). */
 export const SAV_CASE_RELEVANCE_MIN_POPULATION = 5;
 /** Where the threshold sits between the median candidate (0) and the request's best card (1). */

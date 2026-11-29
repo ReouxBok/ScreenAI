@@ -53,6 +53,7 @@ export type SmartTurnInput = Readonly<{
 }>;
 export type SmartKnowledgeResult = Readonly<{
   status: "ok" | "unavailable"; sources: readonly SmartSource[];
+  initialSearchUnavailable?: true;
   /** Closed codes of the search (budget, no source...), never a text. */
   codes: readonly string[];
 }>;
@@ -302,10 +303,11 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
 
   // 2. Search: the existing search, through the port; expired temporary cards are never given.
   // A transient failure (`knowledge_search_unavailable`) gets ONE more attempt (`smartSearchWithRetry`, 22/11), inside the port's embed cap.
-  const found = courtesy || !searchNeeds.length ? { status: "ok" as const, sources: [], codes: [] } : await smartSearchWithRetry(ports.knowledge, searchNeeds);
+  const found: SmartKnowledgeResult = courtesy || !searchNeeds.length ? { status: "ok", sources: [], codes: [] } : await smartSearchWithRetry(ports.knowledge, searchNeeds);
   sources = found.sources.filter(source => !source.validUntil || source.validUntil >= ports.today);
   const reasons: string[] = [...hints, ...found.codes.map(code => `knowledge:${code}`)];
   if (found.status !== "ok") reasons.push("knowledge:unavailable");
+  if (found.initialSearchUnavailable) return end("failed", reasons);
   if (courtesy) reasons.push("understand:no_need");
   if (commercialIds.size) reasons.push("understand:commercial");
   if (noRepeat) reasons.push("no_repeat:on");

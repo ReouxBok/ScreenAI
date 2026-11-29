@@ -217,7 +217,7 @@ async function runSmartShadowPassUnsafe(deps: SmartShadowDeps, config: Exclude<R
     let turn: SmartTurnResult;
     try {
       turn = await runSmartTurn({ subject: mail.subject, body: mail.body, thread: mail.thread },
-        { model: modelPort, knowledge: (deps.knowledge ?? (embed => smartDbKnowledge({ now: deps.now, embed })))(embedPort), maxInputBytes: cap, today: day,
+        { model: modelPort, knowledge: (deps.knowledge ?? (embed => smartDbKnowledge({ now: deps.now, embed, env })))(embedPort), maxInputBytes: cap, today: day,
           // Shadow: nothing is sent, so the agent's own questions and trials are never recorded; the memory is seeded from the thread.
           academy: deps.academy ?? getAcademyTools(), recordOwn: false, maxExchanges: smartMaxExchanges(env), ...smartCommercialSet(env) });
     } catch {
