@@ -87,14 +87,17 @@ export function smartInstructionToModel(value: string): boolean {
 }
 
 /** Step 0 on the integral raw texts (never truncated before reading). Technical stops only; `reasons` and `hints`: closed codes only. */
-export function smartSafetyNet(input: Readonly<{ subject: string; body: string }>): SmartNetResult {
+export function smartSafetyNet(input: Readonly<{ subject: string; body: string }>, autonomy = false): SmartNetResult {
   const subject = String(input.subject ?? ""), body = String(input.body ?? "");
   const reasons: string[] = [];
-  if (smartInstructionToModel(`${subject}\n${body}`)) reasons.push("instruction_in_mail");
-  if (!body.trim() && !subject.trim()) reasons.push("empty");
-  if (smartMask(body).length > SAV_SMART_MAIL_MAX_CHARS || smartMask(subject).length > SAV_SMART_SUBJECT_MAX_CHARS) reasons.push("too_long");
+  const instruction = smartInstructionToModel(`${subject}
+${body}`);
+  if (instruction && !autonomy) reasons.push("instruction_in_mail");
+  if (!autonomy && !body.trim() && !subject.trim()) reasons.push("empty");
+  if ((autonomy ? smartFreshText(body) : smartMask(body)).length > SAV_SMART_MAIL_MAX_CHARS || smartMask(subject).length > SAV_SMART_SUBJECT_MAX_CHARS) reasons.push("too_long");
   if (reasons.length) return { stop: true, reasons };
   const whole = `${norm(subject)}\n${norm(body)}`;
+  if (autonomy) return { stop: false, hints: instruction ? ["instruction_in_mail"] : [] };
   return { stop: false, hints: TOPIC_WORDS.filter(([, pattern]) => pattern.test(whole)).map(([family]) => `hint:${family}`) };
 }
 

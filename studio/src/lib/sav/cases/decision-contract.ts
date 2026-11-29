@@ -87,8 +87,22 @@ export const caseDecisionModelProposalSchema = z.object({
     accountAdvice: z.enum(["none", "existing_account_access", "new_subscription", "new_account"]),
   }).strict().optional(),
 }).strict();
-/** The proposal the validator accepts: the model's, plus, from the smart brain only, its commercial part. */
+const [askAction, answerAction, resolutionAction, handoffAction, observeAction] = nextActionSchema.options;
+const smartAutonomySchema = z.object({
+  revision: z.literal("sav-smart-autonomy.v2"),
+  noNeed: z.literal(true).optional(),
+  source: z.enum(["client", "diagnostic", "academy"]).optional(),
+  liveBindings: z.array(knowledgeRefSchema.extend({ requestIds: ids(6, 1) })).max(6).optional(),
+  transfer: z.object({
+    parts: z.array(z.object({ requestIds: ids(6), reason: z.enum(["sensitive", "blocked"]), need: text(600) }).strict()).min(1).max(9),
+    note: text(1600),
+  }).strict().optional(),
+}).strict();
+
+/** The model schema stays pinned. These extra fields come from the Smart provider, after its checks. */
 export const caseDecisionProposalSchema = caseDecisionModelProposalSchema.extend({
+  nextAction: z.discriminatedUnion("kind", [askAction, answerAction.extend({ steps: answerAction.shape.steps.element.array().max(8) }), resolutionAction, handoffAction, observeAction]),
+  smartAutonomy: smartAutonomySchema.optional(),
   smartClosure: z.enum(["acknowledge", "silent"]).optional(),
   smartWait: z.literal(true).optional(),
   /**
@@ -151,6 +165,8 @@ export type CaseDecisionValidationContext = {
   /** 26/11: set only with `SAV_V2_SMART_NO_REPEAT=on` on a case admitted by the smart entry (absent: main's shape). A question followed by a customer mail is then
    * answered, and the server's re-ask before a hand-over never restates it (`ask-before-handoff.ts`). */
   smartNoRepeat?: true;
+  smartAutonomy?: true;
+  smartSensitiveParts?: true;
   trials: Array<{ id: string; requestId: string; knowledge: CaseDecisionKnowledgeRef; askedAt: string; outcome: CaseTrial["outcome"]; resultAt: string | null }>;
   /** `order` null: known only by its date (body handoff), so it cannot be placed safely against a message. */
   handoffs: Array<{ at: string; order: number | null; v2Attribution?: true }>;

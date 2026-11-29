@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -88,7 +89,7 @@ export function caseInvestigationReturnAwareQualify(v1Qualify: CaseInvestigation
       const [mail] = await db.select().from(savMessages).where(eq(savMessages.id, messageId));
       if (!mail || mail.direction !== "inbound" || mail.gmailMessageId !== latest.gmail || !snapshot.threadIds.includes(mail.threadId)) throw refuse("relay_proof_invalid");
       const body = decryptSavPayload<{ text?: unknown }>(mail.bodyCiphertext);
-      if (typeof body.text !== "string" || !body.text.trim()) throw refuse("rule_unavailable");
+      if (typeof body.text !== "string" || !body.text.trim() && !(smartAutonomyEnabled(process.env) && caseSmartSupportOpen(snapshot))) throw refuse("rule_unavailable");
       text = body.text; sender = lower(mail.fromEmail); subject = mail.subject; storedMail = mail;
     } catch (error) {
       if (error instanceof CaseQualificationUnavailableError) throw error;
@@ -115,7 +116,7 @@ export function caseInvestigationReturnAwareQualify(v1Qualify: CaseInvestigation
     const hints: CaseAdmissionQualification = { requests: open.map(row => ({ requestId: row.requestId, family: row.family, provenance: { kind: "intake_hint", source: event.sourceRef } })),
       identity, crmContext, teamSignals: [] };
     let qualification = hints;
-    if (deps.returnRules) {
+    if (deps.returnRules && !(smart && smartAutonomyEnabled(process.env))) {
       let ruled: CaseAdmissionQualification["requests"];
       // A reply prefix alone does not establish that the subject is old. A new subject may veto a continuation.
       const topic = (raw: string) => lower(raw).replace(/^(?:(?:re|rép|aw|sv)\s*:\s*)+/u, "").replace(/\s+/gu, " ").trim();

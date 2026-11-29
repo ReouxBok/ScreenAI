@@ -30,6 +30,7 @@ import { readCaseTicketId, type CaseTicketOwnerPort } from "./case-ticket-owner"
 import { caseHandoffStageEnabled, decideCaseTicketStage, planCaseTicketStage, readCaseTicketStageConfig, type CustomerReturnOwnerNow } from "./customer-return";
 import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, type CaseNoteCreateIntent } from "./case-effect-intents";
 import { caseNoteAssociationKey, caseNoteKey, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { SMART_CLOSURE_NOTE, smartCloseEnabled } from "./case-terminal-reply";
 import { caseClosureNoteInteractionId, caseClosureNoteText, caseHandoffNoteInteractionId, caseReplyNoteEnabled, caseThreadlessHandoffNoteText } from "./case-reply-summary-note";
 import { createIntakeExecutorAdapters } from "../intake/execution-adapters";
@@ -49,7 +50,7 @@ export function closureNoteKeys(payload: TicketStagePayload, caseId: string) {
  * did not take); null otherwise: a mail case's hand-over writes no note here, exactly as before.
  */
 export function handoffNoteKeys(payload: TicketStagePayload, caseId: string, threadIds: readonly string[]) {
-  if (payload.intent.target !== "handoff" || payload.trigger.kind !== "handoff_recorded" || threadIds.length) return null;
+  if (payload.intent.target !== "handoff" || payload.trigger.kind !== "handoff_recorded" || threadIds.length && !payload.smartHandoffNote) return null;
   const interactionId = caseHandoffNoteInteractionId(payload.trigger.caseVersion);
   return { interactionId, create: caseNoteKey(caseId, interactionId), associate: caseNoteAssociationKey(caseId, interactionId) };
 }
@@ -99,6 +100,7 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     const pause = { intake: level(await readSavAgentPause(tx, "intake")), v2: level(await readSavAgentPause(tx, "v2")) };
     const snapshot = await lockCaseForWrite(tx, caseId);
     const { intent } = payload;
+    if (payload.smartHandoffNote && !smartAutonomyEnabled(deps.env())) return fault("HOLD_SMART_AUTONOMY_OFF");
     if (payload.smartClosure) {
       if (!smartCloseEnabled(deps.env())) return fault("HOLD_SMART_CLOSE_OFF");
       const [newInput] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(
@@ -230,7 +232,7 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
       const { policy } = await readIntakeExecutionAuthority(options.config);
       if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return null;
       return buildCaseNoteIntent({ caseId, interactionId: keys.interactionId, ticketId: payload.intent.ticketId, sourceMessageId: caseId,
-        text: caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason), at: new Date().toISOString() }) as unknown as EffectIntent;
+        text: payload.smartHandoffNote ?? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason), at: new Date().toISOString() }) as unknown as EffectIntent;
     }
     if (associated?.state === "confirmed") return null;
     if (stopped && newWrite(associated)) return null;

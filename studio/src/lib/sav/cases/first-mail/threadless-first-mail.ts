@@ -27,6 +27,7 @@ import { smartFirstMailAutoProblem, smartFirstMailBlockProblem, smartFirstMailCo
 import { appTicketReplySubject, appTicketSmartFirstMail } from "../app-tickets-config";
 import { SAV_SMART_ENTRY_FAMILY } from "../smart-entry-switch";
 import { smartSupportStampInForce } from "../smart-support-scope";
+import { smartAutonomyEnabled } from "../smart/smart-autonomy";
 import { smartAdmission } from "../smart/smart-send-fence";
 import { firstMailSkillPinned, SAV_FIRST_MAIL_PROMPT_SUFFIX } from "./first-mail-skill";
 
@@ -95,7 +96,7 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
   const opened = await readCase(caseId);
   // SAV-138 (Ugo 25/11): an app ticket case (its key's marker), mode `live`, admitted by the smart entry: the smart brain writes the first mail, under the
   // smart reply's own rights (`smartFirstMailAutoProblem`), as on a mail. Any other ticket: SAV-96 B's Access first mail, unchanged.
-  const smart = Boolean(stored && opened && smartAdmission(opened.admission) && appTicketSmartFirstMail(env, stored.ownerTransitionKey));
+  const smart = Boolean(stored && opened && smartAdmission(opened.admission) && (appTicketSmartFirstMail(env, stored.ownerTransitionKey) || smartAutonomyEnabled(env) && env.SAV_V2_ENTRY_SMART === "on"));
   if (!smart && !savV2NewThreadAutoEnabled(env)) return { status: "fallback", reason: "new_thread_auto_off" };
   if (!firstMailSkillPinned()) return { status: "fallback", reason: "first_mail_skill_unpinned" };
   if (!stored?.source.contact || !opened || opened.owner !== "agent" || opened.threadIds.length) return { status: "fallback", reason: "case_not_first_mail" };

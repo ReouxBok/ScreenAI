@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled, smartSensitiveParts } from "./smart/smart-autonomy";
 import { smartCloseEnabled } from "./case-terminal-reply";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { hasMultiQuestionWait } from "./case-question-followup";
@@ -302,7 +303,7 @@ async function attributeLocked(tx: CaseTx, row: CaseRow, proof: CaseAttributionP
   const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(proof.kind === "hubspot_owner_read" ? `v2-attribution.owner-read.${proof.messageId}` : `v2-attribution.${proof.effectId}`), sourceRef });
   const [done] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, row.id), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
   const current = toSnapshot(row);
-  if (done || !caseAwaitsV2Attribution(current) || current.sensitivity !== "none" || current.body.openRequests.length >= SAV_CASE_OPEN_REQUESTS_MAX) return row;
+  if (done || !caseAwaitsV2Attribution(current) || (current.sensitivity !== "none" && !(smartAutonomyEnabled(process.env) && smartSensitiveParts(current))) || current.body.openRequests.length >= SAV_CASE_OPEN_REQUESTS_MAX) return row;
   const decision = decideCaseAdmission({ policy: admission.policy, qualification: admission.qualification, caseSensitivity: current.sensitivity });
   if (decision.target !== "agent" || !await attributionProven(tx, proof, current.ticketId)) return row;
   const moved = await recordAdmission(tx, row, decision, admission.qualification, sourceRef, {
@@ -625,6 +626,8 @@ async function waitKeptThroughHold(tx: CaseTx, current: CaseSnapshot) {
 export async function transitionCaseOwner(input: {
   caseId: string; expectedVersion: number; transition: CaseOwnerTransition; actor: CaseActor; commandKey: string; reason: string;
   to?: "agent" | "human"; sourceRef?: SourceRef;
+  smartTransfer?: NonNullable<NonNullable<CaseBody["handoff"]>["smartTransfer"]>;
+  handedRequestIds?: readonly string[];
   /** Required to give the case to the agent: re-evaluated under the same lock and CAS. */
   admission?: CaseAdmissionInput;
 }, tx?: CaseTx) {
@@ -646,7 +649,15 @@ export async function transitionCaseOwner(input: {
     let target = transitionTarget(input.transition, current, input.to);
     if (input.transition === "hold_release" && target.owner === "agent" && await waitKeptThroughHold(tx, current)) target = { owner: "agent", phase: current.phase };
     const body = { ...current.body };
-    if (input.transition === "handoff") body.handoff = { reason: input.reason };
+    if (input.transition === "handoff") {
+      body.handoff = { reason: input.reason };
+      if (input.smartTransfer && input.actor.type === "agent" && smartAutonomyEnabled(process.env) && smartAdmission(current.admission)) {
+        body.handoff.smartTransfer = input.smartTransfer;
+        body.waiting = null;
+        const handed = new Set(input.handedRequestIds ?? []);
+        body.openRequests = body.openRequests.map(row => handed.has(row.id) && row.status === "open" ? { ...row, status: "handed_off" } : row);
+      }
+    }
     if (input.transition === "human_takeover") body.handoff = { ...(body.handoff ?? { reason: input.reason }), humanSince: new Date().toISOString() };
     if (target.owner === "agent") body.handoff = null;
     const moves: CaseUpdate = { owner: target.owner, phase: target.phase, payloadCiphertext: encryptSavPayload(parseBody(body)), updatedAt: new Date(), ...(target.owner === "agent" ? {} : NO_CLAIM) };
@@ -867,13 +878,13 @@ export async function readCaseByTicket(ticketId: string, tx?: CaseTx) {
 }
 /** Without options the whole journal (short cases); a long case is read by pages of at most
  * 500 events after a known version, so no reader has to decrypt everything each time. */
-export async function listCaseEvents(caseId: string, page?: { afterVersion?: number; limit?: number }): Promise<CaseEvent[]> {
+export async function listCaseEvents(caseId: string, page?: { afterVersion?: number; limit?: number }, tx?: Pick<CaseTx, "select">): Promise<CaseEvent[]> {
   if (!UUID.test(caseId)) return [];
   const limit = page?.limit ?? (page ? 500 : undefined);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) fault("PAGE_INVALID");
   const afterVersion = page?.afterVersion ?? 0;
   if (!Number.isInteger(afterVersion) || afterVersion < 0) fault("PAGE_INVALID");
-  const query = requireDb().select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, afterVersion))).orderBy(asc(savCaseEvents.caseVersion));
+  const query = (tx ?? requireDb()).select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, afterVersion))).orderBy(asc(savCaseEvents.caseVersion));
   const rows = limit === undefined ? await query : await query.limit(limit);
   return rows.map(row => {
     const payload = decryptSavPayload<{ sourceRef: SourceRef; detail: Record<string, unknown> | null }>(row.payloadCiphertext);

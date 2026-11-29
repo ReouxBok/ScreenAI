@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { z } from "zod";
 import { requireDb } from "@/db";
@@ -60,7 +61,7 @@ async function start(input: Input, env: NodeJS.ProcessEnv, options: EntryOptions
   // SAV-123 (N8): a ticket the smart entry admits with no mail thread goes to the team (`smart_no_thread`): the first mail of a ticket is not the smart brain's.
   const smartTicket = qualification.status === "admitted" && qualification.admission.qualification.requests.some(request => isSmartSupportProvenance(request.provenance));
   // SAV-138: an app ticket, mode `live`, smart entry on: the smart brain writes its first mail (no `smart_no_thread`). Admitted otherwise: still the team's.
-  const appSmart = appTicket && smartTicket;
+  const appSmart = smartTicket && (appTicket || smartAutonomyEnabled(env));
   const revision = qualification.status === "admitted" && !smartTicket ? await threadlessAccessRevision(env, db) : null;
 
   // SAV-99 (Ugo 19/11): a person gave this ticket to the agent. When the agent does not take it (not an Access request by its content, no rule,

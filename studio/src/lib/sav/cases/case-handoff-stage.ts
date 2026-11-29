@@ -14,7 +14,7 @@ import type { ExecutionTx } from "../intake/execution-store";
 import { caseReplyKey } from "./case-effects";
 import { nextSweepPage } from "./case-sweep-cursor";
 import { listCaseEvents, lockCaseForWrite, readCase } from "./case-store";
-import { closingHandoffReplyEnabled, handoffReplyTrigger } from "./case-terminal-reply";
+import { terminalReplyEnabled, handoffReplyTrigger } from "./case-terminal-reply";
 import { enqueueCaseTicketStage, openHandoffVersion, type EnqueueTicketStageResult } from "./case-ticket-stage-queue";
 import type { CaseEvent, CaseSnapshot } from "./case-types";
 import { caseHandoffStageEnabled, readCaseTicketStageConfig } from "./customer-return";
@@ -77,8 +77,8 @@ async function journal(caseId: string) {
  * Not outstanding: the reply switch off, no reply allowed now (sensitive, refusal hand-over, a person or a customer mail since), or its execution / approval ended unsent.
  */
 async function handoffReplyOutstanding(snapshot: CaseSnapshot, events: readonly CaseEvent[], env: Env): Promise<boolean> {
-  if (!closingHandoffReplyEnabled(env())) return false;
-  const trigger = handoffReplyTrigger(snapshot, events);
+  if (!terminalReplyEnabled(env(), "handoff")) return false;
+  const trigger = handoffReplyTrigger(snapshot, events, env());
   if (!trigger) return false;
   const key = caseReplyKey(snapshot.caseId, trigger), db = requireDb();
   const [execution] = await db.select({ state: savCaseEffectExecutions.state }).from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.replyKey, key));

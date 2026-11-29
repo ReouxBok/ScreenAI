@@ -332,3 +332,22 @@ describe("smart images with the commercial split on too (both switches on)", () 
     expect(smartPromptSha256()).toBe(SAV_SMART_PROMPT_SHA256);
   });
 });
+
+it("SAV-163 continues the investigation with the screenshot the customer sends back", async () => {
+  const env = { SAV_V2_ENTRY_SMART: "on", SAV_V2_SMART_AUTONOMY: "on" };
+  expect(smartCaseWantsAttachments(env, SNAPSHOT)).toBe(true);
+  const view = contextWith([file("capture.png", ok("received"), "Erreur fictive E-123")]);
+  const brain = brainOf({
+    understand: { output: smartReading() },
+    decide: payload => {
+      expect(payload).toHaveProperty("customerContext");
+      return { output: smartGoodDecision({ outcome: "ask", reply: "À quelle étape s'affiche l'erreur montrée ?", facts: [],
+        coverage: [{ needId: "n1", status: "asked" }] }) };
+    },
+    verify: { output: SMART_CONFORME },
+  });
+  const run = smartCaseDecisionProvider({ model: brain.model, env: () => env, now: () => new Date("2026-11-26T08:00:00Z"),
+    maxInputBytes: () => 100_000, attachmentFit: () => FIT });
+  expect(await run(requestOf(view))).toMatchObject({ result: { status: "ok", output: { nextAction: { kind: "ask" } } } });
+  expect(brain.media.filter(call => call.media?.length).map(call => call.kind)).toEqual(["understand", "decide"]);
+});

@@ -1,5 +1,6 @@
 import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart/smart-close";
 export { SMART_CLOSING_REPLY, SMART_CLOSURE_NOTE, smartCloseEnabled } from "./smart/smart-close";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { isSensitiveCaseFamily } from "./decision-contract";
 import type { CaseSnapshot, CaseEvent } from "./case-types";
 import { handoffNoticeTrigger } from "./case-handoff-notice";
@@ -11,6 +12,8 @@ export const isTerminalReply = (purpose: string) => purpose === "closing" || pur
 export const CLOSING_REPLY = "Merci pour votre confirmation, nous sommes ravis que le problème soit résolu. Si le problème revient, vous pouvez répondre à ce message.";
 
 export function terminalReplyEnabled(env: Readonly<Record<string, string | undefined>>, purpose: string, text?: string) {
+  if (purpose === "handoff" && (text === undefined || caseReplyEditableBody(text) !== HANDOFF_REPLY))
+    return smartAutonomyEnabled(env) || closingHandoffReplyEnabled(env);
   if (purpose !== "closing") return closingHandoffReplyEnabled(env);
   if (text === undefined) return closingHandoffReplyEnabled(env) || smartCloseEnabled(env);
   try {
@@ -31,13 +34,13 @@ export function agentRepliedBefore(events: readonly Pick<CaseEvent, "id" | "dire
 }
 
 /** Only the agent's own durable transfer, before any person takes over. CRM ownership is still checked separately. */
-export function pendingHandoffReply(snapshot: CaseSnapshot, events: readonly CaseEvent[], triggerEventId: string) {
-  const trigger = handoffReplyTrigger(snapshot, events);
+export function pendingHandoffReply(snapshot: CaseSnapshot, events: readonly CaseEvent[], triggerEventId: string, env?: Readonly<Record<string, string | undefined>>, text?: string) {
+  const trigger = handoffReplyTrigger(snapshot, events, env, text);
   return trigger !== null && triggerEventId === trigger;
 }
 
 /** The trigger of the hand-over reply the agent may still send (`inbound:<mail>`), or null when no hand-over reply is allowed now. SAV-92 (17/11): also read by the hand-over stage. */
-export function handoffReplyTrigger(snapshot: CaseSnapshot, events: readonly CaseEvent[]): string | null {
+export function handoffReplyTrigger(snapshot: CaseSnapshot, events: readonly CaseEvent[], env?: Readonly<Record<string, string | undefined>>, text?: string): string | null {
   if (snapshot.sensitivity !== "none" || snapshot.body.openRequests.some(row => isSensitiveCaseFamily(row.family)) || !snapshot.body.handoff || !(snapshot.owner === "human" && snapshot.phase === "handoff_pending" && !snapshot.body.handoff.humanSince)) return null;
   const trigger = handoffNoticeTrigger(snapshot, events);
   if (!trigger.ok) return null;
@@ -46,14 +49,18 @@ export function handoffReplyTrigger(snapshot: CaseSnapshot, events: readonly Cas
   if (read.record.decision.actionsPaused || read.record.decision.validation.decision.nextAction.reason === "sensitive_request") return null;
   if (events.some(e => e.caseVersion > read.caseVersion && (e.direction === "human_outbound" || e.kind === "inbound_confirmed"))) return null;
   const id = trigger.inputKey.slice(trigger.inputKey.indexOf(":") + 1), at = events.findIndex(e => e.id === id);
-  if (at < 0 || !agentRepliedBefore(events, trigger.inputKey)) return null;
+  const proposal = read.record.decision.validation.decision;
+  const modelNotice = env && smartAutonomyEnabled(env) && proposal.smartAutonomy && proposal.reply?.text;
+  if (env && !modelNotice && !closingHandoffReplyEnabled(env)) return null;
+  if (at < 0 || (!modelNotice && !agentRepliedBefore(events, trigger.inputKey))) return null;
+  if (text && caseReplyEditableBody(text) !== caseReplyEditableBody(modelNotice || HANDOFF_REPLY)) return null;
   const mail = trigger.inputKey.startsWith("back:") ? events.slice(0, at).findLast(e => e.direction === "customer_inbound" && e.sourceRef.type === "email") : events[at];
   return mail?.direction === "customer_inbound" && mail.sourceRef.type === "email" ? `inbound:${mail.sourceRef.id}` : null;
 }
 
 /** An automatic transfer is a consequence of the decision, not a new customer input for its acknowledgement. */
 export function terminalReplyInput(events: readonly CaseEvent[], inputKey: string | null, env: Readonly<Record<string, string | undefined>>) {
-  if (!closingHandoffReplyEnabled(env) || !inputKey?.startsWith("back:")) return inputKey;
+  if (!terminalReplyEnabled(env, "handoff") || !inputKey?.startsWith("back:")) return inputKey;
   const event = events.find(e => e.id === inputKey.slice(5));
   if (!event || event.kind !== "owner_changed" || event.detail?.transition !== "handoff") return inputKey;
   const observation = events.find(e => e.caseVersion === event.caseVersion - 1 && e.kind === "observation_recorded");

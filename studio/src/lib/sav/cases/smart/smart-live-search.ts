@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart-autonomy";
 import type { SavRetrievalCandidate } from "../../request-retrieval";
 import type { KnowledgeRef } from "../case-types";
 import type { CaseCustomerContext } from "../investigation-customer-context";
@@ -20,7 +21,7 @@ import type { SmartKnowledgePort, SmartKnowledgeResult } from "./smart-agent";
 
 type Env = Readonly<Record<string, string | undefined>>;
 export const SAV_V2_SMART_LIVE_SEARCH_ENV = "SAV_V2_SMART_LIVE_SEARCH";
-export const savV2SmartLiveSearchOn = (env: Env) => env[SAV_V2_SMART_LIVE_SEARCH_ENV] === "on";
+export const savV2SmartLiveSearchOn = (env: Env) => env[SAV_V2_SMART_LIVE_SEARCH_ENV] === "on" || smartAutonomyEnabled(env);
 export const SAV_SMART_LIVE_SEARCH_LIMITS = Object.freeze({ searchesPerTurn: 2, cardsPerSearch: 3, timeoutMs: 8_000, foundPerTurn: 6 });
 /** The coverage limitation the runner adds when it adopts a card found by a live search. */
 export const SAV_SMART_LIVE_SEARCH_LIMITATION = "smart_live_search";

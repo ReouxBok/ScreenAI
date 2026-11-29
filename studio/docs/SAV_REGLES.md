@@ -91,7 +91,9 @@ _À remplir par le lot B (SAV-162)._
 
 ## Lot C : règles du serveur et investigation
 
-_À remplir par le lot C (SAV-163)._
+`SAV_V2_SMART_AUTONOMY=on` demande à l'Agent SAV de traiter toutes les questions ouvertes et d'enquêter sur les besoins sans fiche. Il peut reprendre des éléments du client ou proposer une étape de diagnostic générique. Les faits sur Limova restent sourcés. Un retour après une question reprend l'enquête. Le plafond se déclenche au huitième mail avec demande. Les tours enregistrés sans demande ne comptent pas.
+
+Pour un transfert partiel, la réponse vérifiée traite la partie support et annonce le passage du reste à l'équipe. À la confirmation d'envoi, le dossier passe à l'équipe. La file HubSpot ajoute la note puis place le ticket en « Nouveau », sans propriétaire. Une alerte Slack est produite pour le même transfert. Une partie sensible conserve son type, reste réservée à l'équipe et ne reçoit aucun conseil. La sensibilité du dossier est conservée.
 
 ## Lot D : Agent de tri
 

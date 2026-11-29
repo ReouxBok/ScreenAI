@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
 // SAV-10 (pole C): the DURABLE human validation of a prepared reply, and its idempotent hand-off to the executor's queue.
 //   submit  -> `proposed`   what the agent prepared, stored exactly as the person will read it (B produces the proposal, this stores it, it never sends it)
@@ -78,7 +79,7 @@ const caseReplyProceduresValid = (procedures: NonNullable<CaseReplyProposal["pro
   return procedures.length <= 48 && new Set(keys).size === keys.length && procedures.every(row => filled(row?.requestId) && filled(row?.procedure?.knowledgeId) && filled(row?.procedure?.contentVersionId));
 };
 /** A proposal that cannot be sent as written is refused when it is stored, not when it is approved. */
-function proposalProblem(proposal: CaseReplyProposal): string | null {
+function proposalProblem(proposal: CaseReplyProposal, autonomy = false): string | null {
   try {
     caseReplyPayloadHash(proposal);
     if (!Number.isInteger(proposal.caseVersion) || proposal.caseVersion < 1) return "case_version";
@@ -92,7 +93,7 @@ function proposalProblem(proposal: CaseReplyProposal): string | null {
     if (notFinal) return notFinal;
     const body = isTerminalReply(proposal.purpose) ? caseReplyEditableBody(proposal.text) : null;
     if (proposal.purpose === "closing" && body !== CLOSING_REPLY && body !== SMART_CLOSING_REPLY) return "terminal_text";
-    if (proposal.purpose === "handoff" && body !== HANDOFF_REPLY) return "terminal_text";
+    if (proposal.purpose === "handoff" && body !== HANDOFF_REPLY && !autonomy) return "terminal_text";
     if (typeof proposal.subject !== "string" || !proposal.subject.trim() || /[\r\n]/.test(proposal.subject)) return "subject";
     if (typeof proposal.recipient !== "string" || !ADDRESS.test(proposal.recipient.trim())) return "recipient";
     if (proposal.ticketSource || proposal.inboundMessageId === null) {
@@ -148,7 +149,7 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
   if (!isSupervised(deps)) return refuse("effects_off");
   if (isTerminalReply(requested.purpose) && !terminalReplyEnabled(deps.env(), requested.purpose, requested.text)) return refuse("effects_off");
   if (requested.ticketSource && !savV2NewThreadEnabled(deps.env())) return refuse("effects_off");
-  const problem = proposalProblem(requested);
+  const problem = proposalProblem(requested, smartAutonomyEnabled(deps.env()));
   if (problem) return refuse("proposal_invalid", problem);
   // The CRM owner NOW, before anything is stored: asked outside the transaction, about the ticket of this very case (minimal read, nothing decrypted). The local facts are judged under the case lock afterwards.
   const ticketId = await readCaseTicketId(requested.caseId);
@@ -157,7 +158,7 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
   if (!owner.ok) return refuse(owner.code);
   const revision = await deps.currentPolicyRevision();
   return requireDb().transaction(async (tx): Promise<SubmitCaseReplyResult> => {
-    const facts = await readCaseReplyFacts(tx, requested, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()) });
+    const facts = await readCaseReplyFacts(tx, requested, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
     if (facts.caseVersion === null) return refuse("case_unknown");
     if (requested.caseVersion > facts.caseVersion) return refuse("version_unknown");
     let proposal = requested;
@@ -255,7 +256,7 @@ export async function decideCaseReply(input: Readonly<{
   try {
     return await requireDb().transaction(async (tx): Promise<DecideCaseReplyResult> => {
       // Case first, validation second (see the lock order above). An approval reads the facts under that same case lock.
-      const facts = action === "approve" ? await readCaseReplyFacts(tx, proposal, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()) }) : null;
+      const facts = action === "approve" ? await readCaseReplyFacts(tx, proposal, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() }) : null;
       const lockedVersion = facts ? facts.caseVersion : await lockCase(tx, row.caseId);
       const [locked] = await tx.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId)).for("update");
       if (!locked) return refuse("unknown");
@@ -362,7 +363,7 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
     if (await findCaseReplySituationTaker(tx, { caseId: row.caseId, replyKey: row.replyKey, triggerEventId: proposal.triggerEventId, scope: "queue" })) return refuse("situation_already_answered");
     if (proposal.ticketSource) {
       if (!savV2NewThreadEnabled(deps.env()) || note) return refuse("effects_off");
-      const facts = await readCaseReplyFacts(tx, proposal, await deps.currentPolicyRevision(), { lockCase: false, smartClose: smartCloseEnabled(deps.env()) });
+      const facts = await readCaseReplyFacts(tx, proposal, await deps.currentPolicyRevision(), { lockCase: false, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
       if (!facts.admission.admitted || facts.storedSender !== row.recipient) return refuse("not_admitted");
       const [created] = await tx.insert(savCaseEffectExecutions).values({
         caseId: row.caseId, replyKey: row.replyKey, threadId: null, policyId: policy.id, policyHash: policy.hash,

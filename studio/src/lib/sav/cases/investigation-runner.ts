@@ -1,3 +1,4 @@
+import { caseDecisionProposalSchema } from "./decision-contract";
 import type { CaseModelTransportDiagnostic } from "./investigation-transport-diagnostic";
 import { assessSavKnowledgeValidity, savRetrievalCardSizeFixOn, savRetrievalModelCard, type SavRetrievalCandidate } from "../request-retrieval";
 import { SAV_CASE_ACCESS_BLOCK_ID, SAV_CASE_HOLDS_KEEPING_TIMERS, type CaseEvent, type CaseSnapshot, type KnowledgeRef, type SourceRef } from "./case-types";
@@ -272,6 +273,7 @@ export type CaseInvestigationPorts = {
    * decision carries the smart stamp (`smart-support-scope.ts`), in force only while the switch is on. Absent or false: unchanged.
    */
   smartSupport?(): boolean;
+  smartAutonomy?(): boolean;
   /**
    * Scope-first knowledge (11/11): the block's scope sources the search did not return, read at their exact version (the knowledge base's
    * active version only; the runner keeps a card only if it is that exact version and valid now). Absent: only retrieved scope cards are sent.
@@ -364,7 +366,8 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
   const policyRevision = await ports.admissionPolicyRevision();
   // Exclusions and admission before any lease, retrieval or model call.
   let admission = caseAdmissionStatus(read.snapshot, policyRevision);
-  let gate = caseInvestigationGate(read.snapshot, admission);
+  const autonomy = ports.smartAutonomy?.() === true;
+  let gate = caseInvestigationGate(read.snapshot, admission, autonomy);
   // Q10: one automatic re-evaluation per run, only when a newer input is the sole reason the gate is closed (the
   // sensitive and owner reasons come first in the gate), then a fresh read. Not while actions are paused: the pause
   // contract stops admission writes too, so the case stays visibly stale until the pause ends.
@@ -396,7 +399,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     read = await ports.readCase(caseId);
     if (!read) return { status: "case_missing", caseId, modelCalls: 0 };
     admission = caseAdmissionStatus(read.snapshot, policyRevision);
-    gate = caseInvestigationGate(read.snapshot, admission);
+    gate = caseInvestigationGate(read.snapshot, admission, autonomy);
   }
   const { snapshot, events } = read, caseVersion = snapshot.version;
   if (!gate.open) return { status: "skipped", caseId, caseVersion, reason: gate.reason, ...(gate.detail === undefined ? {} : { detail: gate.detail }), modelCalls: 0 };
@@ -594,7 +597,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const knowledgeChanged = (moved: CaseInvestigationReport) =>
       wait("knowledge_changed", { problem: moved.status === "knowledge_requeue" && moved.currentRevision === null ? "revision_unreadable" : "revision_moved" });
     const customerTexts = await ports.customerTexts(caseId, threadless ? [threadless.sourceRef] : events.filter(event => event.direction === "customer_inbound").map(event => event.sourceRef));
-    let built = buildCaseDecisionContext({ snapshot, events, knowledge, coverage, locale: ports.scope.locale, audience: ports.scope.audience, admission, customerTexts });
+    let built = buildCaseDecisionContext({ snapshot, events, knowledge, coverage, locale: ports.scope.locale, audience: ports.scope.audience, admission, customerTexts, smartAutonomy: autonomy });
     if (!built.ok) {
       // Never a silent return: the case waits for a person with the closed reason code, and no generation call is made.
       // Embedding calls the search already sent are counted, never hidden behind « no call ».
@@ -638,9 +641,12 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
      * (`readScopeCards`, the same proof as a scope card) and valid now, join the knowledge the validator and the record read, and each open request's
      * coverage (the brain may use a card for any need of its mail, as the circuit's cards). A coverage status never changes. A card not proven: ignored.
      */
-    const adoptLiveCards = async (refs: readonly KnowledgeRef[]) => {
+    const adoptLiveCards = async (refs: readonly KnowledgeRef[], output: unknown) => {
       const same = (card: SavRetrievalCandidate, ref: KnowledgeRef) => card.id === ref.knowledgeId && card.contentVersionId === ref.contentVersionId;
-      const wanted = [...new Map(refs.filter(ref => !knowledge.some(card => same(card, ref))).map(ref => [`${ref.knowledgeId}:${ref.contentVersionId}`, ref])).values()].slice(0, 6);
+      const parsed = decisionContext.smartAutonomy ? caseDecisionProposalSchema.safeParse(output) : null;
+      const bindings = parsed?.success ? parsed.data.smartAutonomy?.liveBindings : undefined;
+      const eligible = decisionContext.smartAutonomy ? bindings ?? [] : refs;
+      const wanted = [...new Map(eligible.filter(ref => !knowledge.some(card => same(card, ref))).map(ref => [`${ref.knowledgeId}:${ref.contentVersionId}`, ref])).values()].slice(0, 6);
       if (!wanted.length || !ports.readScopeCards) return;
       let read: SavRetrievalCandidate[] = [];
       try { read = await ports.readScopeCards(wanted); } catch { return; }
@@ -651,7 +657,11 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       if (!proven.length) return;
       const added = proven.map(card => ({ knowledgeId: card.id, contentVersionId: card.contentVersionId }));
       knowledge = [...knowledge, ...proven];
-      coverage = coverage?.map(row => ({ ...row, knowledge: [...row.knowledge, ...added], limitations: [...new Set([...row.limitations, SAV_SMART_LIVE_SEARCH_LIMITATION])] })) ?? coverage;
+      coverage = coverage?.map(row => {
+        const matched = !decisionContext.smartAutonomy ? added : added.filter(ref => bindings?.some(binding =>
+          binding.knowledgeId === ref.knowledgeId && binding.contentVersionId === ref.contentVersionId && binding.requestIds.includes(row.requestId)));
+        return matched.length ? { ...row, knowledge: [...row.knowledge, ...matched], limitations: [...new Set([...row.limitations, SAV_SMART_LIVE_SEARCH_LIMITATION])] } : row;
+      }) ?? coverage;
       decisionContext = { ...decisionContext, knowledge, coverage };
     };
     let proposal = prior?.proposal ?? null;
@@ -660,7 +670,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       return validateCaseDecision(echoed ? { ...output, caseVersion } : output, accessScope ? { ...decisionContext, accessScope, ...(blockScopes ? { blockScopes } : {}) } : decisionContext, ports.now());
     };
     // Live search (26/11): a stored proposal (a resumed run, a call the ledger already knew) may cite a card found live: it is proven again before the check.
-    if (proposal && liveSearch) await adoptLiveCards(smartProposalKnowledgeRefs(proposal.output));
+    if (proposal && liveSearch) await adoptLiveCards(smartProposalKnowledgeRefs(proposal.output), proposal.output);
     let validation = proposal ? validate(proposal) : undefined;
     let closure = validation?.outcome === "accepted" ? prior?.closure ?? null : null;
     // Decided once per input: what follows a recorded decision (a timer, a note, our own question now pending) is
@@ -716,7 +726,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
         await save(wait("knowledge_changed", { problem: "revision_moved" }));
         return { stop: { status: "knowledge_requeue", caseId, caseVersion, searchedRevision: "incident_context_unproven", currentRevision: incidentFingerprint ?? null, modelCalls } };
       }
-      if (result.status === "ok") { if (liveSearch) await adoptLiveCards([...liveSearch.take(`${subjectKey}:call${call}`), ...smartProposalKnowledgeRefs(result.output)]); return { output: result.output }; }
+      if (result.status === "ok") { if (liveSearch) await adoptLiveCards([...liveSearch.take(`${subjectKey}:call${call}`), ...smartProposalKnowledgeRefs(result.output)], result.output); return { output: result.output }; }
       attempts.push({ call, result: "failed", purpose, uncertain: result.uncertain, ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) });
       // The last allowed call failed after a proposal: that proposal is the result, recorded below.
       if (!result.uncertain && call >= SAV_CASE_INVESTIGATION_MAX_CALLS && validation) { await save(null); return { lastCallFailed: true }; }
@@ -726,7 +736,9 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     };
 
     // A correctable refusal gets a bounded correction call with its exact codes; a case-level stop gets none.
-    while (modelCalls < SAV_CASE_INVESTIGATION_MAX_CALLS && validation?.outcome !== "accepted" && (validation === undefined || refusal()?.correctable) && !sameRefusalTwice(attempts)) {
+    while (modelCalls < SAV_CASE_INVESTIGATION_MAX_CALLS && validation?.outcome !== "accepted" &&
+      (validation === undefined || refusal()?.correctable || decisionContext.smartAutonomy && refusal()?.kind !== "technical") &&
+      !sameRefusalTwice(attempts)) {
       const current = validation?.outcome === "needs_review" ? validation.rejections : [];
       const feedback = current.map(({ code, label, path, detail }) => ({ code, label, path, ...(detail === undefined ? {} : { detail }), kind: caseDecisionRefusalKinds[code] }));
       const sent = await dispatch("decision", feedback, []);
@@ -782,7 +794,10 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const sensitiveFoundByModel = refused?.codes.includes("sensitive_requires_human") ?? false;
     // Measured on the journal read at the start plus this run's own calls: a flag for the team, decided after the fact.
     const callSignal = caseCallSignal(events, ports.now(), ports.callSignal, modelCalls - (prior?.modelCalls ?? 0));
-    const refusalHandoff = caseRefusalHandoff(refused, attempts);
+    const refusalHandoff = caseRefusalHandoff(refused, attempts) ??
+      (decisionContext.smartAutonomy && refused && refused.kind !== "stale" && modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS
+        ? { reason: SAV_CASE_REFUSAL_HANDOFF_REASON, refusals: attempts.filter(row => row.result === "validated" && row.outcome === "needs_review").length,
+          codes: [...refused.codes] } : undefined);
     await ports.record({
       caseId, caseVersion, inputKey, leaseToken: lease.token, mode: "observe", validation: decided, refusal: refused, closure,
       flags: { sensitiveFoundByModel, learningExcluded: sensitiveFoundByModel, sameRefusalRepeated }, attempts, modelCalls,
@@ -790,7 +805,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       knowledgeRevision: selection.revision, coverage: (scoped ? caseScopedRecordCoverage(scoped) : coverage)?.map(({ requestId, status, knowledge: refs, limitations }) => ({ requestId, status, knowledge: refs, limitations: [...limitations] })) ?? null, actionsPaused, callSignal,
       ...(temporaryIncidents ? { temporaryIncidents } : {}),
       ...(accessScope ? { accessScope: caseAccessScopeStamp(accessScope) } : smartCase ? { accessScope: { ...SAV_SMART_SUPPORT_STAMP } } : {}),
-      ...(decisionContext.teamParts?.length ? { teamParts: decisionContext.teamParts.map(row => row.id) } : {}),
+      ...(decisionContext.teamParts?.length && !(decided.outcome === "accepted" && decided.decision.smartAutonomy?.transfer) ? { teamParts: decisionContext.teamParts.map(row => row.id) } : {}),
       ...(blockScopes ? { blockScopes: Object.values(blockScopes.scopes).map(caseAccessScopeStamp).sort((a, b) => caseStampBlockId(a).localeCompare(caseStampBlockId(b))) } : {}),
       ...(refusalHandoff ? { refusalHandoff } : {}),
     });

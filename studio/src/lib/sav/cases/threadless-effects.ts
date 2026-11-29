@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, isNull, like, or, sql } from "drizzle-orm";
@@ -237,7 +238,7 @@ async function passOne(parent: Parent, deps: PassDeps) {
   const smartQualified = qualification?.status === "admitted" && qualification.admission.qualification.requests.some(row => isSmartSupportProvenance(row.provenance));
   // SAV-138 (Ugo 25/11): the smart first mail of an app ticket (the case's key marker, mode `live`, smart entry on) needs the smart qualification NOW; the mode
   // or the switch changed after the queue, or the ticket no longer qualifies smart: nothing leaves, the case goes to the team once (same hand-over).
-  const appSmart = !gmail && appTicketSmartFirstMail(env, input.ownerTransitionKey) && smartAdmission((await readCase(parent.caseId))?.admission);
+  const appSmart = !gmail && (appTicketSmartFirstMail(env, input.ownerTransitionKey) || smartAutonomyEnabled(env) && env.SAV_V2_ENTRY_SMART === "on") && smartAdmission((await readCase(parent.caseId))?.admission);
   if (smartQualified && !appSmart) {
     await waitBeforeSend(parent, SAV_SMART_REQUALIFIED, true);
     return;

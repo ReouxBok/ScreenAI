@@ -1,3 +1,4 @@
+import { smartSensitiveParts } from "./smart/smart-autonomy";
 import { SAV_CASE_SENSITIVE_FAMILIES, type CaseRequestFamily, type CaseSnapshot } from "./case-types";
 import type { CaseAdmissionStatus } from "./admission-policy";
 import { caseAdmissionRefusalCode } from "./decision-contract";
@@ -33,10 +34,10 @@ export const caseInvestigationGateLabels: Record<CaseInvestigationGateReason, st
 
 const sensitive = (family: CaseRequestFamily) => (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(family);
 
-export function caseInvestigationGate(snapshot: CaseSnapshot, admission: CaseAdmissionStatus | null): CaseInvestigationGate {
+export function caseInvestigationGate(snapshot: CaseSnapshot, admission: CaseAdmissionStatus | null, autonomy = false): CaseInvestigationGate {
   // Sensitivity first: its reason must stay visible even when another condition would also close the gate.
   const families = snapshot.body.openRequests.map(row => row.family).filter(sensitive);
-  if (snapshot.sensitivity !== "none" || families.length)
+  if ((snapshot.sensitivity !== "none" || families.length) && !(autonomy && smartSensitiveParts(snapshot)))
     return { open: false, reason: "excluded_sensitive", detail: [...new Set([snapshot.sensitivity, ...families].filter(value => value !== "none"))].sort().join(",") };
   if (snapshot.owner !== "agent") return { open: false, reason: "not_agent_owned", detail: snapshot.owner };
   const refused = caseAdmissionRefusalCode(admission);

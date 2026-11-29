@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled, smartQualifiedSensitivePart } from "./smart/smart-autonomy";
 import "server-only";
 import { savV2QualificationMessageAllowed } from "./qualification-scope";
 import { and, asc, desc, eq, isNotNull, min, sql } from "drizzle-orm";
@@ -279,7 +280,8 @@ export function relayQualification(hints: CaseAdmissionQualification, proven: Ca
   const ids = new Set(requests.map(request => request.requestId));
   if (proven.requests.some(request => !ids.has(request.requestId))) throw Error("SAV_CASE_QUALIFICATION_REQUEST_UNKNOWN");
   const covered = new Set(proven.requests.map(request => request.requestId));
-  const kept = hints.requests.filter(hint => !covered.has(hint.requestId) || (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(hint.family));
+  const kept = hints.requests.filter(hint => !covered.has(hint.requestId) || (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(hint.family)
+    && !(smartAutonomyEnabled(process.env) && proven.requests.some(row => row.requestId === hint.requestId && row.family === hint.family && smartQualifiedSensitivePart(row))));
   return { ...proven, requests: [...proven.requests, ...kept], teamSignals: [...hints.teamSignals, ...proven.teamSignals] };
 }
 

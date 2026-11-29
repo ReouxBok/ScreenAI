@@ -7,7 +7,7 @@ const staff = { type: "human", staffUserId: "20000000-0000-4000-8000-00000000000
 
 describe("exit categories for the Q11 measure (decision Ugo 28/10)", () => {
   it("classifies every admission reason that withdraws a case, exhaustively", () => {
-    const withdrawing = SAV_CASE_ADMISSION_REASONS.filter(reason => reason !== "admitted");
+    const withdrawing = SAV_CASE_ADMISSION_REASONS.filter(reason => reason !== "admitted" && reason !== "admitted_smart_mixed");
     expect(Object.keys(SAV_CASE_ADMISSION_EXIT_CATEGORIES).sort()).toEqual([...withdrawing].sort());
     for (const reason of withdrawing) expect(classifyCaseExit(moved({ transition: "admission_withdrawn", reasons: [reason] }))).toBe(SAV_CASE_ADMISSION_EXIT_CATEGORIES[reason]);
     expect(classifyCaseExit(moved({ transition: "admission_withdrawn", reasons: ["context_incomplete"] }))).toBe("technical_block");

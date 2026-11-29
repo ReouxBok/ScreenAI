@@ -1,5 +1,6 @@
+import { smartAutonomyEnabled, smartSensitiveParts } from "./smart/smart-autonomy";
 import "server-only";
-import { closingHandoffReplyEnabled, isTerminalReply, pendingHandoffReply, terminalReplyEnabled, terminalReplyInput } from "./case-terminal-reply";
+import { isTerminalReply, pendingHandoffReply, terminalReplyEnabled, terminalReplyInput } from "./case-terminal-reply";
 import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseReplyValidations } from "@/db/schema";
@@ -102,7 +103,7 @@ async function autoFacts(caseId: string, deps: CaseReplyPassageDeps, decision: {
   const read = await readCase(caseId);
   if (!read) return { facts: null, reasons: ["case_missing"] };
   const snapshot = read, events = await listCaseEvents(caseId);
-  const pending = decision?.draft.reply?.purpose === "handoff" && closingHandoffReplyEnabled(deps.store.env()) && pendingHandoffReply(snapshot, events, decision.draft.triggerEventId!);
+  const pending = decision?.draft.reply?.purpose === "handoff" && terminalReplyEnabled(deps.store.env(), "handoff", decision.draft.reply.text) && pendingHandoffReply(snapshot, events, decision.draft.triggerEventId!, deps.store.env());
   const admitted = caseAdmissionStatus(pending ? { ...snapshot, owner: "agent" } : snapshot, await deps.store.currentPolicyRevision()).admitted;
   // An admission copied from an older mail never admits a reply to the new one (contract A-B).
   const current = caseAdmissionNamesLatestInput(snapshot, events);
@@ -115,6 +116,7 @@ async function autoFacts(caseId: string, deps: CaseReplyPassageDeps, decision: {
     decision: decision ? { accepted: true, scopeCurrent: decision.draft.replyLimit !== "access_scope_unknown" && decision.draft.replyLimit !== "access_scope_changed",
       shownSourcesVerified: proven, nextAction: decision.nextAction } : null,
     ownerNow,
+    ...(smartAutonomyEnabled(deps.store.env()) && decision?.draft.smartAutonomy?.transfer && smartSensitiveParts(snapshot) ? { smartMixedReply: true } : {}),
     ...(decision && isSmartSupportStamp(decision.draft.accessScope) && caseSmartSupportOpen(snapshot) && savV2EntrySmartOn(deps.store.env()) ? { smartSupport: true } : {}),
   };
   // SAV-123 (N8): the smart send fence on the text the rule would approve (the effect driver looks again before sending).
@@ -209,7 +211,7 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
     if (!facts) reasons.push("facts_unread");
     else {
       if (facts.case.owner !== "agent" || !facts.case.admitted) reasons.push("case_not_admitted");
-      if (facts.case.sensitivity !== "none") reasons.push("sensitive");
+      if (facts.case.sensitivity !== "none" && !facts.smartMixedReply) reasons.push("sensitive");
       const family = facts.smartSupport ? "other" : "access";
       if (!facts.openFamilies.length || facts.openFamilies.some(open => open !== family)) reasons.push("not_access_only");
       if (!["answer", "ask"].includes(latest.nextAction) && !(isTerminalReply(draft.reply.purpose) && terminalReplyEnabled(deps.store.env(), draft.reply.purpose, draft.reply.text))) reasons.push("decision_not_reply");

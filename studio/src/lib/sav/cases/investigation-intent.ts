@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { createHash } from "node:crypto";
 import { CLOSING_REPLY, HANDOFF_REPLY, SMART_CLOSING_REPLY, agentRepliedBefore, closingHandoffReplyEnabled, smartCloseEnabled } from "./case-terminal-reply";
 import { isSensitiveCaseFamily } from "./decision-contract";
@@ -48,6 +49,7 @@ export type CaseDecisionDraft = {
   blockScopes?: CaseAccessScopeStamp[];
   /** 26/11 (smart brain, `SAV_V2_SMART_COMMERCIAL_FORWARD`): the commercial asks an answer or a question leaves out, to forward to sales before it is proposed. */
   commercialPart?: Readonly<{ asks: readonly string[] }>;
+  smartAutonomy?: CaseDecisionProposal["smartAutonomy"];
 };
 
 /** The stored customer mail an input answers, as C's canonical trigger; null when the input names no stored mail. */
@@ -76,7 +78,12 @@ export function caseDecisionDraft(caseId: string, stored: CaseInvestigationStore
   let reply: CaseDecisionReplyDraft | null = null, replyLimit: CaseDecisionDraft["replyLimit"] = null;
   const triggerEventId = caseReplyTriggerOf(events, stored.inputKey);
   const terminal = closingHandoffReplyEnabled(env) && !decision.actionsPaused && !proposal.understanding.requests.some(row => isSensitiveCaseFamily(row.family));
-  if (proposal.smartClosure) {
+  const autonomy = proposal.smartAutonomy && smartAutonomyEnabled(env);
+  if (proposal.smartAutonomy && !autonomy && (proposal.smartAutonomy.source || proposal.smartAutonomy.transfer || action.kind === "handoff"))
+    replyLimit = "no_reply";
+  else if (autonomy && action.kind === "handoff" && !decision.actionsPaused && proposal.reply && action.reason !== "sensitive_request")
+    reply = { purpose: "handoff", text: proposal.reply.text };
+  else if (proposal.smartClosure) {
     if (proposal.smartClosure === "acknowledge" && smartCloseEnabled(env) && !decision.actionsPaused &&
         action.kind === "confirm_resolution" && decision.closure?.plan === "soft_close" && decision.closure.reason === "checked")
       reply = { purpose: "closing", text: SMART_CLOSING_REPLY };
@@ -139,6 +146,7 @@ export function caseDecisionDraft(caseId: string, stored: CaseInvestigationStore
     decisionContract: decision.validation.contractRevision, reply, replyLimit, noteText: caseDecisionNoteText(proposal.nextAction, decision.knowledge),
     citations: reply && (reply.purpose === "closing" || reply.purpose === "handoff") ? [] : proposal.reply ? [...proposal.reply.citations] : [], shownSources: reply && (reply.purpose === "closing" || reply.purpose === "handoff") ? [] : caseShownSources(proposal), decidedWhileActionsPaused: decision.actionsPaused, ...(stamp ? { accessScope: stamp } : {}),
     ...(blockStamps ? { blockScopes: blockStamps } : {}),
+    ...(autonomy ? { smartAutonomy: proposal.smartAutonomy } : {}),
     ...(proposal.commercialPart && reply && (reply.purpose === "answer" || reply.purpose === "question") ? { commercialPart: { asks: [...proposal.commercialPart.asks] } } : {}) };
 }
 

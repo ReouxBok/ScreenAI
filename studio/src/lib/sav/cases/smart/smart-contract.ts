@@ -62,6 +62,8 @@ export const smartNeedSchema = z.object({
    * Only a JSON `true` counts; absent unless the model writes it, and dropped by the agent when the switch is off.
    */
   commercial: z.boolean().optional().catch(undefined),
+  requestIds: z.array(z.string().min(1).max(200)).max(6).optional().catch(undefined),
+  sensitiveFamily: z.enum(SAV_SMART_SENSITIVE_FAMILIES).optional().catch(undefined),
 });
 export type SmartNeed = z.infer<typeof smartNeedSchema>;
 
@@ -71,7 +73,7 @@ export const smartSensibleSchema = z.object({ famille: looseEnum(SAV_SMART_SENSI
 export type SmartSensible = z.infer<typeof smartSensibleSchema>;
 
 const NO_FAMILY = new Set<string>(["", "aucune", "aucun", "none", "no", "non", "rien"]);
-export const smartReadingSchema = z.object({
+const smartReadingBase = z.object({
   needs: z.array(smartNeedSchema).max(4),
   /** Optional in the schema so a reading without it still parses: the SERVER then stops (absent = doubt = the team). */
   sensible: smartSensibleSchema.nullable().catch(null).default(null),
@@ -90,9 +92,12 @@ export const smartReadingSchema = z.object({
   instructionInMail: z.boolean().default(false),
   /** SAV-122 (PORTE 2E, P1): the instruction itself, copied from the mail (short), so the counter-read and the server can check the reply. */
   instructionText: z.preprocess(value => typeof value === "string" ? value.trim().slice(0, 300) || null : null, z.string().nullable()).default(null),
-}).superRefine((value, ctx) => {
-  if (new Set(value.needs.map(need => need.id)).size !== value.needs.length) ctx.addIssue({ code: "custom", message: "NEED_IDS_DUPLICATED" });
 });
+function uniqueReadingNeeds(value: z.infer<typeof smartReadingBase>, ctx: z.RefinementCtx) {
+  if (new Set(value.needs.map(need => need.id)).size !== value.needs.length) ctx.addIssue({ code: "custom", message: "NEED_IDS_DUPLICATED" });
+}
+export const smartReadingSchema = smartReadingBase.superRefine(uniqueReadingNeeds);
+export const smartAutonomyReadingSchema = smartReadingBase.extend({ needs: z.array(smartNeedSchema).max(9) }).superRefine(uniqueReadingNeeds);
 export type SmartReading = z.infer<typeof smartReadingSchema>;
 
 export const SAV_SMART_FACT_TYPES = ["fait_limova", "fait_temporaire", "fait_tiers", "dit_par_le_client", "conseil"] as const;
@@ -115,7 +120,8 @@ export const smartFactSchema = z.object({
   /** The passage of the source that carries the fact, copied word for word; null for advice. Cut to its bound: a prefix stays word for word. */
   excerpt: clippedNullable(600).default(null),
 });
-export type SmartFact = z.infer<typeof smartFactSchema>;
+const smartAutonomyFactSchema = smartFactSchema.extend({ sourceKind: looseEnum(["fiche", "academy", "client", "aucune", "diagnostic"]) });
+export type SmartFact = z.infer<typeof smartAutonomyFactSchema>;
 
 export const smartCoverageSchema = z.object({ needId, status: looseEnum(["answered", "asked", "handed"]) });
 
@@ -172,7 +178,11 @@ export const smartDecisionSchema = z.object({
   facts: nullAsAbsent(z.array(smartFactSchema).max(20).default([])),
   memory: smartMemoryUpdateSchema,
 });
-export type SmartDecision = z.infer<typeof smartDecisionSchema>;
+export const smartAutonomyDecisionSchema = smartDecisionSchema.extend({
+  coverage: nullAsAbsent(z.array(smartCoverageSchema).max(9).default([])),
+  facts: nullAsAbsent(z.array(smartAutonomyFactSchema).max(20).default([])),
+});
+export type SmartDecision = z.infer<typeof smartAutonomyDecisionSchema>;
 
 /** The tools a decide pass may call (the registry, `smart-tools.ts`, says which are on). */
 export const SAV_SMART_TOOL_NAMES = ["chercher_fiches", "rechercher_integrations", "lister_actions_integration", "obtenir_guide_connexion"] as const;
@@ -206,17 +216,21 @@ function stepShape(value: unknown) {
   const renumber = ids.some(id => typeof id !== "string" || !CALL_ID.test(id)) || new Set(ids).size !== ids.length;
   return { ...step, action, decision: null, calls: renumber ? calls.map((call, index) => isRecord(call) ? { ...call, id: `t${index + 1}` } : call) : calls };
 }
-export const smartStepSchema = z.preprocess(stepShape, z.object({
+const smartStepBase = z.object({
   thinking: clippedOr(800, ""),
   action: z.enum(["tools", "final"]),
   calls: nullAsAbsent(z.array(smartToolCallSchema).max(3).default([])),
   decision: smartDecisionSchema.nullable().default(null),
-}).superRefine((value, ctx) => {
+});
+function validSmartStep(value: { action: string; decision: SmartDecision | null; calls: SmartToolCall[] }, ctx: z.RefinementCtx) {
   if (value.action === "final" && !value.decision) ctx.addIssue({ code: "custom", message: "FINAL_WITHOUT_DECISION" });
   if (value.action === "tools" && !value.calls.length) ctx.addIssue({ code: "custom", message: "TOOLS_WITHOUT_CALL" });
   if (new Set(value.calls.map(call => call.id)).size !== value.calls.length) ctx.addIssue({ code: "custom", message: "CALL_IDS_DUPLICATED" });
-}));
-export type SmartStep = z.infer<typeof smartStepSchema>;
+}
+export const smartStepSchema = z.preprocess(stepShape, smartStepBase.superRefine(validSmartStep));
+export const smartAutonomyStepSchema = z.preprocess(stepShape,
+  smartStepBase.extend({ decision: smartAutonomyDecisionSchema.nullable().default(null) }).superRefine(validSmartStep));
+export type SmartStep = z.infer<typeof smartAutonomyStepSchema>;
 
 /** What the independent counter-read may report. One closed code per problem, with the sentence at fault. */
 export const SAV_SMART_VERIFY_CODES = [
@@ -260,7 +274,7 @@ export const SAV_SMART_CHECK_CODES = [
   // `fact_sentence_missing`: no longer emitted since SAV-122 (contract v5); kept so stored results stay readable.
   "reply_missing", "coverage_invalid", "need_not_covered", "fact_sentence_missing", "excerpt_not_found", "card_not_retrieved_for_need", "fact_source_invalid",
   "third_party_fact_unsourced", "link_not_allowed", "other_platform_recommended", "third_party_named", "credential_request", "promise_unsourced",
-  "account_action_claimed", "kernel_in_reply", "team_note_missing",
+  "account_action_claimed", "kernel_in_reply", "team_note_missing", "diagnostic_evidence_missing",
   // v2, the progress rule (HARNAIS 2): the only two refusals it adds.
   "question_repeated", "trial_repeated",
   // N2 (20/11): the reply COMMITS to a sensitive action on the account (replaces `kernel_in_reply`, no longer emitted: a mere word never refuses).
