@@ -81,7 +81,9 @@ export function smartTurnInputFromCase(request: CaseInvestigationModelRequest, o
   const latest = request.customerContext?.latestMessage;
   if (!latest?.text.trim() && !options.autonomy) return null;
   const thread: SmartThreadMessage[] = (request.customerContext?.thread ?? []).map(row => ({ from: row.from, at: row.at, text: row.text }));
-  return { subject: latest?.subject ?? "", body: latest?.text ?? "", thread, memory: smartMemoryFromCase(request.snapshot, request.events, options) };
+  return { subject: latest?.subject ?? "", body: latest?.text ?? "", thread,
+    ...(options.autonomy && latest ? { bodySource: caseCustomerCompleteGmailId(latest) ? "verified_prepared" : "prepared" } : {}),
+    memory: smartMemoryFromCase(request.snapshot, request.events, options) };
 }
 
 /**
@@ -205,10 +207,11 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   if (!decision || !text || !open.length || (!autonomy && decision.coverage.some(row => row.status === "handed" && !commercial?.has(row.needId)))) return handoff(noteReason);
   const needs = result.reading?.needs ?? [];
   const supportedIds = new Set(needs.filter(need => decision.coverage.some(row => row.needId === need.id && row.status !== "handed")).flatMap(need => need.requestIds ?? []));
-  const parts = autonomy ? needs.filter(need => decision.coverage.some(row => row.needId === need.id && row.status === "handed") && !commercial?.has(need.id))
+  const parts = autonomy ? needs.filter(need => decision.coverage.some(row => row.needId === need.id && row.status === "handed")
+    && !commercial?.has(need.id) && (!need.sensitiveFamily || need.requestIds?.length === 0))
     .map(need => ({ requestIds: (need.requestIds ?? []).filter(id => !supportedIds.has(id) && open.some(row => row.id === id)),
-      need: cut(need.ask, 600), reason: "blocked" as const })) : [];
-  const transferred = [...(closureOptions?.sensitiveParts ?? []), ...parts.filter(part => !needs.some(need => need.sensitiveFamily && cut(need.ask, 600) === part.need))];
+      need: cut(need.ask, 600), reason: need.sensitiveFamily ? "sensitive" as const : "blocked" as const })) : [];
+  const transferred = [...(closureOptions?.sensitiveParts ?? []), ...parts];
   if (transferred.length > 9 || text.length > 6000) return handoff(noteReason);
   const blockedIds = new Set(transferred.flatMap(part => part.requestIds));
   const handled = open.filter(row => !blockedIds.has(row.id));

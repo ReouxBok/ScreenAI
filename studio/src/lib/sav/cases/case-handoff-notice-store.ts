@@ -122,6 +122,13 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
   const regularConfig = readHandoffNoticeConfig(env);
   const config = readHandoffNoticeConfig(env, true);
   if (config.mode !== "on") return { ok: false, code: "notice_off", why: regularConfig.mode === "off" ? regularConfig.why : config.why };
+  if (regularConfig.mode === "off") {
+    // Durable recovery only. This key is readable even if the case or event payload is corrupt.
+    const [task] = await requireDb().select({ id: savCaseEvents.id }).from(savCaseEvents)
+      .where(and(eq(savCaseEvents.caseId, input.caseId), eq(savCaseEvents.kind, "observation_recorded"),
+        like(savCaseEvents.dedupeKey, `${SMART_TEAM_TASK_KEY_PREFIX}%`))).limit(1);
+    if (!task) return { ok: false, code: "notice_off", why: regularConfig.why };
+  }
   const snapshot = await readCase(input.caseId);
   if (!snapshot) return regularConfig.mode === "off"
     ? { ok: false, code: "notice_off", why: regularConfig.why } : { ok: false, code: "case_unknown" };
@@ -280,7 +287,8 @@ export async function enqueueHandoffNotices(input: Readonly<{ policy: Readonly<{
       if (result.ok) { if (result.created) created++; else existing++; }
       else refused[result.why ?? result.code] = (refused[result.why ?? result.code] ?? 0) + 1;
     } catch (error) {
-      if (!smartAutonomyEnabled(input.env())) throw error;
+      const env = input.env();
+      if (env.SAV_HANDOFF_NOTICE === "on" && !smartAutonomyEnabled(env)) throw error;
       // The next lap retries this case; an unreadable item cannot strand later cases.
       refused.admission_failed = (refused.admission_failed ?? 0) + 1;
       console.warn("sav_handoff_notice_admission_failed", { caseId: id });

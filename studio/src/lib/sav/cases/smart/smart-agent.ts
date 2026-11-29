@@ -50,6 +50,8 @@ import type { AcademyTool } from "./tools/academy";
 export type SmartThreadMessage = Readonly<{ from: "customer" | "support"; at: string; text: string }>;
 export type SmartTurnInput = Readonly<{
   subject: string; body: string; thread: readonly SmartThreadMessage[];
+  /** The case reader already split this body. A verified body also proves MIME completeness and attribution. */
+  bodySource?: "prepared" | "verified_prepared";
   /** The case memory before this mail (stored by the caller); absent: an empty memory seeded with the thread's customer messages. */
   memory?: SmartCaseMemory;
 }>;
@@ -203,7 +205,7 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   const checks: { first: SmartCheckCode[] | null; second: SmartCheckCode[] | null } = { first: null, second: null };
   const verdicts: { first: SmartVerdict | null; second: SmartVerdict | null } = { first: null, second: null };
   const customer = {
-    subject: smartMask(input.subject), mail: smartMask(ports.autonomy ? caseCustomerOwnText(input.body) : input.body),
+    subject: smartMask(input.subject), mail: smartMask(ports.autonomy && !input.bodySource ? caseCustomerOwnText(input.body) : input.body),
     thread: input.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(row => ({ from: row.from, at: row.at, text: smartMask(row.text).slice(0, THREAD_CHARS) })),
   };
   const customerText = [customer.subject, customer.mail, ...customer.thread.map(row => row.text)].join("\n");
@@ -327,9 +329,20 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const reportedFamily = sensible?.famille === "resiliation" ? "cancellation"
     : sensible?.famille === "abonnement" ? "subscription"
       : sensible?.famille === "facturation" || sensible?.famille === "remboursement" ? "finance" : sensible?.famille;
-  const mixed = reading.sensitive !== "doubt" && trustedSensitive.length > 0 && reading.needs.some(need => !need.sensitiveFamily) &&
-    reading.needs.every(need => !need.sensitiveFamily || trustedSensitive.some(part => part.family === need.sensitiveFamily && need.requestIds?.includes(part.id))) &&
-    [...reading.sensitiveFamilies, ...(reportedFamily && reportedFamily !== "aucune" ? [reportedFamily] : [])].every(family => trustedSensitive.some(part => part.family === family));
+  const sensitiveNeeds = reading.needs.filter(need => need.sensitiveFamily);
+  const unlinked = sensitiveNeeds.filter(need => need.requestIds?.length === 0);
+  // A new part of a return has no qualification yet. Use the model's typed reading and a verbatim
+  // quote of a verified mail to hand it to the team without changing the existing request families.
+  const discovered = autonomy && input.bodySource === "verified_prepared" && reading.sensitive === "yes"
+    && unlinked.length === 1 && unlinked[0]?.sensitiveFamily === reportedFamily
+    && sensible?.preuve && customer.mail.includes(sensible.preuve)
+    && reading.needs.some(need => !need.sensitiveFamily && ports.caseRequests?.some(row =>
+      row.status === "open" && need.requestIds?.includes(row.id)))
+    ? unlinked[0] : null;
+  const mixed = reading.sensitive !== "doubt" && sensitiveNeeds.length > 0 && reading.needs.some(need => !need.sensitiveFamily) &&
+    sensitiveNeeds.every(need => need === discovered || trustedSensitive.some(part => part.family === need.sensitiveFamily && need.requestIds?.includes(part.id))) &&
+    [...reading.sensitiveFamilies, ...(reportedFamily && reportedFamily !== "aucune" ? [reportedFamily] : [])]
+      .every(family => discovered?.sensitiveFamily === family || trustedSensitive.some(part => part.family === family));
   if (!mixed && (!sensible || sensible.famille !== "aucune" || reading.sensitive !== "no" || reading.sensitiveFamilies.length ||
       autonomy && reading.needs.some(need => need.sensitiveFamily))) {
     const codes = [!sensible ? "understand:sensible_missing" : `understand:sensible_${sensible.famille}`, `understand:sensitive_${reading.sensitive}`, ...reading.sensitiveFamilies.map(family => `family:${family}`)];

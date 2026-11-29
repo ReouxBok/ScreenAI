@@ -17,6 +17,7 @@ import {
   type CaseAttachmentDownload, type CaseStoredMail, type CaseStoredMailBody,
 } from "./investigation-customer-attachments-reader";
 import { grantSmartCaseAttachments, smartCaseWantsAttachments } from "./smart/smart-attachments";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartCloseEnabled } from "./smart/smart-close";
 import { smartAdmission } from "./smart/smart-send-fence";
 
@@ -91,7 +92,7 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
   return async (snapshot: CaseSnapshot, events: readonly CaseEvent[]): Promise<CaseCustomerContext> => {
     try {
       const env = options.env?.() ?? {};
-      const strictLatestMessage = smartCloseEnabled(env) && smartAdmission(snapshot.admission);
+      const strictLatestMessage = (smartCloseEnabled(env) || smartAutonomyEnabled(env)) && smartAdmission(snapshot.admission);
       const inbound = events.filter(event => event.direction === "customer_inbound" && event.sourceRef.type === "email")
         .sort((a, b) => strictLatestMessage ? b.caseVersion - a.caseVersion : b.occurredAt.localeCompare(a.occurredAt) || b.caseVersion - a.caseVersion);
       if (!snapshot.threadIds.length) return buildCaseCustomerContext({ latestMessageId: null, messages: [], crm: { status: "missing", reason: "crm_unavailable" } });

@@ -6,7 +6,7 @@ import { fakeSlack } from "../../../../test/sav-handoff-fakes";
 const state = vi.hoisted(() => ({ db: null as unknown, user: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }));
-import { savCaseEffectExecutions, savIntakeEffectJournal, savIntakeEffects, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
+import { savCases, savCaseEffectExecutions, savIntakeEffectJournal, savIntakeEffects, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/execution-policy";
 import { executeIntakePass } from "../intake/executor";
@@ -20,6 +20,7 @@ import {
   createHandoffNoticeDriver, enqueueHandoffNotice, enqueueHandoffNotices, HANDOFF_NOT_POSTED_RETRIES, type HandoffNoticePayload, pendingHandoffNoticeExecutions, runHandoffNoticePass,
 } from "./case-handoff-notice-store";
 import { HANDOFF_NOTICE_KEY_PREFIX, handoffNoticeKey, type HandoffCrmReading } from "./case-handoff-notice";
+import { sweepCursorKey } from "./case-sweep-cursor";
 import { enqueueHandoffStage } from "./case-handoff-stage";
 import { listCaseEvents, openCaseEvent, readCase, transitionCaseOwner } from "./case-store";
 import { SAV_CASE_TEAM_PART_WAIT_BOUNDS, settleCaseTeamPartWait } from "./case-team-part-wait";
@@ -216,6 +217,29 @@ describe("the trigger: the real investigation's final handoff decision, once", (
     expect(posts()).toHaveLength(1);
     expect(slack.state.messages).toHaveLength(1);
     expect((await effectsOf(made.execution!.id)).filter(effect => effect.kind === "handoff_notify")).toHaveLength(1);
+  });
+
+  it("SAV-163 review 4: advances past an unreadable case with notices disabled", async () => {
+    environment.SAV_HANDOFF_NOTICE = "off";
+    environment.SAV_V2_SMART_CLOSE = "off";
+    environment.SAV_V2_SMART_AUTONOMY = "off";
+    const cases = await Promise.all([newCase("gm-disabled-1"), newCase("gm-disabled-2")]);
+    const [invalid, valid] = cases.map(row => row.c.caseId).sort();
+    const since = new Date(Date.now() + 1_000);
+    for (const id of [invalid!, valid!]) await f.db.update(savCases).set({ updatedAt: since }).where(eq(savCases.id, id));
+    await f.db.update(savCases).set({ payloadCiphertext: "unreadable-fixture" }).where(eq(savCases.id, invalid!));
+    const sweep = () => enqueueHandoffNotices({ policy: { id: policyId, hash: policyHash }, env: () => environment, since, limit: 1 });
+    try {
+      for (const id of [invalid, valid]) {
+        const result = await sweep().catch(() => "exception");
+        expect.soft(result).toMatchObject({ examined: 1, refused: { disabled: 1 }, created: 0 });
+        const [state] = await f.db.select().from(savSyncState).where(eq(savSyncState.key, sweepCursorKey("handoff")));
+        expect.soft(state?.cursor).toBe(`${since.toISOString()}|${id}`);
+      }
+      expect((await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, valid!)))).toEqual([]);
+    } finally {
+      for (const id of [invalid!, valid!]) await f.db.update(savCases).set({ updatedAt: new Date(0) }).where(eq(savCases.id, id));
+    }
   });
 
   it("the sweep admits what the hook missed, once, and counts what is not a handoff", async () => {

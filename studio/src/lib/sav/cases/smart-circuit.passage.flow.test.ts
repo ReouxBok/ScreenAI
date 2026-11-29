@@ -22,7 +22,8 @@ import { savIntakeEvidenceContentHash } from "../intake/engine";
 import { SAV_INTAKE_MODEL_REVISION } from "../intake/model-readers";
 import { executeIntakePass } from "../intake/executor";
 import type { ExecutionPolicy } from "../intake/execution-policy";
-import type { EffectIntent } from "../intake/execution-types";
+import { createIntakeExecutorAdapters } from "../intake/execution-adapters";
+import type { EffectAck, EffectIntent } from "../intake/execution-types";
 import { intakeRuntimeHash } from "../intake/runtime-contract";
 import { intakeSemanticInputHash, SAV_INTAKE_SEMANTIC_RECORD_REVISION } from "../intake/semantic-records";
 import type { SavRetrievalCandidate } from "../request-retrieval";
@@ -37,9 +38,10 @@ import { readSmartTeamTask } from "./case-smart-team-tasks";
 import { caseInvestigationGate } from "./investigation-gate";
 import { caseAdmissionStatus } from "./admission-policy";
 import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
-import { enqueueHandoffNotice, runHandoffNoticePass } from "./case-handoff-notice-store";
+import { enqueueHandoffNotice, enqueueHandoffNotices, runHandoffNoticePass } from "./case-handoff-notice-store";
 import { handoffNoticeTrigger } from "./case-handoff-notice";
 import { enqueueHandoffStage } from "./case-handoff-stage";
+import { runCaseEffectsPass } from "./case-runtime-effects";
 import { runCaseTicketStagePass } from "./case-ticket-stage-store";
 import { smartCaseKnowledge } from "./smart/smart-case-provider";
 import { enqueueCaseTicketStage } from "./case-ticket-stage-queue";
@@ -55,7 +57,7 @@ import type { CaseEffectPayload } from "./case-reply-store";
 import { caseReplyEditableBody, readCaseReplyDisclosure } from "./case-reply-outbound";
 import { decideCaseReply, enqueueApprovedCaseReply } from "./case-reply-store";
 import { CASE_REPLY_STUDIO_APPROVAL_BASIS } from "./case-reply-validation";
-import { listCaseEvents, listCaseTimers, readCase, recordCustomerReturn, transitionCaseOwner } from "./case-store";
+import { listCaseEvents, listCaseTimers, readCase, recordSmartTeamTask, recordCustomerReturn, transitionCaseOwner } from "./case-store";
 import { smartSupportProvenance, type CaseAdmissionQualification } from "./case-types";
 import { recordCaseAfterConfirmedIntake } from "./intake-boundary";
 import { readCaseInvestigationProgress } from "./investigation-record";
@@ -713,6 +715,96 @@ async function handoffPolicy() {
 
 describe("SAV-163 smart autonomy", () => {
   beforeEach(() => { vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on"); });
+
+  it.each(["on", "off"])("SAV-163 review 4: sends support and transfers a new cancellation in the signature (SMART_CLOSE=%s)", async close => {
+    const mail = await smartMail();
+    const ps = "P.S. Je souhaite résilier mon abonnement.";
+    const text = `Quel diagnostic pour mon Google Sheet ?\n--\n${ps}`;
+    await ingestGmailReturn(mail, text);
+    const requestId = (await readCase(mail.caseId))!.body.openRequests[0]!.id;
+    const support = { ...DIAGNOSTIC_NEED, ask: "Diagnostiquer Google Sheet", requestIds: [requestId] };
+    const seen: string[] = [];
+    const script: SmartScript = {
+      understand: payload => {
+        const { customer } = payload as { customer: { mail: string } };
+        seen.push(customer.mail);
+        return { output: smartReading(customer.mail.includes(ps) ? {
+          needs: [support, { ...DIAGNOSTIC_NEED, id: "n2", ask: ps, requestIds: [], sensitiveFamily: "cancellation" }],
+          sensitive: "yes", sensitiveFamilies: ["cancellation"], sensible: { famille: "resiliation", preuve: ps },
+        } : { needs: [support] }) };
+      },
+      decide: { output: { ...diagnostic(), reply: "Quel message d'erreur voyez-vous dans Google Sheet ?" } },
+      verify: payload => {
+        const { customer } = payload as { customer: { mail: string } };
+        seen.push(customer.mail);
+        return { output: SMART_CONFORME };
+      },
+    };
+    const { env, effectPolicy, executionPolicy } = await handoffPolicy();
+    env.SAV_CASE_EFFECTS = "supervised";
+    const settings = { ...env, SAV_V2_SMART_CLOSE: close };
+    const { deps } = wiring({ env: settings, text, script, cards: [] });
+    expect(await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => settings }) }))
+      .toMatchObject({ outcome: "accepted" });
+    const plan = passage({ env: settings });
+    expect(await passCaseInvestigationToReplyPlan(mail.caseId, { ...plan, policy: effectPolicy })).toMatchObject({ status: "queued" });
+    const [execution] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
+    const dispatch = vi.fn<(intent: EffectIntent) => Promise<EffectAck>>(async () => ({ id: "sent-fixture", threadId: `thread-${mail.threadId}`, sentAt: new Date().toISOString() }));
+    const send = () => runCaseEffectsPass({ ...plan.store, executionId: execution!.id, deadlineMs: Date.now() + 60_000,
+      context: { runtime: {} as never, policy: executionPolicy },
+      adapters: { ...createIntakeExecutorAdapters({ env: () => settings, network: fetch }), dispatch,
+        verify: async (_intent, ack) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) } });
+    expect(await send()).toMatchObject({ supervised: [{ state: "confirmed" }] });
+    await send();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]?.[0]).toMatchObject({ kind: "reply_send", text: expect.stringContaining("Google Sheet") });
+    expect.soft(JSON.stringify(dispatch.mock.calls)).toContain(SMART_PARTIAL_TRANSFER_MENTION);
+    expect.soft(JSON.stringify(dispatch.mock.calls)).not.toContain("résilier");
+    const events = await listCaseEvents(mail.caseId);
+    expect(events.filter(event => event.direction === "agent_outbound")).toHaveLength(1);
+    expect.soft(events.map(readSmartTeamTask).filter(Boolean)).toEqual([
+      expect.objectContaining({ kind: "transferred_request", need: expect.stringContaining(ps) }),
+    ]);
+    expect.soft(seen).toHaveLength(2);
+    expect.soft(seen.every(view => view.includes(ps))).toBe(true);
+    expect.soft(await readCase(mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+  });
+
+  it.each([false, true])("SAV-163 review 4: recovers a due customer notice after an unreadable case (earlier durable task=%s)", async earlierTask => {
+    const first = await smartMail(), second = await smartMail();
+    const [invalid, due] = [first, second].sort((a, b) => a.caseId.localeCompare(b.caseId));
+    const addNotice = async (mail: typeof first) => {
+      const events = await listCaseEvents(mail.caseId);
+      const source = events.find(row => row.direction === "customer_inbound")!.sourceRef;
+      await f.db.transaction(tx => recordSmartTeamTask(tx, mail.caseId,
+        { kind: "customer_notice", inputKey: `inbound:${source.id}`, need: "Prévenir le client synthétique." }, source));
+    };
+    await addNotice(due!);
+    if (earlierTask) await addNotice(invalid!);
+    // Other cases in this file have timers exercised with a future test clock.
+    const since = new Date(Date.UTC(2100, 0, earlierTask ? 2 : 1));
+    for (const { caseId } of [invalid!, due!]) await f.db.update(savCases).set({ updatedAt: since }).where(eq(savCases.id, caseId));
+    await f.db.update(savCases).set({ payloadCiphertext: "unreadable-fixture" }).where(eq(savCases.id, invalid!.caseId));
+    const { env, effectPolicy, executionPolicy } = await handoffPolicy();
+    const settings = { ...env, SAV_V2_SMART_CLOSE: "off", SAV_V2_SMART_AUTONOMY: "off", SAV_HANDOFF_NOTICE: "off" };
+    const options = { policy: effectPolicy, env: () => settings, since, limit: 1 };
+    const notice = (await listCaseEvents(due!.caseId)).find(row => readSmartTeamTask(row)?.kind === "customer_notice")!;
+    const key = `handoff-notice:${due!.caseId}:task:${notice.id}`;
+    const dispatch = vi.fn(async (intent: EffectIntent) => ({ id: intent.key, channel: "C00000000" }));
+    expect.soft(await enqueueHandoffNotices(options).catch(() => "exception")).toMatchObject({
+      created: 0, examined: 1, refused: earlierTask ? { admission_failed: 1 } : { disabled: 1 },
+    });
+    expect.soft(await enqueueHandoffNotices(options).catch(() => "exception")).toMatchObject({ created: 1, examined: 1 });
+    const send = () => runHandoffNoticePass({ env: () => settings, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5,
+      context: { policy: executionPolicy, runtime: {} as never }, crm: async () => ({ ticket: null, contacts: [] }),
+      adapters: { dispatch, verify: async (_intent, ack) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) } });
+    await send();
+    await send();
+    expect.soft(dispatch.mock.calls.filter(([intent]) => intent.key === key)).toHaveLength(1);
+    const [alert] = await f.db.select().from(savIntakeEffects).where(eq(savIntakeEffects.businessKey, key));
+    expect(alert).toMatchObject({ kind: "handoff_notify", state: "confirmed" });
+    expect(await rows(due!.caseId)).toMatchObject({ validations: 0 });
+  });
 
   it.each(["on", "off"])("notifies once for billing discovered during an investigation without a thread (SAV_HANDOFF_NOTICE=%s)", async noticeMode => {
     const text = "Je conteste le prélèvement sur mon compte.";
