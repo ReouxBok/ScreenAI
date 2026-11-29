@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, count, desc, eq, gt, gte, like, lte, max, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
-import { savCaseEvents, savCaseReplyValidations, savCaseTimers, savCases, savIntakeEffects, savIntakeExecutions, savMessages, savSyncState, savThreads } from "@/db/schema";
+import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations, savCaseTimers, savCases, savIntakeEffects, savIntakeExecutions, savMessages, savSyncState, savThreads } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { readSavAgentPause } from "../intake/agent-pause";
 import { readCaseBlockHold } from "./case-block-hold";
@@ -1062,11 +1062,18 @@ export async function recordCustomerReturn(input: CustomerReturnWrite): Promise<
     // Keep the current question's clock while the smart reading decides if this return answered it.
     // Other returns still make the timer ineligible immediately, since the case goes back to queued.
     const keepTimer = smartCloseEnabled(process.env) && input.route === "continue" && before.sensitivity === "none" && smartAdmission(before.admission)
-      && pending?.kind === "customer" && pending.timerId && pending.dueAt && Date.parse(input.receivedAt) < Date.parse(pending.dueAt)
+      && pending?.kind === "customer" && pending.timerId
       ? pending.timerId : undefined;
-    const [scheduled] = keepTimer ? await tx.select({ id: savCaseTimers.id }).from(savCaseTimers)
-      .where(and(eq(savCaseTimers.id, keepTimer), eq(savCaseTimers.state, "scheduled"))).limit(1) : [];
-    const appended = await appendLocked(tx, row, event, undefined, scheduled?.id);
+    const [activeTimer] = keepTimer ? await tx.select({ id: savCaseTimers.id }).from(savCaseTimers)
+      .where(and(eq(savCaseTimers.id, keepTimer), eq(savCaseTimers.caseId, row.id), or(eq(savCaseTimers.state, "scheduled"), eq(savCaseTimers.state, "fired")))).limit(1) : [];
+    // A late courtesy return can keep a due clock only while that reminder has no execution or send entry.
+    const reminderKey = activeTimer && `reply:${row.id}:timer:${activeTimer.id}`;
+    const [execution] = reminderKey ? await tx.select({ id: savCaseEffectExecutions.id }).from(savCaseEffectExecutions)
+      .where(eq(savCaseEffectExecutions.replyKey, reminderKey)).limit(1) : [];
+    const [effect] = reminderKey ? await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects)
+      .where(eq(savIntakeEffects.businessKey, reminderKey)).limit(1) : [];
+    const retainedTimer = !execution && !effect ? activeTimer?.id : undefined;
+    const appended = await appendLocked(tx, row, event, undefined, retainedTimer);
     if (!appended.appended) throw new CaseVersionStaleError(row.version);
     if (input.route === "hand_to_team") {
       const body = parseBody({ ...before.body, waiting: null, handoff: { reason: input.reason, humanSince: new Date().toISOString() } });
@@ -1091,7 +1098,7 @@ export async function recordCustomerReturn(input: CustomerReturnWrite): Promise<
     const reopened = input.route === "reopen"
       ? before.body.openRequests.filter(request => request.status === "resolved" && !caseSensitivityForFamily(request.family)).map(request => request.id) : [];
     const body = parseBody({
-      ...before.body, waiting: scheduled || hasMultiQuestionWait(before.body) ? before.body.waiting : null, trials: await trialsOnCustomerReturn(tx, before, input),
+      ...before.body, waiting: retainedTimer || hasMultiQuestionWait(before.body) ? before.body.waiting : null, trials: await trialsOnCustomerReturn(tx, before, input),
       ...(input.route === "reopen" ? { cycle: { number: before.body.cycle.number + 1 },
         openRequests: before.body.openRequests.map(request => reopened.includes(request.id) ? { ...request, status: "open" as const } : request) } : {}),
     });

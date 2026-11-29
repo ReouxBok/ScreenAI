@@ -4,15 +4,15 @@
 // as `answer` at that exact version AND read as active at that version now. No proof, no validation: anything unread or unknown is a reason, never a default. Nothing is written.
 // No production reader of the active versions and no real scope exist yet: both are injected ports; without them nothing is proven.
 import "server-only";
-import { isTerminalReply, terminalReplyInput } from "./case-terminal-reply";
+import { isTerminalReply, smartCloseEnabled, terminalReplyInput } from "./case-terminal-reply";
 import { j2ReminderText, readJ2ReminderText, readJ2Origin } from "./j2-auto-reminder";
 import { savKnowledgeFreshness } from "../request-retrieval";
 import { prepareCaseReplyText } from "./case-reply-outbound";
-import type { CaseReplyProposal } from "./case-effects";
+import { caseReplyQuestions, type CaseReplyProposal } from "./case-effects";
 import { listCaseEvents } from "./case-store";
 import type { KnowledgeRef } from "./case-types";
 import { caseAccessScopeStamp, caseAccessSourceProblem, readCaseDecisionScopes, type CaseAccessScopeStamp } from "./investigation-access-scope";
-import { caseDecisionDraft } from "./investigation-intent";
+import { caseDecisionDraft, caseReplyTriggerOf } from "./investigation-intent";
 import { isSmartSupportStamp, smartSupportStampInForce } from "./smart-support-scope";
 import { readCaseInvestigationProgress } from "./investigation-record";
 import { latestInvestigationInput } from "./investigation-runner";
@@ -71,7 +71,11 @@ export async function readPilotReplyProvenance(proposal: Pick<CaseReplyProposal,
     const origin = await readJ2Origin(proposal.caseId, proposal.triggerEventId, await deps.currentPolicyRevision(), deps.now(), env);
     if (!origin) return unproven("decision_not_latest");
     if (proposal.text !== j2ReminderText(origin, env)) return unproven("reply_not_from_decision");
-    const reminderInputKey = origin.questions?.[0]?.id.replace(/:q1$/, "");
+    const originalQuestion = caseReplyQuestions(origin)[0];
+    const originalInput = smartCloseEnabled(env) && !originalQuestion
+      ? (await listCaseEvents(origin.caseId)).find(event => caseReplyTriggerOf([event], `in:${event.id}`) === origin.triggerEventId)
+      : undefined;
+    const reminderInputKey = originalQuestion?.id.replace(/:q1$/, "") ?? (originalInput ? `in:${originalInput.id}` : undefined);
     return readPilotReplyProvenance(origin, deps, reminderInputKey ? { reminderInputKey } : {});
   }
   const policyRevision = await deps.currentPolicyRevision();

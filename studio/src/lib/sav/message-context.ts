@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const SAV_MESSAGE_CONTEXT_REVISION = "sav-message-context-2026-10-06.v1";
+export const SAV_MESSAGE_SPLIT_MAX_CHARS = 100_000;
 const partKind = z.enum(["current", "quoted", "signature"]);
 export const savInboundContextSchema = z.object({
   revision: z.literal(SAV_MESSAGE_CONTEXT_REVISION),
@@ -30,7 +31,7 @@ function outlookHistoryStarts(lines: string[], index: number) {
 
 /** Derivation only. The complete email remains untouched in encrypted storage. */
 export function splitSavMessageText(raw: string) {
-  const text = String(raw || "").replace(/\0/g, "").replace(/\r\n?/g, "\n").slice(0, 100_000);
+  const text = String(raw || "").replace(/\0/g, "").replace(/\r\n?/g, "\n").slice(0, SAV_MESSAGE_SPLIT_MAX_CHARS);
   const lines = text.split("\n");
   const parts: Part[] = [];
   const current: string[] = [], quoted: string[] = [], signature: string[] = [];

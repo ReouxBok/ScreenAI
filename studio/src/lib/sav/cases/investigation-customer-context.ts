@@ -1,4 +1,4 @@
-import { splitSavMessageText } from "../message-context";
+import { SAV_MESSAGE_SPLIT_MAX_CHARS, splitSavMessageText } from "../message-context";
 import { containsPromptInjection } from "../policy";
 import type { CaseCustomerAttachments, CaseCustomerEvidence } from "./investigation-customer-attachments";
 
@@ -137,6 +137,7 @@ export type CaseCustomerContextInput = {
   crm: CaseCustomerRawCrm;
   /** Gaps the reader already knows (a failed thread read...). */
   missing?: readonly CaseCustomerContextMissing[];
+  strictLatestMessage?: boolean;
 };
 
 const cut = (text: string, max: number) => text.length <= max ? { text, truncated: false } : { text: `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`, truncated: true };
@@ -212,9 +213,13 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
   const latestIndex = input.latestMessageId ? ordered.findIndex(message => message.id === input.latestMessageId && message.direction === "inbound") : -1;
   let latestMessage: CaseCustomerContext["latestMessage"] = null;
   if (latestIndex >= 0 && ordered[latestIndex]!.text !== null) {
-    const row = ordered[latestIndex]!, own = maskCaseCustomerText(caseCustomerOwnText(row.text!)), body = cut(own, L.latestMessageChars);
+    const row = ordered[latestIndex]!, raw = row.text!;
+    const split = input.strictLatestMessage ? splitSavMessageText(raw) : null;
+    const own = maskCaseCustomerText(split ? [split.currentText, split.signatureText].filter(Boolean).join("\n") : caseCustomerOwnText(raw));
+    const body = cut(own, L.latestMessageChars);
     if (body.text) latestMessage = { at: iso(row.at)!, from: "customer", subject: cut(maskCaseCustomerText(row.subject).replace(/\s+/g, " "), L.subjectChars).text,
-      text: body.text, truncated: body.truncated, instructionLikeText: containsPromptInjection(own) || containsPromptInjection(row.subject) };
+      text: body.text, truncated: body.truncated || (split !== null && raw.length > SAV_MESSAGE_SPLIT_MAX_CHARS),
+      instructionLikeText: containsPromptInjection(own) || containsPromptInjection(row.subject) };
   }
   if (!latestMessage) missing.add("latest_message_unavailable");
   // Only what came before the latest customer mail: a later mail belongs to a later input, never to this decision.

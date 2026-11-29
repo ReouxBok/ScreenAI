@@ -388,7 +388,7 @@ export function revalidateFiredJ2(input: Readonly<{
     if (Number.isNaN(occurredMs)) { obsolete.add("invalid_time"); continue; }
     const recordedAfterWait = event.caseVersion !== undefined && event.caseVersion > timer.scheduledAtCaseVersion;
     if (event.kind === "inbound_confirmed" && event.direction === "customer_inbound" && (occurredMs >= sentMs || recordedAfterWait)) {
-      const waiting = input.smartClose && event.id && occurredMs < dueMs && input.events.some(observation => {
+      const waiting = input.smartClose && event.id && input.events.some(observation => {
         const record = observation.detail?.record as { kind?: string; inputKey?: string; decision?: { validation?: {
           outcome?: string; decision?: { smartWait?: boolean; nextAction?: { kind?: string } };
         } } } | undefined;

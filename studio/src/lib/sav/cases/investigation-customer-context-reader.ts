@@ -15,6 +15,8 @@ import {
   type CaseAttachmentDownload, type CaseStoredMail, type CaseStoredMailBody,
 } from "./investigation-customer-attachments-reader";
 import { grantSmartCaseAttachments, smartCaseWantsAttachments } from "./smart/smart-attachments";
+import { smartCloseEnabled } from "./smart/smart-close";
+import { smartAdmission } from "./smart/smart-send-fence";
 
 /*
  * SAV-92: the runner's `customerContext` port, READ ONLY, from what V1 already stored. No HubSpot, Gmail or model call:
@@ -85,8 +87,10 @@ async function readV1CrmSnapshot(snapshot: CaseSnapshot, gmailIds: readonly stri
 export function caseCustomerContextReader(options: Readonly<{ env?: () => Readonly<Record<string, string | undefined>>; download?: CaseAttachmentDownload }> = {}) {
   return async (snapshot: CaseSnapshot, events: readonly CaseEvent[]): Promise<CaseCustomerContext> => {
     try {
+      const env = options.env?.() ?? {};
+      const strictLatestMessage = smartCloseEnabled(env) && smartAdmission(snapshot.admission);
       const inbound = events.filter(event => event.direction === "customer_inbound" && event.sourceRef.type === "email")
-        .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt) || b.caseVersion - a.caseVersion);
+        .sort((a, b) => strictLatestMessage ? b.caseVersion - a.caseVersion : b.occurredAt.localeCompare(a.occurredAt) || b.caseVersion - a.caseVersion);
       if (!snapshot.threadIds.length) return buildCaseCustomerContext({ latestMessageId: null, messages: [], crm: { status: "missing", reason: "crm_unavailable" } });
       const db = requireDb(), missing: CaseCustomerContextMissing[] = [];
       const columns = { id: savMessages.id, direction: savMessages.direction, at: savMessages.receivedAt, subject: savMessages.subject, body: savMessages.bodyCiphertext,
@@ -102,10 +106,10 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       const messages: CaseCustomerRawMessage[] = rows.map(row => ({ id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(bodies.get(row.id) ?? null) }));
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
-      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing });
+      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage });
       // SAV-92 review P2-2 (Ugo 14/11): the whole attachments feature (file view, evidence, its instruction with the "screenshot or link" rule) rides on
       // SAV_V2_ATTACHMENT_MEDIA. Off (the default, any unknown value): the context and the prompt stay exactly the v4 ones.
-      const env = options.env?.() ?? {}, mode = caseAttachmentMediaMode(env);
+      const mode = caseAttachmentMediaMode(env);
       // Smart images (`SAV_V2_SMART_ATTACHMENT_IMAGES=on`, smart cases only): the same read, images at least, and the context granted to the brain.
       const smart = smartCaseWantsAttachments(env, snapshot);
       if (mode === "off" && !smart) return context;
