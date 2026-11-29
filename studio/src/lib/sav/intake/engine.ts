@@ -605,15 +605,18 @@ export async function planSavIntake(
     }
     function contactEvidence(c: IntakeContact, observedAt: string) { return addEvidence(`contact-${c.id}`, "crm_contact", c.id, { ...c, emails: unique(c.emails.map(normalizeEmail)).sort() }, observedAt); }
     // SAV-128: no identity model call nor operator choice for a thank-you.
-    if (senderOnly && contacts.length > 1) {
+    if (senderOnly && contacts.length > 1 && (zero || threadTicketId)) {
       const matching = await Promise.all(contacts.map(async contact => ({ contact, ...await collectTickets(contact.id, "identity") })));
-      matching.sort((a, b) =>
-        Number(b.tickets.some(ticket => ticket.id === threadTicketId)) - Number(a.tickets.some(ticket => ticket.id === threadTicketId))
-        || Number(b.tickets.some(ticket => ticket.stage === "open" || ticket.stage === "new")) - Number(a.tickets.some(ticket => ticket.stage === "open" || ticket.stage === "new"))
+      const onThread = matching.filter(match => match.tickets.some(ticket => ticket.id === threadTicketId));
+      const choices = onThread.length === 1 ? onThread : zero ? matching : [];
+      choices.sort((a, b) =>
+        Number(b.tickets.some(ticket => ticket.stage === "open" || ticket.stage === "new")) - Number(a.tickets.some(ticket => ticket.stage === "open" || ticket.stage === "new"))
         || (b.contact.createdAt ?? "").localeCompare(a.contact.createdAt ?? "") || a.contact.id.localeCompare(b.contact.id));
-      const [chosen, ...others] = matching;
-      contacts = [chosen.contact];
-      if (zero) triageNote.push(`Autres contacts avec la même adresse : ${others.map(other => "#" + other.contact.id).join(", ")}.`);
+      const [chosen] = choices;
+      if (chosen) {
+        contacts = [chosen.contact];
+        if (zero) triageNote.push(`Autres contacts avec la même adresse : ${matching.filter(other => other !== chosen).map(other => "#" + other.contact.id).join(", ")}.`);
+      }
     }
     if (contacts.length > 1 && acknowledgementTicketId) return acknowledgementOnly("contact_ambiguous");
     if (contacts.length > 1) {

@@ -1107,6 +1107,21 @@ describe("SAV-164 intake decisions", () => {
     },
   );
 
+  it("THREAD_ALWAYS_LINK alone selects an exact contact only through a unique proven thread ticket", async () => {
+    const f = intake();
+    f.contacts["103"] = { id: "103", emails: [f.input.message.fromEmail], createdAt: at };
+    f.tickets.push(ticket("201"));
+    reason(await f.run(), "contact_ambiguous");
+    f.policy.toValidate = { ...always, threadTicketId: null };
+    reason(await f.run(), "contact_ambiguous");
+    f.policy.toValidate.threadTicketId = "202";
+    reason(await f.run(), "contact_ambiguous");
+    f.policy.toValidate = always;
+    expect(target(await f.run()).target).toMatchObject({ operation: "link", contactId: "101", ticketId: "201" });
+    f.tickets[0].contactIds.push("103");
+    reason(await f.run(), "contact_ambiguous");
+  });
+
   it("chooses among exact contacts by open ticket, then by contact creation date", async () => {
     const f = intake();
     const email = f.input.message.fromEmail;

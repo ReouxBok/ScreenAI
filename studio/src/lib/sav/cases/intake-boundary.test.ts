@@ -239,6 +239,26 @@ describe("durable catch-up after a crash between V1 confirmation and the wake", 
 });
 
 describe("readIntakeAcknowledgement, against V1 tables", () => {
+  it("SAV-164 respects the V2 veto before considering proof for an older thank-you", async () => {
+    const { source, c } = await agentCase();
+    const old = await bareMessage(source.threadId, "2026-10-27T08:30:00.000Z");
+    const latest = await intake({ ticketId: source.ticketId });
+    await f.db.update(savMessages).set({ receivedAt: new Date("2026-10-27T09:30:00.000Z") }).where(eq(savMessages.id, latest.messageId));
+    await recordCaseAfterConfirmedIntake(latest.messageId, confirmed(source.ticketId));
+    const before = await readCase(c.caseId);
+    const proof = await ackRun(old);
+    const readAcknowledgement = vi.fn(async () => ({ ...proof, acknowledgementV2: { caseId: c.caseId, ticketId: source.ticketId, via: "thread" as const } }));
+    const routeReturn = vi.fn(async () => ({ skipped: "customer_return_not_consumed" as const }));
+    for (const setting of ["off", "on"]) {
+      expect(await recordCaseAfterConfirmedIntake(old, { ...noProgress, routeReturn, readAcknowledgement,
+        env: { SAV_CASE_RECORDING: "on", SAV_INTAKE_THREAD_ALWAYS_LINK: setting } })).toEqual({ skipped: "customer_return_not_consumed" });
+    }
+    expect(routeReturn.mock.calls).toHaveLength(2);
+    expect(readAcknowledgement).not.toHaveBeenCalled();
+    expect((await readCase(c.caseId))?.version).toBe(before?.version);
+    expect((await listCaseEvents(c.caseId)).filter(event => event.dedupeKey === `inbound:gm-${old}`)).toHaveLength(0);
+  });
+
   it("SAV-164 records one V2 event for a thank-you on a new thread linked to the case ticket, after exact contact verification", async () => {
     const { source, c } = await agentCase();
     const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: `thread-${randomUUID()}`,
@@ -263,7 +283,8 @@ describe("readIntakeAcknowledgement, against V1 tables", () => {
     await f.db.insert(savIntakeRuns).values({ threadId: thread.id, messageId, version: 1, isCurrent: true, state: "observed",
       configHash: "synthetic", policyHash: "synthetic", sourceHash: snapshot.sourceHash, payloadCiphertext: encryptSavPayload({ plan }) });
     expect(await recordCaseAfterConfirmedIntake(messageId, noProgress)).toEqual({ skipped: "no_case_for_thread" });
-    const deps = { ...noProgress, env: { SAV_CASE_RECORDING: "on", SAV_INTAKE_THREAD_ALWAYS_LINK: "on" }, acknowledgementContacts: readers };
+    const routeReturn = vi.fn(async () => null);
+    const deps = { ...noProgress, routeReturn, env: { SAV_CASE_RECORDING: "on", SAV_INTAKE_THREAD_ALWAYS_LINK: "on" }, acknowledgementContacts: readers };
     fake.setContacts([{ id: "102", emails: [message.fromEmail] }]);
     expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toEqual({ skipped: "no_case_for_thread" });
     expect((await listCaseEvents(c.caseId)).filter(event => event.dedupeKey === `inbound:gm-${messageId}`)).toHaveLength(0);
@@ -271,6 +292,7 @@ describe("readIntakeAcknowledgement, against V1 tables", () => {
     expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toMatchObject({ appended: true, caseId: c.caseId, created: false });
     expect(await recordCaseAfterConfirmedIntake(messageId, deps)).toMatchObject({ appended: false, caseId: c.caseId });
     expect((await listCaseEvents(c.caseId)).filter(event => event.dedupeKey === `inbound:gm-${messageId}`)).toHaveLength(1);
+    expect(routeReturn.mock.calls).toHaveLength(3);
   });
 
   it("accepts only the latest accepted acknowledgement analysis whose sources still match", async () => {

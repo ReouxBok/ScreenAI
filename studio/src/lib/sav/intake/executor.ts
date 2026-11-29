@@ -6,7 +6,7 @@ import { releaseNeverDispatchedIntakeScopes } from "./execution-store";
 import { intakeRunConfigurationBound } from "./human-binding";
 import { intakeExecutionConfigurationBound } from "./execution-continuity";
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, lte, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lte, ne, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savIntakeExecutions, savIntakeExecutionBudget, savIntakeEffects, savIntakeRuns, savMessages, savThreads, savMailboxes, savSyncState } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
@@ -21,9 +21,10 @@ import { savEffectiveReceivedAt } from "../message-order";
 import { assertOriginalExecutionCrm, assertExecutionCrmUnchanged, IntakeCrmDeltaError, publicIntakeCrmDelta } from "./execution-context";
 import { publicCrmRecheck } from "./execution-diagnostic";
 import { crmRecheckDecision } from "./crm-recheck";
-import { crmRecheckDueSql, admitIntakeExecution, claimExecutionOrBlock, claimEffectRecovery, withEffectRecoveryLease, releaseEffectRecovery, activeExecutionEffects, adoptCurrentExecutionVersion, assertExecutionLocal, saveExecutionPayload, expandExecutionScope, getExecutionEffects, ensureExecutionEffect, markEffectDispatched, refreshCreationHistory, withdrawUndispatchedEffect, withdrawCreationOwner, recordEffectAck, confirmExecutionEffect, deferExecutionEffect, endExecutionPass, identityEpisodeEffect, finishExecution, executionJournal, releaseRecoveredExecutionScope, occupationSchemaInstalled, type ExecutionLease, type ExecutionTx } from "./execution-store";
+import { crmRecheckDueSql, admitIntakeExecution, claimExecutionOrBlock, claimEffectRecovery, withEffectRecoveryLease, releaseEffectRecovery, activeExecutionEffects, adoptCurrentExecutionVersion, rejectUndispatchedSenderFallback, assertExecutionLocal, saveExecutionPayload, expandExecutionScope, getExecutionEffects, ensureExecutionEffect, markEffectDispatched, refreshCreationHistory, withdrawUndispatchedEffect, withdrawCreationOwner, recordEffectAck, confirmExecutionEffect, deferExecutionEffect, endExecutionPass, identityEpisodeEffect, finishExecution, executionJournal, releaseRecoveredExecutionScope, occupationSchemaInstalled, type ExecutionLease, type ExecutionTx } from "./execution-store";
 import type { Effect, EffectIntent, EffectAck, ExecutorAdapters, ExecutionOptions, ExecutionPayload, EffectKind } from "./execution-types";
 const fault = (code: string): never => { throw Error(`SAV_INTAKE_EXECUTION_${code}`); };
+const retrySenderIntent = Symbol("retrySenderIntent");
 const pauseCodes: ReadonlySet<string> = new Set(Object.values(SAV_AGENT_PAUSE_CODES));
 const code = (e: unknown) => e instanceof Error && /^SAV_[A-Z0-9_]+$/.test(e.message) ? e.message : "SAV_INTAKE_EXECUTION_INTERRUPTED";
 const ack = (e: Effect) => e.ackCiphertext ? decryptSavPayload<EffectAck>(e.ackCiphertext) : null;
@@ -33,7 +34,7 @@ export function requiredExecutionKinds(payload: ExecutionPayload): EffectKind[] 
     if (d.kind === "request_identification")
         return ["identity_send"];
     if (d.kind === "sender_ticket")
-        return [...(payload.senderFallback ? [] : ["ticket_create" as const]), "note_create", "note_associate", "email_create", "email_associate"];
+        return [...(payload.senderFallback ? [] : ["ticket_create" as const]), "note_create", "note_associate", "email_create", "email_associate", ...(payload.senderFallback?.stageNew ? ["stage_new" as const] : [])];
     if (d.kind !== "ticket")
         return [];
     return [...(d.target.operation === "create" ? ["ticket_create" as const] : []), ...(payload.plan.noteText || payload.originalRequestTicket ? ["note_create" as const, "note_associate" as const] : []), "email_create", "email_associate", ...(d.target.operation === "reopen" || d.target.operation === "link" && !d.target.alreadyNew ? ["stage_new" as const] : [])];
@@ -73,7 +74,7 @@ async function readSenderFallback(lease: ExecutionLease): Promise<ExecutionPaylo
             eq(savMessages.mailboxId, message.mailboxId), eq(savMessages.direction, "inbound"), ne(savMessages.id, message.id),
             sql`lower(btrim(${savMessages.fromEmail})) = ${message.fromEmail.trim().toLowerCase()}`,
             eq(savIntakeEffects.kind, "ticket_create"), eq(savIntakeEffects.state, "confirmed")))
-        .orderBy(asc(savEffectiveReceivedAt), asc(savMessages.createdAt), asc(savMessages.id));
+        .orderBy(desc(savEffectiveReceivedAt), desc(savMessages.createdAt), desc(savMessages.id));
     for (const { effect, messageId } of rows) {
         const intent = effectIntent(effect), ticketId = ack(effect)?.id;
         if (effect.dispatchedAt && ticketId && intent.senderOnlyTicket && intent.sourceMessageId === messageId
@@ -132,11 +133,17 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
     }
     if (d.kind !== "ticket" && d.kind !== "sender_ticket")
         return null;
-    if (d.kind === "sender_ticket" && options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on" && !effects.length && !lease.payload.senderFallback) {
+    if (d.kind === "sender_ticket" && options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on"
+        && !effects.length && !lease.payload.senderFallback && !lease.payload.senderFallbackRejected) {
         const fallback = await readSenderFallback(lease);
-        if (fallback) {
-            lease.payload.senderFallback = fallback;
-            await saveExecutionPayload(lease);
+        if (fallback && options.adapters.verifySenderFallback) {
+            const { message } = await source(lease);
+            const stage = await options.adapters.verifySenderFallback(fallback.ticketId, intakeRuntimeHash(`create:${fallback.sourceMessageId}`), message.receivedAt, options.signal);
+            if (stage) {
+                if (!options.policy.mutations.includes("link_ticket")) return fault("MUTATION_NOT_GRANTED");
+                lease.payload.senderFallback = { ...fallback, stageNew: stage === "reopen_or_link" };
+                await saveExecutionPayload(lease);
+            }
         }
     }
     // Resolve only before the first creation intent. Existing tickets/effect receipts are never upgraded.
@@ -237,7 +244,8 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
             };
         }
     }
-    if (d.kind === "ticket" && (d.target.operation === "reopen" || d.target.operation === "link" && !d.target.alreadyNew) && !confirmed("stage_new")) {
+    if ((d.kind === "sender_ticket" ? lease.payload.senderFallback?.stageNew
+        : d.target.operation === "reopen" || d.target.operation === "link" && !d.target.alreadyNew) && !confirmed("stage_new")) {
         // The PATCH sets the stage only, so whatever owner the ticket has is kept. An owner
         // change by the team does not alter the choice (Ugo, 27/10): it no longer blocks.
         const t = Object.values(lease.payload.baseline?.tickets ?? {}).flat().find(t => t.id === ticketId);
@@ -294,6 +302,9 @@ async function live(lease: ExecutionLease, options: ExecutionOptions, permission
     const operation = lease.payload.plan.decision.disposition;
     if (operation.kind === "ticket" && !policy.mutations.includes(operation.target.operation === "create" ? "create_ticket" : "link_ticket"))
         return fault("MUTATION_NOT_GRANTED");
+    if (operation.kind === "sender_ticket" && lease.payload.senderFallback
+        && (!policy.mutations.includes("link_ticket") || lease.payload.senderFallback.stageNew && !policy.mutations.includes("set_ticket_new")))
+        return fault("MUTATION_NOT_GRANTED");
     await requireDb().transaction(tx => assertExecutionLocal(tx, lease));
     return policy;
 }
@@ -308,6 +319,23 @@ async function preflight(lease: ExecutionLease, options: ExecutionOptions, inten
     // `live`); this check is the second guard, for an authority that would keep its hash.
     if (intent?.kind === "ticket_create" && intent.properties?.hubspot_owner_id && !authority.mutations.includes("create_ticket_v2_owner"))
         return fault("MUTATION_NOT_GRANTED");
+    const fallback = d.kind === "sender_ticket" ? lease.payload.senderFallback : undefined;
+    if (fallback) {
+        if (!options.adapters.verifySenderFallback) return fault("CRM_CHANGED");
+        const stage = await options.adapters.verifySenderFallback(fallback.ticketId, intakeRuntimeHash(`create:${fallback.sourceMessageId}`), s.message.receivedAt, options.signal);
+        if (!stage) {
+            if (!await rejectUndispatchedSenderFallback(lease)) return fault("CRM_CHANGED");
+            return retrySenderIntent;
+        }
+        if (stage === "reopen_or_link" && (await getExecutionEffects(lease.row.id)).some(effect => effect.kind === "stage_new" && effect.state === "confirmed"))
+            return fault("CRM_CHANGED");
+        if (stage === "reopen_or_link" && !fallback.stageNew) {
+            if (!authority.mutations.includes("set_ticket_new")) return fault("MUTATION_NOT_GRANTED");
+            fallback.stageNew = true;
+            await saveExecutionPayload(lease);
+            if (!intent) return retrySenderIntent;
+        }
+    }
     const snapshot = await options.adapters.readCrm(lease.payload.plan, lease.payload.input, options.runtime, options.signal);
     const human = (lease.payload.input as { humanResolution?: unknown } | undefined)?.humanResolution;
     if (d.kind === "ticket" && !human && (options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on" || options.env().SAV_INTAKE_THREAD_ALWAYS_LINK === "on")) {
@@ -315,10 +343,6 @@ async function preflight(lease: ExecutionLease, options: ExecutionOptions, inten
         if (!snapshot.contacts[d.target.contactId]?.emails.some(email => email.trim().toLowerCase() === sender))
             return fault("ADDRESS_PROOF_UNRESOLVED");
     }
-    const fallback = lease.payload.senderFallback;
-    if (d.kind === "sender_ticket" && fallback && (!options.adapters.verifySenderFallback
-        || !await options.adapters.verifySenderFallback(fallback.ticketId, intakeRuntimeHash(`create:${fallback.sourceMessageId}`), options.signal)))
-        return fault("CRM_CHANGED");
     await expandExecutionScope(lease, options.adapters.scope(snapshot, lease.row.threadId, finalTicket(lease, await getExecutionEffects(lease.row.id))));
     if (!lease.payload.baseline) {
         const ignored = assertOriginalExecutionCrm(lease.payload.plan, snapshot, lease.payload.originalCrm);
@@ -409,9 +433,10 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
     try {
         await driver.adopt(lease, options);
         for (let n = 0; n < 8; n++) {
+            current = undefined;
             const effects = await getExecutionEffects(executionId), intent = await driver.nextIntent(lease, effects, options);
             if (!intent) {
-                await driver.preflight(lease, options);
+                if (await driver.preflight(lease, options) === retrySenderIntent) continue;
                 await driver.finish(lease, effects);
                 return {
                     state: "confirmed", executionId
@@ -419,7 +444,7 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
             }
             current = effects.find(e => e.businessKey === intent.key);
             if (!current) {
-                await driver.preflight(lease, options, intent);
+                if (await driver.preflight(lease, options, intent) === retrySenderIntent) continue;
                 const prepared = intent.kind === "ticket_create" && !intent.senderOnlyTicket && options.adapters.prepareTicketHistory
                     ? { ...intent, ticketHistory: await options.adapters.prepareTicketHistory(intent.contactId!, options.signal) } : intent;
                 current = intent.kind === "identity_send" ? await identityEpisodeEffect(lease, intent) : await ensureExecutionEffect(lease, prepared);
@@ -430,7 +455,7 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
                     current = await refreshCreationHistory(lease, current, await options.adapters.prepareTicketHistory(stored.contactId!, options.signal));
                 await hooks.beforeMarker?.(current);
                 // Review F1: the checks read the STORED creation, the body that will be sent.
-                await driver.preflight(lease, options, current.kind === "ticket_create" ? effectIntent(current) : intent);
+                if (await driver.preflight(lease, options, current.kind === "ticket_create" ? effectIntent(current) : intent) === retrySenderIntent) continue;
                 // Review F2/R2: after the CRM reads of preflight, a V2 owner no longer granted (permission, pause, configuration,
                 // admission) leaves the planned creation without owner (a subset of the body just checked), so the team keeps
                 // the ticket. Nothing was sent yet; no ticket exists to write on. Only local reads follow until the POST.

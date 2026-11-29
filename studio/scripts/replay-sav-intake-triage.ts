@@ -19,11 +19,15 @@ import { decideIntakeRouting, intakeRoutingPlanFacts, savIntakeRoutingAnalysisSc
 import { savIntakeSafeArchiveFacts, savIntakeToValidatePolicy } from "../src/lib/sav/intake/to-validate-rules";
 
 type ReadSnapshot<K extends keyof IntakeAdapters> = Awaited<ReturnType<NonNullable<IntakeAdapters[K]>>>;
-type Snapshot = {
+const acknowledgementProof = z.object({ caseId: z.uuid(), ticketId: z.string().regex(/^\d{1,30}$/), via: z.enum(["thread", "ticket"]) });
+export type TriageReplaySnapshot = {
   input: EngineInput;
   policy: EnginePolicy;
+  // Explicit null and false record that the lookups found no ticket and no V2 case.
   threadTicketId?: string | null;
   threadV2Case?: boolean;
+  /** The runtime port's explicit result. Omission means the read was not captured. */
+  verifiedAcknowledgementCase?: z.infer<typeof acknowledgementProof> | null;
   deliveryReport?: boolean;
   crmRetriesExhausted?: boolean;
   subject?: string;
@@ -46,7 +50,7 @@ const observedOutcome = z.object({
     confirmed: z.boolean(), ticketId: z.string().nullable(), crmRecheck: z.object({ humanRequired: z.boolean() }).nullable().optional(),
     effects: z.array(receipt) }).nullable(),
   projection: z.object({ messageId: z.uuid(), runId: z.uuid(), version: z.number().int().positive(),
-    view: z.string().nullable(), status: z.string(), epoch: z.number().int(), projectedEpoch: z.number().int() }).nullable(),
+    view: z.string().nullable(), status: z.string().regex(/^[a-z0-9_]{1,80}$/), epoch: z.number().int(), projectedEpoch: z.number().int() }).nullable(),
 });
 const labels = z.object({
   customer: z.boolean(),
@@ -56,19 +60,21 @@ const labels = z.object({
   executionSuperseded: z.boolean().optional(),
 }).strict();
 const invalid = () => { throw Error("SAV_TRIAGE_REPLAY_INVALID_SNAPSHOT"); };
-const tally = (counts: Record<string, number>, key: string) => { counts[key] = (counts[key] ?? 0) + 1; };
 
 export function replayTriageObservedOutcome(raw: unknown, messageId: string, label: Pick<z.infer<typeof labels>, "sensitive" | "executionSuperseded">) {
-  const result = { missing: false, created: null as string | null, sensitive: 0, executionStatus: null as string | null };
+  const result = { missing: false, creationReceipts: [] as string[], sensitive: 0, currentProjection: false, acknowledgementRelayed: false, toValidateReason: null as string | null };
   if (raw === undefined) return { ...result, missing: true };
   const { run, execution, projection } = observedOutcome.parse(raw);
   if (run.messageId !== messageId || execution && execution.messageId !== messageId) return { ...result, missing: true };
   const currentProjection = projection?.messageId === messageId && projection.runId === run.id && projection.version === run.version
     && projection.projectedEpoch === projection.epoch ? projection : null;
-  if (execution?.confirmed && execution.state === "confirmed" && execution.runId === run.id && execution.version === run.version && execution.ticketId
-    && execution.effects.some(effect => effect.kind === "ticket_create" && effect.state === "confirmed" && effect.ack?.id === execution.ticketId))
-    result.created = execution.ticketId;
-  result.missing = (label.sensitive.length > 0 && !currentProjection) || Boolean(label.executionSuperseded && !execution);
+  result.currentProjection = Boolean(currentProjection);
+  result.acknowledgementRelayed = currentProjection?.view === "completed" && currentProjection.status === "acknowledgement_only"
+    || currentProjection?.status === "v2_customer_return";
+  if (currentProjection?.view === "to_validate") result.toValidateReason = currentProjection.status;
+  const creations = execution?.effects.filter(effect => effect.kind === "ticket_create" && effect.state === "confirmed") ?? [];
+  result.creationReceipts = creations.flatMap(effect => effect.ack?.id ? [effect.ack.id] : []);
+  result.missing = !currentProjection || creations.length !== result.creationReceipts.length || Boolean(label.executionSuperseded && !execution);
   if (currentProjection?.view === "sensitive") {
     const visible = [...new Map(run.requests.map(request => [request.id, request.kind])).values()];
     for (const expected of label.sensitive) {
@@ -76,40 +82,38 @@ export function replayTriageObservedOutcome(raw: unknown, messageId: string, lab
       if (index !== -1) { visible.splice(index, 1); result.sensitive++; }
     }
   }
-  if (label.executionSuperseded && execution)
-    result.executionStatus = intakeExecutionDecisionRoute({ run, progress: execution, rerunUndispatched: true })?.status ?? null;
+  if (!currentProjection && label.executionSuperseded && execution)
+    result.toValidateReason = intakeExecutionDecisionRoute({ run, progress: execution, rerunUndispatched: true })?.status ?? null;
   return result;
 }
 
-async function main() {
-  const [file, ...rest] = process.argv.slice(2);
-  if (!file || rest.length || !isAbsolute(file)) invalid();
-  const path = realpathSync(file);
-  const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
-  if (!relative(root, path).startsWith(`..${sep}`) || !statSync(path).isFile() || statSync(path).size > 50_000_000) invalid();
-  const lines = readFileSync(path, "utf8").split("\n").filter(line => line.trim());
-  if (!lines.length || lines.length > 5000) invalid();
-  const result = { scanned: lines.length, missingEvidence: 0, missingOutcomeEvidence: 0, toValidate: {} as Record<string, number>, routingUncertain: 0,
+export async function replayTriageSnapshots(rows: TriageReplaySnapshot[]) {
+  const result = { scanned: rows.length, missingEvidence: 0, missingOutcomeEvidence: 0, toValidate: {} as Record<string, number>, routingUncertain: 0,
     supportDossiersCreated: 0, archives: 0, customerMailLost: 0, customerMailArchived: 0, sensitiveExpected: 0, sensitiveVisible: 0,
     expectedThreadLinks: 0, linkedToExpectedThread: 0, otherContactLinks: 0 };
-  const createdTickets = new Set<string>();
-  for (const line of lines) {
-    const row = JSON.parse(line) as Snapshot;
+  const creations = new Set<string>();
+  const reasons = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const messageId = row.input?.message?.id;
+    if (!messageId || !row.policy || !row.lookup || !row.contacts || !row.associations || !row.tickets || !row.histories) invalid();
+    const countReason = (reason: string) => {
+      const messages = reasons.get(reason) ?? new Set<string>();
+      messages.add(messageId);
+      reasons.set(reason, messages);
+    };
     const label = labels.parse(row.labels);
     result.sensitiveExpected += label.sensitive.length;
     const observed = replayTriageObservedOutcome(row.observed, row.input?.message?.id, label);
     if (observed.missing) result.missingOutcomeEvidence++;
-    if (observed.created) createdTickets.add(observed.created);
+    observed.creationReceipts.forEach(receiptId => creations.add(receiptId));
+    if (observed.toValidateReason) countReason(observed.toValidateReason);
     result.sensitiveVisible += observed.sensitive;
     if (label.hold) {
-      if (label.hold === "routing_uncertain") result.routingUncertain++;
-      else tally(result.toValidate, label.hold);
+      if (!observed.currentProjection) countReason(label.hold);
       continue;
     }
-    if (observed.executionStatus) tally(result.toValidate, observed.executionStatus);
     if (label.expectedThreadTicketId) result.expectedThreadLinks++;
-    if (!row.input || !row.policy || !row.lookup || !row.contacts || !row.associations || !row.tickets || !row.histories) invalid();
-    let missing = false;
+    let missing = row.threadTicketId === undefined || row.threadV2Case === undefined;
     const find = <T>(map: Record<string, T>, key: string) => {
       if (!Object.hasOwn(map, key)) { missing = true; throw Error("SAV_TRIAGE_REPLAY_MISSING_READ"); }
       return map[key];
@@ -130,8 +134,20 @@ async function main() {
       directAssociations: async id => find(row.associations, id),
       ticketsForContact: async id => find(row.tickets, id),
       ticketHistory: async id => find(row.histories, id),
-    }, { ...row.policy, toValidate: { ...toValidate, ...(row.crmRetriesExhausted ? { crmRetriesExhausted: true } : {}) } });
-    if (missing) { result.missingEvidence++; continue; }
+      verifyAcknowledgementCase: async () => {
+        if (row.verifiedAcknowledgementCase === undefined) { missing = true; return null; }
+        if (row.verifiedAcknowledgementCase === null) return null;
+        const verified = acknowledgementProof.safeParse(row.verifiedAcknowledgementCase);
+        if (!verified.success || verified.data.via === "ticket" && verified.data.ticketId !== row.threadTicketId) {
+          missing = true;
+          return null;
+        }
+        return verified.data;
+      },
+    }, { ...row.policy, toValidate: { ...row.policy.toValidate, ...toValidate, threadTicketLink: undefined,
+      threadV2Case: toValidate?.threadV2Case,
+      ...(row.crmRetriesExhausted ? { crmRetriesExhausted: true } : {}) } });
+    if (missing || plan.acknowledgementV2 && !observed.acknowledgementRelayed) { result.missingEvidence++; continue; }
     const { disposition } = plan.decision;
     const message = row.input.message;
     const model = savIntakeRoutingAnalysisSchema.safeParse((row.analysis as { routing?: unknown } | undefined)?.routing);
@@ -146,9 +162,11 @@ async function main() {
     if (archived) result.archives++;
     if (archived && label.customer) result.customerMailArchived++;
     if (label.customer && (archived || disposition.kind === "no_ticket" && route.action !== "forward"
-      && !(row.threadV2Case && disposition.reason === "acknowledgement_only"))) result.customerMailLost++;
-    if (disposition.kind === "collect_context" && !archived) for (const reason of disposition.reasons) tally(result.toValidate, reason);
-    if (plan.progress.kind === "supervised_action" && route.action !== "forward") tally(result.toValidate, "supervised_action");
+      && !plan.acknowledgementV2)) result.customerMailLost++;
+    if (!observed.currentProjection) {
+      if (disposition.kind === "collect_context" && !archived) disposition.reasons.forEach(countReason);
+      if (plan.progress.kind === "supervised_action" && route.action !== "forward") countReason("supervised_action");
+    }
     if (disposition.kind === "ticket" && disposition.target.operation !== "create") {
       const { ticketId, contactId } = disposition.target;
       if (ticketId === label.expectedThreadTicketId) result.linkedToExpectedThread++;
@@ -158,8 +176,22 @@ async function main() {
         result.otherContactLinks++;
     }
   }
-  result.supportDossiersCreated = createdTickets.size;
-  console.log(JSON.stringify(result, null, 2));
+  result.supportDossiersCreated = creations.size;
+  result.routingUncertain = reasons.get("routing_uncertain")?.size ?? 0;
+  reasons.delete("routing_uncertain");
+  result.toValidate = Object.fromEntries([...reasons].sort(([a], [b]) => a.localeCompare(b)).map(([reason, messages]) => [reason, messages.size]));
+  return result;
+}
+
+async function main() {
+  const [file, ...rest] = process.argv.slice(2);
+  if (!file || rest.length || !isAbsolute(file)) invalid();
+  const path = realpathSync(file);
+  const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+  if (!relative(root, path).startsWith(`..${sep}`) || !statSync(path).isFile() || statSync(path).size > 50_000_000) invalid();
+  const lines = readFileSync(path, "utf8").split("\n").filter(line => line.trim());
+  if (!lines.length || lines.length > 5000) invalid();
+  console.log(JSON.stringify(await replayTriageSnapshots(lines.map(line => JSON.parse(line) as TriageReplaySnapshot)), null, 2));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)

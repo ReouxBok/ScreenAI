@@ -110,7 +110,7 @@ export function createIntakeExecutorAdapters(options: {
             body: JSON.stringify(body)
         } : {})
     }, status => `HUBSPOT_HTTP_${status}`);
-    const read = (type: "tickets" | "notes" | "emails", objectId: string, signal: AbortSignal) => hub<unknown>(`/crm/v3/objects/${type}/${id(objectId)}?properties=${type === "tickets" ? "subject,content,hs_pipeline,hs_pipeline_stage,hubspot_owner_id,createdate,source_type,hs_ticket_category" : type === "notes" ? "hs_note_body,hs_timestamp" : "hs_email_subject,hs_email_text,hs_email_headers,hs_timestamp,hs_email_direction,hs_email_from_email,hs_email_to_email"}`, "GET", signal).then(object);
+    const read = (type: "tickets" | "notes" | "emails", objectId: string, signal: AbortSignal, extraProperties = "") => hub<unknown>(`/crm/v3/objects/${type}/${id(objectId)}?properties=${type === "tickets" ? "subject,content,hs_pipeline,hs_pipeline_stage,hubspot_owner_id,createdate,source_type,hs_ticket_category" : type === "notes" ? "hs_note_body,hs_timestamp" : "hs_email_subject,hs_email_text,hs_email_headers,hs_timestamp,hs_email_direction,hs_email_from_email,hs_email_to_email"}${extraProperties}`, "GET", signal).then(object);
     /** Review F3: the ticket's owner history, read only. Its earliest entry, alone at that time, must be `ownerId`, set within
      * 5 s of `createdate`. A missing, malformed, truncated or ambiguous history proves nothing. */
     async function createdWithOwner(ticketId: string, ownerId: string, createdate: string, signal: AbortSignal) {
@@ -202,10 +202,22 @@ export function createIntakeExecutorAdapters(options: {
         return matches.length === 1 ? matches[0] : null;
     }
     const adapters: ExecutorAdapters = {
-        async verifySenderFallback(ticketId, marker, signal) {
-            const ticket = await read("tickets", ticketId, signal);
-            return ticket.id === ticketId && !ticket.archived && ticket.properties.hs_pipeline === SAV_HUBSPOT_SUPPORT.pipelineId
-                && Boolean(ticket.properties.content?.includes(`[Studio intake: ${marker}]`)) && await ticketHasNoContacts(ticketId, signal);
+        async verifySenderFallback(ticketId, marker, receivedAt, signal) {
+            const ticket = await read("tickets", ticketId, signal, ",hs_last_closed_date,closed_date").catch(error => {
+                if (error instanceof Error && error.message === "HUBSPOT_HTTP_404") return null;
+                throw error;
+            });
+            if (!ticket || ticket.id !== ticketId || ticket.archived || ticket.properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId
+                || !ticket.properties.content?.includes(`[Studio intake: ${marker}]`)) return null;
+            const { stages } = SAV_HUBSPOT_SUPPORT, stage = ticket.properties.hs_pipeline_stage;
+            if (stage === stages.closed) {
+                const timestamp = (value: string) => /^\d{13}$/.test(value) ? Number(value) : Date.parse(value);
+                const closedAt = timestamp(ticket.properties.hs_last_closed_date || ticket.properties.closed_date || "");
+                const createdAt = timestamp(ticket.properties.createdate || "");
+                if (!(closedAt >= createdAt && closedAt <= receivedAt.getTime() && receivedAt.getTime() - closedAt <= 15 * 86_400_000)) return null;
+            } else if (stage !== stages.new && stage !== stages.awaitingContact && stage !== stages.awaitingTeam) return null;
+            if (!await ticketHasNoContacts(ticketId, signal)) return null;
+            return stage === stages.new ? "new" : "reopen_or_link";
         },
         prepareTicketHistory: (contactId, signal) => collectTicketCreationHistory(id(contactId), (path, body) => hub(path, body === undefined ? "GET" : "POST", signal, body)),
         async v2OwnerAtCreation(input) {

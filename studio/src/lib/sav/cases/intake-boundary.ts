@@ -336,10 +336,6 @@ export async function recordCaseAfterConfirmedIntake(messageId: string, deps: Ca
   }
   // An execution with effects is the only proof for this message: confirmed or nothing.
   const engaged = progress && (progress.ticketId || progress.effects === undefined || progress.effects.length > 0);
-  if (!engaged && (savIntakeThreadAlwaysLinkEnabled(deps.env) || savIntakeZeroToValidateEnabled(deps.env))) {
-    const acknowledgement = await (deps.readAcknowledgement ?? readIntakeAcknowledgement)(messageId);
-    if (acknowledgement?.acknowledgementV2) return relayAcknowledgement(messageId, deps, acknowledgement);
-  }
   if (deps.routeReturn && (!engaged || (progress.confirmed && progress.state === "confirmed" && progress.ticketId))) {
     const routed = await deps.routeReturn(messageId);
     if (routed) return routed;
@@ -407,11 +403,11 @@ async function readOwnerForOrdinaryRelay(ticketId: string, env: CaseBoundaryDeps
   return ticket.latestOwner?.sourceType === "INTEGRATION" && ticket.latestOwner.value === current ? current : undefined;
 }
 
-async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps, accepted?: IntakeAcknowledgement): Promise<CaseRelayResult> {
+async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps): Promise<CaseRelayResult> {
   const db = requireDb();
   const [message] = await db.select().from(savMessages).where(eq(savMessages.id, messageId));
   if (!message || message.direction !== "inbound" || !message.gmailMessageId) return { skipped: "source_missing" };
-  const acknowledgement = accepted ?? await (deps.readAcknowledgement ?? readIntakeAcknowledgement)(messageId);
+  const acknowledgement = await (deps.readAcknowledgement ?? readIntakeAcknowledgement)(messageId);
   if (!acknowledgement) return { skipped: "intake_not_confirmed" };
   const env = deps.env ?? process.env;
   const proof = savIntakeThreadAlwaysLinkEnabled(env) || savIntakeZeroToValidateEnabled(env) ? acknowledgement.acknowledgementV2 : undefined;
