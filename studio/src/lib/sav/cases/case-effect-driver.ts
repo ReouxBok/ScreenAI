@@ -19,6 +19,7 @@ import { confirmExecutionEffect, deferExecutionEffect, executionJournal, type Ex
 import type { PassDriver, VerificationSettlement } from "../intake/executor";
 import type { Effect, EffectAck, EffectIntent, Execution, ExecutionPayload } from "../intake/execution-types";
 import { savV2QualificationCaseAllowed } from "./qualification-scope";
+import { customerNoticeWithTeamState } from "./case-customer-notice-store";
 import { HANDOFF_NOTICE_KEY_PREFIX } from "./case-handoff-notice";
 import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, buildReplySendIntent, type CaseNoteCreateIntent, type CaseReplySendIntent } from "./case-effect-intents";
 import { recordConfirmedCaseReply } from "./case-effect-outcomes";
@@ -214,6 +215,11 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     if (phase === "reply" && payload.smartReply?.transfer && !smartAutonomyEnabled(deps.env())) return fault("CANCELLED_SMART_AUTONOMY_OFF");
     if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
     const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
+    if (phase === "reply" && (payload.smartReply || proposal.purpose === "handoff")) {
+      const manual = await customerNoticeWithTeamState(tx, proposal.caseId, proposal.triggerEventId);
+      if (manual === "confirmed") return fault("CANCELLED_CUSTOMER_NOTICE_WITH_TEAM");
+      if (manual) return fault("HOLD_CUSTOMER_NOTICE_WITH_TEAM");
+    }
     // SAV-123: the reminder's gate reads the case's admission (a smart case is gated by the smart switches and block, any other by the Access block).
     if (phase === "reply" && proposal.purpose === "reminder") {
       const blocked = await j2AutoGate(deps.env(), tx, facts.admissionRecord as Parameters<typeof j2AutoGate>[2]);

@@ -16,7 +16,7 @@ import { readCaseBlockHold } from "./case-block-hold";
 import { readCaseTeamPartWait } from "./case-team-part-wait";
 import { caseAdmissionStatus, caseRequestFamilyProven, decideCaseAdmission, type CaseAdmissionInput } from "./admission-policy";
 import {
-  SAV_CASE_ADMISSION_TEAM_REASONS, SAV_SMART_NO_THREAD_WAIT, isSmartSupportProvenance, SAV_CASE_CONTRACT_REVISION, SAV_CASE_DEDUPE_PATTERNS, SAV_CASE_EVENT_DIRECTIONS, SAV_CASE_EVENT_KIND_DIRECTIONS, SAV_CASE_OWNER_TRANSITIONS, SAV_CASE_OWNERS,
+  SAV_CASE_ADMISSION_TEAM_REASONS, SAV_SMART_ENTRY_ADMISSION, SAV_SMART_NO_THREAD_WAIT, isSmartSupportProvenance, SAV_CASE_CONTRACT_REVISION, SAV_CASE_DEDUPE_PATTERNS, SAV_CASE_EVENT_DIRECTIONS, SAV_CASE_EVENT_KIND_DIRECTIONS, SAV_CASE_OWNER_TRANSITIONS, SAV_CASE_OWNERS,
   SAV_CASE_CONTRACT_UPGRADES, SAV_CASE_INBOUND_SETTLE_SECONDS, SAV_CASE_PHASES, SAV_CASE_SENSITIVITIES, SAV_CASE_TIMER_CANCEL_REASONS, SAV_CASE_TIMER_STATES, caseAdmissionQualificationSchema, caseBodySchema, caseDedupeKey,
   SAV_CASE_ATTACHMENT_REF, SAV_CASE_AWAITING_V2_ATTRIBUTION, SAV_CASE_CRM_CHANGES, caseAttributionProofSchema, caseAwaitsV2Attribution, SAV_CASE_HOLDS_KEEPING_TIMERS, SAV_CASE_OPEN_REQUESTS_MAX, SAV_CASE_RETIRED_TRANSITIONS, SAV_CASE_SENSITIVE_FAMILIES, caseEventIsAdmissionInput, caseObservationSchema, caseOwnerAllowsPhase, caseSensitivityForFamily, caseTimerKey, emptyCaseBody, sourceRefSchema,
   type CaseActor, type CaseAdmissionDecision, type CaseAdmissionQualification, type CaseAdmissionRecord, type CaseBody, type CaseClaim, type CaseClaimRefusal, type CaseEvent,
@@ -176,7 +176,8 @@ type CaseUpdate = Partial<typeof savCases.$inferInsert>;
 async function recordAdmission(tx: CaseTx, row: CaseRow, decision: CaseAdmissionDecision, qualification: CaseAdmissionQualification, sourceRef: SourceRef, extra: CaseUpdate = {}) {
   const appended = await appendLocked(tx, row, validEvent({
     kind: "admission_decided", dedupeKey: caseDedupeKey.admission(row.version + 1, decision.policyRevision), sourceRef,
-    detail: { target: decision.target, reasons: decision.reasons, policyRevision: decision.policyRevision },
+    detail: { target: decision.target, reasons: decision.reasons, policyRevision: decision.policyRevision,
+      ...(smartAutonomyEnabled(process.env) && decision.admission === SAV_SMART_ENTRY_ADMISSION ? { smartRequestQualifications: qualification.requests } : {}) },
   }));
   if (!appended.appended) throw new CaseVersionStaleError(row.version);
   const recordedAt = new Date();

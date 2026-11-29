@@ -11,11 +11,18 @@ vi.mock("../intake/model-dispatch", async importOriginal => {
   const real = await importOriginal<Record<string, unknown>>();
   return Object.fromEntries(Object.entries(real).map(([name, value]) => [name, typeof value === "function" ? () => { throw Error(`MODEL_DISPATCH_FORBIDDEN:${name}`); } : value]));
 });
+vi.mock("../access", async importOriginal => ({
+  ...await importOriginal<typeof import("../access")>(),
+  canAccessSav: (email: string, role: string) => email === "smart-admin@example.invalid" && role === "admin",
+}));
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { parseGmailMessage } from "../gmail";
 import { ingestInboundMessage } from "../service";
 import { savIntakeEvidenceContentHash } from "../intake/engine";
 import { SAV_INTAKE_MODEL_REVISION } from "../intake/model-readers";
+import { executeIntakePass } from "../intake/executor";
+import type { ExecutionPolicy } from "../intake/execution-policy";
+import type { EffectIntent } from "../intake/execution-types";
 import { intakeRuntimeHash } from "../intake/runtime-contract";
 import { intakeSemanticInputHash, SAV_INTAKE_SEMANTIC_RECORD_REVISION } from "../intake/semantic-records";
 import type { SavRetrievalCandidate } from "../request-retrieval";
@@ -30,7 +37,7 @@ import { readSmartTeamTask } from "./case-smart-team-tasks";
 import { caseInvestigationGate } from "./investigation-gate";
 import { caseAdmissionStatus } from "./admission-policy";
 import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
-import { enqueueHandoffNotice } from "./case-handoff-notice-store";
+import { enqueueHandoffNotice, runHandoffNoticePass } from "./case-handoff-notice-store";
 import { smartCaseKnowledge } from "./smart/smart-case-provider";
 import { enqueueCaseTicketStage } from "./case-ticket-stage-queue";
 import { buildTicketStageIntent, type TicketStagePayload } from "./case-ticket-stage";
@@ -688,6 +695,65 @@ const clientReply = smartGoodDecision({ reply: clientFact.sentence, facts: [clie
 describe("SAV-163 smart autonomy", () => {
   beforeEach(() => { vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on"); });
 
+  it.each(["gmail_first", "team_first"])("arbitrates a notice queued with effects off (%s)", async first => {
+    const mail = await smartMail();
+    const reply = "Un membre de l'équipe reprend votre demande.";
+    const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED], upset: true }) },
+      correct: { output: { reply } }, verify: { output: SMART_CONFORME } };
+    const { deps } = wiring({ env: AUTONOMY_ENV, script, cards: [] });
+    expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ outcome: "accepted" });
+    expect((await listCaseEvents(mail.caseId)).map(readSmartTeamTask).filter(Boolean))
+      .toEqual([expect.objectContaining({ kind: "customer_notice", waitForModelReply: true })]);
+
+    const executionPolicy: ExecutionPolicy = {
+      revision: "sav-intake-execution-2026-10-21.v1", mailboxId, codeRevision: "a".repeat(40), enginePolicyHash: "b".repeat(64), resourcesHash: "c".repeat(64),
+      receivedAfter: AT, createdAfter: AT, expiresAt: new Date(Date.now() + 60_000).toISOString(), maxDossiers: 10,
+      mutations: ["notify_case_handoff", "send_case_reply"], admission: { kind: "automatic" },
+    };
+    const hash = intakeRuntimeHash(executionPolicy);
+    const [grant] = await f.db.insert(savIntakeExecutionPolicies).values({ revision: executionPolicy.revision, state: "approved",
+      administratorId: staffUserId, policyHash: hash, payloadCiphertext: encryptSavPayload(executionPolicy) }).returning();
+    const effectPolicy = { id: grant!.id, hash };
+    const env = { ...AUTONOMY_ENV, ...SMART, ...AUTO, SAV_CASE_EFFECTS: "off", SAV_HANDOFF_NOTICE: "off",
+      SAV_INTAKE_EXECUTION_MODE: "execute", SAV_INTAKE_EXECUTION_POLICY_ID: effectPolicy.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: hash,
+      SAV_CODE_REVISION: executionPolicy.codeRevision };
+    const notice = await enqueueHandoffNotice({ caseId: mail.caseId, policy: effectPolicy, env: () => env });
+    expect(notice).toMatchObject({ ok: true, created: true });
+    const slack = vi.fn(async (intent: EffectIntent) => ({ id: intent.key, channel: "C00000000" }));
+    const customerAlerts = () => slack.mock.calls.filter(([intent]) => intent.key.includes(":task:"));
+    const manualExecution = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+      .find(row => row.replyKey.includes(":task:"))!;
+    const context = { policy: executionPolicy, runtime: {} as never };
+    const noticePass = () => runHandoffNoticePass({ env: () => env, network: fetch, deadlineMs: Date.now() + 60_000, context,
+      crm: async () => ({ ticket: null, contacts: [] }), adapters: { dispatch: slack,
+        verify: async (_intent, ack) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) } });
+    if (first === "team_first") {
+      expect(await noticePass()).toMatchObject({ processed: expect.arrayContaining([{ executionId: manualExecution.id, state: "confirmed", reason: null }]) });
+      expect(customerAlerts()).toHaveLength(1);
+    }
+    env.SAV_CASE_EFFECTS = "supervised";
+    const plan = passage({ env });
+    expect(await passCaseInvestigationToReplyPlan(mail.caseId, { ...plan, policy: effectPolicy })).toMatchObject({ status: "queued" });
+    const execution = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+      .find(row => row.replyKey.startsWith("reply:"))!;
+    if (first === "gmail_first") {
+      const { effect } = await projectReplyReceipt(execution, env);
+      expect(effect.state).toBe("confirmed");
+      expect.soft(await noticePass()).toMatchObject({ processed: expect.arrayContaining([
+        { executionId: manualExecution.id, state: "refused", reason: "SAV_HANDOFF_NOTICE_CANCELLED_CUSTOMER_NOTIFIED" },
+      ]) });
+      expect(customerAlerts()).toHaveLength(0);
+    } else {
+      const dispatch = vi.fn(async () => ({ id: "unexpected-gmail", threadId: "fixture" }));
+      await executeIntakePass(execution.id, { ...context, env: () => env, signal: AbortSignal.timeout(60_000),
+        config: { policyId: effectPolicy.id, policyHash: hash, codeRevision: executionPolicy.codeRevision },
+        adapters: { dispatch, verify: async () => ({ confirmed: false }) } as never }, {}, createCaseEffectDriver(plan.store));
+      expect(dispatch).not.toHaveBeenCalled();
+      const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, execution.id));
+      expect(after).toMatchObject({ state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_CUSTOMER_NOTICE_WITH_TEAM" });
+    }
+  });
+
   it.each(["ordinary", "sensitive_omitted", "crossed_and_disabled", "taken_by_human"])(
     "discharges the sealed partial transfer once after its receipt (%s)", async scenario => {
       const sensitive = scenario === "sensitive_omitted";
@@ -780,6 +846,68 @@ describe("SAV-163 smart autonomy", () => {
     await second.relay();
     expect(await listCaseEvents(first.caseId)).toEqual(events);
     expect(await readCase(first.caseId)).toEqual(snapshot);
+  });
+
+  it("addresses both support requests after two successive mixed mails and records two distinct finance tasks", async () => {
+    const oldText = "Pourquoi mon compte LinkedIn ne se connecte-t-il pas ? Pouvez-vous aussi vérifier ma première facture ?";
+    const text = "Comment synchroniser mon calendrier ? Pouvez-vous aussi vérifier ma deuxième facture ?";
+    const first = await smartMail({ extra: "finance", text: oldText });
+    const second = await smartMail({ extra: "finance", text, existing: first });
+    expect(second.caseId).toBe(first.caseId);
+    const snapshot = (await readCase(first.caseId))!;
+    expect(snapshot).toMatchObject({ owner: "agent", sensitivity: "finance" });
+    const [linkedin, firstInvoice, calendar, secondInvoice] = snapshot.body.openRequests;
+    expect(snapshot.body.openRequests.map(row => [row.family, row.status])).toEqual([
+      ["other", "open"], ["finance", "handed_off"], ["other", "open"], ["finance", "handed_off"],
+    ]);
+    const events = await listCaseEvents(first.caseId);
+    expect(events.map(readSmartTeamTask).filter(Boolean)).toMatchObject([
+      { kind: "sensitive_request", requestId: firstInvoice!.id, family: "finance" },
+      { kind: "sensitive_request", requestId: secondInvoice!.id, family: "finance" },
+    ]);
+    const missingFirstQualification = events.filter(event => !(event.kind === "admission_decided"
+      && firstInvoice!.id.startsWith(`${event.sourceRef.id}/`)));
+    expect(caseInvestigationGate(snapshot, caseAdmissionStatus(snapshot, null), true, missingFirstQualification))
+      .toMatchObject({ open: false, reason: "excluded_sensitive" });
+    // Cases created before this change have the original admission and its task, but no full qualification in the journal.
+    const legacy = events.map(event => event.kind === "admission_decided" && event.detail ? {
+      ...event, detail: { target: event.detail.target, reasons: event.detail.reasons, policyRevision: event.detail.policyRevision },
+    } : event);
+    expect(caseInvestigationGate(snapshot, caseAdmissionStatus(snapshot, null), true, legacy)).toEqual({ open: true });
+    const wrongFamily = events.map(event => {
+      const task = readSmartTeamTask(event);
+      return task?.kind === "sensitive_request" && task.requestId === firstInvoice!.id
+        ? { ...event, detail: { smartTeamTask: { ...task, family: "cancellation" } } } : event;
+    });
+    expect(caseInvestigationGate(snapshot, caseAdmissionStatus(snapshot, null), true, wrongFamily))
+      .toMatchObject({ open: false, reason: "excluded_sensitive" });
+    const needs = [{ ...DIAGNOSTIC_NEED, ask: "LinkedIn", requestIds: [linkedin!.id] },
+      { ...DIAGNOSTIC_NEED, id: "n2", ask: "Calendrier", requestIds: [calendar!.id] }];
+    const reply = "Que voyez-vous dans LinkedIn et quel message s'affiche dans le calendrier ?";
+    const script: SmartScript = { understand: { output: smartReading({ needs }) }, decide: payload => {
+      expect(payload).toMatchObject({ requiredTeamParts: [{ requestIds: [firstInvoice!.id] }, { requestIds: [secondInvoice!.id] }] });
+      return { output: { ...diagnostic(), reply, coverage: needs.map(need => ({ needId: need.id, status: "asked" })) } };
+    }, verify: { output: SMART_CONFORME } };
+    const { deps, counts } = wiring({ env: AUTONOMY_ENV, text, script, cards: [],
+      thread: [{ at: AT, from: "customer", text: oldText }] });
+    const report = await runCaseInvestigationRuntime(first.caseId, deps);
+    expect.soft(report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 1 });
+    expect(counts.brain).toContain("decide");
+    const plan = passage({ env: AUTONOMY_ENV });
+    expect(await passCaseInvestigationToReplyPlan(first.caseId, plan)).toMatchObject({ status: "queued" });
+    const [execution] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, first.caseId));
+    const payload = decryptSavPayload<CaseEffectPayload>(execution!.payloadCiphertext);
+    expect(caseReplyEditableBody(payload.proposal.text)).toBe(`${reply}\n\n${SMART_PARTIAL_TRANSFER_MENTION}`);
+    await projectReplyReceipt(execution!, AUTONOMY_ENV);
+    const completed = await listCaseEvents(first.caseId);
+    await first.relay();
+    await second.relay();
+    expect(await listCaseEvents(first.caseId)).toEqual(completed);
+    expect(completed.map(readSmartTeamTask).filter(task => task?.kind === "sensitive_request")).toHaveLength(2);
+    expect(completed.filter(event => event.direction === "agent_outbound")).toHaveLength(1);
+    const notice = { caseId: first.caseId, policy: plan.policy!, env: plan.store.env };
+    expect(await enqueueHandoffNotice(notice)).toMatchObject({ ok: true, created: true });
+    expect(await enqueueHandoffNotice(notice)).toMatchObject({ ok: true, created: false });
   });
 
   it("assigns the fully sensitive mail and the customer notice without calling the model", async () => {

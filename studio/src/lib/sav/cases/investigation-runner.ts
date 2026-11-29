@@ -410,7 +410,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
   // widened; then no approved scope for the policy in force, no search (the scope is the proof its answers stay low risk).
   let accessScope: CaseBlockScope | undefined;
   let blockScopes: CaseDecisionBlockScopes | undefined;
-  const smartCase = ports.smartSupport?.() === true && caseSmartSupportOpen(snapshot);
+  const smartCase = ports.smartSupport?.() === true && caseSmartSupportOpen(snapshot, autonomy ? events : undefined);
   if (smartCase) {
     if (ports.accessScope && !namesLatest(snapshot, events)) return { status: "skipped", caseId, caseVersion, reason: "admission_not_current_input", modelCalls: 0 };
   } else if (ports.accessScope) {

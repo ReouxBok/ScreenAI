@@ -27,6 +27,7 @@ import { buildNewThreadSendIntent, THREADLESS_MAILBOX, type createThreadlessTran
 import type { CaseRuntimeDeps } from "./case-runtime-effects";
 import { enqueueCaseTicketStage } from "./case-ticket-stage-queue";
 import { recordCaseComponentOutcome } from "./case-component-outcome";
+import { customerNoticeWithTeamState } from "./case-customer-notice-store";
 import { isTerminalReply } from "./case-terminal-reply";
 
 const parents = savCaseEffectExecutions;
@@ -313,6 +314,13 @@ async function passOne(parent: Parent, deps: PassDeps) {
       if (locked.policyId !== authority.config.policyId || locked.policyHash !== authority.config.policyHash) return null;
       const facts = await readCaseReplyFacts(tx, proposal, accessRevision, { lockCase: true });
       if (!facts.admission.admitted || facts.storedSender !== proposal.recipient || await hasLocalThreadForTicket(input.source.ticketId, tx)) return null;
+      if (smartReply || smartAutonomyEnabled(deps.env())) {
+        const manual = await customerNoticeWithTeamState(tx, proposal.caseId, proposal.triggerEventId);
+        if (manual) {
+          await updateParent(tx, parent.id, manual === "confirmed" ? "refused" : "waiting", "customer_notice_with_team");
+          return null;
+        }
+      }
       const [approval] = await tx.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId)).for("share");
       // SAV-96 B: an automated first mail is sent only while every right it was approved under still holds, read now under the same locks.
       const automated = caseReplyModeForBasis(approval?.authorizationBasis) === "automated";

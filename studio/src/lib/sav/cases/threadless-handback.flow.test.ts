@@ -8,7 +8,7 @@ const state = vi.hoisted(() => ({ db: null as unknown, user: null as unknown }))
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }));
 
-import { savCases, savCaseEffectExecutions, savCaseReplyValidations, savIntakeEffects, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
+import { savCases, savCaseEffectExecutions, savCaseReplyValidations, savIntakeEffects, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
 import { encryptSavPayload } from "../crypto";
 import type { EffectIntent } from "../intake/execution-types";
 import { enqueueHandoffNotices, runHandoffNoticePass } from "./case-handoff-notice-store";
@@ -17,10 +17,13 @@ import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
 import { runCaseTicketStagePass } from "./case-ticket-stage-store";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/execution-policy";
-import { readCase } from "./case-store";
+import { listCaseEvents, readCase } from "./case-store";
 import { SAV_CASE_ACCESS_SCOPE_REVISION } from "./investigation-access-scope";
 import { THREADLESS_ADMIT_PERMISSION, THREADLESS_CRM_PERMISSION, THREADLESS_SEND_PERMISSION } from "./threadless-config";
 import { handBackOwnerHandoverTicket, startV2FromThreadlessTicket } from "./threadless-entry";
+import { APP_TICKET_TRANSITION_PREFIX } from "./app-tickets-config";
+import { readSmartTeamTask } from "./case-smart-team-tasks";
+import { sweepCursorKey } from "./case-sweep-cursor";
 import { THREADLESS_MAILBOX } from "./threadless-transport";
 
 const CUSTOMER = "customer@example.invalid";
@@ -133,6 +136,67 @@ const caseOf = async (ticketId: string) => (await f.db.select().from(savCases).w
 const executionsOf = (caseId: string) => f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, caseId));
 
 describe("SAV-99: an assigned ticket without mail, the category never decides", () => {
+  it("alerts the team exactly once for a threadless Facturation ticket with a contact", async () => {
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
+    vi.stubEnv("SAV_V2_ENTRY_SMART", "on");
+    vi.stubEnv("SAV_HANDOFF_NOTICE", "off");
+    const s = ticket({ subject: "Facturation", content: "Je demande le remboursement de ma dernière facture." }, SAV_HUBSPOT_SUPPORT.categories.billing);
+    const input = { ...s.input, ownerTransitionKey: `${APP_TICKET_TRANSITION_PREFIX}${s.input.ticketId}` };
+    expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait", reason: "sensitive_request" });
+    const row = (await caseOf(input.ticketId))!;
+    expect(row.threadIds).toEqual([]);
+    const event = (await listCaseEvents(row.id)).find(event => readSmartTeamTask(event)?.kind === "customer_notice");
+    expect(event).toBeDefined();
+    const policy = { id: grant.id, hash: grant.policyHash }, env = () => process.env, since = new Date(Date.now() - 60_000);
+    const slack = vi.fn(async () => ({ id: "alert-fixture", channel: "CSYNCHANNEL1" }));
+    const sweepErrors = [];
+    for (let pass = 0; pass < 2; pass++) {
+      try { await enqueueHandoffNotices({ policy, env, since }); }
+      catch (error) {
+        const cause = (error as { cause?: { code?: string; constraint?: string } }).cause;
+        sweepErrors.push({ code: cause?.code, constraint: cause?.constraint });
+      }
+      await runHandoffNoticePass({ env, network: fetch, deadlineMs: Date.now() + 60_000, context: { runtime: {} as never, policy: executionPolicy },
+        crm: async () => ({ ticket: { id: input.ticketId, archived: false }, contacts: [] }),
+        adapters: { dispatch: slack, verify: async (_intent, ack) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) },
+        hubspot: { dispatch: async () => ({ id: "850001" }), verify: async (_intent, ack) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) } });
+    }
+    expect(sweepErrors).toEqual([]);
+    expect(slack).toHaveBeenCalledTimes(1);
+    expect((await executionsOf(row.id)).map(({ threadId, replyKey, state }) => ({ threadId, replyKey, state }))).toEqual([{
+      threadId: null, replyKey: `handoff-notice:${row.id}:ticket:${event!.id}`, state: "confirmed",
+    }]);
+    expect(await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.caseId, row.id))).toEqual([]);
+    expect(await f.db.select().from(savIntakeEffects).where(eq(savIntakeEffects.kind, "new_thread_send"))).toEqual([]);
+    expect(s.counts.gmail).toBe(0);
+  });
+
+  it("advances past a failing item and processes the next case", async () => {
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
+    const cases = [];
+    for (let index = 0; index < 2; index++) {
+      const { input } = ticket(ACCESS_CONTENT, "");
+      expect(await handBackOwnerHandoverTicket(input, "sensitive_request")).toMatchObject({ status: "human_wait" });
+      cases.push((await caseOf(input.ticketId))!);
+    }
+    cases.sort((a, b) => a.id.localeCompare(b.id));
+    const since = new Date(Date.now() + 1_000);
+    for (const row of cases) await f.db.update(savCases).set({ updatedAt: since }).where(eq(savCases.id, row.id));
+    const [invalid, valid] = cases;
+    await f.db.update(savCases).set({ payloadCiphertext: "invalid-fixture" }).where(eq(savCases.id, invalid!.id));
+    const run = () => enqueueHandoffNotices({ policy: { id: grant.id, hash: grant.policyHash }, env: () => process.env, since, limit: 1 });
+    try {
+      expect(await run()).toMatchObject({ examined: 1, created: 0, refused: { admission_failed: 1 } });
+      const [cursor] = await f.db.select().from(savSyncState).where(eq(savSyncState.key, sweepCursorKey("handoff")));
+      expect(cursor?.cursor).toBe(`${since.toISOString()}|${invalid!.id}`);
+      expect(await run()).toMatchObject({ examined: 1, created: 1, refused: {} });
+      expect(await executionsOf(valid!.id)).toHaveLength(1);
+    } finally {
+      for (const row of cases) await f.db.update(savCases).set({ payloadCiphertext: row.payloadCiphertext, updatedAt: new Date(0) }).where(eq(savCases.id, row.id));
+      await f.db.update(savCaseEffectExecutions).set({ state: "refused" }).where(eq(savCaseEffectExecutions.caseId, valid!.id));
+    }
+  });
+
   it.each([SAV_HUBSPOT_SUPPORT.categories.technical, SAV_HUBSPOT_SUPPORT.categories.other, ""])("Access content with the wrong category %j: the agent takes it", async category => {
     const s = ticket(ACCESS_CONTENT, category);
     expect(await startV2FromThreadlessTicket(s.input)).toMatchObject({ status: "started" });

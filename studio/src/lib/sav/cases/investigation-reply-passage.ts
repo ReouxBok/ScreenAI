@@ -110,14 +110,15 @@ async function autoFacts(caseId: string, deps: CaseReplyPassageDeps, decision: {
   if (!current) reasons.push("admission_not_current_input");
   const owner = await judgeCurrentTicketOwner(deps.store.readTicketOwner, snapshot.ticketId);
   const ownerNow: AccessAutoApprovalFacts["ownerNow"] = owner.ok ? "v2" : owner.code === "owner_human" ? "human" : owner.code === "owner_none" ? "none" : "unknown";
+  const autonomy = smartAutonomyEnabled(deps.store.env());
   const facts: AccessAutoApprovalFacts = {
     case: { owner: pending ? "agent" : snapshot.owner, sensitivity: snapshot.sensitivity, admitted: admitted && current },
     openFamilies: [...new Set(snapshot.body.openRequests.filter(row => row.status === "open" || (decision?.draft.reply && isTerminalReply(decision.draft.reply.purpose))).map(row => row.family))],
     decision: decision ? { accepted: true, scopeCurrent: decision.draft.replyLimit !== "access_scope_unknown" && decision.draft.replyLimit !== "access_scope_changed",
       shownSourcesVerified: proven, nextAction: decision.nextAction } : null,
     ownerNow,
-    ...(smartAutonomyEnabled(deps.store.env()) && decision?.draft.smartAutonomy?.transfer && smartSensitivePartsTaken(snapshot, events) ? { smartMixedReply: true } : {}),
-    ...(decision && isSmartSupportStamp(decision.draft.accessScope) && caseSmartSupportOpen(snapshot) && savV2EntrySmartOn(deps.store.env()) ? { smartSupport: true } : {}),
+    ...(autonomy && decision?.draft.smartAutonomy?.transfer && smartSensitivePartsTaken(snapshot, events) ? { smartMixedReply: true } : {}),
+    ...(decision && isSmartSupportStamp(decision.draft.accessScope) && caseSmartSupportOpen(snapshot, autonomy ? events : undefined) && savV2EntrySmartOn(deps.store.env()) ? { smartSupport: true } : {}),
   };
   // SAV-123 (N8): the smart send fence on the text the rule would approve (the effect driver looks again before sending).
   if (decision?.draft.reply) {

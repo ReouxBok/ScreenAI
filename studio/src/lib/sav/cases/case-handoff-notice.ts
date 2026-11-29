@@ -503,10 +503,11 @@ export type HandoffNoticeRender = Readonly<{ text: string; marker: string; key: 
 export const CONVERSATION_LINE_PREFIX = "*Conversation Limova :* ";
 
 /** The notice, deterministic for its inputs: a verification compares the marker, never the text. */
-export function renderHandoffNotice(sealed: HandoffNoticeFacts, crm: HandoffCrmVerdict, portalId: string | null, analysisSignal = false): HandoffNoticeRender {
+export function renderHandoffNotice(sealed: HandoffNoticeFacts, crm: HandoffCrmVerdict, portalId: string | null, analysisSignal = false,
+  key = handoffNoticeKey(sealed.caseId, sealed.inputKey)): HandoffNoticeRender {
   // Facts sealed under an older rule are cleaned again here: the text that leaves is never older than the rule.
   const facts = resanitizeNoticeFacts(sealed);
-  const key = handoffNoticeKey(facts.caseId, facts.inputKey), marker = handoffNoticeMarker(key);
+  const marker = handoffNoticeMarker(key);
   const contactUrl = crm.contact.status === "verified" ? crmRecordUrl(portalId ?? undefined, "contact", crm.contact.id) : null;
   const ticketUrl = crm.ticket.status === "verified" ? crmRecordUrl(portalId ?? undefined, "ticket", crm.ticket.id) : null;
   const client = crm.contact.status === "verified"

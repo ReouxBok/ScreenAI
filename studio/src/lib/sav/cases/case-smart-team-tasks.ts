@@ -10,7 +10,9 @@ const taskSchema = z.discriminatedUnion("kind", [
 export type SmartTeamTask = z.infer<typeof taskSchema>;
 export const SMART_TEAM_TASK_KEY_PREFIX = "observation:smart-team-task.";
 
-export function smartTeamTaskKey(task: SmartTeamTask) {
+type SmartTeamTaskIdentity = { kind: "sensitive_request"; requestId: string } | { kind: "customer_notice" | "transferred_request"; inputKey: string };
+
+export function smartTeamTaskKey(task: SmartTeamTaskIdentity) {
   const identity = task.kind === "sensitive_request" ? task.requestId : task.inputKey;
   return `${SMART_TEAM_TASK_KEY_PREFIX}${task.kind}.${createHash("sha256").update(identity).digest("hex")}`;
 }
