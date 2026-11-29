@@ -12,6 +12,8 @@ vi.mock("../intake/model-dispatch", async importOriginal => {
   return Object.fromEntries(Object.entries(real).map(([name, value]) => [name, typeof value === "function" ? () => { throw Error(`MODEL_DISPATCH_FORBIDDEN:${name}`); } : value]));
 });
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
+import { parseGmailMessage } from "../gmail";
+import { ingestInboundMessage } from "../service";
 import { savIntakeEvidenceContentHash } from "../intake/engine";
 import { SAV_INTAKE_MODEL_REVISION } from "../intake/model-readers";
 import { intakeRuntimeHash } from "../intake/runtime-contract";
@@ -24,6 +26,8 @@ import { caseCustomerContextReader } from "./investigation-customer-context-read
 import { savAgentPauseKey, SAV_AGENT_PAUSE_REVISION } from "../intake/agent-pause";
 import { enqueueApprovedJ2, produceAutoJ2, readJ2ReminderEffect } from "./v2-j2-binding";
 import { enqueueCaseTicketStage } from "./case-ticket-stage-queue";
+import { buildTicketStageIntent, type TicketStagePayload } from "./case-ticket-stage";
+import { createCaseTicketStageAdapters } from "./case-ticket-stage-hubspot";
 import { fireCaseTimer } from "./case-store";
 import { revalidateJ2Timer, runDueJ2Pass } from "./timer-store";
 import { applyProvenResolution } from "./case-resolution";
@@ -289,15 +293,28 @@ function courtesyScript(text: string, kind: "close" | "wait" = "close"): SmartSc
       : SMART_CONFORME }),
   };
 }
-async function returnMail(mail: Awaited<ReturnType<typeof smartMail>>, text: string, body = encryptSavPayload({ text, headers: { "message-id": "<synthetic@exemple.invalid>" } })) {
-  const before = (await readCase(mail.caseId))!, messageId = randomUUID(), gmailMessageId = `gm-${messageId}`, receivedAt = new Date().toISOString();
-  await f.db.insert(savMessages).values({ id: messageId, threadId: mail.threadId, mailboxId, direction: "inbound", fromEmail: SENDER,
+async function returnMail(mail: Awaited<ReturnType<typeof smartMail>>, text: string, body = encryptSavPayload({ text, headers: { "message-id": "<synthetic@exemple.invalid>" } }),
+  stored?: { id: string; gmailMessageId: string; receivedAt: Date }) {
+  const before = (await readCase(mail.caseId))!, messageId = stored?.id ?? randomUUID();
+  const gmailMessageId = stored?.gmailMessageId ?? `gm-${messageId}`, receivedAt = (stored?.receivedAt ?? new Date()).toISOString();
+  if (!stored) await f.db.insert(savMessages).values({ id: messageId, threadId: mail.threadId, mailboxId, direction: "inbound", fromEmail: SENDER,
     toEmails: ["support@exemple.invalid"], subject: "Support fictif", bodyCiphertext: body,
     receivedAt: new Date(receivedAt), gmailMessageId });
   const returned = await recordCustomerReturn({ route: "continue", reason: "open_case_v2_owner", caseId: mail.caseId, expectedVersion: before.version,
     ticketId: mail.ticketId, threadId: mail.threadId, messageId, gmailMessageId, receivedAt,
     admission: { policy: null, qualification: { ...before.admission!.qualification, requests: before.admission!.qualification.requests.map(row => ({ ...row, provenance: smartSupportProvenance(receivedAt) })) } } });
   expect(returned.admission).toBe("readmitted");
+}
+
+async function ingestGmailReturn(mail: Awaited<ReturnType<typeof smartMail>>, text: string, options: { snippet?: string; detached?: boolean } = {}) {
+  const size = Buffer.byteLength(text);
+  const parsed = parseGmailMessage("support@example.invalid", { id: `gm-${randomUUID()}`, threadId: `thread-${mail.threadId}`,
+    snippet: options.snippet, internalDate: String(Date.now()), payload: { headers: [{ name: "From", value: SENDER }, { name: "Message-ID", value: "<synthetic@exemple.invalid>" }],
+      mimeType: "text/plain", body: options.detached ? { size, attachmentId: "body-detached" }
+        : { size, data: Buffer.from(text).toString("base64url") } } });
+  const { message } = await ingestInboundMessage(parsed, "gmail_full");
+  await returnMail(mail, text, undefined, { id: message.id, gmailMessageId: parsed.gmailMessageId, receivedAt: message.receivedAt });
+  return parsed.bodyText;
 }
 
 /** Seed the confirmed Gmail receipt at the provider boundary, then run the real receipt transaction. */
@@ -337,10 +354,10 @@ describe("SAV-161 smart closure", () => {
         inboundMessageId: randomUUID(), purpose: "closing", recipient: SENDER, subject: "Support fictif", text: SMART_CLOSING_REPLY },
         effectId: randomUUID(), gmailMessageId: `sent-${randomUUID()}`, gmailThreadId: `thread-${mail.threadId}`, sentAt, currentPolicyRevision: null });
     }
-    await returnMail(mail, THANKS);
+    await ingestGmailReturn(mail, THANKS);
     const sentReplies = vi.fn(async () => silent === true ? [{ at: sentAt.toISOString(), text: SMART_CLOSING_REPLY }] : []);
     const { deps, counts } = wiring({ env: CLOSURE_ENV, text: THANKS, script: courtesyScript(THANKS), sentReplies });
-    const report = await runCaseInvestigationRuntime(mail.caseId, deps);
+    const report = await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => CLOSURE_ENV }) });
     expect(report).toMatchObject({ status: "recorded", outcome: "accepted", closure: "soft_close" });
     expect(counts.brain).toEqual(["understand", "verify"]);
     if (silent === "journal") expect(sentReplies).not.toHaveBeenCalled();
@@ -379,7 +396,7 @@ describe("SAV-161 smart closure", () => {
   it.each(["Et comment configurer mon agenda ?", "Je souhaite résilier mon abonnement."])(
     "keeps the case open when the stored mail is cut before %s", async tail => {
       const text = `${THANKS}\n${"x".repeat(2_010)}\n${tail}`, mail = await smartMail();
-      await returnMail(mail, text);
+      await ingestGmailReturn(mail, text);
       const { deps, counts } = wiring({ env: CLOSURE_ENV, text, script: courtesyScript(THANKS),
         sentReplies: async () => [{ at: AT, text: SMART_CLOSING_REPLY }] });
       await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => CLOSURE_ENV }) });
@@ -393,7 +410,7 @@ describe("SAV-161 smart closure", () => {
     "preserves an interleaved reply and leaves the ticket open (%s)", async request => {
       const mail = await smartMail();
       const text = `${THANKS}\n\nLe 28 novembre, Support a écrit :\n> Votre demande est-elle réglée ?\n${request}`;
-      await returnMail(mail, text);
+      await ingestGmailReturn(mail, text);
       const courtesy = courtesyScript(THANKS);
       const understand = vi.fn(() => courtesy.understand as { output: unknown });
       const { deps, counts } = wiring({ env: CLOSURE_ENV, text, script: { ...courtesy, understand },
@@ -408,6 +425,48 @@ describe("SAV-161 smart closure", () => {
       expect.soft(closureEffects).toHaveLength(0);
       expect.soft(counts.brain).toEqual(["understand"]);
       expect(JSON.stringify(understand.mock.calls)).toContain(request);
+    });
+
+  it.each(["truncated", "detached", "legacy"] as const)(
+    "SAV-161: keeps the ticket open after a standard closing reply when the body is %s", async scenario => {
+      const mail = await smartMail();
+      const snapshot = (await readCase(mail.caseId))!;
+      const sentAt = new Date(Date.now() - 5_000);
+      await recordConfirmedCaseReply({ proposal: { caseId: mail.caseId, caseVersion: snapshot.version, triggerEventId: "inbound:opening",
+        inboundMessageId: randomUUID(), purpose: "closing", recipient: SENDER, subject: "Support fictif", text: SMART_CLOSING_REPLY },
+        effectId: randomUUID(), gmailMessageId: `sent-${randomUUID()}`, gmailThreadId: `thread-${mail.threadId}`, sentAt, currentPolicyRevision: null });
+
+      const snippet = "Merci, à vous aussi";
+      const body = `${snippet}\n\n> ${"x".repeat(100_000)}\nComment synchroniser mon calendrier ?`;
+      if (scenario === "legacy") {
+        await returnMail(mail, snippet);
+      } else {
+        const storedText = await ingestGmailReturn(mail, body, { snippet, detached: scenario === "detached" });
+        expect(storedText.length).toBe(scenario === "truncated" ? 100_000 : 19);
+      }
+      const { deps, counts } = wiring({ env: CLOSURE_ENV, text: snippet, script: courtesyScript(snippet) });
+      await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => CLOSURE_ENV }) });
+      const plan = passage({ env: CLOSURE_ENV });
+      await applyProvenResolution({ caseId: mail.caseId, policy: plan.policy!, ...plan.store });
+      const closure = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+        .find(effect => effect.replyKey.includes(":closed:"));
+      const hubspot = { hs_pipeline: "0", hs_pipeline_stage: "2", hubspot_owner_id: V2_OWNER };
+      if (closure) {
+        const { intent } = decryptSavPayload<TicketStagePayload>(closure.payloadCiphertext);
+        const stage = buildTicketStageIntent(intent, V2_OWNER);
+        const adapters = createCaseTicketStageAdapters({ env: () => ({ ...CLOSURE_ENV, HUBSPOT_ACCESS_TOKEN: "synthetic" }),
+          network: async (_url, init) => {
+            if (init?.method === "PATCH") Object.assign(hubspot, JSON.parse(String(init.body)).properties);
+            return Response.json({ id: mail.ticketId, properties: hubspot });
+          } });
+        const { signal } = new AbortController();
+        const ack = await adapters.dispatch(stage, signal);
+        expect(await adapters.verify(stage, ack, new Date(), signal)).toMatchObject({ confirmed: true });
+      }
+      expect.soft(hubspot.hs_pipeline_stage).toBe("2");
+      expect.soft((await readCase(mail.caseId))?.phase).toBe("queued");
+      expect.soft(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
+      expect.soft(counts.brain).toEqual(["understand"]);
     });
 
   it("keeps the case open when the encrypted latest text is unreadable", async () => {

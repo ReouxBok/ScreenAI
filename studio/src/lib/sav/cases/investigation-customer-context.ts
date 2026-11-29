@@ -122,7 +122,7 @@ export function maskCaseCustomerText(value: string, options: { emails?: boolean 
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /** One stored mail of the case's threads, decrypted by the reader. `text: null`: unreadable (counted, never guessed). */
-export type CaseCustomerRawMessage = { id: string; direction: "inbound" | "outbound"; at: string; subject: string; text: string | null };
+export type CaseCustomerRawMessage = { id: string; direction: "inbound" | "outbound"; at: string; subject: string; text: string | null; completeBody?: boolean };
 export type CaseCustomerRawTicket = { id: string; stage: "new" | "open" | "closed" | "unknown"; createdAt?: string; closedAt?: string; subject: string };
 export type CaseCustomerRawHistory = Array<{ id: string; kind: "note" | "email" | "stage"; text: string; at: string }>;
 /** V1's stored CRM snapshot for the case's contact (`ExecutionPayload.baseline`), or why there is none. */
@@ -219,8 +219,8 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
     const body = cut(own, L.latestMessageChars);
     if (body.text) latestMessage = { at: iso(row.at)!, from: "customer", subject: cut(maskCaseCustomerText(row.subject).replace(/\s+/g, " "), L.subjectChars).text,
       text: body.text,
-      // An ambiguous quoted section cannot establish that the whole customer reply was read for closure.
-      truncated: body.truncated || (split !== null && (raw.length > SAV_MESSAGE_SPLIT_MAX_CHARS || split.uncertainAttribution === true)),
+      // Closure needs a trusted whole body and unambiguous attribution. Older rows have no evidence of which text Gmail supplied.
+      truncated: body.truncated || (split !== null && (row.completeBody !== true || raw.length > SAV_MESSAGE_SPLIT_MAX_CHARS || split.uncertainAttribution === true)),
       instructionLikeText: containsPromptInjection(own) || containsPromptInjection(row.subject) };
   }
   if (!latestMessage) missing.add("latest_message_unavailable");

@@ -4,6 +4,8 @@ import { z } from "zod";
 import { requireDb } from "@/db";
 import { savIntakeExecutions, savMailboxes, savMessages, savThreads } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
+import { SAV_GMAIL_BODY_TEXT_SOURCE_HEADER, SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER } from "../policy";
+import type { SavMessageBody } from "../service";
 import type { CaseEvent, CaseSnapshot } from "./case-types";
 import {
   buildCaseCustomerContext, caseCustomerContextUnavailable, SAV_CASE_CUSTOMER_CONTEXT_LIMITS,
@@ -39,8 +41,9 @@ const payloadSchema = z.object({
   baseline: z.object({ tickets: z.record(z.string(), z.array(z.unknown())), histories: z.record(z.string(), z.unknown()) }).passthrough().optional(),
 }).passthrough();
 
-function decryptBody(ciphertext: string): CaseStoredMailBody | null {
-  try { const body = decryptSavPayload<CaseStoredMailBody>(ciphertext); return body && typeof body === "object" ? body : null; } catch { return null; }
+type StoredBody = CaseStoredMailBody & Pick<SavMessageBody, "headers">;
+function decryptBody(ciphertext: string): StoredBody | null {
+  try { const body = decryptSavPayload<StoredBody>(ciphertext); return body && typeof body === "object" ? body : null; } catch { return null; }
 }
 const textOf = (body: CaseStoredMailBody | null) => typeof body?.text === "string" ? body.text : null;
 
@@ -103,7 +106,12 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
         .where(and(inArray(savMessages.threadId, snapshot.threadIds), ...(latest ? [lte(savMessages.receivedAt, latest.at)] : [])))
         .orderBy(desc(savMessages.receivedAt), desc(savMessages.createdAt)).limit(MESSAGE_ROWS);
       const bodies = new Map(rows.map(row => [row.id, decryptBody(row.body)]));
-      const messages: CaseCustomerRawMessage[] = rows.map(row => ({ id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(bodies.get(row.id) ?? null) }));
+      const messages: CaseCustomerRawMessage[] = rows.map(row => {
+        const body = bodies.get(row.id) ?? null;
+        const completeBody = body?.headers?.[SAV_GMAIL_BODY_TEXT_SOURCE_HEADER] === "verified_plain"
+          && body.headers[SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER] === "false";
+        return { id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(body), completeBody };
+      });
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
       const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage });
