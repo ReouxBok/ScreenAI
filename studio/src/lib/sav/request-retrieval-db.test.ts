@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, like } from "drizzle-orm";
 import { createSavTestDb } from "../../../test/sav-db";
-import { activeKnowledge, contentChunks, contentItems, contentVersions, knowledgeRevisions, reviewEvents, savKnowledgeActivations, savSyncState } from "@/db/schema";
+import { activeKnowledge, contentChunks, contentItems, contentVersions, knowledgeFamilies, knowledgeFamilyRevisions, knowledgeProjections, knowledgeRevisions, reviewEvents, savKnowledgeActivations, savSyncState } from "@/db/schema";
 import { ACCESS_SKILL_TEST_PROVIDER_ENV } from "../../../test/sav-access-skill-double";
 const vector = () => [1, ...new Array<number>(767).fill(0)];
 const state = vi.hoisted(() => ({ db: null as unknown, embed: vi.fn() }));
@@ -14,7 +14,7 @@ import { searchSavKnowledgeByRequest, createSavKnowledgeVectorIndex } from "./re
 import { runWithSavRetrievalCardSizeFix } from "./request-retrieval";
 import { writeSavSearchIndex } from "./search-index-store";
 import { publish } from "@/lib/workflow";
-import { smartDbKnowledge } from "./cases/smart/smart-knowledge";
+import { smartDbKnowledge, smartDbRetrievalBackend, searchSmartKnowledge } from "./cases/smart/smart-knowledge";
 import { smartReading } from "./cases/smart/smart-test-doubles";
 import { accessSkillWireAnswer } from "./cases/access-skill/access-skill-wire";
 import { SAV_SMART_BENCH_SELFTEST_PREFIX, smartBenchRunPattern } from "./cases/smart/smart-bench-selftest";
@@ -23,6 +23,7 @@ import { decryptSavPayload } from "./crypto";
 import { SAV_SMART_LIVE_SEARCH_LIMITS } from "./cases/smart/smart-live-search";
 import { verifyFicheSearchTools } from "@/lib/mcp/verify-fiche-search";
 import type { StudioMcpContext } from "@/lib/mcp/tools";
+import { canonicalKnowledgeSchema } from "@/lib/knowledge/contracts";
 const now = new Date("2026-10-15T12:00:00Z");
 let f: Awaited<ReturnType<typeof createSavTestDb>>;
 async function seed(slug: string, options: { active?: boolean; published?: boolean; locale?: string; audience?: string; verifiedAt?: Date; validUntil?: string; aiEnabled?: boolean; content?: string } = {}) {
@@ -39,7 +40,7 @@ describe("SAV72 production query against an isolated database", () => {
   beforeAll(async () => { f = await createSavTestDb(); state.db = f.db; }, 30_000);
   afterAll(async () => { await f.client.close(); });
   beforeEach(async () => {
-    await f.client.exec("TRUNCATE content_items, active_knowledge, knowledge_revisions CASCADE");
+    await f.client.exec("TRUNCATE content_items, active_knowledge, knowledge_revisions, knowledge_families CASCADE");
     state.embed.mockReset().mockImplementation(async (queries: string[]) => queries.map(vector));
     await f.db.insert(knowledgeRevisions).values({ id: "kb-initial", actorEmail: "staff@example.invalid" });
     await f.db.insert(activeKnowledge).values({ singleton: true, revisionId: "kb-initial" });
@@ -145,6 +146,52 @@ describe("SAV72 production query against an isolated database", () => {
         else expect(calls[0][2]).toEqual({ scope: agentKey === "sav" ? "sav" : "extension" });
       } finally { vi.unstubAllEnvs(); }
     });
+  it("SAV-166: révision canonique active, un seul saut et même vecteur pour les liens", async () => {
+    const [root, high, low, next] = await Promise.all(["racine orme", "fiche liée forte", "fiche liée faible", "fiche de second niveau"].map(title => seed(title)));
+    const support = (question: string, relatedCards: string[]) => canonicalKnowledgeSchema.parse({
+      schemaVersion: 1, objective: "Tester le calendrier fictif Orme", applicability: "sav_only", locale: "fr-FR", expectedResult: "",
+      escalation: "", steps: [], supportContext: { symptoms: [], diagnosticQuestions: [question], responseTemplate: "" }, relatedCards,
+    });
+    async function project(row: typeof root, relatedCards: string[], question: string) {
+      const [family] = await f.db.insert(knowledgeFamilies).values({ title: row.item.title, canonicalKey: `synthetic-${row.item.id}`, createdBy: "staff@exemple.invalid" }).returning();
+      const [canonical] = await f.db.insert(knowledgeFamilyRevisions).values({ familyId: family.id, revision: 1, canonicalHash: "v1",
+        document: support(question, relatedCards), reviewState: "approved" }).returning();
+      await f.db.insert(knowledgeProjections).values({ familyId: family.id, revisionId: canonical.id, surface: "sav", itemId: row.item.id, versionId: row.version.id });
+      return family;
+    }
+    const family = await project(root, [high.item.id, low.item.id, root.item.id], "Quel état affiche Orme ?");
+    await project(high, [next.item.id, root.item.id], "Quel état affiche le panneau lié ?");
+    const [newer] = await f.db.insert(knowledgeFamilyRevisions).values({ familyId: family.id, revision: 2, canonicalHash: "v2",
+      document: support("Question future à ignorer ?", [next.item.id]), reviewState: "approved" }).returning();
+    await f.db.update(knowledgeFamilies).set({ approvedRevisionId: newer.id }).where(eq(knowledgeFamilies.id, family.id));
+    await f.db.update(contentChunks).set({ embedding: [0.8, 0.6, ...vector().slice(2)] }).where(eq(contentChunks.itemId, high.item.id));
+    await f.db.update(contentChunks).set({ embedding: [0.6, 0.8, ...vector().slice(2)] }).where(eq(contentChunks.itemId, low.item.id));
+    const embed = vi.fn(async (texts: readonly string[]) => ({ status: "ok" as const, vectors: texts.map(vector) }));
+    const query = "racine orme";
+    const needs = [{ id: "n1", ask: "Tester Orme", alreadyDone: [], search: query, theme: null }];
+    const scope = { locale: "fr-FR", audience: "support" as const, now };
+    const search = async (related: boolean) => {
+      const index = smartDbRetrievalBackend({ now: () => now, embed, precision: true, related }, now);
+      const baseSearch = index.search;
+      const searchRelated = index.searchRelated ? vi.fn(index.searchRelated) : undefined;
+      // Limit the base port to the selected root. The linked SQL reads all its requested items from the actual index.
+      const result = await searchSmartKnowledge({ ...index, search: async (queries, limit) =>
+        (await baseSearch(queries, limit)).map(cards => cards.filter(card => card.id === root.item.id)), searchRelated },
+      scope, { precision: true, related })(needs);
+      return { result, searchRelated };
+    };
+    const off = await search(false);
+    expect(off.result.sources.map(source => source.cardId)).toEqual([root.item.id]);
+    expect(off.result.sources[0]).not.toHaveProperty("diagnosticQuestions");
+    const on = await search(true);
+    expect(on.result.sources).toMatchObject([
+      { cardId: root.item.id, diagnosticQuestions: ["Quel état affiche Orme ?"] },
+      { cardId: high.item.id, diagnosticQuestions: ["Quel état affiche le panneau lié ?"] },
+    ]);
+    expect(on.result.cards.map(card => card.id)).toEqual([root.item.id, high.item.id]);
+    expect(on.searchRelated?.mock.calls).toEqual([[query, [high.item.id, low.item.id], 24]]);
+    expect(embed.mock.calls).toEqual([[[query]], [[query]]]);
+  });
   it("excludes inactive, unpublished, disabled, stale, wrong audience and malformed dates", async () => {
     await seed("inactive", { active: false }); await seed("unpublished", { published: false });
     await seed("disabled", { aiEnabled: false }); await seed("stale", { verifiedAt: new Date("2026-01-01") });

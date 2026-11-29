@@ -5,6 +5,7 @@ import type { SmartSource } from "./smart-checks";
 import type { SmartEmbedPort } from "./smart-model";
 import { smartLiveSearchPrecisionOn } from "../../smart-search-precision";
 import type { SmartLiveSearch } from "./smart-live-search";
+import { savKnowledgeRelatedOn } from "../../knowledge-related";
 
 /*
  * Agent SAV intelligent, lot C (20/11): the knowledge of one turn through the EXISTING search, unchanged (`retrieveSavKnowledgeByRequest` and the
@@ -43,6 +44,7 @@ export function smartSourcesOf(result: SavRequestRetrievalResult): SmartSource[]
       ?? (Array.isArray(source.resolution?.steps) ? (source.resolution!.steps as unknown[]).filter((step): step is string => typeof step === "string") : []),
     needIds: [...source.requestIds],
     validUntil: typeof source.resolution?.validUntil === "string" && source.resolution.validUntil ? source.resolution.validUntil : null,
+    ...(source.diagnosticQuestions?.length ? { diagnosticQuestions: source.diagnosticQuestions } : {}),
   }));
 }
 
@@ -52,12 +54,13 @@ export function smartRetrievalCodes(result: SavRequestRetrievalResult): string[]
     ...result.alerts.map(alert => alert.code)])].slice(0, 30);
 }
 
-type SmartDbSearchOptions = Readonly<{ now: () => Date; embed: SmartEmbedPort; precision?: boolean; fallback?: string; compact?: boolean;
+type SmartDbSearchOptions = Readonly<{ now: () => Date; embed: SmartEmbedPort; precision?: boolean; fallback?: string; compact?: boolean; related?: boolean;
   env?: Readonly<Record<string, string | undefined>>;
 }>;
 
 export function smartDbRetrievalBackend(deps: SmartDbSearchOptions, now: Date): SavRetrievalBackend {
   const index = createSavKnowledgeVectorIndex({ locale: "fr-FR", audience: "support", now, compact: deps.compact ?? !deps.precision, precision: deps.precision });
+  const vectors = deps.related ? new Map<string, number[]>() : null;
   return {
     readRevision: () => index.readRevision(),
     async search(queries, limit) {
@@ -66,26 +69,41 @@ export function smartDbRetrievalBackend(deps: SmartDbSearchOptions, now: Date): 
       const embedded = await deps.embed(queries);
       if (embedded.status !== "ok") throw Error(`SMART_EMBED_${embedded.problem}`);
       if (embedded.vectors.some(vector => vector.length !== SAV_RETRIEVAL_EMBEDDING_DIMENSION)) throw Error("SMART_EMBED_INVALID");
+      if (vectors) {
+        queries.forEach((query, offset) => vectors.set(query, embedded.vectors[offset]!));
+        return index.searchByVectors(queries, embedded.vectors, limit, { canonicalSupport: true });
+      }
       return index.searchByVectors(queries, embedded.vectors, limit);
     },
+    ...(vectors ? { async searchRelated(query: string, itemIds: readonly string[], limit: number) {
+      const vector = vectors.get(query);
+      if (!vector) return [];
+      const [cards] = await index.searchByVectors([query], [vector], limit, { canonicalSupport: true, itemIds });
+      return cards ?? [];
+    } } : {}),
   };
 }
 
 /** The production index and search, with query embedding through the caller's port. */
 export function searchSmartKnowledge(backend: SavRetrievalBackend, scope: { locale: string; audience: "support" | "lead"; now: Date },
-  options: { precision?: boolean; fallback?: string } = {}): SmartLiveSearch {
+  options: { precision?: boolean; fallback?: string; related?: boolean } = {}): SmartLiveSearch {
   return async needs => {
     const plan = options.precision ? preciseSmartRetrievalInput(needs, options.fallback) : { requests: smartRetrievalRequests(needs) };
     if (!plan.requests.length) return { status: "ok", sources: [], cards: [], codes: ["no_searchable_need"] };
     const keyOf = (card: Pick<SavRetrievalCandidate, "id" | "contentVersionId">) => `${card.id}:${card.contentVersionId}`;
     const returned = new Map<string, SavRetrievalCandidate>();
-    const result = await retrieveSavKnowledgeByRequest({ ...plan, ...scope }, {
+    const result = await retrieveSavKnowledgeByRequest({ ...plan, ...scope, ...(options.related ? { smartRelated: {} } : {}) }, {
       readRevision: () => backend.readRevision(),
       async search(queries, limit) {
         const batches = await backend.search(queries, limit);
         for (const batch of batches) for (const card of batch) returned.set(keyOf(card), card);
         return batches;
       },
+      ...(backend.searchRelated ? { async searchRelated(query: string, itemIds: readonly string[], limit: number) {
+        const cards = await backend.searchRelated!(query, itemIds, limit);
+        for (const card of cards) if (!returned.has(keyOf(card))) returned.set(keyOf(card), card);
+        return cards;
+      } } : {}),
     });
     const sources = smartSourcesOf(result);
     return { status: result.revision === null ? "unavailable" : "ok", sources, codes: smartRetrievalCodes(result),
@@ -97,7 +115,7 @@ export function searchSmartKnowledge(backend: SavRetrievalBackend, scope: { loca
 }
 
 export function smartDbKnowledge(deps: SmartDbSearchOptions): SmartKnowledgePort {
-  const options = { ...deps, precision: deps.precision ?? smartLiveSearchPrecisionOn(deps.env) };
+  const options = { ...deps, precision: deps.precision ?? smartLiveSearchPrecisionOn(deps.env), related: deps.related ?? savKnowledgeRelatedOn(deps.env) };
   return async needs => {
     try {
       const now = deps.now();

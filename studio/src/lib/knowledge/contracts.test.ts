@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { assertKnowledgeCandidateReview, assertKnowledgeUgoApproval, canReviewKnowledgeCandidate, canonicalKnowledgeSchema, supportProcedure } from "./contracts";
+import { assertKnowledgeCandidateReview, assertKnowledgeUgoApproval, canReviewKnowledgeCandidate, canonicalKnowledgeSchema, canonicalKnowledgeWithoutRelatedSchema, supportProcedure } from "./contracts";
 const document = canonicalKnowledgeSchema.parse({ schemaVersion: 1, objective: "Retrouver ses factures", applicability: "shared", locale: "fr-FR", expectedResult: "Liste des factures visible", escalation: "Contacter le support si le menu manque.", steps: [{ id: "billing.open-settings", userLabel: "Paramètres", objective: "Ouvrir les paramètres", instruction: "Ouvrez Paramètres en bas à gauche.", location: "en bas à gauche", expectedResult: "Paramètres visibles", escalation: "Vérifier les droits." }, { id: "billing.list-invoices", userLabel: "Factures", objective: "Consulter les factures", instruction: "Ouvrez Facturation, puis Factures.", expectedResult: "Liste des factures visible", escalation: "Contacter le support." }] });
 describe("shared semantic steps", () => {
+  it("SAV-166 : le document onboarding existant garde le même schéma strict et la même sortie", () => {
+    const onboarding = { ...document, applicability: "onboarding_only" as const, onboardingContext: { entryPoint: "Panneau de test", sourceNotes: [] } };
+    expect(canonicalKnowledgeSchema.parse(onboarding)).toEqual(canonicalKnowledgeWithoutRelatedSchema.parse(onboarding));
+    expect(canonicalKnowledgeSchema.safeParse({ ...onboarding, unexpected: true }).success).toBe(false);
+    const itemId = "10000000-0000-4000-8000-000000000001";
+    expect(canonicalKnowledgeSchema.parse({ ...document, relatedCards: [itemId] }).relatedCards).toEqual([itemId]);
+    expect(canonicalKnowledgeSchema.safeParse({ ...document, relatedCards: Array(6).fill(itemId) }).success).toBe(false);
+    expect(canonicalKnowledgeSchema.safeParse({ ...document, relatedCards: ["id-fictif-de-version"] }).success).toBe(false);
+  });
   it("provides the written navigation with no execution details", () => {
     const result = supportProcedure(document);
     expect(result.map((step) => step.instruction)).toEqual(["Ouvrez Paramètres en bas à gauche.", "Ouvrez Facturation, puis Factures."]);

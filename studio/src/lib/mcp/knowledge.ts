@@ -7,7 +7,8 @@ import { requireDb } from "@/db";
 import { contentItems, knowledgeFamilySources, knowledgeProjectionCandidates, savKnowledgeActivations, savKnowledgeProposalDrafts } from "@/db/schema";
 import { activateSavKnowledgeVersion, getSavKnowledgeDetail, paginateSavKnowledge, previewSavKnowledgeProposal, previewSavKnowledgeReview, publishSavKnowledgeVersion,
   reviewSavKnowledgeProposal, saveSavKnowledgeProposal, submitSavKnowledgeProposal } from "@/lib/knowledge/workspace";
-import { assertKnowledgeUgoApproval, canonicalKnowledgeSchema, type CanonicalKnowledge } from "@/lib/knowledge/contracts";
+import { assertKnowledgeUgoApproval, canonicalKnowledgeSchema, canonicalKnowledgeWithoutRelatedSchema, type CanonicalKnowledge } from "@/lib/knowledge/contracts";
+import { savKnowledgeRelatedOn } from "@/lib/sav/knowledge-related";
 import { assertSavSupportDelivery, savSupportDeliverySchema, type SavSupportDelivery } from "@/lib/knowledge/support-delivery";
 import { SavCardUnsafeContentError } from "@/lib/knowledge/onboarding-extraction";
 import { savCardFieldLabel } from "@/lib/knowledge/card-checks";
@@ -75,13 +76,14 @@ function chooseDelivery(document: CanonicalKnowledge, given: SavSupportDelivery 
 }
 
 const source = z.object({ ref: z.string().trim().min(3).max(1000), label: z.string().trim().min(3).max(500) }).strict();
-const ficheFields = {
+const ficheFields = (related: boolean) => ({
   title: z.string().trim().min(3).max(500).describe("Titre de la fiche, tel que l’équipe la retrouve."),
-  document: canonicalKnowledgeSchema.describe("Contenu complet de la fiche (schemaVersion 1) : objective, applicability (sav_only ou shared), locale (fr-FR), prerequisites, expectedResult, exceptions, escalation, steps (id unique, userLabel, objective, instruction, expectedResult…) ; supportContext.symptoms = mots-clés / besoins clients."),
+  document: (related ? canonicalKnowledgeSchema : canonicalKnowledgeWithoutRelatedSchema).describe("Contenu complet de la fiche (schemaVersion 1) : objective, applicability (sav_only ou shared), locale (fr-FR), prerequisites, expectedResult, exceptions, escalation, steps (id unique, userLabel, objective, instruction, expectedResult…) ; supportContext.symptoms = mots-clés / besoins clients."
+    + (related ? " relatedCards contient au plus cinq identifiants itemId de fiches SAV." : "")),
   reason: z.string().trim().min(10).max(2000).describe("Motif de la proposition (au moins 10 caractères)."),
   delivery: savSupportDeliverySchema.optional().describe("Restitution qualifiée. Par défaut : un seul objectif client avec toutes les étapes (ou diagnostic si la fiche en a un)."),
   idempotencyKey: z.uuid().describe("Clé UUID propre à cette demande ; la renvoyer telle quelle en cas de nouvel essai."),
-};
+});
 async function saveDraft(context: StudioMcpContext, input: { title: string; document: CanonicalKnowledge; reason: string; sources: { ref: string; label: string }[] },
   target: { mode: "new" } | { mode: "improve"; itemId: string }, delivery: SavSupportDelivery) {
   const saved = await saveSavKnowledgeProposal({ mode: target.mode, targetItemId: target.mode === "improve" ? target.itemId : null, title: input.title, document: input.document,
@@ -97,9 +99,9 @@ const draftReceipt = (result: StudioMcpResult) => {
   return data?.draftId ? { draftId: data.draftId, contentHash: data.contentHash ?? null, revision: data.revision ?? null } : undefined;
 };
 
-const proposeFiche = studioMcpWrite("propose_fiche", "Proposer une nouvelle fiche SAV",
+const proposeFiche = (related: boolean) => studioMcpWrite("propose_fiche", "Proposer une nouvelle fiche SAV",
   "Crée un BROUILLON de nouvelle fiche dans Connaissances SAV, par le même chemin que la page. Rien ne devient actif. Renvoie draftId et contentHash (sha256) à transmettre à publish_fiche, et la liste missing des compléments exigés avant publication. Administrateurs.",
-  { ...ficheFields, sources: z.array(source).min(1).max(50).describe("Sources de preuve : lien https ou référence Studio (content:<id>).") },
+  { ...ficheFields(related), sources: z.array(source).min(1).max(50).describe("Sources de preuve : lien https ou référence Studio (content:<id>).") },
   async (context, input, claim) => {
     if (!isAdmin(context)) return forbidden();
     return guarded(async () => {
@@ -109,9 +111,9 @@ const proposeFiche = studioMcpWrite("propose_fiche", "Proposer une nouvelle fich
     });
   }, { receipt: draftReceipt });
 
-const proposeFicheUpdate = studioMcpWrite("propose_fiche_update", "Proposer une nouvelle version d’une fiche SAV",
+const proposeFicheUpdate = (related: boolean) => studioMcpWrite("propose_fiche_update", "Proposer une nouvelle version d’une fiche SAV",
   "Crée un BROUILLON de nouvelle version d’une fiche existante (itemId de search_fiches) avec son contenu complet. La version active reste en service jusqu’à publish_fiche. Renvoie draftId et contentHash (sha256). Administrateurs.",
-  { itemId: z.uuid().describe("Identifiant de la fiche (itemId)."), ...ficheFields,
+  { itemId: z.uuid().describe("Identifiant de la fiche (itemId)."), ...ficheFields(related),
     sources: z.array(source).max(50).optional().describe("Sources de preuve ; par défaut la version actuelle de la fiche (content:<itemId>).") },
   async (context, input, claim) => {
     if (!isAdmin(context)) return forbidden();
@@ -239,4 +241,6 @@ const getFiche = { name: "get_fiche", title: "Lire une fiche SAV", write: false,
   } };
 
 export const studioMcpKnowledgeReadTools = [searchFiches, getFiche] as unknown as StudioMcpTool[];
-export const studioMcpKnowledgeWriteTools: StudioMcpTool[] = [proposeFiche, proposeFicheUpdate, publishFiche];
+const knowledgeWriteTools = (related: boolean): StudioMcpTool[] => [proposeFiche(related), proposeFicheUpdate(related), publishFiche];
+const baseWriteTools = knowledgeWriteTools(false), relatedWriteTools = knowledgeWriteTools(true);
+export const studioMcpKnowledgeWriteTools = () => savKnowledgeRelatedOn() ? relatedWriteTools : baseWriteTools;

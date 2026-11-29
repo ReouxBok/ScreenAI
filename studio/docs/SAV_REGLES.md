@@ -105,4 +105,6 @@ _À remplir par le lot E (SAV-165)._
 
 ## Lot F : fiches
 
-_À remplir par le lot F (SAV-166)._
+- Avec `SAV_KNOWLEDGE_RELATED=on`, les questions de diagnostic viennent de la révision canonique approuvée qui correspond exactement à la version SAV active. Elles sont ajoutées aux données de la fiche transmises à l'agent.
+- `propose_fiche` et `propose_fiche_update` acceptent `document.relatedCards`, jusqu'à cinq identifiants de fiches SAV. Une fiche retenue ouvre ses liens sur un seul niveau. Chaque fiche liée est notée avec le vecteur de la requête du besoin. Elle occupe une place libre dans le même budget si son score atteint 0,65.
+- Avec `SAV_V2_SMART_DIAGNOSIS_SKILL=on`, la trace du tour enregistre le SHA-256 du texte versionné. Root rédige le texte à faire valider par Ugo. Son utilisation dans le prompt appartient au lot C.

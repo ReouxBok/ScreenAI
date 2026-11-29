@@ -12,6 +12,8 @@ import { searchSmartKnowledge, smartDbRetrievalBackend } from "./smart-knowledge
 import { savV2SmartLiveSearchOn, smartLiveKnowledge, type SmartLiveSearch } from "./smart-live-search";
 import { smartGeminiEmbed, smartGeminiModel, smartInputCap, type SmartModelPort } from "./smart-model";
 import type { CaseV2Network } from "../investigation-v2-providers";
+import { savKnowledgeRelatedOn } from "../../knowledge-related";
+import { smartCircuitQuestions, smartDiagnosticQuestionsView } from "./smart-diagnostic-questions";
 
 export const smartSearchQuestionSchema = z.string().trim().min(3).max(4_000);
 const measurementRow = z.object({
@@ -73,25 +75,31 @@ export function privateSmartSearchQuestion(deps: {
 function searchQuestionKnowledge(env: Env, network?: CaseV2Network) {
   return async (question: string, now: Date): Promise<SmartKnowledgePort> => {
     const live = savV2SmartLiveSearchOn(env), precision = smartLiveSearchPrecisionOn(env);
+    const related = savKnowledgeRelatedOn(env);
     const scope = { locale: "fr-FR", audience: "support" as const, now };
     const transport = smartGeminiEmbed({ env: () => env, now: () => now, dimension: SAV_RETRIEVAL_EMBEDDING_DIMENSION, network });
     let embeds = 0;
-    const backend = smartDbRetrievalBackend({ now: () => now, precision, compact: !precision && casePromptCompactOn(env),
+    const backend = smartDbRetrievalBackend({ now: () => now, precision, compact: !precision && casePromptCompactOn(env), related,
       embed: texts => ++embeds <= SAV_SMART_MAX_EMBED_CALLS ? transport(texts) : Promise.resolve({ status: "failed", problem: "call_budget", sent: false }),
     }, now);
     const baseline = precision ? null : await selectCaseKnowledge({ body: { ...emptyCaseBody(),
       openRequests: [{ id: "r1", family: "other", status: "open", summary: "Demande de mesure", openedAt: now.toISOString() }],
-    } }, backend, { ...scope, customerWords: caseCustomerSearchText({ latestMessage: { subject: "", text: question } }), lexicalRecall: true });
+    } }, backend, { ...scope, customerWords: caseCustomerSearchText({ latestMessage: { subject: "", text: question } }), lexicalRecall: true, related });
     const selection = baseline?.status === "ready" ? baseline.selection : null;
     const circuitCards = selection?.cards ?? [];
-    const circuit = baseline && !selection ? async () => ({ status: "unavailable" as const, sources: [], codes: ["search_failed"] })
+    const circuitPort = baseline && !selection ? async () => ({ status: "unavailable" as const, sources: [], codes: ["search_failed"] })
       : smartCaseKnowledge({ knowledge: circuitCards, coverage: selection?.coverage });
+    const questions = related ? smartCircuitQuestions(circuitCards) : undefined;
+    const circuit: SmartKnowledgePort = !questions ? circuitPort : async needs => {
+      const found = await circuitPort(needs);
+      return { ...found, sources: found.sources.map(card => ({ ...card, ...smartDiagnosticQuestionsView(card, questions) })) };
+    };
     if (!live) return circuit;
     let initial = true;
     const search: SmartLiveSearch = needs => {
       const fallback = initial && precision ? smartSearchFallbackText(question) : undefined;
       initial = false;
-      return searchSmartKnowledge(backend, scope, { precision, fallback })(needs);
+      return searchSmartKnowledge(backend, scope, { precision, fallback, related })(needs);
     };
     return smartLiveKnowledge({ circuit, circuitCards, search, precision }).port;
   };

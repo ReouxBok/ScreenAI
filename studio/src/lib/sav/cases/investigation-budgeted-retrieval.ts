@@ -4,6 +4,8 @@ import type { CaseSnapshot } from "./case-types";
 import type { CaseCallLedgerPort } from "./investigation-call-ledger";
 import { selectCaseKnowledge, type CaseKnowledgeRead, type CaseKnowledgeRequestProblem, type CaseKnowledgeStop } from "./investigation-knowledge";
 import { caseInvestigationAnalysisAllowed, SAV_CASE_INVESTIGATION_MAX_CALLS, ticketOwnerStop, type CaseInvestigationPorts } from "./investigation-runner";
+import type { SavVectorSearchOptions } from "../request-retrieval-db";
+import { savKnowledgeRelatedOn } from "../knowledge-related";
 
 /*
  * SAV-7/SAV-19, review K-COST1 (31/10): the knowledge search of a V2 investigation, with its embedding call paid only
@@ -74,7 +76,7 @@ export type CaseKnowledgeVectorSearch = {
   available(): Promise<boolean>;
   /** The vector size the index expects. */
   dimension: number;
-  search(queries: readonly string[], vectors: readonly number[][], limit: number): Promise<SavRetrievalCandidate[][]>;
+  search(queries: readonly string[], vectors: readonly number[][], limit: number, options?: SavVectorSearchOptions): Promise<SavRetrievalCandidate[][]>;
   /** The active version of these exact cards, with the search's own filters and no embedding; a card at another version is absent. */
   readExact?(refs: readonly { knowledgeId: string; contentVersionId: string }[]): Promise<SavRetrievalCandidate[]>;
 };
@@ -91,6 +93,7 @@ export type CaseBudgetedRetrievalDeps = {
   spend: CaseEmbeddingSpendPort;
   /** Live search (26/11): a ledger subject of its own beside the input's knowledge subject (`.live`), with the same ceiling. Absent: unchanged. */
   subjectSuffix?: ".live";
+  related?: boolean;
 } & Pick<CaseInvestigationPorts, "pauseState" | "readTicketOwner" | "readCase">;
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -234,6 +237,7 @@ export function createCaseBudgetedRetrieval(deps: CaseBudgetedRetrievalDeps) {
     return stop({ reason: "knowledge_calls_exhausted" });
   }
 
+  const relatedVectors = deps.related ? new Map<string, number[]>() : null;
   const backend: SavRetrievalBackend = {
     readRevision: () => deps.vectors.readRevision(),
     async search(queries, limit) {
@@ -245,8 +249,19 @@ export function createCaseBudgetedRetrieval(deps: CaseBudgetedRetrievalDeps) {
       // No active SAV card: nothing to search, nothing to pay. A failed check throws: an outage, never an absence.
       if (!(await deps.vectors.available())) return queries.map(() => []);
       const vectors = await embedOnce(queries);
+      if (relatedVectors) {
+        queries.forEach((query, index) => relatedVectors.set(query, vectors[index]!));
+        return deps.vectors.search(queries, vectors, limit, { canonicalSupport: true });
+      }
       return deps.vectors.search(queries, vectors, limit);
     },
+    ...(relatedVectors ? { async searchRelated(query: string, itemIds: readonly string[], limit: number) {
+      const vector = relatedVectors.get(query);
+      if (!vector) return [];
+      await guard();
+      const [cards] = await deps.vectors.search([query], [vector], limit, { canonicalSupport: true, itemIds });
+      return cards ?? [];
+    } } : {}),
   };
   return { backend, stop: () => stopped, embeddingCalls: () => embeddingCalls };
 }
@@ -257,10 +272,11 @@ export function caseBudgetedKnowledge(deps: Omit<CaseBudgetedRetrievalDeps, "sna
     // Without the input there is no ledger subject: nothing may be paid. Only the runner's canonical keys are accepted here.
     if (!context) return { status: "unavailable", reason: "search_unavailable" };
     if (!SAV_CASE_INPUT_KEY.test(context.inputKey)) return { status: "stopped", stop: { reason: "knowledge_request_invalid", problem: "input_key_invalid" } };
-    const retrieval = createCaseBudgetedRetrieval({ ...deps, snapshot, inputKey: context.inputKey });
+    const related = context.lexicalRecall === true && savKnowledgeRelatedOn();
+    const retrieval = createCaseBudgetedRetrieval({ ...deps, snapshot, inputKey: context.inputKey, related });
     // SAV-92: the customer's own words are a second query of the same single embedding batch (see `selectCaseKnowledge`).
     const read = await selectCaseKnowledge(snapshot, retrieval.backend, { locale: deps.scope.locale, audience: deps.scope.audience, now: deps.now(),
-      ...(context.deferToSmart ? { deferToSmart: true } : {}),
+      ...(context.deferToSmart ? { deferToSmart: true } : {}), ...(related ? { related: true } : {}),
       ...(context.customerWords ? { customerWords: context.customerWords } : {}), ...(context.lexicalRecall ? { lexicalRecall: true } : {}) });
     const stopped = retrieval.stop();
     if (stopped) return { status: "stopped", stop: stopped };

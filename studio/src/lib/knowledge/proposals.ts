@@ -1,6 +1,6 @@
 import "server-only";
 import { isSavCaseLearningFrozen } from "@/lib/sav/config";
-import { and, desc, eq, max, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, max, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
 import { auditLogs, contentItems, contentVersions, knowledgeFamilies, knowledgeFamilyRevisions, knowledgeFamilySources, knowledgeProjectionCandidates, knowledgeProjections, savKnowledgeActivations, savKnowledgeProposalDrafts, savLearningCandidates, savObservationCycles, savResolutionObservations, savResolutionEvidence } from "@/db/schema";
@@ -10,6 +10,7 @@ import { assertSavActor } from "@/lib/sav/access";
 import { closeSavLearningReservationTx } from "@/lib/sav/learning-admission";
 import { assertSavLearningAdmitted } from "@/lib/sav/learning-origin";
 import { assertSavCrmLearningSource } from "@/lib/sav/learning-source";
+import { savCardProse, savKnowledgeRelatedOn } from "@/lib/sav/knowledge-related";
 import { assertKnowledgeCandidateReview, assertKnowledgeUgoApproval, canonicalKnowledgeSchema, semanticStepSchema, type CanonicalKnowledge } from "./contracts";
 import { assertSafeKnowledgeDraft, assertSafeOnboardingKnowledge } from "./onboarding-extraction";
 import { savCardCompletenessChecks, savCardCompletenessMessages, savCardVersionValidityChecks } from "./card-checks";
@@ -131,12 +132,19 @@ async function sourceFingerprint(sources: SavKnowledgeSource[], db: Db = require
 export async function saveSavKnowledgeProposal(raw: SaveSavKnowledgeProposalInput, actorEmail: string, transaction?: Tx) {
   assertSavActor(actorEmail);
   const input = proposalSchema.parse(raw);
+  if (input.document.relatedCards !== undefined && !savKnowledgeRelatedOn()) throw Error("SAV_KNOWLEDGE_RELATED_DISABLED");
+  const relatedIds = [...new Set((input.document.relatedCards ?? []).map(id => id.toLowerCase()))];
   const delivery = assertSavSupportDelivery(input.document, input.delivery ?? unclassifiedSavDelivery);
-  assertSafeKnowledgeDraft({ ...input.document, objective: input.title });
-  assertSafeKnowledgeDraft(input.document);
+  assertSafeKnowledgeDraft({ ...savCardProse(input.document), objective: input.title });
+  assertSafeKnowledgeDraft(savCardProse(input.document));
   if (input.sources.some((source) => source.ref.startsWith("sav-learning:") && source.ref !== `sav-learning:${input.learningCandidateId}`)) throw new Error("KNOWLEDGE_LEARNING_ORIGIN_REQUIRED");
   if (input.learningCandidateId) assertKnowledgeUgoApproval(actorEmail);
   const persist = async (tx: Tx) => {
+    if (relatedIds.length) {
+      const items = await tx.select({ id: contentItems.id }).from(contentItems)
+        .where(and(inArray(contentItems.id, relatedIds), eq(contentItems.agentKey, "sav"), eq(contentItems.type, "article")));
+      if (items.length !== relatedIds.length) throw Error("SAV_KNOWLEDGE_RELATED_ITEM_INVALID");
+    }
     if (!input.draftId && input.learningCandidateId) {
       await lockWorkspaceLearningSource(input.learningCandidateId, tx);
       await tx.select().from(savLearningCandidates).where(eq(savLearningCandidates.id, input.learningCandidateId)).for("update");
@@ -215,7 +223,7 @@ export async function submitSavKnowledgeProposal(input: { draftId: string; snaps
     const preview = await draftPreview(draft, tx, true);
     if (preview.snapshot !== input.snapshot) throw new Error("KNOWLEDGE_PREVIEW_STALE");
     if (preview.missing.length) throw new Error("KNOWLEDGE_PROPOSAL_INCOMPLETE");
-    assertSafeOnboardingKnowledge(draft.document);
+    assertSafeOnboardingKnowledge(savCardProse(draft.document));
     const mappings = draft.targetItemId ? await tx.select({ family: knowledgeFamilies }).from(knowledgeProjections).innerJoin(knowledgeFamilies, eq(knowledgeFamilies.id, knowledgeProjections.familyId)).where(and(eq(knowledgeProjections.itemId, draft.targetItemId), eq(knowledgeProjections.surface, "sav"))) : [];
     const unique = new Map(mappings.map(({ family }) => [family.id, family]));
     if (unique.size > 1) throw new Error("KNOWLEDGE_ITEM_FAMILY_AMBIGUOUS");
@@ -294,7 +302,7 @@ export async function assertWorkspaceReview(candidate: typeof knowledgeProjectio
   await targetState(candidate.targetItemId, db, true);
   const preview = await previewSavKnowledgeReview(candidate.id, "ugo@limova.ai", document, db);
   if (preview.missing.length) throw new Error("KNOWLEDGE_PROPOSAL_INCOMPLETE");
-  assertSafeOnboardingKnowledge(document);
+  assertSafeOnboardingKnowledge(savCardProse(document));
 }
 export async function reviewSavKnowledgeProposal(input: { candidateId: string; expectedRevisionId: string; snapshot: string; decision: "approve" | "reject" | "needs_completion"; reason: string; document?: unknown }, actorEmail: string) {
   assertKnowledgeCandidateReview(actorEmail, "sav");

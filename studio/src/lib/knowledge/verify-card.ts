@@ -3,6 +3,7 @@ import { savCardCompletenessChecks, savCardFieldLabel, savCardVersionValidityChe
 import { savCardTextProblemMessage, savCardTextProblems } from "./card-safety";
 import { savQualifiedProjectionBody } from "./conversion";
 import { unsafeKnowledgeDraftFields } from "./onboarding-extraction";
+import { savCardProse } from "../sav/knowledge-related";
 import { knowledgeInjectionPatterns } from "./paste-new";
 import { savCardPublicationWarnings } from "./publication-check";
 import { assertSavSupportDelivery, savSupportDeliverySchema, type SavSupportDelivery } from "./support-delivery";
@@ -61,7 +62,7 @@ export function verifySavKnowledgeCard(input: SavCardVerificationInput, now: Dat
     productVersion: typeof raw.productVersion === "string" ? raw.productVersion : "" } as CanonicalKnowledge;
 
   // Unsafe text, each field with every reason (the save check, now explained).
-  try { for (const field of unsafeKnowledgeDraftFields(document)) for (const problem of field.problems) add(field.path, "error", `unsafe_${problem.code}`, savCardTextProblemMessage(problem)); }
+  try { for (const field of unsafeKnowledgeDraftFields(savCardProse(document))) for (const problem of field.problems) add(field.path, "error", `unsafe_${problem.code}`, savCardTextProblemMessage(problem)); }
   catch { add("diagnostic", "error", "diagnostic_unreadable", "Diagnostic structuré illisible : vérifiez ses faits, contrôles et causes."); }
 
   // Completeness: the preview's rules (one entry per step without its observable result).

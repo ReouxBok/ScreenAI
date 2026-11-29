@@ -34,6 +34,7 @@ import type { SmartAcademyEvidence } from "./smart-tools";
 
 export type SmartSource = Readonly<{
   cardId: string; version: string; title: string; content: string; steps: readonly string[];
+  diagnosticQuestions?: readonly string[];
   /** The needs this card was retrieved for: a card of need A never supports need B. */
   needIds: readonly string[];
   /** A temporary card (an ongoing bug, a time-limited message) ends this day (YYYY-MM-DD). */

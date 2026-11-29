@@ -38,7 +38,7 @@ async function call(tool: StudioMcpTool, context: StudioMcpContext, input: unkno
 }
 export function createStudioMcpServer(context: StudioMcpContext, options: { writes: boolean }) {
   const server = new McpServer({ name: "studio-limova-sav", version: "1.0.0" });
-  for (const tool of [...studioMcpTools, studioMcpPauseReadTool, ...studioMcpKnowledgeReadTools, ...verifyFicheSearchTools(), ...studioMcpWriteTools, ...studioMcpKnowledgeWriteTools].filter(t => options.writes || !t.write)) {
+  for (const tool of [...studioMcpTools, studioMcpPauseReadTool, ...studioMcpKnowledgeReadTools, ...verifyFicheSearchTools(), ...studioMcpWriteTools, ...studioMcpKnowledgeWriteTools()].filter(t => options.writes || !t.write)) {
     server.registerTool(tool.name, { title: tool.title, description: tool.description, inputSchema: tool.input,
       annotations: { readOnlyHint: !tool.write, destructiveHint: tool.write, idempotentHint: !tool.write, openWorldHint: false } },
     async (input: unknown) => {

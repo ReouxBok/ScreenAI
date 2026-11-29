@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { diagnosticKnowledgeSchema } from "./diagnostic-contract";
 import { temporaryIncidentDocumentSchema } from "./temporary-incident-schema";
+import { relatedKnowledgeItemsSchema } from "../sav/knowledge-related";
 
 const label = z.string().trim().min(1).max(500);
 const text = z.string().trim().max(5_000);
@@ -27,7 +28,7 @@ export const semanticStepSchema = z.object({
   variants: z.array(z.object({ roles: list, productVersion: z.string().trim().max(100), instruction: z.string().trim().min(3).max(2_000), expectedResult: text }).strict()).max(20).default([]),
 }).strict();
 export type SemanticStep = z.infer<typeof semanticStepSchema>;
-export const canonicalKnowledgeSchema = z.object({
+const canonicalKnowledgeFields = z.object({
   schemaVersion: z.literal(1),
   objective: label,
   applicability: z.enum(["shared", "sav_only", "onboarding_only", "not_applicable"]),
@@ -54,10 +55,15 @@ export const canonicalKnowledgeSchema = z.object({
   }).strict().optional(),
   // SAV-79: optional, reviewed with the revision; never projected (support/onboarding allowlists ignore it).
   temporaryIncident: temporaryIncidentDocumentSchema.optional(),
-}).strict().superRefine((value, ctx) => {
+}).strict();
+function refineCanonicalKnowledge(value: z.output<typeof canonicalKnowledgeFields>, ctx: z.RefinementCtx) {
   if (value.diagnostic?.checks.some(check => !value.steps.some(step => step.id === check.evidenceStepId))) ctx.addIssue({ code: "custom", message: "SAV_DIAGNOSTIC_STEP_REFERENCE_INVALID", path: ["diagnostic"] });
   if (new Set(value.steps.map((step) => step.id)).size !== value.steps.length) ctx.addIssue({ code: "custom", message: "SEMANTIC_STEP_IDS_MUST_BE_UNIQUE", path: ["steps"] });
-});
+}
+export const canonicalKnowledgeWithoutRelatedSchema = canonicalKnowledgeFields.superRefine(refineCanonicalKnowledge);
+export const canonicalKnowledgeSchema = canonicalKnowledgeFields.extend({
+  relatedCards: relatedKnowledgeItemsSchema.optional(),
+}).superRefine(refineCanonicalKnowledge);
 export type CanonicalKnowledge = z.infer<typeof canonicalKnowledgeSchema>;
 
 /** Do not spread metadata here: the support projection is an explicit allowlist. */

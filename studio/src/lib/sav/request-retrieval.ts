@@ -3,6 +3,7 @@ import { z } from "zod";
 import { diagnosticKnowledgeSchema } from "@/lib/knowledge/diagnostic-contract";
 import { savDeliveryGroups, savSupportDeliveryProjectionSchema } from "@/lib/knowledge/support-delivery";
 import { savCardPassesSemanticFloor } from "./smart-search-precision";
+import type { SavCanonicalSupport } from "./knowledge-related";
 
 export const SAV_REQUEST_RETRIEVAL_REVISION = "sav-request-retrieval-2026-10-15.v1";
 export const SAV_RETRIEVAL_LIMITS = Object.freeze({
@@ -21,7 +22,7 @@ export type SavRetrievalCandidate = {
   sourceTooLarge?: boolean;
   resolution: { steps?: unknown; symptoms?: unknown; validUntil?: unknown; conflictsWith?: unknown; supersedes?: unknown; [key: string]: unknown } | null;
   availability: { active: boolean; published: boolean; indexed: boolean; archived: boolean; aiEnabled: boolean; locale: string; audience: string };
-};
+} & SavCanonicalSupport;
 export type SavKnowledgeValidityReason = "available" | "inactive" | "unpublished" | "unindexed" | "archived" | "disabled" | "locale" | "audience" | "invalid_resolution" | "invalid_expiry" | "expired" | "unverified" | "stale" | "source_budget";
 const DAY = 86_400_000;
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
@@ -224,10 +225,11 @@ export function calibrateSavRetrievalRanking(cases: SavRetrievalCalibrationCase[
 export type SavRetrievalBackend = {
   readRevision(): Promise<string>;
   search(queries: readonly string[], limit: number): Promise<SavRetrievalCandidate[][]>;
+  searchRelated?(query: string, itemIds: readonly string[], limit: number): Promise<SavRetrievalCandidate[]>;
 };
 type RequestStatus = "candidates" | "no_source" | "budget_exceeded" | "search_unavailable" | "revision_unstable";
 type RequestResult = { requestId: string; status: RequestStatus; candidateKeys: string[]; limitations: string[] };
-export type SavRequestRetrievalSource = Omit<SavRetrievalCandidate, "availability" | "semanticScore"> & {
+export type SavRequestRetrievalSource = Omit<SavRetrievalCandidate, "availability" | "semanticScore" | "relatedCards"> & {
   key: string; requestIds: string[]; grounding: "unassessed";
   signals: { requestId: string; semanticScore: number | null; lexicalScore: number; rankingScore: number }[];
 };
@@ -255,6 +257,7 @@ export function assertSavRequestCandidateLinks(result: SavRequestRetrievalResult
 export async function retrieveSavKnowledgeByRequest(input: {
   requests: SavRetrievalRequest[]; primaryRequestId?: string | null; locale?: string; audience?: "support" | "lead"; now?: Date;
   smartPrecision?: { fallback?: string; fallbackRequestId?: string };
+  smartRelated?: { rootAllowed?: (requestId: string, card: SavRetrievalCandidate) => boolean };
 }, backend: SavRetrievalBackend): Promise<SavRequestRetrievalResult> {
   const requests = z.array(requestSchema).max(15).parse(input.requests);
   if (new Set(requests.map(request => request.id)).size !== requests.length) throw new Error("SAV_RETRIEVAL_REQUEST_IDS_INVALID");
@@ -350,29 +353,59 @@ export async function retrieveSavKnowledgeByRequest(input: {
         rows.find(row => row.requestId === plan.request.id)!.limitations.push("candidate_population_bounded");
       }
       const sources = new Map<string, SavRequestRetrievalSource>();
-      // Round-robin avoids spending the whole source budget on the first request.
-      for (let slot = 0; slot < SAV_RETRIEVAL_LIMITS.sourcesPerRequest; slot++) for (const plan of queryable) {
-        const selected = selections.get(plan.request.id)?.[slot];
-        if (!selected) continue;
+      const attach = (row: RequestResult, selected: NonNullable<ReturnType<typeof selections.get>>[number]) => {
         const { candidate, signals } = selected, key = `${candidate.id}:${candidate.contentVersionId}`;
-        const row = rows.find(row => row.requestId === plan.request.id)!;
+        if (row.candidateKeys.includes(key)) return;
         const existing = sources.get(key);
         if (existing) {
           if (!existing.requestIds.includes(row.requestId)) { existing.requestIds.push(row.requestId); existing.signals.push({ requestId: row.requestId, ...signals }); }
-          row.candidateKeys.push(key); row.status = "candidates"; continue;
+          row.candidateKeys.push(key); row.status = "candidates"; return;
         }
         const resolution = resolutionProjection.parse(candidate.resolution);
         const source: SavRequestRetrievalSource = { id: candidate.id, contentVersionId: candidate.contentVersionId, title: candidate.title,
           content: candidate.content, source: candidate.source, verifiedAt: candidate.verifiedAt, resolution: cardSizeFix ? compactSavRetrievalResolution(resolution) : resolution,
-          key, requestIds: [row.requestId], grounding: "unassessed", signals: [{ requestId: row.requestId, ...signals }] };
+          key, requestIds: [row.requestId], grounding: "unassessed", signals: [{ requestId: row.requestId, ...signals }],
+          ...(input.smartRelated && candidate.diagnosticQuestions?.length ? { diagnosticQuestions: candidate.diagnosticQuestions } : {}) };
         // On: a card's size is never a reason to drop it; only the source count limits here, the overall bound is met below.
         if (sources.size >= SAV_RETRIEVAL_LIMITS.sources || (!cardSizeFix && (bytes(source) > SAV_RETRIEVAL_LIMITS.sourceBytes
           || bytes({ rows, sources: [...sources.values(), source], alerts: alerts.slice(0, 60) }) > SAV_RETRIEVAL_LIMITS.contextBytes - 1_500))) {
           if (!row.limitations.includes("source_context_budget")) row.limitations.push("source_context_budget");
           if (!row.candidateKeys.length) row.status = "budget_exceeded";
-          continue;
+          return;
         }
         sources.set(key, source); row.candidateKeys.push(key); row.status = "candidates";
+      };
+      // Round-robin avoids spending the whole source budget on the first request.
+      for (let slot = 0; slot < SAV_RETRIEVAL_LIMITS.sourcesPerRequest; slot++) for (const plan of queryable) {
+        const selected = selections.get(plan.request.id)?.[slot];
+        if (selected) attach(rows.find(row => row.requestId === plan.request.id)!, selected);
+      }
+      if (input.smartRelated && backend.searchRelated) {
+        // Only the base selection opens links. Related results can fill slots, never evict a root or open another link.
+        const linked = await Promise.all(plans.map(async plan => {
+          const row = rows.find(row => row.requestId === plan.request.id)!;
+          const roots = (selections.get(row.requestId) ?? []).filter(({ candidate }) => row.candidateKeys.includes(`${candidate.id}:${candidate.contentVersionId}`)
+            && input.smartRelated?.rootAllowed?.(row.requestId, candidate) !== false);
+          if (!roots.length || row.candidateKeys.length >= SAV_RETRIEVAL_LIMITS.sourcesPerRequest) return { row, matches: [] };
+          const ids = [...new Set(roots.flatMap(entry => entry.candidate.relatedCards ?? []))].filter(id => !roots.some(entry => entry.candidate.id === id));
+          if (!ids.length) return { row, matches: [] };
+          const candidates = await backend.searchRelated!(plan.query, ids, SAV_RETRIEVAL_LIMITS.candidatesPerQuery);
+          const matches = candidates.filter(card => ids.includes(card.id) && savCardPassesSemanticFloor(card)
+            && !conflicted.has(card.id) && !inconsistent.has(`${card.id}:${card.contentVersionId}`)
+            && ![...sources.values()].some(source => source.id === card.id && source.contentVersionId !== card.contentVersionId)
+            && assessSavKnowledgeValidity(card, locale, audience, now).eligible)
+            .map(candidate => ({ candidate, signals: savRetrievalRanking(plan.query, candidate) }))
+            .sort((a, b) => b.signals.rankingScore - a.signals.rankingScore || a.candidate.id.localeCompare(b.candidate.id));
+          return { row, matches };
+        }));
+        if (await backend.readRevision() !== revision) {
+          if (attempt + 1 < SAV_RETRIEVAL_LIMITS.attempts) continue;
+          return unavailable("revision_unstable", "knowledge_revision_unstable");
+        }
+        const depth = Math.max(0, ...linked.map(entry => entry.matches.length));
+        for (let slot = 0; slot < depth; slot++) for (const { row, matches } of linked) {
+          if (row.candidateKeys.length < SAV_RETRIEVAL_LIMITS.sourcesPerRequest && matches[slot]) attach(row, matches[slot]!);
+        }
       }
       const shown = () => {
         const deduplicated = [...new Map(alerts.map(alert => [`${alert.code}:${alert.sourceKey ?? ""}`, alert])).values()];

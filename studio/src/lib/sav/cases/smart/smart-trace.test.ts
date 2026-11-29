@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { like } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../../test/sav-db";
@@ -22,6 +22,10 @@ import { SAV_SMART_TRACE_WAIT_MS, smartCaseDecisionProvider } from "./smart-case
 import { SMART_CONFORME, SMART_GOOD_REPLY, smartGoodDecision, smartReading, smartScriptedModel, type SmartScript } from "./smart-test-doubles";
 import { buildSmartCaseTrace, fitSmartCaseTrace, SAV_SMART_TRACE_MAX_BYTES, type SmartCaseTrace } from "./smart-trace";
 import { readSmartTracesForThread, SAV_SMART_TRACE_PREFIX, SAV_SMART_TRACE_PRUNE_KEY, smartCaseTraceStore } from "./smart-trace-store";
+import { smartDiagnosisSkill } from "./smart-diagnosis-skill";
+import { caseSmartDecisionProvider } from "../investigation-v2-providers";
+import { ACCESS_SKILL_TEST_PROVIDER_ENV } from "../../../../../test/sav-access-skill-double";
+import { accessSkillWireAnswer } from "../access-skill/access-skill-wire";
 
 /*
  * Trace of the real smart turns (22/11), on the real store (PGlite), FICTIONAL data only, no network, no key. Proves: a turn records its needs,
@@ -86,6 +90,42 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("trace des tours réels de l'agent SAV", () => {
+  it("SAV-166 : hash du texte versionné dans la trace chiffrée uniquement avec le réglage exact", async () => {
+    const { caseId } = await caseFixture();
+    for (const [call, value] of [[1, "ON"], [2, "on"]] as const) {
+      vi.stubEnv("SAV_V2_SMART_DIAGNOSIS_SKILL", value);
+      await provider(GOOD, store())(requestOf(caseId, { call }));
+    }
+    const [off, on] = (await storedTraces(caseId)).sort((a, b) => a.call - b.call);
+    expect(off).not.toHaveProperty("diagnosisSkillHash");
+    const skill = smartDiagnosisSkill()!;
+    expect(skill.text).toBe("BROUILLON — texte à rédiger par root et valider par Ugo");
+    expect(on?.diagnosisSkillHash).toBe(createHash("sha256").update(skill.text).digest("hex"));
+    expect(JSON.stringify(on)).not.toContain(skill.text);
+  });
+
+  it("SAV-166 : le fournisseur smart envoie les questions dans la fiche du circuit, même avec LIVE_SEARCH éteint", async () => {
+    const question = "Quel indicateur fictif s’affiche ?";
+    const payloads: unknown[] = [];
+    let calls = 0;
+    const model = caseSmartDecisionProvider({ env: () => ({ ...ACCESS_SKILL_TEST_PROVIDER_ENV, SAV_V2_ENTRY_SMART: "on" }), now: () => AT,
+      network: async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        payloads.push(JSON.parse(body.contents[0].parts[0].text));
+        const output = [smartReading(), { action: "final", calls: [], decision: smartGoodDecision() }, SMART_CONFORME][calls++ % 3];
+        return Response.json(accessSkillWireAnswer(output, { inputTokens: 1000, outputTokens: 200 }));
+      },
+    });
+    const request = requestOf("synthetic-case", { knowledge: [{ ...CARD, diagnosticQuestions: [question] }] });
+    vi.stubEnv("SAV_KNOWLEDGE_RELATED", "off");
+    expect((await model(request)).result.status).toBe("ok");
+    vi.stubEnv("SAV_KNOWLEDGE_RELATED", "on");
+    expect((await model(request)).result.status).toBe("ok");
+    expect(calls).toBe(6);
+    expect(payloads[1]).toMatchObject({ cards: [{ cardId: CARD.id }] });
+    expect(JSON.stringify(payloads[1])).not.toContain(question);
+    expect(payloads[4]).toMatchObject({ cards: [{ cardId: CARD.id, diagnosticQuestions: [question] }] });
+  });
   it("un tour enregistre besoins, recherches et rangs, décision, textes, contrôles, contre-lecture, appels et coût (chiffré)", async () => {
     const { caseId } = await caseFixture();
     const out = await provider(GOOD, store())(requestOf(caseId));
