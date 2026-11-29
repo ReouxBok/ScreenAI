@@ -30,16 +30,19 @@ function outlookHistoryStarts(lines: string[], index: number) {
 }
 
 /** Derivation only. The complete email remains untouched in encrypted storage. */
-export function splitSavMessageText(raw: string) {
+export function splitSavMessageText(raw: string, options: { preserveInterleaved?: boolean } = {}) {
   const text = String(raw || "").replace(/\0/g, "").replace(/\r\n?/g, "\n").slice(0, SAV_MESSAGE_SPLIT_MAX_CHARS);
   const lines = text.split("\n");
   const parts: Part[] = [];
   const current: string[] = [], quoted: string[] = [], signature: string[] = [];
   const currentLines: Array<{ text: string; line: number }> = [];
   let section: "current" | "quoted" | "signature" = "current";
+  let prefixedHistory = false, uncertainAttribution = false;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
-    if (section !== "quoted" && (quoteHeader.test(line) || outlookHistoryStarts(lines, index))) section = "quoted";
+    const historyStarts = (section !== "quoted" || options.preserveInterleaved)
+      && (quoteHeader.test(line) || outlookHistoryStarts(lines, index));
+    if (historyStarts) { section = "quoted"; prefixedHistory = false; }
     if (section === "current" && current.some(value => value.trim())) {
       const tail = lines.slice(index + 1, index + 13).filter(value => value.trim());
       const shortSignature = tail.length > 0 && tail.every(value => value.length <= 120
@@ -47,7 +50,12 @@ export function splitSavMessageText(raw: string) {
       if (/^\s*--\s*$/.test(line) || /^\s*(?:Envoyé de mon|Envoyé depuis|Sent from my)\b/i.test(line)
         || (closing.test(line) && shortSignature && lines.length - index <= 13)) section = "signature";
     }
-    const kind = /^\s*>/.test(line) ? "quoted" : section;
+    const prefixed = /^\s*>/.test(line);
+    if (options.preserveInterleaved && section === "quoted" && prefixed) prefixedHistory = true;
+    const unmarkedHistory = options.preserveInterleaved && section === "quoted" && !historyStarts && !prefixed;
+    if (unmarkedHistory && line.trim()) uncertainAttribution = true;
+    // Plain text after a prefixed quote can be an inline reply or unmarked history.
+    const kind = prefixed ? "quoted" : unmarkedHistory && prefixedHistory ? "current" : section;
     const last = parts.at(-1);
     if (last?.kind === kind) last.endLine = index + 1;
     else parts.push({ kind, startLine: index + 1, endLine: index + 1 });
@@ -55,7 +63,7 @@ export function splitSavMessageText(raw: string) {
     else if (kind === "quoted") quoted.push(line);
     else signature.push(line);
   }
-  return { currentText: current.join("\n").trim(), quotedText: quoted.join("\n").trim(), signatureText: signature.join("\n").trim(), parts, currentLines };
+  return { currentText: current.join("\n").trim(), quotedText: quoted.join("\n").trim(), signatureText: signature.join("\n").trim(), parts, currentLines, ...(options.preserveInterleaved ? { uncertainAttribution } : {}) };
 }
 
 /** A reply subject is historical context, not a new request in the latest body. */

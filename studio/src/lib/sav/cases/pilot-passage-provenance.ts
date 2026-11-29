@@ -71,8 +71,9 @@ export async function readPilotReplyProvenance(proposal: Pick<CaseReplyProposal,
     const origin = await readJ2Origin(proposal.caseId, proposal.triggerEventId, await deps.currentPolicyRevision(), deps.now(), env);
     if (!origin) return unproven("decision_not_latest");
     if (proposal.text !== j2ReminderText(origin, env)) return unproven("reply_not_from_decision");
-    const originalQuestion = caseReplyQuestions(origin)[0];
-    const originalInput = smartCloseEnabled(env) && !originalQuestion
+    const smartClose = smartCloseEnabled(env);
+    const originalQuestion = smartClose ? caseReplyQuestions(origin)[0] : origin.questions?.[0];
+    const originalInput = smartClose && !originalQuestion
       ? (await listCaseEvents(origin.caseId)).find(event => caseReplyTriggerOf([event], `in:${event.id}`) === origin.triggerEventId)
       : undefined;
     const reminderInputKey = originalQuestion?.id.replace(/:q1$/, "") ?? (originalInput ? `in:${originalInput.id}` : undefined);

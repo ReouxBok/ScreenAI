@@ -389,6 +389,27 @@ describe("SAV-161 smart closure", () => {
       expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
     });
 
+  it.each(["Comment synchroniser mon calendrier ?", "Je souhaite résilier mon abonnement."])(
+    "preserves an interleaved reply and leaves the ticket open (%s)", async request => {
+      const mail = await smartMail();
+      const text = `${THANKS}\n\nLe 28 novembre, Support a écrit :\n> Votre demande est-elle réglée ?\n${request}`;
+      await returnMail(mail, text);
+      const courtesy = courtesyScript(THANKS);
+      const understand = vi.fn(() => courtesy.understand as { output: unknown });
+      const { deps, counts } = wiring({ env: CLOSURE_ENV, text, script: { ...courtesy, understand },
+        sentReplies: async () => [{ at: AT, text: SMART_CLOSING_REPLY }] });
+      await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => CLOSURE_ENV }) });
+      const plan = passage({ env: CLOSURE_ENV });
+      await applyProvenResolution({ caseId: mail.caseId, policy: plan.policy!, ...plan.store });
+      const snapshot = await readCase(mail.caseId);
+      const closureEffects = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+        .filter(effect => effect.replyKey.includes(":closed:"));
+      expect.soft(snapshot?.phase).not.toBe("resolved");
+      expect.soft(closureEffects).toHaveLength(0);
+      expect.soft(counts.brain).toEqual(["understand"]);
+      expect(JSON.stringify(understand.mock.calls)).toContain(request);
+    });
+
   it("keeps the case open when the encrypted latest text is unreadable", async () => {
     const mail = await smartMail();
     await returnMail(mail, THANKS, "unreadable");

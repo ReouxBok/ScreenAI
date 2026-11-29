@@ -214,11 +214,13 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
   let latestMessage: CaseCustomerContext["latestMessage"] = null;
   if (latestIndex >= 0 && ordered[latestIndex]!.text !== null) {
     const row = ordered[latestIndex]!, raw = row.text!;
-    const split = input.strictLatestMessage ? splitSavMessageText(raw) : null;
+    const split = input.strictLatestMessage ? splitSavMessageText(raw, { preserveInterleaved: true }) : null;
     const own = maskCaseCustomerText(split ? [split.currentText, split.signatureText].filter(Boolean).join("\n") : caseCustomerOwnText(raw));
     const body = cut(own, L.latestMessageChars);
     if (body.text) latestMessage = { at: iso(row.at)!, from: "customer", subject: cut(maskCaseCustomerText(row.subject).replace(/\s+/g, " "), L.subjectChars).text,
-      text: body.text, truncated: body.truncated || (split !== null && raw.length > SAV_MESSAGE_SPLIT_MAX_CHARS),
+      text: body.text,
+      // An ambiguous quoted section cannot establish that the whole customer reply was read for closure.
+      truncated: body.truncated || (split !== null && (raw.length > SAV_MESSAGE_SPLIT_MAX_CHARS || split.uncertainAttribution === true)),
       instructionLikeText: containsPromptInjection(own) || containsPromptInjection(row.subject) };
   }
   if (!latestMessage) missing.add("latest_message_unavailable");
@@ -229,7 +231,8 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
   for (const row of previous) {
     if (thread.length >= L.threadMessages) break;
     if (row.text === null) { unreadable++; continue; }
-    const own = maskCaseCustomerText(caseCustomerOwnText(row.text));
+    const split = input.strictLatestMessage && row.direction === "inbound" ? splitSavMessageText(row.text, { preserveInterleaved: true }) : null;
+    const own = maskCaseCustomerText(split ? split.currentText || split.signatureText : caseCustomerOwnText(row.text));
     if (!own) continue;
     const view = cut(own, Math.min(L.threadMessageChars, L.threadChars - used));
     if (!view.text || view.text === "…") break;
