@@ -50,6 +50,8 @@ import type { AcademyTool } from "./tools/academy";
 export type SmartThreadMessage = Readonly<{ from: "customer" | "support"; at: string; text: string }>;
 export type SmartTurnInput = Readonly<{
   subject: string; body: string; thread: readonly SmartThreadMessage[];
+  /** Earlier unanswered customer texts, masked and verified complete by the case provider for the independent reading. */
+  unansweredEarlier?: readonly string[];
   /** The case reader already split this body. A verified body also proves MIME completeness and attribution. */
   bodySource?: "prepared" | "verified_prepared";
   /** The case memory before this mail (stored by the caller); absent: an empty memory seeded with the thread's customer messages. */
@@ -134,7 +136,7 @@ export type SmartTurnResult = Readonly<{
 }>;
 
 export const SAV_SMART_THREAD_MESSAGES = 3;
-const THREAD_CHARS = 800;
+export const SAV_SMART_THREAD_MESSAGE_CHARS = 800;
 /** Decide passes per mail: 2 rounds of tools, then a decision (HARNAIS 1). */
 export const SAV_SMART_MAX_DECIDE_PASSES = 3;
 /** Worst case of model calls per mail: understand + 3 decide passes + verify + correct + reverify. */
@@ -206,7 +208,7 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   const verdicts: { first: SmartVerdict | null; second: SmartVerdict | null } = { first: null, second: null };
   const customer = {
     subject: smartMask(input.subject), mail: smartMask(ports.autonomy && !input.bodySource ? caseCustomerOwnText(input.body) : input.body),
-    thread: input.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(row => ({ from: row.from, at: row.at, text: smartMask(row.text).slice(0, THREAD_CHARS) })),
+    thread: input.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(row => ({ from: row.from, at: row.at, text: smartMask(row.text).slice(0, SAV_SMART_THREAD_MESSAGE_CHARS) })),
   };
   const customerText = [customer.subject, customer.mail, ...customer.thread.map(row => row.text)].join("\n");
   const latestCustomerText = `${customer.subject}\n${customer.mail}`;
@@ -522,7 +524,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       ? "\n\nVérifie la mention de transfert et que le texte ne répond à aucune des parts transmises (requiredTeamParts et coverage=handed)."
       : "";
     const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + transferInstruction, {
-      customer: { subject: customer.subject, mail: customer.mail }, ...filesSummary(), ...caseRequests,
+      customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
+      ...filesSummary(), ...caseRequests,
       ...(requiredTransfer ? { requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
       needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
       // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.

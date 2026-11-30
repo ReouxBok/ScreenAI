@@ -28,6 +28,7 @@ import { isSmartSupportProvenance, SAV_SMART_ENTRY_FAMILY, SAV_SMART_NO_THREAD_W
 import { SAV_CASE_ACCESS_SCOPE_REVISION } from "../investigation-access-scope";
 import { readCustomerReturnFacts, routeCustomerReturn } from "../customer-return-store";
 import type { CaseEmbeddingSpendPort, CaseEmbeddingTransport, CaseKnowledgeVectorSearch } from "../investigation-budgeted-retrieval";
+import { SAV_CASE_CUSTOMER_CONTEXT_LIMITS } from "../investigation-customer-context";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
 import { caseCallLedgerOnStore, type CaseInvestigationRuntimeDeps } from "../investigation-runtime";
 import { caseInvestigationReturnAwareQualify } from "../investigation-return-qualify";
@@ -37,6 +38,8 @@ import { startV2FromThreadlessTicket, type ThreadlessFirstMailPort } from "../th
 import { readThreadlessAccessSkill } from "../threadless-source";
 import { createThreadlessTransport, THREADLESS_MAILBOX } from "../threadless-transport";
 import { composeThreadlessFirstMail, type ThreadlessFirstMailDeps } from "./threadless-first-mail";
+import { smartCaseDecisionProvider } from "../smart/smart-case-provider";
+import { SMART_CONFORME, smartGoodDecision, smartReading, smartScriptedModel } from "../smart/smart-test-doubles";
 
 /*
  * SAV-138 (Ugo 25/11), on the real stores (PGlite): an app ticket (no mail thread) the app-tickets pass assigned → the smart brain writes its first mail →
@@ -193,7 +196,7 @@ function decisionModel(kind: "answer" | "team" | "partial" = "answer") {
 }
 
 const DIM = 8;
-function firstMailDeps(model = decisionModel()): ThreadlessFirstMailDeps {
+function firstMailDeps(model: Pick<ReturnType<typeof decisionModel>, "provider"> = decisionModel()): ThreadlessFirstMailDeps {
   const vectors: CaseKnowledgeVectorSearch = { dimension: DIM, readRevision: async () => "kb-syn-r1", available: async () => true, search: async queries => queries.map(() => [card]) };
   const embed: CaseEmbeddingTransport = async ({ texts }) => ({ vectors: texts.map((_, i) => Array.from({ length: DIM }, (__, j) => (i + 1) / (j + 3))), usage: null });
   const spend: CaseEmbeddingSpendPort = { reserve: async () => ({ status: "allowed", reservationId: `res-${Date.now()}` }), settle: async () => undefined, release: async () => undefined };
@@ -216,6 +219,47 @@ const threadFor = async (s: ReturnType<typeof fixture>) => (await f.db.select().
   .where(and(eq(savThreads.mailboxId, mailboxId), eq(savThreads.gmailThreadId, s.ack.threadId))))[0];
 
 describe("SAV-138 : le premier mail d'un ticket créé depuis l'app, écrit par le cerveau smart", () => {
+  it.each([true, false])("SAV-163 review 6: the smart provider reads the verified HubSpot description and sends one first mail (app=%s)", async app => {
+    if (!app) vi.stubEnv("SAV_APP_TICKETS_MODE", "off");
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
+    const s = fixture({ app }), reply = "Quel message d’erreur voyez-vous dans Google Sheet ?";
+    const model = smartScriptedModel({ understand: { output: smartReading({ needs: [{ id: "n1", ask: "Comprendre le blocage de l’export",
+      alreadyDone: [], theme: null, search: null }] }) }, decide: { output: smartGoodDecision({ outcome: "ask", reply, facts: [],
+      coverage: [{ needId: "n1", status: "asked" }] }) }, verify: { output: SMART_CONFORME } });
+    const transport = smartCaseDecisionProvider({ model: model.model, env: () => process.env, now: () => new Date(), maxInputBytes: () => 100_000 });
+    const started = await startV2FromThreadlessTicket(s.input, { firstMail: port(firstMailDeps({ provider: async request => (await transport(request)).result })) });
+    if (started.status === "queued") {
+      expect((await s.run(started.executionId)).supervised).toMatchObject([{ state: "confirmed" }]);
+      await s.run(started.executionId);
+      const thread = await threadFor(s);
+      expect(thread).toMatchObject({ hubspotTicketId: s.input.ticketId, customerEmail: CUSTOMER });
+      expect(await readCase(started.caseId)).toMatchObject({ threadIds: [thread!.id], owner: "agent", phase: "awaiting_customer" });
+      expect(s.sentMail()).toMatchObject({ to: CUSTOMER, body: expect.stringContaining(reply) });
+    }
+    expect.soft(started).toMatchObject({ status: "queued" });
+    expect.soft(s.counts).toMatchObject({ gmailPosts: 1, crmPosts: 1 });
+    expect(model.calls.map(call => call.kind)).toEqual(["understand", "decide", "verify"]);
+    for (const call of model.calls.filter(call => call.kind !== "decide")) {
+      expect(call.payload).toMatchObject({ customer: { subject: SUBJECT, mail: QUESTION } });
+    }
+  });
+
+  it("keeps an incomplete HubSpot description with the team and assigns the customer notice", async () => {
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
+    const s = fixture({ content: `${QUESTION.padEnd(SAV_CASE_CUSTOMER_CONTEXT_LIMITS.latestMessageChars, ".")} Je souhaite aussi résilier.` });
+    const model = smartScriptedModel({});
+    const transport = smartCaseDecisionProvider({ model: model.model, env: () => process.env, now: () => new Date(), maxInputBytes: () => 100_000 });
+    const started = await startV2FromThreadlessTicket(s.input, { firstMail: port(firstMailDeps({ provider: async request => (await transport(request)).result })) });
+    expect(started).toMatchObject({ status: "human_wait" });
+    if (started.status !== "human_wait") throw Error("NOT_WITH_TEAM");
+    expect(await readCase(started.caseId)).toMatchObject({ owner: "human", body: { handoff: { reason: "evidence_inaccessible" } } });
+    expect((await listCaseEvents(started.caseId)).filter(event => event.detail?.smartTeamTask)).toMatchObject([
+      { detail: { smartTeamTask: { kind: "customer_notice" } } },
+    ]);
+    expect(model.calls).toEqual([]);
+    expect(s.counts).toMatchObject({ gmailPosts: 0, crmPosts: 0 });
+  });
+
   it("premier tour : UN mail, une seule fois, au contact HubSpot, sur un nouveau fil ; le retour du client revient au même case, toujours smart", async () => {
     const s = fixture(), model = decisionModel();
     const started = await startV2FromThreadlessTicket(s.input, { firstMail: port(firstMailDeps(model)) });
