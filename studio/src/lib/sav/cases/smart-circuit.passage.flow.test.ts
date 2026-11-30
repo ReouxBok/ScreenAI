@@ -109,14 +109,23 @@ const SCRIPT = {
 
 /** One stored support mail V1 confirmed (with its V2 owner effect), relayed by A under the smart entry: every request `other`, smart provenance, no policy. */
 type FixtureRequestKind = "support" | "cancellation" | "finance";
-async function smartMail(options: { extra?: FixtureRequestKind | readonly FixtureRequestKind[]; text?: string; sensitiveOnly?: boolean; existing?: { ticketId: string; threadId: string } } = {}) {
+async function smartMail(options: { extra?: FixtureRequestKind | readonly FixtureRequestKind[]; text?: string; sensitiveOnly?: boolean; verifiedBody?: boolean; existing?: { ticketId: string; threadId: string } } = {}) {
   const extra = typeof options.extra === "string" ? [options.extra] : options.extra ?? [];
   const kinds: readonly FixtureRequestKind[] = options.sensitiveOnly ? ["cancellation"] : ["support", ...extra];
   const runVersion = options.existing ? 2 : 1;
-  const ticketId = options.existing?.ticketId ?? String(++seq), threadId = options.existing?.threadId ?? randomUUID(), messageId = randomUUID();
+  const ticketId = options.existing?.ticketId ?? String(++seq), threadId = options.existing?.threadId ?? randomUUID();
+  let messageId: string = randomUUID();
   if (!options.existing) await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `thread-${threadId}`, subject: "Google Sheet vide", customerEmail: SENDER });
-  await f.db.insert(savMessages).values({ id: messageId, threadId, mailboxId, direction: "inbound", fromEmail: SENDER, toEmails: ["support@example.invalid"], subject: "Google Sheet vide",
-    bodyCiphertext: encryptSavPayload({ text: options.text ?? SHEET_TEXT, headers: { "message-id": `<${messageId}@example.invalid>` } }), receivedAt: new Date(), gmailMessageId: `gm-${messageId}` });
+  const text = options.text ?? SHEET_TEXT;
+  if (options.verifiedBody) {
+    const parsed = parseGmailMessage("support@example.invalid", { id: `gm-${messageId}`, threadId: `thread-${threadId}`, internalDate: String(Date.now()),
+      payload: { headers: [{ name: "From", value: SENDER }, { name: "Subject", value: "Google Sheet vide" }, { name: "Message-ID", value: `<${messageId}@example.invalid>` }],
+        mimeType: "text/plain", body: { size: Buffer.byteLength(text), data: Buffer.from(text).toString("base64url") } } });
+    messageId = (await ingestInboundMessage(parsed, "gmail_full")).message.id;
+  } else {
+    await f.db.insert(savMessages).values({ id: messageId, threadId, mailboxId, direction: "inbound", fromEmail: SENDER, toEmails: ["support@example.invalid"], subject: "Google Sheet vide",
+      bodyCiphertext: encryptSavPayload({ text, headers: { "message-id": `<${messageId}@example.invalid>` } }), receivedAt: new Date(), gmailMessageId: `gm-${messageId}` });
+  }
   const [execution] = await f.db.insert(savIntakeExecutions).values({ messageId, threadId, runVersion, policyId, policyHash: "fixture", state: "confirmed", ticketId,
     payloadCiphertext: encryptSavPayload({ plan: { decision: { classification: "support", requests: kinds.map((kind, index) => ({ id: `r${index}`, kind })) } } }) }).returning();
   const input = { message: { id: messageId }, attempt: 0 };
@@ -986,8 +995,8 @@ describe("SAV-163 smart autonomy", () => {
   it("addresses both support requests after two successive mixed mails and records two distinct finance tasks", async () => {
     const oldText = "Pourquoi mon compte LinkedIn ne se connecte-t-il pas ? Pouvez-vous aussi vérifier ma première facture ?";
     const text = "Comment synchroniser mon calendrier ? Pouvez-vous aussi vérifier ma deuxième facture ?";
-    const first = await smartMail({ extra: "finance", text: oldText });
-    const second = await smartMail({ extra: "finance", text, existing: first });
+    const first = await smartMail({ extra: "finance", text: oldText, verifiedBody: true });
+    const second = await smartMail({ extra: "finance", text, verifiedBody: true, existing: first });
     expect(second.caseId).toBe(first.caseId);
     const snapshot = (await readCase(first.caseId))!;
     expect(snapshot).toMatchObject({ owner: "agent", sensitivity: "finance" });
@@ -1019,13 +1028,18 @@ describe("SAV-163 smart autonomy", () => {
     const needs = [{ ...DIAGNOSTIC_NEED, ask: "LinkedIn", requestIds: [linkedin!.id] },
       { ...DIAGNOSTIC_NEED, id: "n2", ask: "Calendrier", requestIds: [calendar!.id] }];
     const reply = "Que voyez-vous dans LinkedIn et quel message s'affiche dans le calendrier ?";
-    const script: SmartScript = { understand: { output: smartReading({ needs }) }, decide: payload => {
+    const script: SmartScript = { understand: payload => {
+      expect(payload).toMatchObject({ customer: { mail: text, thread: [{ from: "customer", text: oldText }] } });
+      return { output: smartReading({ needs }) };
+    }, decide: payload => {
       expect(payload).toMatchObject({ requiredTeamParts: [{ requestIds: [firstInvoice!.id] }, { requestIds: [secondInvoice!.id] }] });
       return { output: { ...diagnostic(), reply, coverage: needs.map(need => ({ needId: need.id, status: "asked" })) } };
-    }, verify: { output: SMART_CONFORME } };
-    const { deps, counts } = wiring({ env: AUTONOMY_ENV, text, script, cards: [],
-      thread: [{ at: AT, from: "customer", text: oldText }] });
-    const report = await runCaseInvestigationRuntime(first.caseId, deps);
+    }, verify: payload => {
+      expect(payload).toMatchObject({ customer: { mail: text, unansweredEarlier: [oldText] } });
+      return { output: SMART_CONFORME };
+    } };
+    const { deps, counts } = wiring({ env: AUTONOMY_ENV, text, script, cards: [] });
+    const report = await runCaseInvestigationRuntime(first.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => AUTONOMY_ENV }) });
     expect.soft(report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 1 });
     expect(counts.brain).toContain("decide");
     const plan = passage({ env: AUTONOMY_ENV });
@@ -1116,17 +1130,22 @@ describe("SAV-163 smart autonomy", () => {
   it("the seventh mail is investigated and the eighth is transferred, excluding a typed courtesy", async () => {
     const mail = await smartMail();
     const courtesy = "Merci, je vous tiens au courant.";
+    await confirmPriorSupportReply(mail, false);
     await returnMail(mail, courtesy);
     const courtesyDeps = wiring({ env: AUTONOMY_ENV, text: courtesy, script: courtesyScript(courtesy, "wait") }).deps;
     expect(await runCaseInvestigationRuntime(mail.caseId, courtesyDeps)).toMatchObject({ outcome: "accepted" });
     const question = "Le message d'erreur est toujours affiché.";
-    for (let n = 2; n <= 7; n += 1) await returnMail(mail, question);
+    for (let n = 2; n <= 7; n += 1) {
+      await confirmPriorSupportReply(mail, false);
+      await returnMail(mail, question);
+    }
     const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED] }) },
       decide: { output: diagnostic() }, correct: { output: { reply: "Je transmets votre demande à l'équipe." } }, verify: { output: SMART_CONFORME } };
     const seven = wiring({ env: AUTONOMY_ENV, text: question, script, cards: [] });
     expect(await runCaseInvestigationRuntime(mail.caseId, seven.deps)).toMatchObject({ outcome: "accepted" });
     expect(seven.counts.brain).toContain("decide");
     expect((await readCase(mail.caseId))!.owner).toBe("agent");
+    await confirmPriorSupportReply(mail, false);
     await returnMail(mail, question);
     const eight = wiring({ env: AUTONOMY_ENV, text: question, script, cards: [] });
     expect(await runCaseInvestigationRuntime(mail.caseId, eight.deps)).toMatchObject({ outcome: "accepted" });
@@ -1197,7 +1216,7 @@ describe("SAV-163 smart autonomy", () => {
   });
 
   it.each(CANCELLATION_SIGNATURE_CASES)("SAV-163: transfers the cancellation P.S. (SMART_CLOSE=%s, long mail=%s)", async (close, long) => {
-    const mail = await smartMail();
+    const mail = await smartMail({ verifiedBody: true });
     const ps = CANCELLATION_PS;
     const text = long ? LONG_CANCELLATION_RETURN : `${SHEET_DIAGNOSTIC}\n--\n${ps}`;
     if (long) {
@@ -1254,9 +1273,68 @@ describe("SAV-163 smart autonomy", () => {
     expect.soft(await readCase(mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
   });
 
+  it.each(["on", "off"])("SAV-163 review 6: hands off a truncated earlier unanswered mail (SMART_CLOSE=%s)", async close => {
+    const first = `${(SHEET_DIAGNOSTIC + "\n" + DIAGNOSTIC_JOURNAL_LINE.repeat(10)).slice(0, 507)}\n--\n${CANCELLATION_PS}`;
+    expect(first).toHaveLength(552);
+    expect(first.indexOf(CANCELLATION_PS)).toBe(511);
+    const mail = await smartMail({ text: first, verifiedBody: true });
+    const precision = "Je précise que mon Google Sheet reste vide depuis hier, même après avoir relancé l'export.";
+    await ingestGmailReturn(mail, precision, { requalify: true });
+    const events = await listCaseEvents(mail.caseId);
+    expect(events.filter(event => event.direction === "customer_inbound")).toHaveLength(2);
+    expect(events.filter(event => event.direction === "agent_outbound")).toEqual([]);
+    const { env, effectPolicy, executionPolicy } = await handoffPolicy();
+    const settings = { ...env, SAV_CASE_EFFECTS: "supervised", SAV_V2_SMART_CLOSE: close };
+    const customerContext = caseCustomerContextReader({ env: () => settings });
+    const context = await customerContext((await readCase(mail.caseId))!, events);
+    expect(context.latestMessage?.text).toBe(precision);
+    expect(context.thread).toMatchObject([{ from: "customer", truncated: true }]);
+    expect(context.thread[0]!.text).toHaveLength(400);
+    expect(context.thread[0]!.text).not.toContain(CANCELLATION_PS);
+
+    const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED] }) },
+      decide: { output: { ...diagnostic(), reply: "Quel message d'erreur voyez-vous dans Google Sheet ?" } }, verify: { output: SMART_CONFORME } };
+    const { deps, counts } = wiring({ env: settings, text: precision, script, cards: [] });
+    expect(await runCaseInvestigationRuntime(mail.caseId, { ...deps, qualify: qualifySmartReturn(deps),
+      customerContext, customerTexts: caseCustomerTextsReader() })).toMatchObject({ outcome: "accepted" });
+    const plan = { ...passage({ env: settings }), policy: effectPolicy };
+    const planned = await passCaseInvestigationToReplyPlan(mail.caseId, plan);
+    const dispatch = vi.fn<(intent: EffectIntent) => Promise<EffectAck>>(async intent => intent.kind === "reply_send"
+      ? { id: "sent-fixture", threadId: `thread-${mail.threadId}`, sentAt: new Date().toISOString() }
+      : { id: intent.key, channel: "C00000000" });
+    const adapters = { ...createIntakeExecutorAdapters({ env: () => settings, network: fetch }), dispatch,
+      verify: async (_intent: EffectIntent, ack?: EffectAck | null) => ({ confirmed: true, attributed: true, ack: ack ?? undefined }) };
+    const transport = { deadlineMs: Date.now() + 60_000, context: { runtime: {} as never, policy: executionPolicy }, adapters };
+    if (planned.status === "queued") {
+      const [reply] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
+      expect(await runCaseEffectsPass({ ...plan.store, ...transport, executionId: reply!.id })).toMatchObject({ supervised: [{ state: "confirmed" }] });
+    }
+    const recorded = await listCaseEvents(mail.caseId);
+    const task = recorded.find(event => readSmartTeamTask(event)?.kind === "customer_notice");
+    if (task) {
+      expect(await enqueueHandoffNotice({ caseId: mail.caseId, policy: effectPolicy, env: () => settings })).toMatchObject({ ok: true, created: true });
+      const key = `handoff-notice:${mail.caseId}:task:${task.id}`;
+      const [notice] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.replyKey, key));
+      const driver = createHandoffNoticeDriver({ env: () => settings, crm: async () => ({ ticket: null, contacts: [] }) });
+      const send = () => executeIntakePass(notice!.id, { env: () => settings, config: intakeExecutionConfig(settings)!,
+        policy: executionPolicy, runtime: {} as never, signal: AbortSignal.timeout(60_000), adapters }, {}, driver);
+      await send();
+      await send();
+      const [receipt] = await f.db.select().from(savIntakeEffects).where(eq(savIntakeEffects.businessKey, key));
+      expect(receipt?.state).toBe("confirmed");
+    }
+    expect.soft(counts.brain).toEqual([]);
+    expect.soft(recorded.filter(event => event.direction === "agent_outbound")).toHaveLength(0);
+    expect.soft(recorded.map(readSmartTeamTask).filter(Boolean)).toEqual([expect.objectContaining({ kind: "customer_notice" })]);
+    expect.soft(dispatch.mock.calls.map(([intent]) => intent)).toEqual([
+      expect.objectContaining({ kind: "handoff_notify", text: expect.stringContaining("prévenir le client") }),
+    ]);
+    expect(await readCase(mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "evidence_inaccessible" } } });
+  });
+
   it.each(["snippet", "unreadable", "too_long", "input_too_large"] as const)(
     "SAV-163: transfers to the team without an autonomous reply when the whole mail cannot be read (%s)", async kind => {
-      const mail = await smartMail();
+      const mail = await smartMail({ verifiedBody: true });
       const text = kind === "too_long" ? `${DIAGNOSTIC_JOURNAL_LINE.repeat(180)}\n${CANCELLATION_PS}` : LONG_CANCELLATION_RETURN;
       await ingestGmailReturn(mail, text, { requalify: true, ...(kind === "snippet" ? { detached: true, snippet: SHEET_DIAGNOSTIC } : {}) });
       if (kind === "unreadable") {
