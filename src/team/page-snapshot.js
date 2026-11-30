@@ -29,7 +29,9 @@ export function pageSnapshot(options) {
   // 3: file inputs and their openers, frame paths (TEAM-751).
   // 4: checkboxes hidden behind a styled box, a name for unnamed controls, controls
   //    only a pop-up attribute or a tabindex marks (DEL-2348).
-  const KIT_VERSION = 4;
+  // 5: calendar cells, ARIA state, pagination, modal surface, occlusion, open shadow
+  //    roots, the window's own scroll region (DEL-2348, navigation).
+  const KIT_VERSION = 5;
 
   function buildKit() {
     const SENSITIVE_HINT = /(pass(?:word|wd|code|phrase)?\b|mot[ -]de[ -]passe|contrase|\bpin\b|\bcvv\d?\b|\bcvc\d?\b|\bcvn\b|security code|code de s[ée]curit|card.?num|num[ée]ro de carte|carte bancaire|credit.?card|\bcc.?num|\biban\b|\botp\b|one.?time|code de v[ée]rification|verification code|\b2fa\b|\bmfa\b|code (?:re[çc]u|sms)|\bsecret\b|api.?key|\btoken\b)/i;
@@ -99,6 +101,7 @@ export function pageSnapshot(options) {
         return 'textbox';
       }
       if (el.isContentEditable) return 'textbox';
+      if (el.matches?.('[data-date], [data-day], [data-iso], td[data-value]')) return 'gridcell';
       // A div the page made clickable: a pop-up opener, an onclick, or a tab stop.
       if (el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded') || el.hasAttribute('onclick')
         || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')) return 'button';
@@ -121,7 +124,7 @@ export function pageSnapshot(options) {
     function nameOf(el) {
       const labelledBy = el.getAttribute('aria-labelledby');
       if (labelledBy) {
-        const text = labelledBy.split(/\s+/).map(id => textWithoutControls(document.getElementById(id))).join(' ');
+        const text = labelledBy.split(/\s+/).map(id => textWithoutControls(el.getRootNode?.()?.getElementById?.(id) || document.getElementById(id))).join(' ');
         if (clean(text)) return clean(text, 120);
       }
       const aria = el.getAttribute('aria-label');
@@ -156,6 +159,8 @@ export function pageSnapshot(options) {
         return clean(el.getAttribute('data-placeholder') || el.getAttribute('placeholder') || el.getAttribute('title') || 'Zone de texte', 120);
       }
       const text = clean(visibleText(el));
+      // A bare day number in a calendar says which month it belongs to.
+      if (text && /^\d{1,2}$/.test(text) && el.closest('[role="grid"], table, [class*="calendar" i], [class*="datepicker" i]')) return calendarNameOf(el, text);
       if (text) return clean(text, 120);
       const img = el.querySelector?.('img[alt]');
       if (img && clean(img.getAttribute('alt'))) return clean(img.getAttribute('alt'), 120);
@@ -511,7 +516,7 @@ export function pageSnapshot(options) {
     function labelOf(el) {
       const labelledBy = el.getAttribute('aria-labelledby');
       if (labelledBy) {
-        const text = clean(labelledBy.split(/\s+/).map(id => textWithoutControls(document.getElementById(id))).join(' '));
+        const text = clean(labelledBy.split(/\s+/).map(id => textWithoutControls(el.getRootNode?.()?.getElementById?.(id) || document.getElementById(id))).join(' '));
         if (text) return clean(text, 200);
       }
       const labels = el.labels ? [...el.labels] : [];
@@ -675,22 +680,246 @@ export function pageSnapshot(options) {
     ].join(', ');
     // DEL-2348: controls only a pop-up attribute, an onclick or a tab stop marks.
     const MARKED_SELECTOR = '[aria-haspopup]:not([aria-haspopup="false"]), [aria-expanded], [onclick], [tabindex]:not([tabindex="-1"])';
-    const INTERACTIVE_SELECTOR = `${BASE_SELECTOR}, ${MARKED_SELECTOR}`;
+    // Navigation (DEL-2348): the day cells of a calendar, which pages often leave as a
+    // plain cell with a date attribute, never a button.
+    const CALENDAR_SELECTOR = '[role="gridcell"], [data-date], [data-day], [data-iso], td[data-value]';
+    const INTERACTIVE_SELECTOR = `${BASE_SELECTOR}, ${MARKED_SELECTOR}, ${CALENDAR_SELECTOR}`;
     const MARKED_ONLY_MAX_TEXT = 80;
+    const CALENDAR_CELL_MAX_TEXT = 40;
+
+    function isCalendarCell(el) {
+      return el.matches(CALENDAR_SELECTOR) && !el.matches(BASE_SELECTOR);
+    }
 
     // Can a person reach this control? Shown, or (file inputs and checkboxes) shown
     // through what the page puts in front of it. A control only a pop-up attribute, an
     // onclick or a tab stop marks counts when it has no other role (a scrolling region,
     // a dialog, a list is not a control) and its own text is short (a whole card is not).
+    // A calendar cell counts when it holds no other control (its button is listed
+    // instead) and only a day's worth of text.
     function reachable(el) {
       if (isFileInput(el)) return fileReachable(el);
       if (isCheckableInput(el)) return checkableReachable(el);
       if (!isRendered(el)) return false;
+      if (isCalendarCell(el)) {
+        if (el.querySelector('a[href], button, input, [role="button"], [role="link"], [role="option"]')) return false;
+        const text = clean(visibleText(el));
+        return Boolean(text || el.getAttribute('aria-label')) && text.length <= CALENDAR_CELL_MAX_TEXT;
+      }
       if (!el.matches(BASE_SELECTOR)) {
         if (el.hasAttribute('role')) return false;
         if (clean(visibleText(el)).length > MARKED_ONLY_MAX_TEXT) return false;
       }
       return true;
+    }
+
+    // The month a day cell belongs to: the grid's own name, a table caption, or the
+    // nearest heading of the calendar around it (« janvier 2027 »).
+    function calendarCaptionOf(el) {
+      const grid = el.closest('[role="grid"], table, [class*="calendar" i], [class*="datepicker" i], [class*="month" i]');
+      if (!grid) return '';
+      const named = clean(grid.getAttribute('aria-label') || (grid.getAttribute('aria-labelledby') ? labelOf(grid) : ''), 40);
+      if (named) return named;
+      const caption = grid.querySelector?.('caption');
+      if (caption && clean(caption.textContent)) return clean(caption.textContent, 40);
+      for (let node = grid; node && node !== document.body; node = node.parentElement) {
+        const heading = node.querySelector?.('h1, h2, h3, h4, h5, [role="heading"], [aria-live], [class*="caption" i], [class*="title" i], [class*="month" i]');
+        if (heading && !heading.contains(el) && clean(heading.textContent) && clean(heading.textContent).length <= 40) return clean(heading.textContent, 40);
+      }
+      return '';
+    }
+
+    // A day cell's name: its own label, its date attribute, or its day number with the
+    // month it belongs to (« 15 (janvier 2027) »), so two « 15 » of two months differ.
+    function calendarNameOf(el, text) {
+      const dated = el.getAttribute('data-date') || el.getAttribute('data-iso') || el.getAttribute('data-value') || '';
+      if (/^\d{4}-\d{2}-\d{2}/.test(dated)) return clean(`${text} (${dated.slice(0, 10)})`, 120);
+      const caption = /^\d{1,2}$/.test(text) ? calendarCaptionOf(el) : '';
+      return caption ? clean(`${text} (${caption})`, 120) : text;
+    }
+
+    // What a person sees of a control's state through ARIA: the chosen day, the current
+    // page, an open menu, a pressed filter, a ticked custom box (DEL-2348).
+    function ariaStateOf(el) {
+      const out = {};
+      if (el.getAttribute('aria-selected') === 'true') out.is_selected = true;
+      const current = el.getAttribute('aria-current');
+      if (current && current !== 'false') out.current = current === 'true' ? 'true' : clean(current, 20);
+      const expanded = el.getAttribute('aria-expanded');
+      if (expanded === 'true' || expanded === 'false') out.expanded = expanded === 'true';
+      const pressed = el.getAttribute('aria-pressed');
+      if (pressed === 'mixed') out.pressed = 'mixed';
+      else if (pressed === 'true' || pressed === 'false') out.pressed = pressed === 'true';
+      if (!(el instanceof HTMLInputElement)) {
+        const checked = el.getAttribute('aria-checked');
+        if (checked === 'mixed') out.checked = 'mixed';
+        else if (checked === 'true' || checked === 'false') out.checked = checked === 'true';
+      }
+      return out;
+    }
+
+    // « Page suivante », « 2 », « Voir plus »: the controls that move between pages,
+    // always kept in the list even when the page has more controls than the budget.
+    const PAGINATION_CONTAINER = 'nav[aria-label*="pagination" i], nav[aria-label*="page" i], [role="navigation"][aria-label*="pagination" i], [class*="pagination" i], [class*="pager" i], [data-testid*="pagination" i], [data-qa-id*="pagination" i]';
+    const PAGINATION_NAME = /^(?:suivant|suivante|page suivante|precedent|precedente|page precedente|next|next page|previous|prev|previous page|page \d{1,4}|aller a la page \d{1,4}|go to page \d{1,4}|voir plus|afficher plus|plus de resultats|charger plus|load more|show more|see more)$/;
+    function isPaginationControl(el) {
+      if (/\b(?:next|prev)\b/i.test(el.getAttribute('rel') || '')) return true;
+      if (el.closest(PAGINATION_CONTAINER)) return true;
+      return PAGINATION_NAME.test(normalize(nameOf(el)));
+    }
+
+    // Charly's modal surface (background.js findActiveModalSurface): a dialog, or a
+    // layer fixed above the page that covers its centre. Its controls come first and the
+    // page behind it is marked: a click there would land on the layer.
+    function isLayeredAbovePage(element) {
+      // Up through open shadow roots too (a banner drawn inside its own host).
+      for (let current = element; current && current !== document.body; current = current.parentElement || current.getRootNode?.()?.host || null) {
+        const style = getComputedStyle(current);
+        if (style.position === 'fixed') return true;
+        if (style.position === 'absolute' && (Number.parseInt(style.zIndex, 10) || 0) >= 10) return true;
+      }
+      return false;
+    }
+    function isModalSurfaceCandidate(element) {
+      if (!(element instanceof HTMLElement)) return false;
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      if (rect.width <= 0 || rect.height <= 0 || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const role = element.getAttribute('role');
+      if (role === 'dialog' || role === 'alertdialog' || element.getAttribute('aria-modal') === 'true') return true;
+      if (element.tagName === 'DIALOG' && element.hasAttribute('open')) return true;
+      const zIndex = Number.parseInt(style.zIndex, 10) || 0;
+      const coversCenter = rect.left <= innerWidth / 2 && rect.right >= innerWidth / 2 && rect.top <= innerHeight / 2 && rect.bottom >= innerHeight / 2;
+      const coverage = (rect.width * rect.height) / Math.max(1, innerWidth * innerHeight);
+      if (/(modal|dialog|overlay|popup|lightbox|drawer)/i.test(String(element.className || ''))
+        && rect.width > 100 && rect.height > 100 && coversCenter && coverage > 0.12 && isLayeredAbovePage(element)) return true;
+      return style.position === 'fixed' && zIndex >= 10 && coversCenter && coverage > 0.12;
+    }
+    function hasReadableControls(element) {
+      return element.tagName !== 'IFRAME'
+        && Boolean(element.querySelector('a[href], button, input, select, textarea, [role="button"], [role="link"], [role="gridcell"], [tabindex]:not([tabindex="-1"])'));
+    }
+    function modalSurface() {
+      if (!document.body) return null;
+      const signaled = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], [class*="modal" i], [class*="dialog" i], [class*="overlay" i], [class*="popup" i], [class*="lightbox" i], [class*="drawer" i], [data-radix-portal] > *, [data-headlessui-portal] > *');
+      const shallow = [...document.body.children].flatMap(element => [element, ...element.children]);
+      const candidates = [...new Set([...signaled, ...shallow])].filter(element => isModalSurfaceCandidate(element) && hasReadableControls(element));
+      if (!candidates.length) return null;
+      const score = element => {
+        const rect = element.getBoundingClientRect();
+        const role = element.getAttribute('role');
+        const semantic = role === 'dialog' || role === 'alertdialog' || element.getAttribute('aria-modal') === 'true' || element.tagName === 'DIALOG';
+        const modalClass = /(modal|dialog|popup|lightbox|drawer)/i.test(String(element.className || ''));
+        const zIndex = Number.parseInt(getComputedStyle(element).zIndex, 10) || 0;
+        let depth = 0;
+        for (let current = element; current && current !== document.body; current = current.parentElement) depth += 1;
+        return (semantic ? 100000 : 0) + (modalClass ? 10000 : 0) + zIndex * 10 + depth
+          - (rect.width * rect.height / Math.max(1, innerWidth * innerHeight)) * 100;
+      };
+      return candidates.sort((left, right) => score(right) - score(left))[0];
+    }
+
+    // Charly's isElementOnActiveSurface: is something else on top of this element's
+    // centre (a cookie banner, a dialog, an open calendar)? Returns the covering
+    // element, or null when the click lands on the element itself.
+    function occluderOf(el) {
+      const surface = modalSurface();
+      if (surface && !surface.contains(el)) return surface;
+      if (typeof document.elementFromPoint !== 'function') return null;
+      const rect = shownBoxOf(el).getBoundingClientRect();
+      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) return null;
+      const x = Math.max(0, Math.min(innerWidth - 1, rect.left + rect.width / 2));
+      const y = Math.max(0, Math.min(innerHeight - 1, rect.top + rect.height / 2));
+      let topmost = document.elementFromPoint(x, y);
+      // Into open shadow roots, where the page draws its own controls.
+      for (let depth = 0; topmost?.shadowRoot && depth < 8; depth += 1) {
+        const inner = topmost.shadowRoot.elementFromPoint?.(x, y);
+        if (!inner || inner === topmost) break;
+        topmost = inner;
+      }
+      if (!topmost || topmost === el || el.contains(topmost) || topmost.contains?.(el)) return null;
+      const box = shownBoxOf(el);
+      if (box !== el && (topmost === box || box.contains(topmost))) return null;
+      if (topmost instanceof HTMLLabelElement && topmost.control === el) return null;
+      const host = el.getRootNode?.()?.host;
+      if (host && (topmost === host || host.contains(topmost))) return null;
+      // Only a layer above the page (a banner, a dialog, an open list) takes the click:
+      // an in-flow neighbour the layout puts there is the page's own design.
+      return isLayeredAbovePage(topmost) ? topmost : null;
+    }
+
+    // Charly's transientPopupCandidate: the smallest open menu, list, calendar grid or
+    // popover (never a form or an editor), with the control that opened it.
+    function transientPopup() {
+      const layered = element => {
+        for (let node = element; node && node !== document.body; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.position === 'fixed' || (style.position === 'absolute' && Number.parseInt(style.zIndex, 10) >= 10)) return true;
+        }
+        return false;
+      };
+      const owned = new Map();
+      for (const trigger of document.querySelectorAll('[aria-expanded="true"][aria-controls]')) {
+        for (const id of trigger.getAttribute('aria-controls').split(/\s+/)) {
+          const popup = document.getElementById(id);
+          if (popup && isRendered(trigger)) owned.set(popup, trigger);
+        }
+      }
+      const candidates = new Set([...owned.keys()]);
+      for (const node of document.querySelectorAll('[role="menu"], [role="listbox"], [role="tree"], [role="grid"], [popover]')) {
+        const popup = node.closest('[role="dialog"], [role="menu"], [role="listbox"], [popover]') || node;
+        if (layered(popup)) candidates.add(popup);
+      }
+      return [...candidates].filter(popup => isRendered(popup))
+        .filter(popup => !popup.querySelector('form, textarea, [contenteditable="true"]'))
+        .filter(popup => popup.matches('[role="menu"], [role="listbox"], [role="tree"], [role="grid"]')
+          || !popup.querySelector('input:not([type="hidden"]):not([type="button"]):not([type="submit"])'))
+        .sort((a, b) => { const x = a.getBoundingClientRect(); const y = b.getBoundingClientRect(); return x.width * x.height - y.width * y.height; })
+        .map(popup => ({ popup, trigger: owned.get(popup) || null }))[0] || null;
+    }
+
+    // Charly's primaryScrollContainer: the largest region that scrolls inside the
+    // active surface, when the window itself does not (lists, calendar dialogs, apps).
+    function primaryScrollContainer() {
+      const surface = modalSurface() || document;
+      const candidates = [...surface.querySelectorAll('main, [role="main"], [class*="content"], [class*="scroll"], section, div')]
+        .slice(0, 4000)
+        .filter(element => element instanceof HTMLElement)
+        .filter(element => {
+          const style = getComputedStyle(element);
+          const rect = element.getBoundingClientRect();
+          return /(auto|scroll|overlay)/.test(style.overflowY) && element.scrollHeight > element.clientHeight + 8 && rect.width > 120 && rect.height > 120;
+        })
+        .sort((left, right) => {
+          const a = left.getBoundingClientRect();
+          const b = right.getBoundingClientRect();
+          return (b.width * b.height) - (a.width * a.height);
+        });
+      return candidates[0] || null;
+    }
+
+    // Open shadow roots (cookie banners, design-system widgets), visited within a
+    // budget. Closed roots are out of reach by design.
+    const SHADOW_SCAN_MAX = 30000;
+    function shadowRoots() {
+      const roots = [];
+      let budget = SHADOW_SCAN_MAX;
+      const visit = root => {
+        for (const node of root.querySelectorAll('*')) {
+          if (budget-- <= 0) return;
+          if (node.shadowRoot) {
+            roots.push(node.shadowRoot);
+            visit(node.shadowRoot);
+          }
+        }
+      };
+      visit(document);
+      return roots;
+    }
+    function queryAllDeep(selector) {
+      const found = [...document.querySelectorAll(selector)];
+      for (const root of shadowRoots()) found.push(...root.querySelectorAll(selector));
+      return found;
     }
 
     return {
@@ -700,7 +929,8 @@ export function pageSnapshot(options) {
       labelOf, nearbyOf, hintsOf, descriptorFields, targetOf, stableId, landmarkOf, visibleText,
       isFileInput, fileOpenerOf, fileReachable, fileInputFor, uploadTargetOf, framePath, frameOrigin,
       isCheckableInput, checkableWrapperOf, checkableReachable, shownBoxOf, generatedNameOf, displayNameOf,
-      INTERACTIVE_SELECTOR, reachable
+      INTERACTIVE_SELECTOR, reachable, ariaStateOf, isPaginationControl, isCalendarCell, modalSurface,
+      occluderOf, transientPopup, primaryScrollContainer, queryAllDeep
     };
   }
 
@@ -730,7 +960,8 @@ export function pageSnapshot(options) {
   // 1. Interactive elements, in document order; the visible ones first when cut.
   const candidates = [];
   const seen = new Set();
-  for (const el of document.querySelectorAll(kit.INTERACTIVE_SELECTOR)) {
+  // DEL-2348: open shadow roots too (cookie banners, design-system widgets).
+  for (const el of kit.queryAllDeep(kit.INTERACTIVE_SELECTOR)) {
     if (candidates.length >= 5000) break;
     if (seen.has(el)) continue;
     seen.add(el);
@@ -745,9 +976,22 @@ export function pageSnapshot(options) {
     const info = kit.describe(el);
     candidates.push({ el, info });
   }
-  const visible = candidates.filter(item => item.info.in_viewport);
-  const offscreen = candidates.filter(item => !item.info.in_viewport);
-  const picked = new Set([...visible, ...offscreen].slice(0, maxElements));
+  // DEL-2348 (navigation): what is kept when the page has more controls than the
+  // budget. The open dialog's controls first (the page behind it cannot be clicked),
+  // then the controls that move between pages (« Page suivante », « 2 »), then what is
+  // on screen, then the rest. The list keeps the page's order.
+  const surface = inFrame ? null : kit.modalSurface();
+  for (const item of candidates) {
+    item.pagination = kit.isPaginationControl(item.el);
+    item.inSurface = Boolean(surface && surface.contains(item.el));
+  }
+  const ranked = [
+    ...candidates.filter(item => item.inSurface),
+    ...candidates.filter(item => !item.inSurface && item.pagination),
+    ...candidates.filter(item => !item.inSurface && !item.pagination && item.info.in_viewport),
+    ...candidates.filter(item => !item.inSurface && !item.pagination && !item.info.in_viewport)
+  ];
+  const picked = new Set(ranked.slice(0, maxElements));
   const chosen = candidates.filter(item => picked.has(item));
 
   // DEL-2348: controls the last action revealed (a menu, a pop-up, a dialog): shown now,
@@ -799,6 +1043,11 @@ export function pageSnapshot(options) {
       entry.own_name = item.info.own_name;
     }
     if (revealed.has(item)) entry.revealed = true;
+    // DEL-2348 (navigation): ARIA state, the controls that change page, and the page
+    // behind an open dialog (a click there lands on the dialog).
+    Object.assign(entry, kit.ariaStateOf(item.el));
+    if (item.pagination) entry.pagination = true;
+    if (surface && !item.inSurface) entry.behind = true;
     if (item.info.editable || item.info.is_select || item.info.is_checkable) entry.state = kit.fieldState(item.el);
     if (item.info.is_checkable) entry.checked = item.el.checked === true;
     if (item.info.is_file) {
@@ -834,7 +1083,22 @@ export function pageSnapshot(options) {
     const typed = (typeof editable.innerText === 'string' ? editable.innerText : editable.textContent || '').trim();
     if (typed.length >= 2) text = text.split(typed).join(' ');
   }
-  text = text.replace(/\r/g, '').split('\n').map(line => line.replace(/[ \t ]+/g, ' ').trim()).filter(Boolean).join('\n');
+  const tidy = value => value.replace(/\r/g, '').split('\n').map(line => line.replace(/[ \t ]+/g, ' ').trim()).filter(Boolean).join('\n');
+  text = tidy(text);
+  // DEL-2348 (navigation): when the page says more than the budget, the menus, header
+  // and footer go first; an open dialog's words come before the page behind it.
+  if (text.length > maxText) {
+    for (const part of document.querySelectorAll('nav, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]')) {
+      if (surface && part.contains(surface)) continue;
+      const words = tidy(typeof part.innerText === 'string' ? part.innerText : part.textContent || '');
+      if (words.length >= 20) text = text.split(words).join('\n');
+    }
+    text = tidy(text);
+  }
+  if (surface) {
+    const own = tidy(typeof surface.innerText === 'string' ? surface.innerText : surface.textContent || '');
+    if (own) text = `${own}\n${text.split(own).join('\n')}`;
+  }
   const textTruncated = text.length > maxText;
   if (textTruncated) text = text.slice(0, maxText);
   const path = kit.framePath();
@@ -887,6 +1151,8 @@ export function pageSnapshot(options) {
     text,
     text_truncated: textTruncated,
     elements_truncated: candidates.length > chosen.length,
+    ...(surface ? { surface: { kind: 'dialog', name: kit.clean(surface.getAttribute('aria-label') || surface.querySelector('h1, h2, h3, [role="heading"]')?.textContent || '', 80) } } : {}),
+    visibility: document.visibilityState,
     suspicious
   };
 }
@@ -933,7 +1199,7 @@ export function pageReadiness() {
   const text = body ? (typeof body.innerText === 'string' ? body.innerText : body.textContent || '').length : 0;
   const type = String(document.contentType || 'text/html');
   const html = type === 'text/html' || type === 'application/xhtml+xml';
-  return { ok: true, interactive, busy, text, html, ready_state: document.readyState, path: `${location.origin}${location.pathname}` };
+  return { ok: true, interactive, busy, text, html, ready_state: document.readyState, visibility: document.visibilityState, path: `${location.origin}${location.pathname}` };
 }
 
 // TEAM-751 (`browser.v2+frames`): where this frame sits, run in every frame before a

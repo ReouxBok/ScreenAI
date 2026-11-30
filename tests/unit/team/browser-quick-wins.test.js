@@ -251,7 +251,7 @@ describe('navigation waits for the page to be usable (DEL-2348)', () => {
   it('reads counts only, never the page content', () => {
     document.body.innerHTML = PAGE;
     const look = pageReadiness();
-    expect(Object.keys(look).sort()).toEqual(['busy', 'html', 'interactive', 'ok', 'path', 'ready_state', 'text']);
+    expect(Object.keys(look).sort()).toEqual(['busy', 'html', 'interactive', 'ok', 'path', 'ready_state', 'text', 'visibility']);
     expect(look.interactive).toBeGreaterThan(0);
     expect(JSON.stringify(look)).not.toContain('Loyer');
   });

@@ -33,6 +33,67 @@ const EXPORTS_PAGE = `<!doctype html><html><head><title>Exports</title></head><b
 </body></html>`;
 const CSV = 'date;libelle;montant\n2026-01-03;Loyer;-1200\n';
 
+// DEL-2348 (navigation): what the live runs on Air France (dates), Leboncoin and
+// Doctolib (next page) needed. A date field that opens a calendar pop-up with month
+// navigation; a results list whose « Page suivante » loads the next page in place
+// (busy, then pushState); a cookie banner drawn in a shadow root above the page.
+const DATES_PAGE = `<!doctype html><html><head><title>Vols</title><style>
+  #cal{position:absolute;top:60px;left:10px;z-index:20;background:#fff;border:1px solid #ccc;padding:8px}
+  #cal td{width:28px;height:24px;text-align:center;cursor:pointer}
+</style></head><body>
+  <label for="out">Aller</label><input id="out" readonly placeholder="Date de départ"
+    onclick="document.getElementById('cal').hidden=false" aria-haspopup="dialog">
+  <div id="cal" hidden>
+    <button aria-label="Mois suivant" onclick="month=(month+1)%12;draw()">›</button>
+    <h3 id="caption"></h3>
+    <table role="grid"><tbody id="days"></tbody></table>
+  </div>
+  <script>
+    const MONTHS=['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'];
+    let month=0;
+    function draw(){
+      document.getElementById('caption').textContent=MONTHS[month]+' 2027';
+      const body=document.getElementById('days');body.innerHTML='';
+      let row=document.createElement('tr');
+      for(let d=1;d<=28;d++){
+        const cell=document.createElement('td');cell.setAttribute('role','gridcell');
+        const inner=document.createElement('span');inner.textContent=String(d);cell.append(inner);
+        inner.addEventListener('mousedown',()=>{document.getElementById('out').value=d+' '+MONTHS[month]+' 2027';document.getElementById('cal').hidden=true});
+        row.append(cell);if(d%7===0){body.append(row);row=document.createElement('tr');}
+      }
+    }
+    draw();
+  </script>
+</body></html>`;
+const RESULTS_PAGE = `<!doctype html><html><head><title>Annonces</title></head><body>
+  <h1>Vélo électrique</h1>
+  <ul id="results" aria-live="polite"></ul>
+  <nav aria-label="Pagination"><button id="prev">Précédent</button><a id="current" href="/resultats?page=1" aria-current="page">1</a><button id="next">Page suivante</button></nav>
+  <script>
+    let page=1;
+    function render(){
+      const list=document.getElementById('results');
+      list.innerHTML=Array.from({length:10},(_,i)=>'<li><a href="/annonce/'+(page*10+i)+'">Annonce '+((page-1)*10+i+1)+'</a></li>').join('');
+      document.getElementById('current').textContent=String(page);
+    }
+    document.getElementById('next').addEventListener('click',()=>{
+      const list=document.getElementById('results');list.setAttribute('aria-busy','true');
+      setTimeout(()=>{page+=1;render();list.removeAttribute('aria-busy');history.pushState({},'', '/resultats?page='+page);},700);
+    });
+    render();
+  </script>
+</body></html>`;
+const BANNER_PAGE = `<!doctype html><html><head><title>Médecins</title></head><body style="margin:0">
+  <button id="search" style="position:absolute;top:300px;left:40px" onclick="document.getElementById('out').textContent='Recherche lancée'">Rechercher</button>
+  <div role="status" id="out"></div>
+  <div id="consent" style="position:fixed;inset:0;z-index:1000"></div>
+  <script>
+    const root=document.getElementById('consent').attachShadow({mode:'open'});
+    root.innerHTML='<div style="position:absolute;inset:0;background:rgba(0,0,0,.4)"><div style="position:absolute;bottom:0;left:0;right:0;background:#fff;padding:20px"><p>Nous utilisons des cookies.</p><button id="refuse">Tout refuser</button></div></div>';
+    root.getElementById('refuse').addEventListener('click',()=>document.getElementById('consent').remove());
+  </script>
+</body></html>`;
+
 let server;
 let SITE;
 test.beforeAll(async () => {
@@ -43,7 +104,10 @@ test.beforeAll(async () => {
       return;
     }
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    if (request.url.startsWith('/exports')) response.end(EXPORTS_PAGE);
+    if (request.url.startsWith('/vols')) response.end(DATES_PAGE);
+    else if (request.url.startsWith('/resultats')) response.end(RESULTS_PAGE);
+    else if (request.url.startsWith('/medecins')) response.end(BANNER_PAGE);
+    else if (request.url.startsWith('/exports')) response.end(EXPORTS_PAGE);
     else response.end(request.url.startsWith('/transactions') ? TABLE_PAGE : PAGE);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -312,6 +376,92 @@ test.describe('« Limova » in Chrome', () => {
     expect(run.downloads).toHaveLength(1);
     expect(run.downloads[0]).toEqual(expect.objectContaining({ state: 'complete', size: 44 }));
     expect(run.downloads[0].filename).toMatch(/\.csv$|^[0-9a-f-]{36}$/);
+    await host.close();
+  });
+  test('the agent opens a calendar, moves to the next month and picks a day by its month', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const act = async (data, steps) => browser.executeAction((await browser.prepareAction('browser.batch', {
+        tab_id: data.tab.tab_id, snapshot_id: data.snapshot_id, risk: 'write', risk_reason: null, steps, include_page: true
+      })).plan);
+      const opened = await browser.openTab({ url: `${site}/vols`, active: true });
+      const first = (await browser.readPage({ tab_id: opened.data.tab.tab_id })).data;
+      const field = first.elements.find(element => element.name === 'Aller');
+      const open = await act(first, [{ action: 'click', element_id: field.id, target: field.name }]);
+      const next = open.data.page.elements.find(element => element.name === 'Mois suivant');
+      const moved = await act(open.data.page, [{ action: 'click', element_id: next.id, target: next.name }]);
+      const day = moved.data.page.elements.find(element => element.name === '15 (février 2027)');
+      const picked = await act(moved.data.page, [{ action: 'click', element_id: day?.id, target: day?.name }]);
+      return { dayRole: day?.role ?? null, picked: picked.ok && picked.data.steps[0].ok };
+    }, SITE);
+    expect(run.dayRole).toBe('gridcell');
+    expect(run.picked).toBe(true);
+    const site = context.pages().find(page => page.url().startsWith(`${SITE}/vols`));
+    await expect(site.locator('#out')).toHaveValue('15 février 2027');
+    await host.close();
+  });
+
+  test('« Page suivante » that loads in place is waited for and the new page is read', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const opened = await browser.openTab({ url: `${site}/resultats`, active: true });
+      const read = (await browser.readPage({ tab_id: opened.data.tab.tab_id, max_elements: 5 })).data;
+      const next = read.elements.find(element => element.name === 'Page suivante');
+      const clicked = await browser.executeAction((await browser.prepareAction('browser.batch', {
+        tab_id: read.tab.tab_id, snapshot_id: read.snapshot_id, risk: 'write', risk_reason: null,
+        steps: [{ action: 'click', element_id: next.id, target: next.name }], include_page: true
+      })).plan);
+      return {
+        kept: Boolean(next?.pagination),
+        current: read.elements.find(element => element.current === 'page')?.name ?? null,
+        urlChanged: clicked.data.verification.url_changed,
+        names: clicked.data.page.elements.map(element => element.name)
+      };
+    }, SITE);
+    expect(run.kept).toBe(true);
+    expect(run.current).toBe('1');
+    expect(run.urlChanged).toBe(true);
+    expect(run.names).toContain('Annonce 11');
+    await host.close();
+  });
+
+  test('a cookie banner in a shadow root is read, refuses a click behind it, and can be closed', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const act = async (data, element) => browser.executeAction((await browser.prepareAction('browser.batch', {
+        tab_id: data.tab.tab_id, snapshot_id: data.snapshot_id, risk: 'write', risk_reason: null,
+        steps: [{ action: 'click', element_id: element.id, target: element.name }]
+      })).plan);
+      const opened = await browser.openTab({ url: `${site}/medecins`, active: true });
+      const read = (await browser.readPage({ tab_id: opened.data.tab.tab_id })).data;
+      const search = read.elements.find(element => element.name === 'Rechercher');
+      const refuse = read.elements.find(element => element.name === 'Tout refuser');
+      const blocked = await act(read, search);
+      const closed = await act((await browser.readPage({ tab_id: read.tab.tab_id })).data, refuse);
+      const again = (await browser.readPage({ tab_id: read.tab.tab_id })).data;
+      const searched = await act(again, again.elements.find(element => element.name === 'Rechercher'));
+      return {
+        sawRefuse: Boolean(refuse),
+        blocked: blocked.data.steps[0].error?.code ?? null,
+        closed: closed.ok && closed.data.steps[0].ok,
+        searched: searched.ok && searched.data.steps[0].ok
+      };
+    }, SITE);
+    expect(run.sawRefuse).toBe(true);
+    expect(run.blocked).toBe('target_occluded');
+    expect(run.closed).toBe(true);
+    expect(run.searched).toBe(true);
+    const site = context.pages().find(page => page.url().startsWith(`${SITE}/medecins`));
+    await expect(site.locator('#out')).toHaveText('Recherche lancée');
     await host.close();
   });
 });

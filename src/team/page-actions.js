@@ -76,7 +76,10 @@ export function performPageAction(options) {
         if (kit.reachable(node)) shownBefore.add(node);
       }
     }
-    const watch = { mutations: 0, structural: 0, lastAt: 0, startedAt: Date.now(), before, touched, shownBefore, observer: null };
+    const watch = {
+      mutations: 0, structural: 0, lastAt: 0, startedAt: Date.now(), before, touched, shownBefore, observer: null,
+      resources: performance.getEntriesByType?.('resource')?.length || 0
+    };
     watch.observer = new MutationObserver(records => {
       watch.mutations += records.length;
       let meaningful = false;
@@ -124,14 +127,48 @@ export function performPageAction(options) {
     clickAt(node);
   }
 
+  // Charly's dispatchCompletePointerClick (content.js): the browser's event order,
+  // hover first, aimed at the deepest node under the centre when it belongs to the
+  // target (a calendar day's inner span holds the handler), then one native click so a
+  // framework's delegated onClick runs exactly once.
   function clickAt(target) {
     target.scrollIntoView?.({ block: 'center', inline: 'center' });
-    fire(target, 'pointerdown');
-    fire(target, 'mousedown');
-    if (typeof target.focus === 'function') target.focus({ preventScroll: true });
-    fire(target, 'pointerup');
-    fire(target, 'mouseup');
-    target.click();
+    const rect = target.getBoundingClientRect();
+    const clientX = rect.left + rect.width / 2;
+    const clientY = rect.top + rect.height / 2;
+    const point = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(clientX, clientY) : null;
+    const eventTarget = point instanceof HTMLElement && target.contains(point) ? point : target;
+    const shared = { bubbles: true, cancelable: true, composed: true, clientX, clientY, button: 0, buttons: 1, detail: 1 };
+    const PointerCtor = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+    const pointer = type => eventTarget.dispatchEvent(new PointerCtor(type, { ...shared, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    const mouse = (type, overrides = {}) => eventTarget.dispatchEvent(new MouseEvent(type, { ...shared, ...overrides }));
+    pointer('pointerover');
+    pointer('pointerenter');
+    mouse('mouseover');
+    mouse('mouseenter');
+    pointer('pointerdown');
+    mouse('mousedown');
+    const focusTarget = target.matches?.('input, textarea, select, [contenteditable="true"]') ? target : eventTarget;
+    try { focusTarget.focus?.({ preventScroll: true }); } catch (_) { /* ignore */ }
+    pointer('pointerup');
+    mouse('mouseup', { buttons: 0 });
+    eventTarget.click();
+  }
+
+  // DEL-2348 (navigation): something on top of the element (a cookie banner, a dialog,
+  // an open calendar) would take a person's click. Say what, never click through it.
+  function occluded(node) {
+    node.scrollIntoView?.({ block: 'center', inline: 'center' });
+    const cover = typeof kit.occluderOf === 'function' ? kit.occluderOf(node) : null;
+    if (!cover) return null;
+    const popup = typeof kit.transientPopup === 'function' ? kit.transientPopup() : null;
+    const name = kit.clean(cover.getAttribute?.('aria-label') || kit.visibleText(cover) || cover.tagName.toLowerCase(), 60);
+    return {
+      ok: false,
+      code: 'target_occluded',
+      message: `« ${name} » est au-dessus de cet élément.`,
+      popup: Boolean(popup && (popup.popup === cover || popup.popup.contains(cover)))
+    };
   }
 
   function dispatchValueEvents(target, data) {
@@ -605,6 +642,8 @@ export function performPageAction(options) {
     if (action === 'upload') return uploadFiles(el);
 
     if (action === 'click' || action === 'download') {
+      const blocked = occluded(el);
+      if (blocked) return blocked;
       startWatch();
       clickElement(el);
       return { ok: true, field_state: kit.isEditable(el) ? kit.fieldState(el) : null };
@@ -619,13 +658,44 @@ export function performPageAction(options) {
         if (el.maxLength > 0 && value.length > el.maxLength) {
           return { ok: false, code: 'invalid_args', message: `Ce champ accepte au plus ${el.maxLength} caractères.` };
         }
+        // A date or time field only takes its own format: a detached copy tells (Charly's probe).
+        const DATE_TYPES = { date: 'AAAA-MM-JJ', 'datetime-local': 'AAAA-MM-JJTHH:MM', month: 'AAAA-MM', week: 'AAAA-Www', time: 'HH:MM' };
+        const format = DATE_TYPES[kit.inputType(el)];
+        if (format && value) {
+          const probe = el.cloneNode(false);
+          probe.value = value;
+          if (probe.value !== value) return { ok: false, code: 'invalid_args', message: `Ce champ attend une date au format ${format}.` };
+        }
         startWatch();
         el.scrollIntoView?.({ block: 'center' });
         el.focus({ preventScroll: true });
         const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) setter.call(el, value); else el.value = value;
-        dispatchValueEvents(el, value);
+        const setValue = next => { if (setter) setter.call(el, next); else el.value = next; };
+        // An autocomplete field (an airport, a city) reacts to keystrokes: the text goes in
+        // one character at a time, as a person types it, so its suggestions open.
+        const suggests = el.getAttribute('role') === 'combobox' || el.hasAttribute('aria-autocomplete')
+          || el.hasAttribute('list') || /listbox|true/.test(el.getAttribute('aria-haspopup') || '');
+        if (suggests && value && value.length <= 120) {
+          setValue('');
+          dispatchValueEvents(el, null);
+          let typed = '';
+          const InputEventCtor = typeof InputEvent === 'function' ? InputEvent : Event;
+          for (const char of value) {
+            el.dispatchEvent(new KeyboardEvent('keydown', { key: char, bubbles: true, cancelable: true, composed: true }));
+            typed += char;
+            setValue(typed);
+            el.dispatchEvent(new InputEventCtor('input', { bubbles: true, composed: true, inputType: 'insertText', data: char }));
+            el.dispatchEvent(new KeyboardEvent('keyup', { key: char, bubbles: true, cancelable: true, composed: true }));
+          }
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        } else {
+          setValue(value);
+          dispatchValueEvents(el, value);
+        }
+        // Kept here only, never returned: the verification says whether the page kept it.
+        const watch = globalThis.__limovaBrowserWatch;
+        if (watch) watch.expected = { el, value };
       } else {
         startWatch();
         el.scrollIntoView?.({ block: 'center' });
@@ -652,9 +722,12 @@ export function performPageAction(options) {
       }
       const wanted = kit.normalize(options?.option);
       const all = [...el.options];
+      // An exact label, else the only option containing the words (Charly asks one match).
+      const partial = wanted ? all.filter(opt => kit.normalize(opt.label || opt.text).includes(wanted)) : [];
       const option = all.find(opt => kit.normalize(opt.label || opt.text) === wanted)
-        || all.find(opt => wanted && kit.normalize(opt.label || opt.text).includes(wanted))
+        || (partial.length === 1 ? partial[0] : null)
         || all.find(opt => opt.value === options?.option);
+      if (!option && partial.length > 1) return { ok: false, code: 'invalid_args', message: 'Plusieurs options correspondent : donne le libellé exact.' };
       if (!option) return { ok: false, code: 'invalid_args', message: 'Option introuvable dans cette liste.' };
       if (option.disabled) return { ok: false, code: 'invalid_args', message: 'Cette option est désactivée.' };
       startWatch();
@@ -748,8 +821,22 @@ export function collectPageVerification(options) {
     const el = map.elements.get(String(options.elementId));
     if (el && el.isConnected) fieldState = kit.fieldState(el);
   }
+  // DEL-2348 (navigation): a region the page marks busy (results loading), the requests
+  // the page made since the action, and whether a typed value stayed in its field.
+  let busy = false;
+  for (const node of document.querySelectorAll('[aria-busy="true"]')) {
+    if (shown(node)) { busy = true; break; }
+  }
+  const requests = watch && Number.isFinite(watch.resources)
+    ? Math.max(0, (performance.getEntriesByType?.('resource')?.length || 0) - watch.resources)
+    : 0;
+  let inputKept = null;
+  if (watch?.expected?.el?.isConnected) inputKept = String(watch.expected.el.value ?? '') === String(watch.expected.value);
   const result = {
     ok: true,
+    busy,
+    requests,
+    ...(inputKept === false ? { input_kept: false } : {}),
     same_document: Boolean(watch),
     mutations: watch ? watch.mutations : 0,
     structural: watch ? watch.structural : 0,
@@ -824,7 +911,54 @@ export function scrollPage(options) {
     target.scrollIntoView({ block: 'center' });
     return { ok: true, moved: true, at_top: scrollY <= 1, at_bottom: false };
   }
+  // DEL-2348 (navigation): a page that scrolls inside a region (a results list, a
+  // dialog) rather than the window: Charly's primaryScrollContainer.
+  const kit = globalThis.__limovaBrowserKit;
+  const surface = typeof kit?.modalSurface === 'function' ? kit.modalSurface() : null;
+  const windowMax = (document.scrollingElement || document.documentElement).scrollHeight - innerHeight;
+  if ((surface || windowMax <= 1) && typeof kit?.primaryScrollContainer === 'function') {
+    const region = kit.primaryScrollContainer();
+    if (region) return { ok: true, region: true, ...scrollBox(region, false) };
+  }
   return { ok: true, ...scrollBox(null, true) };
+}
+
+// DEL-2348 (navigation): close the open menu, list or calendar that covers a target
+// (Charly's dismissTransientPopup): Escape first, then a click on neutral space of the
+// editor around it. Never Escape blindly, never a click on a control.
+export async function dismissPopup() {
+  const kit = globalThis.__limovaBrowserKit;
+  const found = typeof kit?.transientPopup === 'function' ? kit.transientPopup() : null;
+  if (!found) return { ok: true, dismissed: false };
+  const { popup, trigger } = found;
+  const gone = () => !popup.isConnected || !kit.isRendered(popup) || (trigger?.isConnected && trigger.getAttribute('aria-expanded') === 'false');
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const target = popup.contains(document.activeElement) || document.activeElement === trigger ? document.activeElement : popup;
+  for (const type of ['keydown', 'keyup']) {
+    target.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true, composed: true }));
+  }
+  await wait(120);
+  if (gone()) return { ok: true, dismissed: true, method: 'escape' };
+  const editor = trigger?.closest('[role="dialog"], [aria-modal="true"], dialog[open]')
+    || popup.parentElement?.closest('[role="dialog"], [aria-modal="true"], dialog[open]');
+  const scope = editor || document.body;
+  const rect = editor?.getBoundingClientRect() || { left: 0, top: 0, width: innerWidth, height: innerHeight };
+  const interactive = 'button, a, input, textarea, select, label, [contenteditable="true"], [role="button"], [role="option"], [role="menuitem"], [role="gridcell"], [onclick]';
+  for (const fx of [0.1, 0.5, 0.9]) {
+    for (const fy of [0.1, 0.5, 0.9]) {
+      const x = Math.round(rect.left + rect.width * fx);
+      const y = Math.round(rect.top + rect.height * fy);
+      const hit = document.elementFromPoint?.(x, y);
+      if (!(hit instanceof HTMLElement) || !scope.contains(hit) || popup.contains(hit) || hit.closest(interactive)) continue;
+      const shared = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button: 0 };
+      hit.dispatchEvent(new MouseEvent('mousedown', { ...shared, buttons: 1 }));
+      hit.dispatchEvent(new MouseEvent('mouseup', shared));
+      hit.click();
+      await wait(120);
+      return gone() ? { ok: true, dismissed: true, method: 'outside_click' } : { ok: false, code: 'popup_not_dismissed' };
+    }
+  }
+  return { ok: false, code: 'popup_not_dismissed' };
 }
 
 // `browser.press_key` without an element (TEAM-751): which frame has the focus? Run in

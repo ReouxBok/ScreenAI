@@ -51,7 +51,7 @@ import {
   ACTIVATING_KEYS, classifyAction, classifyKey, PRESS_KEYS, riskHint, strictestOf, targetMatches
 } from './risk.js';
 import { inspectPageElement, pageReadiness, pageSnapshot, preparePageCapture, probeFrame } from './page-snapshot.js';
-import { collectPageVerification, performPageAction, probeFocus, scrollPage } from './page-actions.js';
+import { collectPageVerification, dismissPopup, performPageAction, probeFocus, scrollPage } from './page-actions.js';
 import { hideAgentCursor, presentAgentAction } from './page-cursor.js';
 import { AGENT_CURSOR_TIMING, betweenStepsTime, typingTime } from './agent-cursor.js';
 import { buildFrameTree, frameTextHeader, parseElementId, publicFrames } from './frame-tree.js';
@@ -68,6 +68,11 @@ const VERIFY_MIN_MS = 350;
 // DEL-2348: a page that keeps animating is not answering; 1.5 s is enough to see it react.
 export const VERIFY_MAX_MS = 1_500;
 const VERIFY_QUIET_MS = 300;
+// DEL-2348 (navigation): when nothing moved yet, Charly looks again at 250, 450 and
+// 700 ms (background.js); a region the page marks busy (results loading) is waited for
+// up to VERIFY_BUSY_MAX_MS.
+const VERIFY_RECHECK_MS = [250, 450, 700];
+const VERIFY_BUSY_MAX_MS = 6_000;
 const LOAD_POLL_FALLBACK_MS = 500;
 const BATCH_NAVIGATION_PEEK_MS = 120;
 export const BATCH_MAX_STEPS = 20;
@@ -441,6 +446,15 @@ export function createBrowserEngine({
         : 'Chrome does not let extensions read this page.');
     }
 
+    // DEL-2348 (navigation): Chrome slows a hidden tab (no animation frames, no lazy
+    // loading, throttled timers): a calendar never opens, results never arrive. The
+    // agent's tab is shown in its own window before Limova reads it or acts on it.
+    async function showTab(tab) {
+      if (!tab || tab.active !== false) return tab;
+      const shown = await chromeApi.tabs.update(tab.id, { active: true }).catch(() => null);
+      return shown || tab;
+    }
+
     function settled(tab) {
       // A new tab first reports `about:blank` as complete; wait for the real page.
       return Boolean(tab && tab.status !== 'loading' && !tab.pendingUrl && tab.url && tab.url !== 'about:blank');
@@ -585,6 +599,7 @@ export function createBrowserEngine({
         : checked.tab;
       const unavailable = pageError(tab);
       if (unavailable) return unavailable;
+      await showTab(tab);
       const snapshotId = `s${snapshotCounter += 1}`;
       const run = await executeWhenReady(tab.id, pageSnapshot, { productKey, snapshotId, maxText, maxElements });
       if (!run.ok || !run.result) return toolError('page_unavailable', 'Chrome cannot read this page.');
@@ -646,6 +661,10 @@ export function createBrowserEngine({
         text: text.slice(0, maxText),
         text_truncated: textTruncated || text.length > maxText,
         elements_truncated: elementsTruncated,
+        // DEL-2348 (navigation): an open dialog, whose controls come first, and a tab
+        // Chrome hides (its page may not have rendered everything).
+        ...(raw.surface ? { surface: { kind: 'dialog', name: String(raw.surface.name || '').slice(0, 80) } } : {}),
+        ...(raw.visibility === 'hidden' ? { hidden_tab: true } : {}),
         suspicious
       });
     }
@@ -678,6 +697,15 @@ export function createBrowserEngine({
         // last action revealed (a menu, a pop-up).
         if (item.generated_name === true) entry.generated_name = true;
         if (item.revealed === true) entry.revealed = true;
+        // DEL-2348 (navigation): ARIA state (the chosen day, the current page, an open
+        // menu, a pressed filter), the controls that change page, the page behind a dialog.
+        if (item.is_selected === true) entry.is_selected = true;
+        if (typeof item.current === 'string') entry.current = item.current.slice(0, 20);
+        if (typeof item.expanded === 'boolean') entry.expanded = item.expanded;
+        if (typeof item.pressed === 'boolean' || item.pressed === 'mixed') entry.pressed = item.pressed;
+        if (entry.checked === undefined && (typeof item.checked === 'boolean' || item.checked === 'mixed')) entry.checked = item.checked;
+        if (item.pagination === true) entry.pagination = true;
+        if (item.behind === true) entry.behind = true;
         // Label, placeholder, nearby text and hints help the agent tell elements apart.
         // Never a value.
         Object.assign(entry, descriptorFieldsOf(item));
@@ -925,7 +953,10 @@ export function createBrowserEngine({
         structural: infos.reduce((sum, info) => sum + (info.structural || 0), 0),
         quiet_ms: quiet.length ? Math.min(...quiet) : null,
         messages: messages.slice(0, 5),
-        field_state: infos.find(info => info.field_state !== null && info.field_state !== undefined)?.field_state ?? null
+        field_state: infos.find(info => info.field_state !== null && info.field_state !== undefined)?.field_state ?? null,
+        busy: infos.some(info => info.busy === true),
+        requests: infos.reduce((sum, info) => sum + (info.requests || 0), 0),
+        ...(infos.some(info => info.input_kept === false) ? { input_kept: false } : {})
       };
     }
 
@@ -943,11 +974,26 @@ export function createBrowserEngine({
       while (tab && !isCancelled(signal)) {
         info = await collectFrom(tabId, watched, false);
         const elapsed = now() - started;
-        if (!info || !info.same_document || elapsed >= VERIFY_MAX_MS) break;
-        if (elapsed >= VERIFY_MIN_MS && (info.quiet_ms ?? 0) >= VERIFY_QUIET_MS) break;
+        if (!info || !info.same_document) break;
+        // Results the page marks as loading are waited for, within a bound.
+        const waitingForBusy = info.busy === true && elapsed < VERIFY_BUSY_MAX_MS;
+        if (!waitingForBusy && elapsed >= VERIFY_MAX_MS) break;
+        if (!waitingForBusy && elapsed >= VERIFY_MIN_MS && (info.quiet_ms ?? 0) >= VERIFY_QUIET_MS) break;
         await sleep(VERIFY_POLL_MS);
         tab = await chromeApi.tabs.get(tabId).catch(() => null);
         if (tab?.status === 'loading') tab = await waitForLoad(tabId, NAVIGATION_SETTLE_MAX_MS, signal);
+      }
+      // Nothing moved yet: a page that answers late (a fetch, then a render) gets
+      // Charly's three more looks before the action is said to have had no effect.
+      if (tab && info?.same_document && !info.mutations && !newTabs?.opened?.length) {
+        for (const delay of VERIFY_RECHECK_MS) {
+          if (isCancelled(signal)) break;
+          await sleep(delay);
+          const later = await collectFrom(tabId, watched, false);
+          if (later) info = later;
+          if (!info?.same_document || info?.mutations) break;
+        }
+        tab = await chromeApi.tabs.get(tabId).catch(() => tab);
       }
       if (tab) await collectFrom(tabId, watched, true);
       let newTab = null;
@@ -961,15 +1007,26 @@ export function createBrowserEngine({
       const urlChanged = Boolean(tab && before.url !== (tab.url || ''));
       const newDocument = Boolean(info && !info.same_document);
       const domChanged = urlChanged || newDocument || Boolean(info?.mutations);
+      // A click that changed page (a link, « Page suivante » in a single-page app) is
+      // read only once the new page is usable, as after navigate.
+      const usable = (urlChanged || newDocument) && tab && !pageError(tab) && !isCancelled(signal)
+        ? await waitUntilUsable(tabId, signal)
+        : true;
+      const messages = Array.isArray(info?.messages) ? info.messages.slice(0, 5) : [];
+      const noEffect = !domChanged && !newTab && !downloads.length && !messages.length;
       return {
         tab: tab ? toTab(tab) : null,
         verification: {
           url_changed: urlChanged,
           title: tab ? String(tab.title || '').slice(0, 300) : null,
           dom_changed: domChanged,
-          messages: Array.isArray(info?.messages) ? info.messages.slice(0, 5) : [],
+          messages,
           field_state: watched.some(target => target.elementId) && info?.same_document ? info.field_state ?? null : null,
           new_tab: newTab,
+          ...(noEffect ? { effect: 'none' } : {}),
+          ...(info?.busy ? { busy: true } : {}),
+          ...(info?.input_kept === false ? { input_kept: false } : {}),
+          ...(usable ? {} : { loading: true }),
           ...(downloads.length ? { downloads } : {}),
           ...(newTabs?.omitted ? { downloads_omitted: newTabs.omitted } : {})
         },
@@ -1037,8 +1094,9 @@ export function createBrowserEngine({
       latestSnapshots.delete(tab.id);
       const outcome = await verify(tab.id, before, { signal, newTabs, busy });
       newTabs.stop();
-      const landed = await chromeApi.tabs.get(tab.id).catch(() => null);
-      const usable = done && landed && !pageError(landed) ? await waitUntilUsable(tab.id, signal) : true;
+      // verify waited for the new page to be usable (DEL-2348); navigate says it on top.
+      const usable = !outcome.verification.loading;
+      delete outcome.verification.loading;
       if (isCancelled(signal)) return toolError('paused', 'Stopped.');
       return ok({
         tab: outcome.tab || toTab(tab),
@@ -1059,6 +1117,7 @@ export function createBrowserEngine({
       }
       const unavailable = pageError(tab);
       if (unavailable) return unavailable;
+      await showTab(tab);
       let frame = null;
       let elementId = null;
       if (usesElement) {
@@ -1084,7 +1143,10 @@ export function createBrowserEngine({
       return ok({
         tab: outcome.tab || toTab(tab),
         done: true,
-        verification: { ...outcome.verification, scroll: { moved: run.result.moved, at_top: run.result.at_top, at_bottom: run.result.at_bottom } },
+        verification: {
+          ...outcome.verification,
+          scroll: { moved: run.result.moved, at_top: run.result.at_top, at_bottom: run.result.at_bottom, ...(run.result.region ? { region: true } : {}) }
+        },
         snapshot_stale: true
       });
     }
@@ -1248,6 +1310,7 @@ export function createBrowserEngine({
       const live = await liveTab(plan);
       if (live.error) return live.error;
       const { tab } = live;
+      await showTab(tab);
       await presentAction(tab.id, plan.frame, {
         elementId: plan.elementId, snapshotId: plan.snapshotId, action: plan.action, value: plan.args.value
       }, signal);
@@ -1535,16 +1598,31 @@ export function createBrowserEngine({
       const known = knownSnapshot(tab.id);
       if (known && known !== args.snapshot_id) return { error: toolError('stale_snapshot', 'These ids come from an older read. Read the page again.') };
 
+      let snapshotId = args.snapshot_id;
+      // DEL-2348 (navigation): the agent's ids, or (after a re-render) the ids of the same
+      // controls in a fresh read.
+      let liveIds = null;
       const steps = [];
       const readings = [];
-      for (const [index, step] of args.steps.entries()) {
+      for (let index = 0; index < args.steps.length; index += 1) {
+        const step = args.steps[index];
         if (step.action === 'key' && (step.element_id === undefined || step.element_id === null)) {
           readings.push({ risk: 'write', reason: null });
           steps.push({ ...step, element: null, frame: null, local: null });
           continue;
         }
-        const inspected = await inspectElement(tab, args.snapshot_id, step.element_id);
-        if (inspected.error) return { error: stepError(index, inspected) };
+        let inspected = await inspectElement(tab, snapshotId, liveIds ? liveIds[index] : step.element_id);
+        if (inspected.error && !liveIds && ['stale_snapshot', 'element_not_found'].includes(inspected.error.error?.code)) {
+          const fresh = await relocateSteps(tab, args.steps);
+          if (fresh) {
+            ({ snapshotId, liveIds } = fresh);
+            steps.length = 0;
+            readings.length = 0;
+            index = -1;
+            continue;
+          }
+        }
+        if (inspected.error) return { error: stepError(index, inspected.error) };
         const { element } = inspected;
         if (!targetMatches(step.target, element.name)) {
           return { error: stepError(index, toolError('stale_snapshot', `This id now names « ${String(element.name).slice(0, 60)} », not the target.`)) };
@@ -1585,9 +1663,49 @@ export function createBrowserEngine({
           kind: 'batch', tool: 'browser.batch', tab, args, steps, local, page,
           element: named?.element || null,
           domain: domainOf(tab.url || ''),
-          snapshotId: args.snapshot_id
+          snapshotId,
+          ...(liveIds ? { relocated: true } : {})
         }
       };
+    }
+
+    // DEL-2348 (navigation, Charly's resolveElementCommand): the page re-rendered since
+    // the agent's read. Read it again and find each step's control by the name the agent
+    // gave (its `target`); only a single match in the top frame is used, else nothing.
+    async function relocateSteps(tab, rawSteps) {
+      if (rawSteps.some(step => step.element_id && parseElementId(step.element_id)?.frame)) return null;
+      const read = await readPage({ tab_id: tab.id });
+      if (!read.ok) return null;
+      const liveIds = [];
+      for (const step of rawSteps) {
+        if (!step.element_id) { liveIds.push(null); continue; }
+        const same = read.data.elements.filter(item => !item.frame && targetMatches(step.target, item.name));
+        const exact = same.filter(item => item.name.trim().toLowerCase() === String(step.target).trim().toLowerCase());
+        const match = exact.length === 1 ? exact[0] : same.length === 1 ? same[0] : null;
+        if (!match) return null;
+        liveIds.push(match.id);
+      }
+      return { snapshotId: read.data.snapshot_id, liveIds };
+    }
+
+    // DEL-2348 (navigation, Charly's refreshAndRetryElementCommand): the page changed
+    // under the ids (a live label, a re-render). Read it again and find each remaining
+    // step's control by its role and name; only one same-named match is used, in the
+    // top frame, so a remapped step acts on the very control that was approved.
+    async function remapSteps(tab, steps, signal) {
+      const read = await readPage({ tab_id: tab.id }, { signal });
+      if (!read.ok) return null;
+      const elements = read.data.elements;
+      const mapped = [];
+      for (const step of steps) {
+        if (!step.local) { mapped.push(step); continue; }
+        if (step.frame || !step.element) return null;
+        const same = elements.filter(item => !item.frame && item.role === step.element.role && item.name === step.element.name);
+        if (same.length !== 1) return null;
+        // The agent's id stays in the step result; only the live element changes.
+        mapped.push({ ...step, local: same[0].id });
+      }
+      return { snapshotId: read.data.snapshot_id, steps: mapped };
     }
 
     async function executeBatch(plan, { signal, busy } = {}) {
@@ -1595,6 +1713,11 @@ export function createBrowserEngine({
       const live = await liveTab(plan);
       if (live.error) return live.error;
       const { tab } = live;
+      await showTab(tab);
+      let snapshotId = plan.snapshotId;
+      const steps = [...plan.steps];
+      let remapped = plan.relocated === true;
+      let dismissed = false;
       const newTabs = watchNewTabs(tab.id);
       const before = { url: tab.url || '' };
       const results = [];
@@ -1604,46 +1727,51 @@ export function createBrowserEngine({
       let navigated = false;
       let lastFieldState = null;
       const stepResult = (step, extra) => ({ element_id: step.element_id ?? null, ...(step.action === 'key' ? { key: step.key } : {}), ...extra });
-      for (const [index, step] of plan.steps.entries()) {
+      // One step as the page gets it: a key, or an action on a mapped element.
+      async function runStep(step, keepWatch) {
+        if (step.action === 'key') {
+          const pressed = await runKey(tab, {
+            key: step.key, shift: step.shift === true, frame: step.frame, elementId: step.local,
+            snapshotId, expectName: step.element?.name,
+            keepWatch: step.local ? keepWatch : false
+          });
+          return pressed.error ? { error: pressed.error } : pressed;
+        }
+        const run = await execute(tab.id, performPageAction, {
+          productKey,
+          snapshotId,
+          elementId: step.local,
+          action: step.action,
+          value: step.action === 'fill' ? step.value : undefined,
+          option: step.action === 'select' ? step.option : undefined,
+          checked: step.action === 'check' ? step.checked : undefined,
+          expectName: step.element.name,
+          keepWatch
+        }, step.frame);
+        return { run, frame: step.frame };
+      }
+      let index = 0;
+      while (index < steps.length) {
+        const step = steps[index];
         if (isCancelled(signal)) {
           newTabs.stop();
           return toolError('paused', 'Stopped.');
         }
         if (index > 0) await untilStopped(sleep(betweenStepsTime(random)), signal);
         if (!isCancelled(signal)) {
-          await presentAction(tab.id, step.frame, { elementId: step.local, snapshotId: plan.snapshotId, action: step.action, value: step.value }, signal);
+          await presentAction(tab.id, step.frame, { elementId: step.local, snapshotId, action: step.action, value: step.value }, signal);
         }
         if (isCancelled(signal)) {
           newTabs.stop();
           return stopAfterPointer(tab.id, step.frame);
         }
-        let run;
-        let frame = step.frame;
-        const keepWatch = touched.some(item => sameFrame(item, frame));
-        if (step.action === 'key') {
-          const pressed = await runKey(tab, {
-            key: step.key, shift: step.shift === true, frame: step.frame, elementId: step.local,
-            snapshotId: plan.snapshotId, expectName: step.element?.name,
-            keepWatch: step.local ? keepWatch : false
-          });
-          if (pressed.error) {
-            results.push(stepResult(step, { ok: false, error: pressed.error.error }));
-            break;
-          }
-          ({ run, frame } = pressed);
-        } else {
-          run = await execute(tab.id, performPageAction, {
-            productKey,
-            snapshotId: plan.snapshotId,
-            elementId: step.local,
-            action: step.action,
-            value: step.action === 'fill' ? step.value : undefined,
-            option: step.action === 'select' ? step.option : undefined,
-            checked: step.action === 'check' ? step.checked : undefined,
-            expectName: step.element.name,
-            keepWatch
-          }, frame);
+        const keepWatch = touched.some(item => sameFrame(item, step.frame));
+        const attempt = await runStep(step, keepWatch);
+        if (attempt.error) {
+          results.push(stepResult(step, { ok: false, error: attempt.error.error }));
+          break;
         }
+        const { run, frame } = attempt;
         if (!touched.some(item => sameFrame(item, frame))) touched.push(frame);
         if (run.gone) {
           results.push(stepResult(step, { ok: false, error: { code: 'stale_snapshot', message: 'This frame changed since the read.' } }));
@@ -1662,13 +1790,30 @@ export function createBrowserEngine({
         }
         if (!run.result?.ok) {
           const code = run.result?.code || 'internal';
+          // DEL-2348 (navigation): an open list or calendar covers the target: close it
+          // (Escape, then a click on neutral space) and try this step once more.
+          if (code === 'target_occluded' && run.result.popup === true && !dismissed) {
+            dismissed = true;
+            const closing = await execute(tab.id, dismissPopup, {}, step.frame);
+            if (closing.ok && closing.result?.dismissed) continue;
+          }
+          // The ids went stale: read again, find the same controls, try once more.
+          if ((code === 'stale_snapshot' || code === 'element_not_found') && !remapped && !step.frame) {
+            remapped = true;
+            const fresh = await remapSteps(tab, steps.slice(index), signal);
+            if (fresh) {
+              snapshotId = fresh.snapshotId;
+              steps.splice(index, steps.length - index, ...fresh.steps);
+              continue;
+            }
+          }
           results.push(stepResult(step, { ok: false, error: { code, message: run.result?.message || code } }));
           break;
         }
-        results.push(stepResult(step, { ok: true }));
+        results.push(stepResult(step, { ok: true, ...(remapped ? { remapped: true } : {}) }));
         done += 1;
         lastFieldState = run.result.field_state ?? lastFieldState;
-        if ((step.action === 'click' || step.action === 'key') && index < plan.steps.length - 1) {
+        if ((step.action === 'click' || step.action === 'key') && index < steps.length - 1) {
           // A click or a key (Enter) may navigate: a quick look, and a new page ends the batch.
           await sleep(BATCH_NAVIGATION_PEEK_MS);
           const peek = await chromeApi.tabs.get(tab.id).catch(() => null);
@@ -1677,9 +1822,10 @@ export function createBrowserEngine({
             break;
           }
         }
+        index += 1;
       }
       if (navigated) {
-        for (const step of plan.steps.slice(results.length)) {
+        for (const step of steps.slice(results.length)) {
           results.push(stepResult(step, { ok: false, error: { code: 'stale_snapshot', message: 'The page changed before this step.' } }));
         }
       }
@@ -1695,7 +1841,7 @@ export function createBrowserEngine({
         done,
         steps: results,
         verification: outcome.verification,
-        snapshot_stale: navigated || outcome.snapshot_stale
+        snapshot_stale: navigated || remapped || outcome.snapshot_stale
       }), tab.id, plan.page, signal);
     }
 
