@@ -42,7 +42,8 @@ import { caseInvestigationGate } from "./investigation-gate";
 import { caseAdmissionStatus } from "./admission-policy";
 import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
 import { createHandoffNoticeDriver, enqueueHandoffNotice, enqueueHandoffNotices, runHandoffNoticePass } from "./case-handoff-notice-store";
-import { handoffNoticeTrigger } from "./case-handoff-notice";
+import { HANDOFF_CUSTOMER_NOTICE_LINE, handoffNoticeTrigger } from "./case-handoff-notice";
+import { customerNoticeWithTeamState } from "./case-customer-notice-store";
 import { enqueueHandoffStage } from "./case-handoff-stage";
 import { runCaseEffectsPass } from "./case-runtime-effects";
 import { runCaseTicketStagePass } from "./case-ticket-stage-store";
@@ -109,7 +110,14 @@ const SCRIPT = {
 
 /** One stored support mail V1 confirmed (with its V2 owner effect), relayed by A under the smart entry: every request `other`, smart provenance, no policy. */
 type FixtureRequestKind = "support" | "cancellation" | "finance";
-async function smartMail(options: { extra?: FixtureRequestKind | readonly FixtureRequestKind[]; text?: string; sensitiveOnly?: boolean; verifiedBody?: boolean; existing?: { ticketId: string; threadId: string } } = {}) {
+/** 30/11: the MIME shapes of ordinary mails (Outlook, iPhone, Gmail web): HTML only, or text/plain with its HTML alternative. */
+function gmailBodyPayload(text: string, shape: true | "mime_html" | "mime_plain") {
+  const part = (mimeType: string, value: string) => ({ mimeType, body: { size: Buffer.byteLength(value), data: Buffer.from(value).toString("base64url") } });
+  if (shape === "mime_html") return part("text/html", `<div dir="ltr"><p>${text}</p></div>`);
+  if (shape === "mime_plain") return { mimeType: "multipart/alternative", parts: [part("text/plain", text), part("text/html", `<p>${text}</p>`)] };
+  return part("text/plain", text);
+}
+async function smartMail(options: { extra?: FixtureRequestKind | readonly FixtureRequestKind[]; text?: string; sensitiveOnly?: boolean; verifiedBody?: boolean | "mime_html" | "mime_plain"; existing?: { ticketId: string; threadId: string } } = {}) {
   const extra = typeof options.extra === "string" ? [options.extra] : options.extra ?? [];
   const kinds: readonly FixtureRequestKind[] = options.sensitiveOnly ? ["cancellation"] : ["support", ...extra];
   const runVersion = options.existing ? 2 : 1;
@@ -120,7 +128,7 @@ async function smartMail(options: { extra?: FixtureRequestKind | readonly Fixtur
   if (options.verifiedBody) {
     const parsed = parseGmailMessage("support@example.invalid", { id: `gm-${messageId}`, threadId: `thread-${threadId}`, internalDate: String(Date.now()),
       payload: { headers: [{ name: "From", value: SENDER }, { name: "Subject", value: "Google Sheet vide" }, { name: "Message-ID", value: `<${messageId}@example.invalid>` }],
-        mimeType: "text/plain", body: { size: Buffer.byteLength(text), data: Buffer.from(text).toString("base64url") } } });
+        ...gmailBodyPayload(text, options.verifiedBody) } });
     messageId = (await ingestInboundMessage(parsed, "gmail_full")).message.id;
   } else {
     await f.db.insert(savMessages).values({ id: messageId, threadId, mailboxId, direction: "inbound", fromEmail: SENDER, toEmails: ["support@example.invalid"], subject: "Google Sheet vide",
@@ -833,9 +841,12 @@ describe("SAV-163 smart autonomy", () => {
       if (first === "uncertain_stage") throw Error("SYNTHETIC_SLACK_ACK_LOST");
       return { id: intent.key, channel: "C00000000" };
     });
-    const customerAlerts = () => slack.mock.calls.filter(([intent]) => intent.key.includes(":task:"));
-    const manualExecution = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
-      .find(row => row.replyKey.includes(":task:"))!;
+    // 30/11: one Slack notice per hand-off; the customer-notice task is its « Prévenir le client » line, never a second message.
+    const customerAlerts = () => slack.mock.calls.filter(([intent]) => intent.text?.includes(HANDOFF_CUSTOMER_NOTICE_LINE));
+    const notices = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+      .filter(row => row.replyKey.startsWith("handoff-notice:"));
+    expect(notices).toHaveLength(1);
+    const manualExecution = notices[0]!;
     const context = { policy: executionPolicy, runtime: {} as never };
     const noticePass = () => runHandoffNoticePass({ env: () => env, network: fetch, deadlineMs: Date.now() + 60_000, context,
       crm: async () => ({ ticket: null, contacts: [] }), adapters: { dispatch: slack,
@@ -883,9 +894,11 @@ describe("SAV-163 smart autonomy", () => {
     if (first === "gmail_first") {
       const { effect } = await projectReplyReceipt(execution, env);
       expect(effect.state).toBe("confirmed");
+      // The customer was told by mail first: the team still gets the hand-off, without asking it to tell the customer again.
       expect.soft(await noticePass()).toMatchObject({ processed: expect.arrayContaining([
-        { executionId: manualExecution.id, state: "refused", reason: "SAV_HANDOFF_NOTICE_CANCELLED_CUSTOMER_NOTIFIED" },
+        { executionId: manualExecution.id, state: "confirmed", reason: null },
       ]) });
+      expect(slack).toHaveBeenCalledTimes(1);
       expect(customerAlerts()).toHaveLength(0);
     } else {
       const dispatch = vi.fn(async () => ({ id: "unexpected-gmail", threadId: "fixture" }));
@@ -1313,8 +1326,11 @@ describe("SAV-163 smart autonomy", () => {
     const task = recorded.find(event => readSmartTeamTask(event)?.kind === "customer_notice");
     if (task) {
       expect(await enqueueHandoffNotice({ caseId: mail.caseId, policy: effectPolicy, env: () => settings })).toMatchObject({ ok: true, created: true });
-      const key = `handoff-notice:${mail.caseId}:task:${task.id}`;
-      const [notice] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.replyKey, key));
+      // 30/11: one notice per hand-off; the customer-notice task rides on it.
+      const notices = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+        .filter(row => row.replyKey.startsWith("handoff-notice:"));
+      expect(notices).toHaveLength(1);
+      const [notice] = notices, key = notice!.replyKey;
       const driver = createHandoffNoticeDriver({ env: () => settings, crm: async () => ({ ticket: null, contacts: [] }) });
       const send = () => executeIntakePass(notice!.id, { env: () => settings, config: intakeExecutionConfig(settings)!,
         policy: executionPolicy, runtime: {} as never, signal: AbortSignal.timeout(60_000), adapters }, {}, driver);
@@ -1327,8 +1343,41 @@ describe("SAV-163 smart autonomy", () => {
     expect.soft(recorded.filter(event => event.direction === "agent_outbound")).toHaveLength(0);
     expect.soft(recorded.map(readSmartTeamTask).filter(Boolean)).toEqual([expect.objectContaining({ kind: "customer_notice" })]);
     expect.soft(dispatch.mock.calls.map(([intent]) => intent)).toEqual([
-      expect.objectContaining({ kind: "handoff_notify", text: expect.stringContaining("prévenir le client") }),
+      expect.objectContaining({ kind: "handoff_notify", text: expect.stringContaining(HANDOFF_CUSTOMER_NOTICE_LINE) }),
     ]);
+    expect(await readCase(mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "evidence_inaccessible" } } });
+  });
+
+  it.each(["mime_html", "mime_plain", "legacy"] as const)("30/11: a whole %s Gmail body reaches the brain with autonomy on (closure alone stays strict)", async shape => {
+    const mail = await smartMail(shape === "legacy" ? {} : { verifiedBody: shape });
+    const [stored] = await f.db.select().from(savMessages).where(eq(savMessages.threadId, mail.threadId));
+    const headers = decryptSavPayload<{ headers: Record<string, string> }>(stored!.bodyCiphertext).headers;
+    if (shape === "legacy") expect(headers["x-studio-body-text-source"]).toBeUndefined();
+    else expect(headers).toMatchObject({ "x-studio-body-text-source": shape, "x-studio-body-text-truncated": "false" });
+    const events = await listCaseEvents(mail.caseId);
+    const closureOnly = await caseCustomerContextReader({ env: () => CLOSURE_ENV })((await readCase(mail.caseId))!, events);
+    expect(closureOnly.latestMessage).toMatchObject({ truncated: true });
+    const customerContext = caseCustomerContextReader({ env: () => AUTONOMY_ENV });
+    const context = await customerContext((await readCase(mail.caseId))!, events);
+    expect(context.latestMessage).toMatchObject({ truncated: false, text: expect.stringContaining("Google Sheet") });
+    const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED] }) },
+      decide: { output: { ...diagnostic(), reply: "Quel message d'erreur voyez-vous dans Google Sheet ?" } }, verify: { output: SMART_CONFORME } };
+    const { deps, counts } = wiring({ env: AUTONOMY_ENV, text: SHEET_TEXT, script, cards: [] });
+    expect(await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext })).toMatchObject({ status: "recorded", outcome: "accepted" });
+    expect(counts.brain).toContain("decide");
+    expect((await readCase(mail.caseId))!.body.handoff?.reason).not.toBe("evidence_inaccessible");
+  });
+
+  it("30/11: a Gmail body cut at ingestion still goes to the team before any model call", async () => {
+    const mail = await smartMail({ verifiedBody: "mime_html" });
+    const [stored] = await f.db.select().from(savMessages).where(eq(savMessages.threadId, mail.threadId));
+    const body = decryptSavPayload<{ text: string; headers: Record<string, string> }>(stored!.bodyCiphertext);
+    await f.db.update(savMessages).set({ bodyCiphertext: encryptSavPayload({ ...body, headers: { ...body.headers, "x-studio-body-text-truncated": "true" } }) })
+      .where(eq(savMessages.id, stored!.id));
+    const customerContext = caseCustomerContextReader({ env: () => AUTONOMY_ENV });
+    const { deps, counts } = wiring({ env: AUTONOMY_ENV, text: SHEET_TEXT, cards: [] });
+    expect(await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext })).toMatchObject({ outcome: "accepted" });
+    expect(counts.brain).toEqual([]);
     expect(await readCase(mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "evidence_inaccessible" } } });
   });
 
@@ -1358,8 +1407,13 @@ describe("SAV-163 smart autonomy", () => {
       await passCaseInvestigationToReplyPlan(mail.caseId, plan);
       expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
       expect(await enqueueHandoffNotice({ caseId: mail.caseId, policy: effectPolicy, env: () => settings })).toMatchObject({ ok: true, created: true });
-      const key = `handoff-notice:${mail.caseId}:task:${task!.id}`;
-      const [notice] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.replyKey, key));
+      // 30/11: ONE Slack message per hand-off: the customer-notice task rides on the main notice, never a second « Avis de transfert ».
+      expect(await enqueueHandoffNotice({ caseId: mail.caseId, policy: effectPolicy, env: () => settings })).toMatchObject({ ok: true, created: false });
+      const notices = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+        .filter(row => row.replyKey.startsWith("handoff-notice:"));
+      expect(notices).toHaveLength(1);
+      const [notice] = notices, key = notice!.replyKey;
+      expect(key).not.toContain(`:task:${task!.id}`);
       const dispatch = vi.fn(async (intent: EffectIntent) => ({ id: intent.key, channel: "C00000000" }));
       const driver = createHandoffNoticeDriver({ env: () => settings, crm: async () => ({ ticket: null, contacts: [] }) });
       const send = () => executeIntakePass(notice!.id, {
@@ -1370,10 +1424,19 @@ describe("SAV-163 smart autonomy", () => {
       await send();
       await send();
       expect(dispatch.mock.calls.map(([intent]) => intent)).toEqual([
-        expect.objectContaining({ kind: "handoff_notify", key, text: expect.stringContaining("prévenir le client") }),
+        expect.objectContaining({ kind: "handoff_notify", key, text: expect.stringContaining(HANDOFF_CUSTOMER_NOTICE_LINE) }),
       ]);
+      expect(dispatch.mock.calls[0]![0].text).toContain("Nouveau ticket à transmettre à l'équipe");
+      expect(dispatch.mock.calls[0]![0].text).not.toContain("Avis de transfert à vérifier");
       const [receipt] = await f.db.select().from(savIntakeEffects).where(eq(savIntakeEffects.businessKey, key));
       expect(receipt?.state).toBe("confirmed");
+      // The folded post stands for the task's own: a later customer reply for this trigger sees the team was asked to tell the customer.
+      const stored = readSmartTeamTask(task!);
+      expect(stored?.kind).toBe("customer_notice");
+      expect(await customerNoticeWithTeamState(f.db, mail.caseId, stored?.kind === "customer_notice" ? stored.inputKey : "")).toBe("confirmed");
+      await enqueueHandoffNotice({ caseId: mail.caseId, policy: effectPolicy, env: () => settings });
+      expect((await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+        .filter(row => row.replyKey.startsWith("handoff-notice:"))).toHaveLength(1);
     });
 
   it.each(["on", "off"])("SAV-163: keeps the legacy cancellation route with AUTONOMY off and SMART_CLOSE=%s", async close => {

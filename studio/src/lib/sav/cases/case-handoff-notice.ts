@@ -430,6 +430,11 @@ export type HandoffNoticeFacts = Readonly<{
   summary?: CaseHandoffSummary;
   modelReason?: typeof SAV_SMART_HANDOFF_REASONS[number];
   conversationId?: string;
+  /**
+   * 30/11: the customer-notice team task folded into this notice (one Slack message per hand-off): its event id and the trigger whose customer reply it
+   * stands for. The notice then says, on one line, that the customer still has to be told; its post counts as that task's post (`customerNoticeWithTeamState`).
+   */
+  customerNotice?: Readonly<{ taskId: string; trigger: string }>;
 }>;
 
 /** The synthesis never blocks a notice: a body it cannot read gives a notice without it (the template alone, as before SAV-92). */
@@ -501,6 +506,8 @@ const UNVERIFIED_LABELS: Record<Extract<HandoffContactVerdict, { status: "unveri
 export type HandoffNoticeRender = Readonly<{ text: string; marker: string; key: string }>;
 
 export const CONVERSATION_LINE_PREFIX = "*Conversation Limova :* ";
+/** 30/11: the folded customer-notice task, in fixed words (never model text). */
+export const HANDOFF_CUSTOMER_NOTICE_LINE = "*Prévenir le client :* lui écrire par e-mail que l'équipe reprend sa demande.";
 
 /** The notice, deterministic for its inputs: a verification compares the marker, never the text. */
 export function renderHandoffNotice(sealed: HandoffNoticeFacts, crm: HandoffCrmVerdict, portalId: string | null, analysisSignal = false,
@@ -526,6 +533,7 @@ export function renderHandoffNotice(sealed: HandoffNoticeFacts, crm: HandoffCrmV
     establishedSection(facts),
     `*Pourquoi l'équipe :* ${HANDOFF_REASON_LABELS[facts.reason]}`,
     `*À faire :* ${nextActionOf(facts)}`,
+    ...(facts.customerNotice ? [HANDOFF_CUSTOMER_NOTICE_LINE] : []),
     `*Ticket HubSpot :* ${ticket}`,
     ...(analysisSignal && UUID.test(facts.conversationId ?? "") ? [`${CONVERSATION_LINE_PREFIX}\`${facts.conversationId}\``] : []),
   ].join("\n\n");
