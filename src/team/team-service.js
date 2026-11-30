@@ -172,6 +172,7 @@ export function createTeamService({
     links.delete(productId);
     link.socket.stop();
     link.controller.dispose();
+    void engine.releaseInput?.();
     refreshIndicator();
   }
 

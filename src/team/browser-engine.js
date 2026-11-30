@@ -70,6 +70,10 @@ const WINDOWS_SESSION_KEY = 'limova_agent_windows_v1';
 // the AGENT_TABS_MAX cap still holds after Chrome put the worker to sleep (DEL-2348).
 const AGENT_TABS_SESSION_KEY = 'limova_agent_tabs_v1';
 const AGENT_TABS_MAX = 3;
+// The tabs the person handed over (request_tab): theirs, in their own window. They are
+// never pruned, closed, moved into another window or adopted with the agent's window,
+// and stay usable even when the agent's group lives elsewhere (DEL-2348 review).
+const HANDED_TABS_SESSION_KEY = 'limova_handed_tabs_v1';
 // DEL-2348 (anti-bot pace): a person does not scroll ten times in a row.
 export const SCROLL_BURST = Object.freeze({ max: 3, windowMs: 10_000 });
 const BLANK_TAB_URL = /^(?:chrome:\/\/newtab\/?|about:blank)$/;
@@ -276,6 +280,36 @@ export function createBrowserEngine({
   let windowsLoaded = null;
   const agentTabs = new Map();
   let agentTabsLoaded = null;
+  // tab id -> product id, for the tabs the person handed over.
+  const handedTabs = new Map();
+  let handedLoaded = null;
+
+  function loadHandedTabs() {
+    if (!handedLoaded) {
+      handedLoaded = Promise.resolve(chromeApi.storage?.session?.get(HANDED_TABS_SESSION_KEY))
+        .then(data => {
+          const saved = data?.[HANDED_TABS_SESSION_KEY];
+          if (saved && typeof saved === 'object') {
+            for (const [id, productId] of Object.entries(saved)) {
+              const tabId = Number(id);
+              if (Number.isInteger(tabId) && typeof productId === 'string' && !handedTabs.has(tabId)) handedTabs.set(tabId, productId);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+    return handedLoaded;
+  }
+
+  async function saveHandedTabs() {
+    await Promise.resolve(chromeApi.storage?.session?.set({ [HANDED_TABS_SESSION_KEY]: Object.fromEntries(handedTabs) })).catch(() => {});
+  }
+
+  async function isHandedTab(tabId, productIds = null) {
+    await loadHandedTabs();
+    const owner = handedTabs.get(tabId);
+    return owner !== undefined && (!productIds || productIds.includes(owner));
+  }
   // A random start, so snapshot ids from before a service-worker restart never collide.
   let snapshotCounter = 1000 + Math.floor(random() * 9000);
 
@@ -326,6 +360,7 @@ export function createBrowserEngine({
   async function isAgentTab(tabId, productIds = null) {
     if (!Number.isInteger(tabId)) return false;
     if (Array.isArray(productIds) && productIds.length === 0) return false;
+    if (await isHandedTab(tabId, productIds)) return true;
     await loadGroups();
     const tab = await chromeApi.tabs.get(tabId).catch(() => null);
     if (!Number.isInteger(tab?.groupId) || tab.groupId < 0) return false;
@@ -446,32 +481,42 @@ export function createBrowserEngine({
     const TRUSTED_ACTIONS = new Set(['click', 'download', 'fill', 'key']);
     const SCROLL_SETTLE_MS = 120;
     const INSERT_FROM_CHARS = 200;
+    const TRUSTED_ATTACH_SETTLE_MS = 300;
 
     async function performStep(tab, options, frame) {
       const synthetic = async () => ({ ...(await execute(tab.id, performPageAction, options, frame)), input: 'synthetic' });
       const eligible = !frame && TRUSTED_ACTIONS.has(options.action) && trustedInput?.available?.()
         && await isAgentTab(tab.id, [productKey]);
       if (!eligible || !(await trustedInput.ensure(tab.id))) return synthetic();
+      // Chrome shows its bar right after a new attach: the viewport may still shrink, so
+      // the page is located once it settled (DEL-2348 review).
+      if (trustedInput.takeFreshAttach?.(tab.id)) await sleep(TRUSTED_ATTACH_SETTLE_MS);
       const located = await execute(tab.id, performPageAction, { ...options, locate: true }, frame);
       // An error, or the page acted with its own events (a checkbox behind its box).
       if (!located.ok || !located.result?.ok || !located.result.locate) return { ...located, input: 'synthetic' };
-      const point = located.result.locate;
+      const point = await toScreenPoint(tab.id, located.result.locate);
+      const sentBefore = trustedInput.actedCount?.(tab.id) ?? 0;
       try {
         if (options.action === 'key') {
           await trustedInput.key(tab.id, options.key, { shift: options.shift === true });
         } else {
           await trustedInput.click(tab.id, point);
           if (options.action === 'fill') {
-            const text = String(options.value ?? '');
+            // A one-line field never gets a line break (no Enter, no submission); a
+            // multi-line text goes in as text.
+            const text = typeof located.result.text === 'string' ? located.result.text : String(options.value ?? '');
             if (located.result.replace) await trustedInput.selectAll(tab.id);
-            if (text.length > INSERT_FROM_CHARS) await trustedInput.insert(tab.id, text);
+            if (!text && located.result.replace) await trustedInput.key(tab.id, 'Backspace');
+            else if (text.length > INSERT_FROM_CHARS || (located.result.multiline && /\n/.test(text))) await trustedInput.insert(tab.id, text);
             else if (text) await trustedInput.type(tab.id, text);
           }
         }
       } catch {
-        // The debugger left in the middle (the person cancelled the bar): the page
-        // events finish the action.
-        return synthetic();
+        // The debugger left in the middle (the person cancelled the bar). Nothing went
+        // out yet: the page events do the action. Something did: running it again would
+        // click or type twice, so the agent reads the page first.
+        if ((trustedInput.actedCount?.(tab.id) ?? 0) === sentBefore) return synthetic();
+        return { ok: true, documentId: located.documentId, input: 'trusted', result: { ok: false, code: 'partial_action', message: 'The action stopped after part of it ran. Read the page before trying again.' } };
       }
       const follow = await execute(tab.id, trustedFollowUp, { fill: options.action === 'fill' }, frame);
       const facts = follow.ok && follow.result?.ok ? follow.result : {};
@@ -482,9 +527,17 @@ export function createBrowserEngine({
         result: {
           ok: true,
           field_state: facts.field_state ?? located.result.field_state ?? null,
+          ...(options.action === 'fill' && facts.kept === false ? { input_kept: false } : {}),
           ...(options.action === 'key' ? { focused: facts.focused ?? null, cancelled: false } : {})
         }
       };
+    }
+
+    // The page gives CSS pixels; Chrome's input wants them at the tab's zoom.
+    async function toScreenPoint(tabId, point) {
+      const zoom = await Promise.resolve(chromeApi.tabs?.getZoom?.(tabId)).catch(() => 1);
+      const factor = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+      return factor === 1 ? point : { x: Math.round(point.x * factor), y: Math.round(point.y * factor) };
     }
 
     async function setGroupTitle(busy) {
@@ -539,7 +592,8 @@ export function createBrowserEngine({
         return { error: toolError('tab_not_found', 'This tab was closed.') };
       }
       const groupId = await currentGroupId();
-      if (groupId === null || tab.groupId !== groupId) {
+      const handed = await isHandedTab(tab.id, [productKey]);
+      if (!handed && (groupId === null || tab.groupId !== groupId)) {
         return { error: toolError('not_in_group', `This tab is not in the ${product.groupTitle} tab group.`) };
       }
       await loadAgentTabs();
@@ -563,6 +617,10 @@ export function createBrowserEngine({
     // agent's tab is shown in its own window before Limova reads it or acts on it.
     async function showTab(tab) {
       if (!tab || tab.active !== false) return tab;
+      // Only in Limova's own window: a tab in the person's window (one they handed over)
+      // is never brought to the front over what they are looking at (DEL-2348 review).
+      const own = await agentWindowId();
+      if (own === null || tab.windowId !== own) return tab;
       const shown = await chromeApi.tabs.update(tab.id, { active: true }).catch(() => null);
       return shown || tab;
     }
@@ -673,7 +731,8 @@ export function createBrowserEngine({
         const tabs = await Promise.resolve(chromeApi.tabs.query({ windowId })).catch(() => []);
         const own = (tabs || []).filter(tab => groupSet.has(tab.groupId));
         // A tab the agent just opened is not grouped yet: it is the agent's, not the person's.
-        const others = (tabs || []).filter(tab => !groupSet.has(tab.groupId) && !isBlankTab(tab) && !agentTabs.has(tab.id));
+        await loadHandedTabs();
+        const others = (tabs || []).filter(tab => handedTabs.has(tab.id) || (!groupSet.has(tab.groupId) && !isBlankTab(tab) && !agentTabs.has(tab.id)));
         if (own.length && !others.length) {
           windows.push({ windowId, tabs: own, lastUsed: Math.max(...own.map(tab => Number(tab.lastAccessed) || 0)) });
         }
@@ -731,7 +790,7 @@ export function createBrowserEngine({
       // so it is never picked up here).
       for (const window of await agentOnlyWindows()) {
         for (const tab of window.tabs) {
-          if (Number.isInteger(tab.id) && !agentTabs.has(tab.id)) agentTabs.set(tab.id, Number(tab.lastAccessed) || 0);
+          if (Number.isInteger(tab.id) && !agentTabs.has(tab.id) && !(await isHandedTab(tab.id))) agentTabs.set(tab.id, Number(tab.lastAccessed) || 0);
         }
       }
       const groups = await agentGroupIds();
@@ -740,7 +799,7 @@ export function createBrowserEngine({
       for (const [tabId, usedAt] of agentTabs) {
         const tab = await chromeApi.tabs.get(tabId).catch(() => null);
         // The tab just opened is not grouped yet: it counts, and is never closed here.
-        if (!tab || (ours && tabId !== keep && !ours.has(tab.groupId))) { agentTabs.delete(tabId); continue; }
+        if (!tab || (ours && tabId !== keep && !ours.has(tab.groupId)) || await isHandedTab(tabId)) { agentTabs.delete(tabId); continue; }
         alive.push({ tabId, usedAt });
       }
       alive.sort((a, b) => b.usedAt - a.usedAt);
@@ -823,6 +882,13 @@ export function createBrowserEngine({
     async function closeTab(args) {
       const { tab, error } = await groupTab(args.tab_id);
       if (error) return error;
+      // The person's tab stays open: Limova only lets go of it.
+      if (await isHandedTab(tab.id, [productKey])) {
+        handedTabs.delete(tab.id);
+        await saveHandedTabs();
+        latestSnapshots.delete(tab.id);
+        return ok({ closed: false, released: true });
+      }
       await chromeApi.tabs.remove(tab.id).catch(() => {});
       latestSnapshots.delete(tab.id);
       return ok({ closed: true });
@@ -1420,7 +1486,7 @@ export function createBrowserEngine({
       let waited = 0;
       if (recent.length >= scrollBurst.max) {
         waited = Math.max(0, scrollBurst.windowMs - (now() - recent[0]));
-        if (waited > 0 && !signal?.aborted) await sleep(waited);
+        if (waited > 0 && !signal?.aborted) await untilStopped(sleep(waited), signal).catch(() => {});
         recent.shift();
       }
       recent.push(now());
@@ -1439,10 +1505,12 @@ export function createBrowserEngine({
       if (!eligible || !(await trustedInput.ensure(tab.id))) return synthetic();
       const located = await execute(tab.id, scrollPage, { ...options, locate: true }, frame);
       if (!located.ok || !located.result?.ok || !located.result.locate) return { ...located, input: 'synthetic' };
+      const sentBefore = trustedInput.actedCount?.(tab.id) ?? 0;
       try {
-        await trustedInput.wheel(tab.id, located.result.locate, located.result.delta_y);
+        await trustedInput.wheel(tab.id, await toScreenPoint(tab.id, located.result.locate), located.result.delta_y);
       } catch {
-        return synthetic();
+        // A notch already scrolled: scrolling again by page events would go twice as far.
+        if ((trustedInput.actedCount?.(tab.id) ?? 0) === sentBefore) return synthetic();
       }
       await sleep(SCROLL_SETTLE_MS);
       const read = await execute(tab.id, scrollReadback, {}, frame);
@@ -1932,8 +2000,9 @@ export function createBrowserEngine({
         if (step.action === 'key') {
           const refusal = keyRefusal(step.key, element);
           if (refusal) return { error: stepError(index, refusal) };
-          readings.push(localReading(item => classifyKey(step.key, item), element));
-          steps.push({ ...step, element, frame: inspected.frame, local: inspected.local });
+          const keyReading = localReading(item => classifyKey(step.key, item), element);
+          readings.push(keyReading);
+          steps.push({ ...step, element, frame: inspected.frame, local: inspected.local, reading: keyReading });
           continue;
         }
         if (step.action === 'fill') {
@@ -1952,8 +2021,9 @@ export function createBrowserEngine({
             return { error: stepError(index, toolError('blocked_site', 'This form sends to a site Limova does not act on.')) };
           }
         }
-        readings.push(localReading(item => classifyAction(step.action === 'click' ? 'browser.click' : 'browser.fill', item), element));
-        steps.push({ ...step, element, frame: inspected.frame, local: inspected.local });
+        const reading = localReading(item => classifyAction(step.action === 'click' ? 'browser.click' : 'browser.fill', item), element);
+        readings.push(reading);
+        steps.push({ ...step, element, frame: inspected.frame, local: inspected.local, reading });
       }
       const local = strictestOf(readings);
       // The element the approval window names: the riskiest step, else the last one with an element.
@@ -2003,6 +2073,17 @@ export function createBrowserEngine({
         if (step.frame || !step.element) return null;
         const same = elements.filter(item => !item.frame && item.role === step.element.role && item.name === step.element.name);
         if (same.length !== 1) return null;
+        // The person approved the old control: the new one is read again, and a stricter
+        // reading (now inside a payment form, an external form) asks again (DEL-2348 review).
+        if (step.reading) {
+          const inspected = await inspectElement(tab, read.data.snapshot_id, same[0].id);
+          if (inspected.error) return null;
+          const fresh = step.action === 'key'
+            ? localReading(item => classifyKey(step.key, item), inspected.element)
+            : localReading(item => classifyAction(step.action === 'click' ? 'browser.click' : 'browser.fill', item), inspected.element);
+          const stricter = strictestOf([step.reading, fresh]);
+          if (stricter.risk !== step.reading.risk || stricter.reason !== step.reading.reason) return { stricter: true };
+        }
         // The agent's id stays in the step result; only the live element changes.
         mapped.push({ ...step, local: same[0].id });
       }
@@ -2106,6 +2187,10 @@ export function createBrowserEngine({
             retried = true;
             remapped = true;
             const fresh = await remapSteps(tab, steps.slice(index), signal);
+            if (fresh?.stricter) {
+              results.push(stepResult(step, { ok: false, error: { code: 'approval_stale', message: 'This control changed since the approval and now reads as riskier. Ask again.' } }));
+              break;
+            }
             if (fresh) {
               snapshotId = fresh.snapshotId;
               steps.splice(index, steps.length - index, ...fresh.steps);
@@ -2197,7 +2282,15 @@ export function createBrowserEngine({
       if (typeof expectedUrl === 'string' && safeUrl(tab.url) !== safeUrl(expectedUrl)) {
         return toolError('stale_snapshot', 'The tab changed page while the person decided. Ask for it again.');
       }
-      await addToGroup(tab.id, busy);
+      await loadHandedTabs();
+      handedTabs.set(tab.id, productKey);
+      await saveHandedTabs();
+      // Grouped only in its own window: a group living in another window (Limova's) would
+      // move the person's tab out of theirs.
+      const groupId = await currentGroupId();
+      const group = groupId === null ? null : await chromeApi.tabGroups.get(groupId).catch(() => null);
+      if (!group || group.windowId === tab.windowId) await addToGroup(tab.id, busy);
+      else announceAgentTab(tab.id, productKey);
       const fresh = await chromeApi.tabs.get(tab.id).catch(() => tab);
       return ok({ tab: toTab(fresh) });
     }
@@ -2232,5 +2325,10 @@ export function createBrowserEngine({
     };
   }
 
-  return { forProduct, isAgentTab };
+  // The connection went away: Chrome's debugging bar goes at once.
+  function releaseInput() {
+    return Promise.resolve(trustedInput?.detachAll?.()).catch(() => {});
+  }
+
+  return { forProduct, isAgentTab, releaseInput };
 }

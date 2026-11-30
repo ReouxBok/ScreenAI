@@ -181,8 +181,11 @@ export function classifyKey(key, element) {
   if (!element || !ACTIVATING_KEYS.includes(key)) return { risk: 'write', reason: null };
   const clicks = KEY_CLICK_ROLES.includes(element.role) || ['button', 'a', 'summary'].includes(element.tag) || element.submits;
   if (key === 'Enter' && element.editable && !element.multiline && element.is_search === true) {
-    // Enter in a search field runs the search (DEL-2348): a write, unless its form pays.
-    const reason = element.form ? strongestReason(formReason(element.form) === 'pay' ? 'pay' : null) : null;
+    // Enter in a search field runs the search (DEL-2348): read like submitting its form,
+    // so a search sent to another site or on an account page keeps its reason (review).
+    const page = element.page || {};
+    const pathReason = ACCOUNT_PATH.test(page.path || '') ? 'account' : PAY_PATH.test(page.path || '') ? 'pay' : null;
+    const reason = strongestReason(element.form ? formReason(element.form) : null, pathReason);
     return reason ? { risk: 'risky', reason } : { risk: 'write', reason: null };
   }
   if (key === 'Enter' && element.editable && !element.multiline && (element.in_form || element.form)) {

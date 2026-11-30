@@ -40,7 +40,7 @@ Destinataire : l’API Limova (`api.new.limova.ai`, ou `api.staging.new.limova.a
 - le nombre d’autres onglets ouverts, et ce que la page affiche après une action (alertes et messages de statut, au plus 5 lignes) ;
 - pour un fichier qu’une action de l’agent a téléchargé : son nom (sans le chemin), sa taille et son état (en cours, terminé, interrompu), 5 fichiers au plus, jamais son contenu.
 
-Jamais envoyé : les valeurs des champs, les mots de passe, numéros de carte et codes (l’extension refuse de les saisir), les cookies, les onglets hors du groupe. Un fichier que l’agent dépose dans un champ de fichier vient du serveur, jamais du disque, et n’est ni stocké ni renvoyé.
+Jamais envoyé : les valeurs des champs (seule exception : après le choix d’un jour dans un calendrier, la date que le champ de date affiche, renvoyée dans `value_after` pour vérifier qu’elle est prise ; jamais un champ sensible), les mots de passe, numéros de carte et codes (l’extension refuse de les saisir), les cookies, les onglets hors du groupe. Un fichier que l’agent dépose dans un champ de fichier vient du serveur, jamais du disque, et n’est ni stocké ni renvoyé.
 
 **Le pointeur.** Avant chaque action, un pointeur aux couleurs de Limova glisse jusqu’à l’élément et l’entoure. Il est dessiné dans la page (calque fermé qui ne prend aucun clic), n’apparaît jamais sur un champ de mot de passe, de carte ou de code, ni dans une capture envoyée au serveur, et disparaît dès « Tout arrêter ». Il n’envoie rien.
 

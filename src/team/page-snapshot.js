@@ -923,11 +923,21 @@ export function pageSnapshot(options) {
         if (!CAPTCHA_FRAME_HOST.test(url.hostname) && !recaptcha) continue;
         // reCAPTCHA v3's badge is a corner logo, not a check to pass.
         if (frame.closest('.grecaptcha-badge')) continue;
+        // A Cloudflare Turnstile widget sits in many ordinary forms and usually passes by
+        // itself: it blocks only while its answer is still empty (DEL-2348 review).
+        if (/(?:^|\.)challenges\.cloudflare\.com$/i.test(url.hostname) && turnstilePassed(frame)) continue;
         const rect = frame.getBoundingClientRect();
         if (rect.width >= 60 && rect.height >= 20 && isRendered(frame)) return 'captcha';
       }
-      if (document.querySelector('#challenge-form, #challenge-running, [name="cf-turnstile-response"], .cf-turnstile')) return 'captcha';
+      // Cloudflare's « Just a moment » page itself.
+      if (document.querySelector('#challenge-form, #challenge-running')) return 'captcha';
       return null;
+    }
+
+    function turnstilePassed(frame) {
+      const widget = frame.closest('.cf-turnstile') || frame.parentElement;
+      const response = widget?.querySelector?.('[name="cf-turnstile-response"]') || document.querySelector('[name="cf-turnstile-response"]');
+      return Boolean(response && String(response.value || '').length > 0);
     }
 
     function primaryScrollContainer() {

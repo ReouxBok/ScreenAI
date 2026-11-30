@@ -53,6 +53,8 @@ export const TRUSTED_KEYS = Object.freeze({
 });
 
 const SHIFT_MODIFIER = 8;
+// The commands that act on the page (a mouse move alone does not).
+const ACTING = new Set(['Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText']);
 
 function between(random, min, max) {
   return Math.round(min + (max - min) * random());
@@ -149,13 +151,37 @@ export function createTrustedInput({
     } catch {
       return false;
     }
-    attached.set(tabId, { timer: null, pointer: null });
+    attached.set(tabId, { timer: null, pointer: null, acted: 0, fresh: true });
     scheduleDetach(tabId);
     return true;
   }
 
+  // Each command pushes the idle detach back, so a long typing never loses the debugger
+  // halfway (DEL-2348 review: the bar used to go at 10 s, mid-text). Input that acts on
+  // the page (a press, a key, text, a wheel notch) is counted, so the engine knows
+  // whether anything went out before a failure.
   async function send(tabId, method, params) {
-    return debuggerApi.sendCommand({ tabId }, method, params);
+    scheduleDetach(tabId);
+    const result = await debuggerApi.sendCommand({ tabId }, method, params);
+    if (ACTING.has(method) && params?.type !== 'mouseMoved') {
+      const entry = attached.get(tabId);
+      if (entry) entry.acted += 1;
+    }
+    return result;
+  }
+
+  // How many acting inputs went to this tab so far (compare before and after a step).
+  function actedCount(tabId) {
+    return attached.get(tabId)?.acted ?? 0;
+  }
+
+  // True once, right after a new attach: Chrome shows its bar then, and the page's
+  // viewport may still be resizing.
+  function takeFreshAttach(tabId) {
+    const entry = attached.get(tabId);
+    if (!entry?.fresh) return false;
+    entry.fresh = false;
+    return true;
   }
 
   async function mouse(tabId, type, point, extra = {}) {
@@ -179,11 +205,13 @@ export function createTrustedInput({
   }
 
   // Text into the focused field, one character at a time (autocomplete fields react to
-  // each), each a trusted keydown/input/keyup through Chrome's own text input.
+  // each), each a trusted keydown/input/keyup through Chrome's own text input. A line
+  // break is inserted as text, never pressed as Enter: Enter would submit a form or send
+  // a chat message, which a fill was never approved for (DEL-2348 review).
   async function type(tabId, text) {
     for (const char of Array.from(String(text))) {
-      if (char === '\n') {
-        await key(tabId, 'Enter');
+      if (char === '\n' || char === '\r') {
+        await send(tabId, 'Input.insertText', { text: '\n' });
       } else {
         await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', key: char, text: char, unmodifiedText: char });
         await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: char });
@@ -237,9 +265,10 @@ export function createTrustedInput({
     return attached.has(tabId);
   }
 
+  // The connection went away (Déconnecter, replaced): Chrome's bar goes at once.
   async function detachAll() {
     await Promise.all([...attached.keys()].map(detach));
   }
 
-  return { available, ensure, click, type, insert, selectAll, key, wheel, detach, detachAll, isAttached };
+  return { available, ensure, click, type, insert, selectAll, key, wheel, detachAll, isAttached, actedCount, takeFreshAttach };
 }

@@ -796,9 +796,13 @@ export function performPageAction(options) {
         // through Chrome; the verification compares what the page kept.
         const point = options?.locate && !format ? locatePoint(el) : null;
         if (point) {
+          // A one-line field drops line breaks (the browser's value sanitization), so the
+          // text Chrome types never holds one: no Enter, no submission (DEL-2348 review).
+          const multiline = el instanceof HTMLTextAreaElement;
+          const typed = multiline ? String(value ?? '') : String(value ?? '').replace(/[\r\n]/g, '');
           const watching = globalThis.__limovaBrowserWatch;
-          if (watching) watching.expected = { el, value };
-          return { ok: true, locate: point, replace: String(el.value || '').length > 0 };
+          if (watching) watching.expected = { el, value: typed };
+          return { ok: true, locate: point, replace: String(el.value || '').length > 0, multiline, text: typed };
         }
         const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -965,8 +969,17 @@ export function collectPageVerification(options) {
   const valueAfter = [];
   // A field drawn as a button shows its value next to it, through the elements that
   // label it (Air France: « Dates de voyage » + « janv. 15 - janv. 22 »), not as text.
+  // A typed field's value is read only when it is a date: a date input, or a calendar's
+  // own field showing a date (digits and separators). Any other value stays in the page
+  // (PRIVACY.md, DEL-2348 review).
+  const DATE_TYPES = new Set(['date', 'datetime-local', 'month', 'week', 'time']);
+  const DATE_LIKE = /^(?=.*\d)[\d\s/.,:\-–a-zà-ÿ]{4,40}$/i;
   const shownValueOf = field => {
-    if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) return field.value;
+    if (field instanceof HTMLTextAreaElement) return '';
+    if (field instanceof HTMLInputElement) {
+      const value = String(field.value || '');
+      return DATE_TYPES.has(kit.inputType(field)) || DATE_LIKE.test(value.trim()) ? value : '';
+    }
     const own = kit.visibleText(field);
     if (own) return own;
     const parts = (field.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
