@@ -302,7 +302,7 @@ export function createTeamController({
         resolve(toolError('taken_over', 'The person is driving the browser. Ask them to hand back with « Rendre la main ».'));
       }, Math.max(0, deadlineOf(call, kind) - now()));
       held.push(item);
-      ctx.progress?.('taken_over');
+      if (state.control === 'owner') ctx.progress?.('taken_over');
       busyChanged();
     });
   }
@@ -341,7 +341,13 @@ export function createTeamController({
   async function handleCall(call, ctx = {}) {
     if (!toolKind(call.tool)) return toolError('unsupported', `This version does not know ${String(call.tool).slice(0, 60)}.`);
     if (state.paused) return toolError('paused', 'Limova is paused in this browser.');
-    if (state.control === 'owner') return hold(call, ctx);
+    // While held calls are being drained (or still wait), a new call queues behind them
+    // so nothing runs alongside or before them.
+    if (state.control === 'owner' || draining || held.length) {
+      const pending = hold(call, ctx);
+      if (state.control !== 'owner' && !draining) drainHeld();
+      return pending;
+    }
     return run(call, ctx);
   }
 

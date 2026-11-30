@@ -64,7 +64,7 @@ function normalizeText(value) {
 
 // Vocabularies match whole words of the normalised name (French, English, Spanish).
 const VOCABULARY = [
-  ['account', /\b(?:mot(?:s)? de passe|password|passwort|contrasena|change(?:r)? (?:d |l |mon |votre |your |the )?(?:e ?mail|adresse e ?mail|email address)|modifier (?:l |mon |votre )?(?:adresse )?e ?mail|securite|security|seguridad|2fa|mfa|double authentification|two factor|authentification a deux facteurs|supprimer (?:mon |le |votre |ce )?compte|delete (?:my |your |the )?account|close (?:my |your )?account|fermer (?:mon |le |votre )?compte|eliminar (?:mi )?cuenta|facturation|billing|facturacion|moyen(?:s)? de paiement|payment method(?:s)?|metodo de pago)\b/],
+  ['account', /\b(?:mot(?:s)? de passe|password|passwort|contrasena|change(?:r)? (?:d |l |mon |votre |your |the )?(?:e ?mail|adresse e ?mail|email address)|modifier (?:l |mon |votre )?(?:adresse )?e ?mail|securite|security|seguridad|2fa|mfa|double authentification|two factor|authentification a deux facteurs|supprimer (?:mon |le |votre |ce )?compte|delete (?:my |your |the )?account|close (?:my |your )?account|fermer (?:mon |le |votre )?compte|eliminar (?:mi )?cuenta|facturation|billing|facturacion|moyen(?:s)? de paiement|payment method(?:s)?|metodo(?:s)? de pago)\b/],
   ['pay', /\b(?:payer|paiement|payment|pay|pay now|pagar|pago|acheter|achat|buy|buy now|purchase|comprar|commander|passer (?:la |ma )?commande|place (?:my |the |your )?order|valider (?:la |ma )?commande|confirmer (?:l )?achat|confirm (?:purchase|payment|order)|checkout|check out|finaliser (?:la |ma )?commande|faire un don|donate|souscrire|regler)\b/],
   ['delete', /\b(?:supprimer|suppression|delete|remove|effacer|erase|eliminar|borrar|retirer|vider|empty trash|corbeille|trash|discard)\b/],
   ['publish', /\b(?:publier|publication|publish|post|poster|tweet|tweeter|publicar|partager|share|compartir|mettre en ligne|go live|commenter|repost|reposter)\b/],
@@ -76,7 +76,7 @@ const ACCOUNT_PATH = /\/(?:password|mot-de-passe|security|securite|billing|factu
 const PAY_PATH = /\/(?:checkout|paiement|payment|pay|cart\/checkout|commande\/paiement)(?:\/|$)/i;
 
 // « moyen de paiement » names a setting, not a payment: it alone stays `account`.
-const PAYMENT_METHOD_WORDS = /\b(?:moyen(?:s)? de paiement|payment method(?:s)?|metodo de pago)\b/g;
+const PAYMENT_METHOD_WORDS = /\b(?:moyen(?:s)? de paiement|payment method(?:s)?|metodo(?:s)? de pago)\b/g;
 
 export function reasonFromName(name) {
   const text = normalizeText(name);
@@ -90,10 +90,12 @@ export function reasonFromName(name) {
 }
 
 // What a generated name (DEL-2348) says about the control itself: its kind and the
-// page's hint, never the « (where) » part, which is the row or section text around it.
+// page's hint (`own_name`, built by the page before the « (where) » part is added),
+// never the row or section text around it. Without `own_name` the whole name is read,
+// which can only make the reading stricter.
 function classifiedName(element = {}) {
-  const name = String(element.name ?? '');
-  return element.generated_name === true ? name.replace(/\s*\([^()]*\)\s*$/, '') : name;
+  if (element.generated_name === true && typeof element.own_name === 'string') return element.own_name;
+  return String(element.name ?? '');
 }
 
 function strongestReason(...reasons) {

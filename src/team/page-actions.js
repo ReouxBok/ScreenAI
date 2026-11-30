@@ -718,15 +718,18 @@ export function collectPageVerification(options) {
     return style.display !== 'none' && style.visibility !== 'hidden';
   }
   const watch = globalThis.__limovaBrowserWatch || null;
-  // At most this many shown message regions are read (hidden ones cost nothing).
+  // At most this many shown message regions are read, and at most this many regions
+  // are looked at in all (each hidden one still costs a visibility check).
   const MESSAGE_REGIONS_MAX = 120;
+  const MESSAGE_REGIONS_VISITED_MAX = 2000;
   // DEL-2348: only what the page said after the action. A message already there before
   // (a badge count, an old banner) is not the page answering; neither is a bare number.
   const fresh = [];
   let scanned = 0;
+  let visited = 0;
   for (const node of document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="status"], [aria-live]:not([aria-live="off"]), output')) {
-    // The shown regions only count against the scan budget.
-    if (fresh.length >= 5 || scanned >= MESSAGE_REGIONS_MAX) break;
+    if (fresh.length >= 5 || scanned >= MESSAGE_REGIONS_MAX || visited >= MESSAGE_REGIONS_VISITED_MAX) break;
+    visited += 1;
     if (!shown(node)) continue;
     scanned += 1;
     const text = clean(typeof node.innerText === 'string' ? node.innerText : node.textContent, 200);

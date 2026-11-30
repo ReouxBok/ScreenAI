@@ -66,7 +66,7 @@ const VERIFY_FIRST_CHECK_MS = 120;
 const VERIFY_POLL_MS = 100;
 const VERIFY_MIN_MS = 350;
 // DEL-2348: a page that keeps animating is not answering; 1.5 s is enough to see it react.
-const VERIFY_MAX_MS = 1_500;
+export const VERIFY_MAX_MS = 1_500;
 const VERIFY_QUIET_MS = 300;
 const LOAD_POLL_FALLBACK_MS = 500;
 const BATCH_NAVIGATION_PEEK_MS = 120;
@@ -527,24 +527,41 @@ export function createBrowserEngine({
       const windowId = await targetWindowId();
       // A link that is a file downloads instead of opening a page: report it too.
       const watch = watchNewTabs(null);
-      const created = await chromeApi.tabs.create({
-        url: verdict.url.href,
-        active: args.active === true,
-        ...(windowId !== undefined ? { windowId } : {})
-      });
-      await addToGroup(created.id, busy);
-      const loaded = await waitForLoad(created.id, OPEN_TAB_WAIT_MS, signal);
-      const usable = loaded && !pageError(loaded) ? await waitUntilUsable(created.id, signal) : true;
-      const downloads = await settledDownloads(watch, signal);
-      watch.stop();
-      if (isCancelled(signal)) return toolError('paused', 'Stopped.');
-      const fresh = await chromeApi.tabs.get(created.id).catch(() => loaded || created);
-      return ok({
-        tab: toTab(fresh || loaded || created),
-        ...(usable ? {} : { loading: true }),
-        ...(downloads.length ? { downloads } : {}),
-        ...(watch.omitted ? { downloads_omitted: watch.omitted } : {})
-      });
+      try {
+        const created = await chromeApi.tabs.create({
+          url: verdict.url.href,
+          active: args.active === true,
+          ...(windowId !== undefined ? { windowId } : {})
+        });
+        // Chrome closes a tab opened only to download a file: report the file.
+        const grouped = await addToGroup(created.id, busy).then(() => true, () => false);
+        const alive = grouped || Boolean(await chromeApi.tabs.get(created.id).catch(() => null));
+        if (!alive) {
+          const downloads = await settledDownloads(watch, signal);
+          if (isCancelled(signal)) return toolError('paused', 'Stopped.');
+          if (!downloads.length) return toolError('tab_not_found', 'This tab was closed before it could be used.');
+          return ok({
+            tab: toTab(created),
+            tab_closed: true,
+            downloads,
+            ...(watch.omitted ? { downloads_omitted: watch.omitted } : {})
+          });
+        }
+        if (!grouped) await addToGroup(created.id, busy);
+        const loaded = await waitForLoad(created.id, OPEN_TAB_WAIT_MS, signal);
+        const usable = loaded && !pageError(loaded) ? await waitUntilUsable(created.id, signal) : true;
+        const downloads = await settledDownloads(watch, signal);
+        if (isCancelled(signal)) return toolError('paused', 'Stopped.');
+        const fresh = await chromeApi.tabs.get(created.id).catch(() => loaded || created);
+        return ok({
+          tab: toTab(fresh || loaded || created),
+          ...(usable ? {} : { loading: true }),
+          ...(downloads.length ? { downloads } : {}),
+          ...(watch.omitted ? { downloads_omitted: watch.omitted } : {})
+        });
+      } finally {
+        watch.stop();
+      }
     }
 
     async function closeTab(args) {
@@ -664,7 +681,7 @@ export function createBrowserEngine({
         // Label, placeholder, nearby text and hints help the agent tell elements apart.
         // Never a value.
         Object.assign(entry, descriptorFieldsOf(item));
-        const hint = riskHint({ name: item.name, generated_name: item.generated_name === true, role: item.role, submits: item.submits, form: formsById.get(item.form) });
+        const hint = riskHint({ name: item.name, generated_name: item.generated_name === true, own_name: item.own_name, role: item.role, submits: item.submits, form: formsById.get(item.form) });
         if (hint) entry.risk_hint = hint;
         return entry;
       });

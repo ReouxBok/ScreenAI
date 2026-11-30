@@ -71,10 +71,11 @@ describe('validate-package.mjs', () => {
     expect(run.status).toBe(0);
   };
 
-  it('keeps the store manifest exactly Charly\'s: no tab groups, no alarms, no Limova api, nothing web-accessible', () => {
+  it('keeps the store manifest exactly Charly\'s: no tab groups, no alarms, no downloads, no Limova api, nothing web-accessible', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
     expect(manifest.permissions).not.toContain('tabGroups');
     expect(manifest.permissions).not.toContain('alarms');
+    expect(manifest.permissions).not.toContain('downloads');
     expect(manifest.minimum_chrome_version).toBe('114');
     expect(manifest.content_security_policy.extension_pages).not.toContain('api.new.limova.ai');
     expect(manifest.web_accessible_resources).toBeUndefined();
@@ -84,6 +85,13 @@ describe('validate-package.mjs', () => {
     const run = validate();
     expect(run.status).toBe(1);
     expect(run.output).toContain('A build without the Limova product must not reach the Limova api');
+  });
+
+  it('refuses a store manifest that asks for downloads', () => {
+    editManifest(next => { next.permissions = [...next.permissions, 'downloads']; });
+    const run = validate();
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('permissions must stay least-privilege');
   });
 
   it('refuses a build with the « Limova » product unless --test-build or --local is given', () => {

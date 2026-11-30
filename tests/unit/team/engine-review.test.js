@@ -13,6 +13,7 @@ import { createConnectionStore, fetchDeviceOwner, revokeConnection } from '../..
 import { createPairing, PAIRING_SESSION_KEY } from '../../../src/team/pairing.js';
 import { createBrowserEngine } from '../../../src/team/browser-engine.js';
 import * as snapshotFunctions from '../../../src/team/page-snapshot.js';
+import { collectPageVerification } from '../../../src/team/page-actions.js';
 import { createChromeFake, installLayout, resetIsolatedWorld, steppingClock, LIMOVA_PRODUCT } from './helpers.js';
 
 // DEL-2348: the review of the engine-only PR. Each test fails on f2211958.
@@ -36,18 +37,24 @@ describe('a payment always wins over any other reading', () => {
     expect(reasonFromName('Payer et enregistrer le moyen de paiement')).toBe('pay');
     expect(reasonFromName('Ajouter un moyen de paiement')).toBe('account');
   });
+
+  it('« Métodos de pago » is a setting like « Método de pago », not a payment', () => {
+    expect(reasonFromName('Métodos de pago')).toBe('account');
+    expect(reasonFromName('Método de pago')).toBe('account');
+    expect(reasonFromName('Pagar ahora')).toBe('pay');
+  });
 });
 
 describe('a generated name is judged on its kind and hint, never on the text around it', () => {
   it('a row checkbox named after « Paiement fournisseur Orange » is not a payment', () => {
-    const reading = classifyAction('browser.click', { name: 'case à cocher (Paiement fournisseur Orange)', generated_name: true, role: 'checkbox', page: { path: '/' } });
+    const reading = classifyAction('browser.click', { name: 'case à cocher (Paiement fournisseur Orange)', generated_name: true, own_name: 'case à cocher', role: 'checkbox', page: { path: '/' } });
     expect(reading).toEqual({ risk: 'write', reason: null });
   });
 
   it('an icon button in a « Facturation » section is not an account change; its own hint still counts', () => {
-    expect(classifyAction('browser.click', { name: 'bouton icône « more » (Facturation)', generated_name: true, role: 'button', page: { path: '/' } }))
+    expect(classifyAction('browser.click', { name: 'bouton icône « more » (Facturation)', generated_name: true, own_name: 'bouton icône « more »', role: 'button', page: { path: '/' } }))
       .toEqual({ risk: 'write', reason: null });
-    expect(classifyAction('browser.click', { name: 'bouton icône « trash » (Factures)', generated_name: true, role: 'button', page: { path: '/' } }).reason)
+    expect(classifyAction('browser.click', { name: 'bouton icône « trash » (Factures)', generated_name: true, own_name: 'bouton icône « trash »', role: 'button', page: { path: '/' } }).reason)
       .toBe('delete');
     // A real name keeps its words.
     expect(classifyAction('browser.click', { name: 'Paiement fournisseur', role: 'button', page: { path: '/' } }).reason).toBe('pay');
@@ -113,6 +120,34 @@ describe('taking over and handing back', () => {
     }
     await Promise.all([first, second]);
     expect(most).toBe(1);
+  });
+
+  it('a new call made while held calls are drained waits behind them', async () => {
+    const order = [];
+    const releases = [];
+    let active = 0;
+    let most = 0;
+    const runRead = vi.fn((tool, args) => new Promise(resolve => {
+      active += 1;
+      most = Math.max(most, active);
+      order.push(args.tab_id);
+      releases.push(() => { active -= 1; resolve({ ok: true, data: {} }); });
+    }));
+    const { controller } = controllerSetup({ runRead });
+    controller.takeOver();
+    const first = controller.handleCall(call('browser.read_page', { tab_id: 1 }));
+    const second = controller.handleCall(call('browser.read_page', { tab_id: 2 }));
+    controller.handBack();
+    await tick();
+    const third = controller.handleCall(call('browser.read_page', { tab_id: 3 }));
+    await tick();
+    while (releases.length) {
+      releases.shift()();
+      await tick();
+    }
+    await Promise.all([first, second, third]);
+    expect(most).toBe(1);
+    expect(order).toEqual([1, 2, 3]);
   });
 
   it('stops an action already running when the person takes over', async () => {
@@ -279,6 +314,46 @@ describe('the engine on a live page', () => {
     const result = await browser.openTab({ url: 'https://app.example/facture.pdf' });
     expect(result.ok).toBe(true);
     expect(result.data.downloads).toEqual([{ filename: 'facture.pdf', size: 300, state: 'complete' }]);
+  });
+
+  it('open_tab reports the file when Chrome closes a download-only tab, and stops watching', async () => {
+    document.body.innerHTML = '<main><button>Ok</button></main>';
+    const { chromeApi, browser } = engineSetup();
+    const create = chromeApi.tabs.create;
+    chromeApi.tabs.create = vi.fn(async options => {
+      const tab = await create(options);
+      chromeApi.downloads.onCreated.fire({ id: 11, filename: '/tmp/releve.csv', state: 'complete', fileSize: 42 });
+      chromeApi._tabs.delete(tab.id);
+      return tab;
+    });
+    const result = await browser.openTab({ url: 'https://app.example/releve.csv' });
+    expect(result.ok).toBe(true);
+    expect(result.data.tab_closed).toBe(true);
+    expect(result.data.downloads).toEqual([{ filename: 'releve.csv', size: 42, state: 'complete' }]);
+    expect(chromeApi.downloads.onCreated.size).toBe(0);
+    expect(chromeApi.downloads.onChanged.size).toBe(0);
+  });
+
+  it('open_tab stops watching downloads when opening the tab fails', async () => {
+    document.body.innerHTML = '<main><button>Ok</button></main>';
+    const { chromeApi, browser } = engineSetup();
+    chromeApi.tabs.create = vi.fn(async () => { throw new Error('No window'); });
+    await browser.openTab({ url: 'https://app.example/' }).catch(() => null);
+    expect(chromeApi.downloads.onCreated.size).toBe(0);
+    expect(chromeApi.downloads.onChanged.size).toBe(0);
+  });
+
+  it('looks at a bounded number of message regions, hidden ones included', () => {
+    document.body.innerHTML = `<main>${'<div role="status" hidden>x</div>'.repeat(3000)}</main>`;
+    const seen = vi.fn(() => false);
+    const original = Element.prototype.checkVisibility;
+    Element.prototype.checkVisibility = seen;
+    try {
+      collectPageVerification({});
+    } finally {
+      Element.prototype.checkVisibility = original;
+    }
+    expect(seen.mock.calls.length).toBeLessThanOrEqual(2000);
   });
 
   it('does not wait for controls on a document that is not a web page', async () => {

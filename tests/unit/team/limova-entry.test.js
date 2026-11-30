@@ -183,6 +183,57 @@ describe('« Connecter Limova à Chrome » in Charly’s menu (DEL-2348)', () =>
     expect(item().hidden).toBe(true);
   });
 
+  it('adds no menu divider of its own until the « Limova » product is known', async () => {
+    const divider = () => document.getElementById('limovaMenuDivider');
+    const visibleDividers = () => [...document.querySelectorAll('#headerMenu .menu-divider')].filter(node => !node.hidden).length;
+    const before = visibleDividers();
+    expect(divider().hidden).toBe(true);
+    products = [];
+    await load();
+    expect(divider().hidden).toBe(true);
+    expect(visibleDividers()).toBe(before);
+    stateListener({ type: 'TEAM_STATE', state: { products: [LIMOVA(null)] } });
+    expect(divider().hidden).toBe(false);
+  });
+
+  it('replaced by another Chrome: keeps « Déconnecter » and offers « Reconnecter » as its own item', async () => {
+    const reconnect = () => document.getElementById('limovaReconnectBtn');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    products = [LIMOVA(CONNECTED({ status: 'replaced' }))];
+    await load();
+    expect(label()).toBe('Déconnecter Limova de Chrome');
+    expect(status().textContent).toBe('Utilisé par un autre Chrome');
+    expect(reconnect().hidden).toBe(false);
+
+    reconnect().click();
+    await flush();
+    expect(sent('TEAM_RECONNECT')).toEqual([{ type: 'TEAM_RECONNECT', productId: 'limova' }]);
+    expect(confirm).not.toHaveBeenCalled();
+
+    item().click();
+    await flush();
+    expect(sent('TEAM_DISCONNECT')).toEqual([{ type: 'TEAM_DISCONNECT', productId: 'limova' }]);
+  });
+
+  it('a reconnection that fails says so under the item', async () => {
+    products = [LIMOVA(CONNECTED({ status: 'replaced' }))];
+    chromeMock.runtime.sendMessage = vi.fn(async message => {
+      if (message.type === 'TEAM_GET_STATE') return { ok: true, state: { products } };
+      return { ok: false, error: 'not_connected' };
+    });
+    await load();
+    document.getElementById('limovaReconnectBtn').click();
+    await flush();
+    expect(status().hidden).toBe(false);
+    expect(status().textContent).toBe('La reconnexion n’a pas abouti. Réessaie.');
+  });
+
+  it('the reconnect item stays hidden while the connection is not replaced', async () => {
+    products = [LIMOVA(CONNECTED())];
+    await load();
+    expect(document.getElementById('limovaReconnectBtn').hidden).toBe(true);
+  });
+
   it('the banner shows while Limova drives Chrome, offers « Prendre la main » and « Tout arrêter »', async () => {
     products = [LIMOVA(CONNECTED({ running: 1 }))];
     await load();

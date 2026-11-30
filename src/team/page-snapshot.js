@@ -411,6 +411,12 @@ export function pageSnapshot(options) {
     // around it: « case à cocher (en-tête du tableau) », « bouton icône « more » (Factures) ».
     // Never a value. The same element gets the same name at read time and at action time.
     function generatedNameOf(el) {
+      return generatedPartsOf(el).name;
+    }
+
+    // The generated name, and its own part (kind and hint, without the « (where) » text
+    // around it), which is what the extension's risk reading judges.
+    function generatedPartsOf(el) {
       const box = shownBoxOf(el);
       let hint = iconHintOf(el);
       if (!hint && box !== el) hint = clean(box.getAttribute?.('aria-label') || box.getAttribute?.('title') || textWithoutControls(box), 60);
@@ -424,7 +430,8 @@ export function pageSnapshot(options) {
         where = cell ? clean(headingText(cell), 50) : '';
       }
       if (!where) where = clean(nearbyOf(el) || LANDMARK_WORDS[landmarkOf(el)] || '', 50);
-      return clean(`${kindOf(el)}${hint ? ` « ${hint} »` : ''}${where ? ` (${where})` : ''}`, 120);
+      const own = `${kindOf(el)}${hint ? ` « ${hint} »` : ''}`;
+      return { own: clean(own, 120), name: clean(`${own}${where ? ` (${where})` : ''}`, 120) };
     }
 
     // The name read_page gives and every action checks: the accessible name, or a
@@ -463,7 +470,8 @@ export function pageSnapshot(options) {
 
     function describe(el) {
       const accessible = nameOf(el);
-      const name = accessible || generatedNameOf(el);
+      const generated = accessible ? null : generatedPartsOf(el);
+      const name = accessible || generated.name;
       const form = formOf(el);
       const file = isFileInput(el);
       const checkable = isCheckableInput(el);
@@ -474,6 +482,7 @@ export function pageSnapshot(options) {
       return {
         name,
         generated_name: !accessible,
+        own_name: generated ? generated.own : null,
         role: roleOf(el),
         tag: el.tagName.toLowerCase(),
         type: el instanceof HTMLInputElement ? inputType(el) : null,
@@ -785,7 +794,10 @@ export function pageSnapshot(options) {
       // Label, placeholder, nearby, hints. Never a value.
       ...kit.descriptorFields(item.el)
     };
-    if (item.info.generated_name) entry.generated_name = true;
+    if (item.info.generated_name) {
+      entry.generated_name = true;
+      entry.own_name = item.info.own_name;
+    }
     if (revealed.has(item)) entry.revealed = true;
     if (item.info.editable || item.info.is_select || item.info.is_checkable) entry.state = kit.fieldState(item.el);
     if (item.info.is_checkable) entry.checked = item.el.checked === true;

@@ -152,6 +152,51 @@ describe('read_page lists what a person can click (DEL-2348)', () => {
   });
 });
 
+describe('a generated name is judged on the control, not on the row around it (DEL-2348)', () => {
+  let restoreLayout;
+  const LONG_ROW = 'Paiement fournisseur Orange pour la facture numéro 2026-11-0042 du mois';
+  beforeEach(() => {
+    resetIsolatedWorld();
+    history.replaceState(null, '', '/transactions');
+    document.body.innerHTML = `
+      <main><table><tbody>
+        <tr><td><label class="checkbox"><input type="checkbox" id="paren" style="display:none"><span class="box"></span></label></td><td>Paiement fournisseur Orange (SFR)</td></tr>
+        <tr><td><button id="long" data-tooltip="Afficher les détails de cette ligne dans le panneau latéral droit"><svg></svg></button></td><td>${LONG_ROW}</td></tr>
+      </tbody></table></main>`;
+    restoreLayout = installLayout();
+  });
+  afterEach(() => {
+    restoreLayout();
+    resetIsolatedWorld();
+  });
+
+  async function readingOf(browser, data, element) {
+    const prepared = await browser.prepareAction('browser.click', {
+      tab_id: TAB_ID, snapshot_id: data.snapshot_id, element_id: element.id, target: element.name, risk: 'write', risk_reason: null
+    });
+    expect(prepared.plan).toBeTruthy();
+    return prepared.plan.local;
+  }
+
+  it('a row whose text has parentheses does not make its checkbox a payment', async () => {
+    const { browser } = setup();
+    const data = await read(browser);
+    const box = data.elements.find(element => element.role === 'checkbox');
+    expect(box.name).toBe('case à cocher (Paiement fournisseur Orange (SFR))');
+    expect(box.risk_hint).toBeUndefined();
+    expect(await readingOf(browser, data, box)).toEqual({ risk: 'write', reason: null });
+  });
+
+  it('a long generated name cut with « … » does not make its button a payment', async () => {
+    const { browser } = setup();
+    const data = await read(browser);
+    const button = data.elements.find(element => element.name.startsWith('bouton icône'));
+    expect(button.name.endsWith('…')).toBe(true);
+    expect(button.risk_hint).toBeUndefined();
+    expect(await readingOf(browser, data, button)).toEqual({ risk: 'write', reason: null });
+  });
+});
+
 describe('navigation waits for the page to be usable (DEL-2348)', () => {
   let restoreLayout;
   beforeEach(() => {

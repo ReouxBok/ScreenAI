@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { test, expect, LIMOVA_PRODUCT_IN_BUILD } from './fixtures.js';
 import { AGENT_CURSOR_TIMING } from '../../src/team/agent-cursor.js';
+import { VERIFY_MAX_MS } from '../../src/team/browser-engine.js';
 
 // DEL-2348: the « Limova » product (the Limova app's agent) on the device engine, in a
 // real Chromium with the built extension. No Limova server is contacted: the API host
@@ -220,14 +221,17 @@ test.describe('« Limova » in Chrome', () => {
     await expect(site.locator('#out')).toHaveText('Recherche lancée');
     await expect(site.locator('#city')).toHaveValue('Bordeaux');
     // Human pace: travel + ring + press, and typing for the fill, within the bounds
-    // (DEL-2348: about a second before an action, at most).
+    // (DEL-2348: the pointer show before an action is capped at presentTimeoutMs, and
+    // the check after it at VERIFY_MAX_MS; the slack covers the page round trips).
     const timing = AGENT_CURSOR_TIMING;
+    const ROUND_TRIP_SLACK_MS = 1_000;
     expect(acted.clickMs).toBeGreaterThanOrEqual(timing.travelMinMs + timing.highlightMs);
+    expect(acted.clickMs).toBeLessThan(timing.presentTimeoutMs + VERIFY_MAX_MS + ROUND_TRIP_SLACK_MS);
     expect(acted.fillMs).toBeGreaterThanOrEqual(timing.travelMinMs + timing.typingMinMs);
     // The pointer moved through several positions: a glide, not a jump.
     expect(acted.positions.length).toBeGreaterThanOrEqual(3);
     // Reads show no pointer: a read is quicker than the pointer's own minimum.
-    expect(acted.readMs).toBeLessThan(acted.clickMs);
+    expect(acted.readMs).toBeLessThan(timing.travelMinMs + timing.highlightMs);
     expect(acted.sensitive).toBe('sensitive_field');
 
     // In the page: one fixed, zero-size layer that takes no click, outside the body.

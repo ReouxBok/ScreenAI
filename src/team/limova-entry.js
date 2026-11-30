@@ -14,14 +14,14 @@
     offline: 'limovaStatusOffline',
     idle: 'limovaStatusOffline',
     disabled: 'limovaStatusOffline',
-    replaced: 'limovaStatusOffline',
+    replaced: 'limovaStatusReplaced',
     revoked: 'limovaStatusOffline'
   };
   const tr = key => (typeof globalThis.t === 'function' ? globalThis.t(key) : key);
   let connection = null;
   let busy = false;
-  // The last « Connecter » could not start (no pairing tab): said under the item.
-  let failed = false;
+  // The last « Connecter » or « Reconnecter » could not start: said under the item.
+  let failedKey = null;
 
   function send(message) {
     try {
@@ -35,16 +35,23 @@
     const item = document.getElementById('limovaConnectBtn');
     const label = document.getElementById('limovaConnectLabel');
     const status = document.getElementById('limovaConnectStatus');
+    const reconnect = document.getElementById('limovaReconnectBtn');
     if (!item || !label || !status) return;
     // data-i18n keeps the texts right when the language changes (applyTranslations).
-    const replaced = connection?.status === 'replaced';
-    label.dataset.i18n = replaced ? 'limovaReconnect' : connection ? 'limovaDisconnect' : 'limovaConnect';
+    // « Déconnecter » stays offered while another Chrome holds the connection; taking it
+    // back is a separate item.
+    label.dataset.i18n = connection ? 'limovaDisconnect' : 'limovaConnect';
     label.textContent = tr(label.dataset.i18n);
-    status.dataset.i18n = connection ? (STATUS_KEYS[connection.status] || 'limovaStatusOffline') : 'limovaConnectFailed';
-    status.textContent = tr(status.dataset.i18n);
-    status.hidden = !connection && !failed;
+    const statusKey = failedKey || (connection ? (STATUS_KEYS[connection.status] || 'limovaStatusOffline') : null);
+    status.dataset.i18n = statusKey || '';
+    status.textContent = statusKey ? tr(statusKey) : '';
+    status.hidden = !statusKey;
     item.title = connection?.email || '';
     item.disabled = busy;
+    if (reconnect) {
+      reconnect.hidden = item.hidden || connection?.status !== 'replaced';
+      reconnect.disabled = busy;
+    }
   }
 
   // The banner: what Limova is doing in Chrome, and what the person can do about it.
@@ -79,6 +86,8 @@
     // A build without the « Limova » product keeps Charly's menu as it was.
     const item = document.getElementById('limovaConnectBtn');
     if (item) item.hidden = !product;
+    const divider = document.getElementById('limovaMenuDivider');
+    if (divider) divider.hidden = !product;
     connection = product?.connection || null;
     render();
     renderBanner(product);
@@ -89,21 +98,30 @@
     if (response?.ok) apply(response.state);
   }
 
-  async function onClick() {
-    if (busy) return;
-    const reconnecting = connection?.status === 'replaced';
-    const disconnecting = Boolean(connection) && !reconnecting;
-    if (disconnecting && !window.confirm(tr('limovaDisconnectConfirm'))) return;
+  const FAILURE_KEYS = { TEAM_CONNECT: 'limovaConnectFailed', TEAM_RECONNECT: 'limovaReconnectFailed' };
+
+  async function run(type) {
     const headerMenu = document.getElementById('headerMenu');
     if (headerMenu) headerMenu.hidden = true;
     busy = true;
-    failed = false;
+    failedKey = null;
     render();
-    const type = reconnecting ? 'TEAM_RECONNECT' : disconnecting ? 'TEAM_DISCONNECT' : 'TEAM_CONNECT';
     const response = await send({ type, productId: PRODUCT_ID });
-    failed = type === 'TEAM_CONNECT' && !response?.ok;
+    failedKey = response?.ok ? null : FAILURE_KEYS[type] || null;
     busy = false;
     await refresh();
+  }
+
+  async function onClick() {
+    if (busy) return;
+    const disconnecting = Boolean(connection);
+    if (disconnecting && !window.confirm(tr('limovaDisconnectConfirm'))) return;
+    await run(disconnecting ? 'TEAM_DISCONNECT' : 'TEAM_CONNECT');
+  }
+
+  async function onReconnect() {
+    if (busy || connection?.status !== 'replaced') return;
+    await run('TEAM_RECONNECT');
   }
 
   function onStateMessage(message) {
@@ -114,6 +132,7 @@
     const item = document.getElementById('limovaConnectBtn');
     if (!item) return;
     item.addEventListener('click', onClick);
+    document.getElementById('limovaReconnectBtn')?.addEventListener('click', onReconnect);
     chrome.runtime.onMessage.addListener(onStateMessage);
     refresh();
   }
