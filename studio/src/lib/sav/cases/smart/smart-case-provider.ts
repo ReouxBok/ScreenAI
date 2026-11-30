@@ -378,6 +378,20 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       return { result: { status: "failed", uncertain: check.uncertain, diagnostic: { stage: "content", code: "empty_response", networkAttempted: check.sent } }, usage: check.usage };
     }
     if (request.purpose !== "decision") return { result: { status: "failed", uncertain: false, diagnostic: { stage: "preflight", code: "policy_invalid", networkAttempted: false } }, usage: none };
+    const searches: SmartTraceSearch[] = [];
+    const handoffUnreadMail = async (turn: SmartTurnResult | null = null) => {
+      const output: CaseDecisionProposal = {
+        ...smartHandoffProposal(request, { reason: "evidence_inaccessible", note: null,
+          noteText: "Le dernier e-mail n'a pas pu être lu en entier par l'Agent SAV. L'équipe doit vérifier le message complet et reprendre toutes les demandes." }),
+        smartAutonomy: { revision: "sav-smart-autonomy.v2" },
+      };
+      await recordSmartTrace(deps.trace, () => buildSmartCaseTrace({ request, result: turn, proposal: output, searches, at: deps.now() }));
+      return { result: { status: "ok" as const, output }, usage: turn ? smartTurnUsage(turn) : none };
+    };
+    if (autonomy) {
+      const inbound = request.events.findLast(event => event.direction === "customer_inbound" && event.sourceRef.type === "email");
+      if (!inbound || caseCustomerCompleteGmailId(latestMessage) !== inbound.sourceRef.id) return handoffUnreadMail();
+    }
     // Second refusal of the validator for this input: the team, with the refusal codes; no brain, no model call.
     if (!autonomy && request.feedback.length && request.call >= SECOND_REFUSAL_CALL) {
       const output = smartHandoffProposal(request, { reason: "repeated_failure", note: null,
@@ -388,7 +402,6 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const noRepeatOn = autonomy || smartNoRepeatOn(deps.env());
     const input = smartTurnInputFromCase(request, noRepeatOn ? { answeredByLaterMail: true, autonomy } : {}), cap = deps.maxInputBytes();
     if (!input || cap === null) return { result: { status: "failed", uncertain: false, diagnostic: { stage: "preflight", code: input ? "policy_invalid" : "empty_response", networkAttempted: false } }, usage: none };
-    const searches: SmartTraceSearch[] = [];
     const sensitiveParts: SmartSensitiveTransferPart[] = autonomy && smartSensitivePartsTaken(request.snapshot, request.events)
       ? request.snapshot.body.openRequests.filter(row => isSensitiveCaseFamily(row.family)).map(row => ({
         requestIds: [row.id], need: cut(caseRequestSearchText(row) || "Demande sensible du client", 600), reason: "sensitive",
@@ -411,6 +424,9 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       })) } : {}),
     });
     deps.observe?.(result);
+    if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") &&
+        (result.reasons.includes("input:too_long") || result.reasons.includes("decide:input_too_large") ||
+         result.calls.some(call => call.problem === "input_too_large"))) return handoffUnreadMail(result);
     if (close && ((result.outcome === "close" && !earlierUnansweredClosureMails(request)) || (result.outcome === "wait" && !completeMail)))
       return { result: incompleteMail, usage: smartTurnUsage(result) };
     // Live search (26/11): the cards a live search found are known to the proposal (citable, titles) and given to the runner, which proves them before validating.

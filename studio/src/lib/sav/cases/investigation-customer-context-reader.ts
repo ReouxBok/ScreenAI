@@ -92,7 +92,8 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
   return async (snapshot: CaseSnapshot, events: readonly CaseEvent[]): Promise<CaseCustomerContext> => {
     try {
       const env = options.env?.() ?? {};
-      const strictLatestMessage = (smartCloseEnabled(env) || smartAutonomyEnabled(env)) && smartAdmission(snapshot.admission);
+      const fullLatestMessage = smartAutonomyEnabled(env) && smartAdmission(snapshot.admission);
+      const strictLatestMessage = fullLatestMessage || smartCloseEnabled(env) && smartAdmission(snapshot.admission);
       const inbound = events.filter(event => event.direction === "customer_inbound" && event.sourceRef.type === "email")
         .sort((a, b) => strictLatestMessage ? b.caseVersion - a.caseVersion : b.occurredAt.localeCompare(a.occurredAt) || b.caseVersion - a.caseVersion);
       if (!snapshot.threadIds.length) return buildCaseCustomerContext({ latestMessageId: null, messages: [], crm: { status: "missing", reason: "crm_unavailable" } });
@@ -115,7 +116,7 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       });
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
-      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage });
+      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage, fullLatestMessage });
       // SAV-92 review P2-2 (Ugo 14/11): the whole attachments feature (file view, evidence, its instruction with the "screenshot or link" rule) rides on
       // SAV_V2_ATTACHMENT_MEDIA. Off (the default, any unknown value): the context and the prompt stay exactly the v4 ones.
       const mode = caseAttachmentMediaMode(env);

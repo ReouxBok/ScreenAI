@@ -138,6 +138,8 @@ export type CaseCustomerContextInput = {
   /** Gaps the reader already knows (a failed thread read...). */
   missing?: readonly CaseCustomerContextMissing[];
   strictLatestMessage?: boolean;
+  /** Smart autonomy reads the complete verified latest body within the smart transport's own limits. */
+  fullLatestMessage?: boolean;
 };
 
 const cut = (text: string, max: number) => text.length <= max ? { text, truncated: false } : { text: `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`, truncated: true };
@@ -229,10 +231,10 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
   let latestMessage: CaseCustomerContext["latestMessage"] = null;
   if (latestIndex >= 0 && ordered[latestIndex]!.text !== null) {
     const row = ordered[latestIndex]!, raw = row.text!;
-    const strict = input.strictLatestMessage ? strictCustomerText(row, raw) : null;
+    const strict = input.strictLatestMessage || input.fullLatestMessage ? strictCustomerText(row, raw) : null;
     const own = maskCaseCustomerText(strict?.text ?? caseCustomerOwnText(raw));
-    const body = cut(own, L.latestMessageChars);
-    if (body.text) latestMessage = { at: iso(row.at)!, from: "customer", subject: cut(maskCaseCustomerText(row.subject).replace(/\s+/g, " "), L.subjectChars).text,
+    const body = input.fullLatestMessage && strict?.complete ? { text: own, truncated: false } : cut(own, L.latestMessageChars);
+    if (body.text || input.fullLatestMessage && strict?.complete) latestMessage = { at: iso(row.at)!, from: "customer", subject: cut(maskCaseCustomerText(row.subject).replace(/\s+/g, " "), L.subjectChars).text,
       text: body.text,
       // Closure needs a trusted whole body and unambiguous attribution. Older rows have no evidence of which text Gmail supplied.
       truncated: body.truncated || strict?.complete === false,
