@@ -34,6 +34,7 @@ export type CaseReplyContext = Readonly<{
 export type CaseEffectMeta = Readonly<{
   caseId: string; caseVersion: number; triggerEventId: string; purpose: CaseReplyProposal["purpose"];
   payloadHash: string; approvedBy: string; approvedAt: string; inboundMessageId: string;
+  smartTransferHash?: string;
 }>;
 
 export type CaseReplySendIntent = Readonly<{
@@ -46,7 +47,7 @@ export type CaseReplySendIntent = Readonly<{
  * outbound policy blocks, when the recipient is not the stored sender of the inbound the reply answers, and when the approved text does not carry the
  * AI mention of its approval (a person's validation: "prepared with AI and validated by our team"), exactly once, in the shared outbound format.
  */
-export function buildReplySendIntent(proposal: CaseReplyProposal, approval: CaseReplyApproval, context: CaseReplyContext): CaseReplySendIntent {
+export function buildReplySendIntent(proposal: CaseReplyProposal, approval: CaseReplyApproval, context: CaseReplyContext, smartTransferHash?: string): CaseReplySendIntent {
   if (proposal.ticketSource || proposal.inboundMessageId === null) throw Error("SAV_CASE_EFFECT_INBOUND_REQUIRED");
   const checked = checkCaseReplyApproval(proposal, approval);
   if (checked !== "ok") fault(checked.toUpperCase());
@@ -75,6 +76,7 @@ export function buildReplySendIntent(proposal: CaseReplyProposal, approval: Case
     caseEffect: {
       caseId: proposal.caseId, caseVersion: proposal.caseVersion, triggerEventId: proposal.triggerEventId, purpose: proposal.purpose,
       payloadHash: approval.payloadHash, approvedBy: approval.approvedBy, approvedAt: approval.approvedAt, inboundMessageId: proposal.inboundMessageId,
+      ...(smartTransferHash ? { smartTransferHash } : {}),
     },
   };
 }

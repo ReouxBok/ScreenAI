@@ -100,6 +100,7 @@ export async function enqueueCaseTicketStage(tx: ExecutionTx, input: Readonly<{
   if (!threadId && (!threadless || !await ticketHandbackSchemaInstalled(tx))) return { ok: false, reason: "no_thread" };
   const key = planned.intent.key;
   const payload: TicketStagePayload = { contract: TICKET_STAGE_CONTRACT, intent: planned.intent, trigger: input.trigger,
+    ...(planned.intent.target === "handoff" && snapshot.body.handoff?.smartTransfer?.note ? { smartHandoffNote: snapshot.body.handoff.smartTransfer.note } : {}),
     ...(planned.intent.target === "closed" && input.smartClosure ? { smartClosure: input.smartClosure } : {}),
     ...(planned.intent.target === "closed" && input.closureFamilies ? { closureFamilies: [...new Set(input.closureFamilies)].slice(0, 20) } : {}) };
   const [created] = await tx.insert(savCaseEffectExecutions).values({

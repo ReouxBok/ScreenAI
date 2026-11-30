@@ -164,7 +164,9 @@ export const caseBodySchema = z.object({
   questions: z.array(z.object({ id: ref, text, factKeys: uniqueKeys, askedAt: at, askedInEffect: ref, answeredBy: sourceRefSchema.optional() }).strict()).max(200),
   trials: z.array(caseTrialSchema).max(200),
   waiting: z.object({ kind: z.enum(["customer", "team", "technical"]), since: at, dueAt: at.optional(), reasonCode: ref, timerId: ref.optional() }).strict().nullable(),
-  handoff: z.object({ reason: ref, slackThread: ref.optional(), postedEffect: ref.optional(), humanSince: at.optional() }).strict().nullable(),
+  handoff: z.object({ reason: ref, slackThread: ref.optional(), postedEffect: ref.optional(), humanSince: at.optional(),
+    smartTransfer: z.object({ inputKey: ref, decisionVersion: z.number().int().positive(), note: z.string().min(1).max(2400), sent: z.boolean() }).strict().optional(),
+  }).strict().nullable(),
   cycle: z.object({ number: z.number().int().min(1), endedBy: z.enum(["resolved", "closed_no_reply", "handoff"]).optional() }).strict(),
   /** Revisions behind the last accepted decision; null until a decision exists. */
   revisions: z.object({ rules: ref, playbookId: ref, model: ref, prompt: ref }).strict().nullable(),
@@ -207,7 +209,7 @@ export type CaseAdmissionTarget = typeof SAV_CASE_ADMISSION_TARGETS[number];
 export const SAV_CASE_ADMISSION_REASONS = [
   "case_sensitive", "sensitive_family", "mixed_sensitive", "confirmed_bug", "out_of_capability",
   "policy_missing", "policy_invalid", "no_request", "family_unknown", "identity_unconfirmed", "context_incomplete",
-  "family_not_admitted", "qualification_unproven", "admitted",
+  "family_not_admitted", "qualification_unproven", "admitted", "admitted_smart_mixed",
 ] as const;
 export type CaseAdmissionReason = typeof SAV_CASE_ADMISSION_REASONS[number];
 export const SAV_CASE_ADMISSION_TEAM_REASONS: readonly CaseAdmissionReason[] = ["case_sensitive", "sensitive_family", "mixed_sensitive", "confirmed_bug", "out_of_capability"];
@@ -226,6 +228,7 @@ export const SAV_CASE_ADMISSION_REASON_LABELS: Record<CaseAdmissionReason, strin
   context_incomplete: "Contexte CRM incomplet : qualification par l'équipe.",
   family_not_admitted: "Famille de demande non autorisée pour l'agent : qualification par l'équipe.",
   qualification_unproven: "Famille non qualifiée par une source reconnue : qualification par l'équipe.",
+  admitted_smart_mixed: "Support pris en charge, partie sensible réservée à l’équipe.",
   admitted: "Admis pour l'agent.",
 };
 
@@ -256,7 +259,7 @@ export type CaseAdmissionPolicy = z.infer<typeof caseAdmissionPolicySchema>;
  * 66e648a): the mail holds more requests the agent could answer than one reply covers (`SAV_CASE_AGENT_REQUESTS_PER_MAIL`, the contract's 4 questions):
  * the first ones stay the agent's, the others are the team's, instead of a decision the validator would refuse for leaving them uncovered. */
 export const SAV_CASE_TEAM_PART_REASONS = ["no_block_match", "ambiguous_block", "block_scope_unavailable", "not_support", "request_text_unavailable", "block_switch_restricted",
-  "request_limit"] as const;
+  "request_limit", "sensitive"] as const;
 /** The most requests of one mail the agent keeps: an `ask` carries at most 4 questions (decision-contract), and every open request must be covered. */
 export const SAV_CASE_AGENT_REQUESTS_PER_MAIL = 4;
 export type CaseTeamPartReason = typeof SAV_CASE_TEAM_PART_REASONS[number];

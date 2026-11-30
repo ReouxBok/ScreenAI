@@ -1,8 +1,9 @@
 import { caseRequestBlockId } from "./case-blocks";
-import { SAV_SMART_ENTRY_ADMISSION, SAV_SMART_ENTRY_BLOCK_ID, SAV_SMART_ENTRY_POLICY_REVISION, type CaseSnapshot } from "./case-types";
+import { SAV_SMART_ENTRY_ADMISSION, SAV_SMART_ENTRY_BLOCK_ID, SAV_SMART_ENTRY_FAMILY, SAV_SMART_ENTRY_POLICY_REVISION, isSmartSupportProvenance, type CaseEvent, type CaseSnapshot } from "./case-types";
 import { caseStampBlockId, type CaseAccessScopeStamp } from "./investigation-access-scope";
 import { ACCESS_AUTO_APPROVAL_BASIS, readAccessAutoApprovalConfig } from "./customer-return";
 import { savV2EntrySmartOn, savV2SmartSupportAuto } from "./smart-entry-switch";
+import { smartRequestAdmission } from "./smart/smart-autonomy";
 import { smartAdmission, type Admission } from "./smart/smart-send-fence";
 
 /*
@@ -29,10 +30,20 @@ export const smartSupportStampInForce = (env: Env): CaseAccessScopeStamp | null 
 export const isSmartSupportStamp = (stamp: CaseAccessScopeStamp | null | undefined): boolean => Boolean(stamp) && caseStampBlockId(stamp) === SAV_SMART_ENTRY_BLOCK_ID;
 
 /** A case admitted by the smart entry whose open requests are all of the smart block (at least one). */
-export function caseSmartSupportOpen(snapshot: Pick<CaseSnapshot, "admission" | "body">): boolean {
-  if (snapshot.admission?.admission !== SAV_SMART_ENTRY_ADMISSION || snapshot.admission.policyRevision !== SAV_SMART_ENTRY_POLICY_REVISION) return false;
+export function caseSmartSupportOpen(snapshot: Pick<CaseSnapshot, "admission" | "body">, history?: readonly CaseEvent[]): boolean {
+  const admission = snapshot.admission;
+  if (admission?.admission !== SAV_SMART_ENTRY_ADMISSION || admission.policyRevision !== SAV_SMART_ENTRY_POLICY_REVISION) return false;
   const open = snapshot.body.openRequests.filter(row => row.status === "open");
-  return open.length > 0 && open.every(row => caseRequestBlockId(snapshot, row) === SAV_SMART_ENTRY_BLOCK_ID);
+  return open.length > 0 && open.every(row => {
+    if (caseRequestBlockId(snapshot, row) === SAV_SMART_ENTRY_BLOCK_ID) return true;
+    if (!history || row.family !== SAV_SMART_ENTRY_FAMILY || admission.qualification.requests.some(part => part.requestId === row.id)) return false;
+    // In a previous smart admission, open support requests belonged to the smart block;
+    // team parts were already handed off. An explicit current qualification retains priority.
+    const former = smartRequestAdmission(history, row.id, admission.inputVersion);
+    if (!former) return false;
+    const proof = former.qualification;
+    return proof === undefined || (proof !== null && proof.family === row.family && isSmartSupportProvenance(proof.provenance));
+  });
 }
 
 export type SmartSwitchProblem = "CANCELLED_SMART_ENTRY_OFF" | "CANCELLED_SMART_AUTO_OFF";

@@ -8,7 +8,7 @@ import { submitCaseReplyProposal } from "./case-reply-store";
 import { hasLocalThreadForTicket, openCaseFromHubspotTicket, readCase, readCaseThreadlessSource } from "./case-store";
 import { isSmartSupportProvenance, SAV_SMART_NO_THREAD_WAIT, type CaseSnapshot } from "./case-types";
 import { composeThreadlessFirstMail, handThreadlessFirstMailToTeam, type ThreadlessFirstMailResult } from "./first-mail/threadless-first-mail";
-import { appTicketCategoryGated, appTicketSmartFirstMail, isAppTicketTransition } from "./app-tickets-config";
+import { appTicketCategoryGated, appTicketSmartFirstMail, isAppTicketTransition, threadlessSmartFirstMail } from "./app-tickets-config";
 import { savV2NewThreadAutoEnabled, savV2NewThreadEnabled, THREADLESS_ACCESS_DRAFT, THREADLESS_ADMIT_PERMISSION, threadlessReplySubject } from "./threadless-config";
 import { readThreadlessAuthority, threadlessAccessRevision, threadlessActionAllowed, threadlessAuthorityStillGranted, threadlessSchemaInstalled } from "./threadless-guard";
 import { qualifyThreadlessTicket, readThreadlessTicket, type ThreadlessTicketQualification, type ThreadlessTicketSource } from "./threadless-source";
@@ -60,7 +60,7 @@ async function start(input: Input, env: NodeJS.ProcessEnv, options: EntryOptions
   // SAV-123 (N8): a ticket the smart entry admits with no mail thread goes to the team (`smart_no_thread`): the first mail of a ticket is not the smart brain's.
   const smartTicket = qualification.status === "admitted" && qualification.admission.qualification.requests.some(request => isSmartSupportProvenance(request.provenance));
   // SAV-138: an app ticket, mode `live`, smart entry on: the smart brain writes its first mail (no `smart_no_thread`). Admitted otherwise: still the team's.
-  const appSmart = appTicket && smartTicket;
+  const appSmart = smartTicket && threadlessSmartFirstMail(env, input.ownerTransitionKey);
   const revision = qualification.status === "admitted" && !smartTicket ? await threadlessAccessRevision(env, db) : null;
 
   // SAV-99 (Ugo 19/11): a person gave this ticket to the agent. When the agent does not take it (not an Access request by its content, no rule,
@@ -121,7 +121,7 @@ async function smartAppFirstMail(input: Input, env: NodeJS.ProcessEnv, snapshot:
   if (result.status === "queued") return { status: "queued", caseId: snapshot.caseId, validationId: result.validationId, executionId: result.executionId };
   // No draft mode for app tickets (Ugo 25/11): a text that may not leave automatically is never left waiting in the agent's name; the ticket goes to the team.
   const reason = result.status === "awaiting_person" ? `auto_${result.reasons[0] ?? "refused"}` : result.reason;
-  if (result.status !== "team") await handThreadlessFirstMailToTeam(snapshot.caseId, threadlessWaitReason(`smart_first_mail_${reason}`.toLowerCase().replace(/[^a-z_]+/g, "_").slice(0, 80)));
+  if (result.status !== "team") await handThreadlessFirstMailToTeam(snapshot.caseId, threadlessWaitReason(`smart_first_mail_${reason}`.toLowerCase().replace(/[^a-z_]+/g, "_").slice(0, 80)), env);
   return { status: "human_wait", caseId: snapshot.caseId, reason };
 }
 

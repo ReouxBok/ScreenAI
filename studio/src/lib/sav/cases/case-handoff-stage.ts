@@ -12,9 +12,11 @@ import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations } from "@/db/schema";
 import type { ExecutionTx } from "../intake/execution-store";
 import { caseReplyKey } from "./case-effects";
+import { customerNoticeReplyState, customerNoticeWithTeamState } from "./case-customer-notice-store";
+import { smartTeamTaskKey } from "./case-smart-team-tasks";
 import { nextSweepPage } from "./case-sweep-cursor";
 import { listCaseEvents, lockCaseForWrite, readCase } from "./case-store";
-import { closingHandoffReplyEnabled, handoffReplyTrigger } from "./case-terminal-reply";
+import { terminalReplyEnabled, handoffReplyTrigger } from "./case-terminal-reply";
 import { enqueueCaseTicketStage, openHandoffVersion, type EnqueueTicketStageResult } from "./case-ticket-stage-queue";
 import type { CaseEvent, CaseSnapshot } from "./case-types";
 import { caseHandoffStageEnabled, readCaseTicketStageConfig } from "./customer-return";
@@ -77,10 +79,17 @@ async function journal(caseId: string) {
  * Not outstanding: the reply switch off, no reply allowed now (sensitive, refusal hand-over, a person or a customer mail since), or its execution / approval ended unsent.
  */
 async function handoffReplyOutstanding(snapshot: CaseSnapshot, events: readonly CaseEvent[], env: Env): Promise<boolean> {
-  if (!closingHandoffReplyEnabled(env())) return false;
-  const trigger = handoffReplyTrigger(snapshot, events);
+  if (!terminalReplyEnabled(env(), "handoff")) return false;
+  const trigger = handoffReplyTrigger(snapshot, events, env());
   if (!trigger) return false;
   const key = caseReplyKey(snapshot.caseId, trigger), db = requireDb();
+  const taskKey = smartTeamTaskKey({ kind: "customer_notice", inputKey: trigger });
+  if (events.some(event => event.dedupeKey === taskKey)) {
+    // A dispatched or uncertain send keeps the ticket in place. A confirmed receipt settles the notice.
+    const receipt = await customerNoticeReplyState(db, snapshot.caseId, trigger)
+      ?? await customerNoticeWithTeamState(db, snapshot.caseId, trigger);
+    if (receipt) return receipt !== "confirmed";
+  }
   const [execution] = await db.select({ state: savCaseEffectExecutions.state }).from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.replyKey, key));
   if (execution) return execution.state !== "confirmed" && execution.state !== "refused";
   const validations = await db.select({ state: savCaseReplyValidations.state }).from(savCaseReplyValidations)

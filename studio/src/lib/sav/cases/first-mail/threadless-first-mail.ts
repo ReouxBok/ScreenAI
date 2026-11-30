@@ -10,7 +10,7 @@ import { caseReplyEditableBody, finalizeCaseReplyProposal } from "../case-reply-
 import { decideCaseReply, submitCaseReplyProposal, type CaseReplyStoreDeps } from "../case-reply-store";
 import { queueValidatedCaseReply } from "../case-runtime-effects";
 import { judgeCurrentTicketOwner, type CaseTicketOwnerPort } from "../case-ticket-owner";
-import { listCaseEvents, lockCaseForWrite, readCase, readCaseThreadlessSource, transitionCaseOwner } from "../case-store";
+import { listCaseEvents, lockCaseForWrite, readCase, readCaseThreadlessSource, recordSmartTeamTask, transitionCaseOwner } from "../case-store";
 import type { CaseEvent, CaseSnapshot } from "../case-types";
 import { accessAutoReplyAuthorizer } from "../customer-return-store";
 import { readAccessAutoApprovalConfig } from "../customer-return";
@@ -20,13 +20,14 @@ import { caseDecisionDraft } from "../investigation-intent";
 import { readCaseInvestigationProgress } from "../investigation-record";
 import { runCaseInvestigationRuntime, type CaseInvestigationRuntimeDeps } from "../investigation-runtime";
 import { pilotProvenanceGate, readPilotReplyProvenance, type PilotProvenanceDeps } from "../pilot-passage-provenance";
-import { savV2NewThreadAutoEnabled, threadlessReplySubject } from "../threadless-config";
+import { savV2NewThreadAutoEnabled } from "../threadless-config";
 import { threadlessInputKey } from "../threadless-provenance";
 import { threadlessRequestId, threadlessTicketPlainDescription, threadlessTicketSourceRef, type ThreadlessTicketSource } from "../threadless-source";
 import { smartFirstMailAutoProblem, smartFirstMailBlockProblem, smartFirstMailConfigProblem, threadlessAutoSendProblem } from "./first-mail-rights";
-import { appTicketReplySubject, appTicketSmartFirstMail } from "../app-tickets-config";
+import { threadlessExpectedReplySubject, threadlessSmartFirstMail } from "../app-tickets-config";
 import { SAV_SMART_ENTRY_FAMILY } from "../smart-entry-switch";
 import { smartSupportStampInForce } from "../smart-support-scope";
+import { smartAutonomyEnabled } from "../smart/smart-autonomy";
 import { smartAdmission } from "../smart/smart-send-fence";
 import { firstMailSkillPinned, SAV_FIRST_MAIL_PROMPT_SUFFIX } from "./first-mail-skill";
 
@@ -79,13 +80,18 @@ export function threadlessFirstMailContext(source: ThreadlessTicketSource, obser
 }
 
 /** Hands the whole ticket to the team (same transition as the B entry's wait), nothing for the customer. Idempotent on the command key. */
-export async function handThreadlessFirstMailToTeam(caseId: string, reason: string) { await handToTeam(caseId, reason); }
-async function handToTeam(caseId: string, reason: string) {
+export async function handThreadlessFirstMailToTeam(caseId: string, reason: string, env = process.env) { await handToTeam(caseId, reason, env); }
+async function handToTeam(caseId: string, reason: string, env = process.env) {
   await requireDb().transaction(async tx => {
     const snapshot = await lockCaseForWrite(tx, caseId);
     if (snapshot.owner !== "agent" || snapshot.threadIds.length) return;
     await transitionCaseOwner({ caseId, expectedVersion: snapshot.version, transition: "handoff", actor: { type: "agent" },
       commandKey: `first-mail-team.${caseId}`, reason: reason.slice(0, 80) }, tx);
+    if (smartAutonomyEnabled(env) && smartAdmission(snapshot.admission)) {
+      const stored = await readCaseThreadlessSource(tx, caseId);
+      if (stored) await recordSmartTeamTask(tx, caseId, { kind: "customer_notice", inputKey: `ticket:${stored.eventId}`,
+        need: "Reprendre la demande et prévenir le client par e-mail que l'équipe prend le relais." }, threadlessTicketSourceRef(stored.source));
+    }
   });
 }
 
@@ -95,7 +101,7 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
   const opened = await readCase(caseId);
   // SAV-138 (Ugo 25/11): an app ticket case (its key's marker), mode `live`, admitted by the smart entry: the smart brain writes the first mail, under the
   // smart reply's own rights (`smartFirstMailAutoProblem`), as on a mail. Any other ticket: SAV-96 B's Access first mail, unchanged.
-  const smart = Boolean(stored && opened && smartAdmission(opened.admission) && appTicketSmartFirstMail(env, stored.ownerTransitionKey));
+  const smart = Boolean(stored && opened && smartAdmission(opened.admission) && threadlessSmartFirstMail(env, stored.ownerTransitionKey));
   if (!smart && !savV2NewThreadAutoEnabled(env)) return { status: "fallback", reason: "new_thread_auto_off" };
   if (!firstMailSkillPinned()) return { status: "fallback", reason: "first_mail_skill_unpinned" };
   if (!stored?.source.contact || !opened || opened.owner !== "agent" || opened.threadIds.length) return { status: "fallback", reason: "case_not_first_mail" };
@@ -121,7 +127,7 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
 
   // Review 25/11: a smart first mail that could never leave automatically (no draft mode for app tickets) costs no model call: the ticket goes to the team now.
   if (smart) {
-    const blocked = smartFirstMailConfigProblem(env, opened.admission) ?? await smartFirstMailBlockProblem(requireDb(), env);
+    const blocked = smartFirstMailConfigProblem(env, opened.admission, stored.ownerTransitionKey) ?? await smartFirstMailBlockProblem(requireDb(), env);
     if (blocked) {
       await handToTeam(caseId, `smart_first_mail_${blocked}`.toLowerCase().replace(/[^a-z_]+/g, "_"));
       return { status: "team", reason: blocked };
@@ -171,14 +177,14 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
     caseId, caseVersion: snapshot.version, triggerEventId: draft.triggerEventId, inboundMessageId: null,
     ticketSource: { kind: "hubspot_ticket", version: caseEffectHash(source), origin: "model" }, purpose: reply.purpose,
     ...(reply.purpose === "question" && reply.question ? { question: reply.question } : {}),
-    recipient: source.contact!.email, subject: smart ? appTicketReplySubject(source.subject) : threadlessReplySubject(source.ticketId),
+    recipient: source.contact!.email, subject: threadlessExpectedReplySubject(stored),
   };
 
   // 4. Automated only on every proof, read now; otherwise a person validates the same text under the human mention.
   const store: CaseReplyStoreDeps = { env: deps.env, currentPolicyRevision: deps.provenance.currentPolicyRevision, readTicketOwner: deps.readTicketOwner,
     pilotProvenance: pilotProvenanceGate(deps.provenance) };
   const automated = finalizeCaseReplyProposal({ ...shape, text: reply.text }, { language: "unknown", validation: "automated" });
-  const reasons = await autoReasons(snapshot, automated, deps, smart);
+  const reasons = await autoReasons(snapshot, automated, deps, smart, stored.ownerTransitionKey);
   const proposal = reasons.length ? finalizeCaseReplyProposal({ ...shape, text: reply.text }, { language: "unknown", validation: "human" }) : automated;
   const submitted = await submitCaseReplyProposal(proposal, store);
   if (!submitted.ok) return { status: "fallback", reason: `proposal_${submitted.code}` };
@@ -188,7 +194,7 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
   if (submitted.state === "proposed") {
     const decided = await decideCaseReply({ action: "approve", validationId: submitted.id, approverId: config.approverId, deps: store,
       seen: { payloadHash: submitted.storedPayloadHash ?? caseReplyPayloadHash(proposal), caseVersion: proposal.caseVersion, recipient: proposal.recipient },
-      authorizer: firstMailAuthorizer(caseId, proposal, deps, smart) });
+      authorizer: firstMailAuthorizer(caseId, proposal, deps, smart, stored.ownerTransitionKey) });
     if (!decided.ok) return { status: "awaiting_person", validationId: submitted.id, reasons: [decided.code, ...(decided.detail ? [decided.detail] : [])] };
   } else if (submitted.state !== "approved") return { status: "awaiting_person", validationId: submitted.id, reasons: [`validation_${submitted.state}`] };
   const queued = await queueValidatedCaseReply({ validationId: submitted.id, policy: deps.executionPolicy, deps: store });
@@ -197,10 +203,10 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
 }
 
 /** Why the first mail may not be approved automatically now (empty: every proof holds). Facts read now, never from the caller. */
-async function autoReasons(snapshot: CaseSnapshot, proposal: CaseReplyProposal, deps: ThreadlessFirstMailDeps, smart: boolean): Promise<string[]> {
+async function autoReasons(snapshot: CaseSnapshot, proposal: CaseReplyProposal, deps: ThreadlessFirstMailDeps, smart: boolean, ownerTransitionKey: string): Promise<string[]> {
   const env = deps.env(), reasons: string[] = [];
   const rights = smart ? smartFirstMailAutoProblem : threadlessAutoSendProblem;
-  const problem = await rights(requireDb(), env, { proposal, decidedBy: null, admissionRecord: snapshot.admission });
+  const problem = await rights(requireDb(), env, { proposal, decidedBy: null, admissionRecord: snapshot.admission, ownerTransitionKey });
   if (problem) reasons.push(problem);
   if (!deps.executionPolicy) reasons.push("execution_policy_absent");
   if (!caseAdmissionStatus(snapshot, await deps.provenance.currentPolicyRevision()).admitted) reasons.push("case_not_admitted");
@@ -222,11 +228,11 @@ async function autoReasons(snapshot: CaseSnapshot, proposal: CaseReplyProposal, 
  * (`accessAutoReplyAuthorizer`, `auto_access.v1`) on facts read now: admitted agent case, access only, the recorded decision accepted on THIS ticket
  * input, every shown source proven, the CRM owner V2.
  */
-function firstMailAuthorizer(caseId: string, proposal: CaseReplyProposal, deps: ThreadlessFirstMailDeps, smart: boolean) {
+function firstMailAuthorizer(caseId: string, proposal: CaseReplyProposal, deps: ThreadlessFirstMailDeps, smart: boolean, ownerTransitionKey: string) {
   return async (request: Parameters<ReturnType<typeof accessAutoReplyAuthorizer>>[0]) => {
     const snapshot = await readCase(caseId);
     if (!snapshot) return { allowed: false as const, reason: "case_missing" };
-    const reasons = await autoReasons(snapshot, proposal, deps, smart);
+    const reasons = await autoReasons(snapshot, proposal, deps, smart, ownerTransitionKey);
     if (reasons.length) return { allowed: false as const, reason: reasons[0]! };
     return accessAutoReplyAuthorizer({ env: deps.env(), readFacts: async () => {
       const events = await listCaseEvents(caseId), read = readCaseInvestigationProgress(events, threadlessInputKey(proposal.triggerEventId.slice("ticket:".length)));

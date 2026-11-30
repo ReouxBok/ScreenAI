@@ -113,7 +113,9 @@ export async function readPilotReplyProvenance(proposal: Pick<CaseReplyProposal,
     }
   }
   // The type decides, never an empty list: only a real question may rest on no source; an answer must show what supports it.
-  if (!draft.shownSources.length && proposal.purpose !== "question" && !isTerminalReply(proposal.purpose)) return unproven("sources_missing");
+  const source = read.record.decision?.validation.outcome === "accepted" ? read.record.decision.validation.decision.smartAutonomy?.source : undefined;
+  const provenAutonomy = deps.env?.().SAV_V2_SMART_AUTONOMY === "on" && smart && Boolean(source) && !options.humanCorrection;
+  if (!draft.shownSources.length && !provenAutonomy && proposal.purpose !== "question" && !isTerminalReply(proposal.purpose)) return unproven("sources_missing");
   const reasons = new Set<PilotProvenanceReason>(), sources: PilotProvenanceSource[] = [];
   for (const ref of draft.shownSources) {
     // SAV-92 (multi-block): a source shown is proven when one of the decision's block scopes lists it as `answer` at this version (the validator already

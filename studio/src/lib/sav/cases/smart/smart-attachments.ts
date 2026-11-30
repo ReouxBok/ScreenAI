@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart-autonomy";
 import type { CaseCustomerContext } from "../investigation-customer-context";
 import {
   caseAttachmentPartsOf, caseAttachmentTokens, fitCaseCustomerAttachmentMedia,
@@ -34,7 +35,7 @@ export const SAV_V2_SMART_ATTACHMENT_IMAGES_ENV = "SAV_V2_SMART_ATTACHMENT_IMAGE
 export const smartAttachmentImagesOn = (env: Env) => env[SAV_V2_SMART_ATTACHMENT_IMAGES_ENV] === "on";
 /** Whether the reader must read the files of THIS case for the smart brain: flag on, smart entry on and a case admitted by it. */
 export const smartCaseWantsAttachments = (env: Env, snapshot: Pick<CaseSnapshot, "admission">) =>
-  smartAttachmentImagesOn(env) && savV2EntrySmartOn(env) && snapshot.admission?.admission === SAV_SMART_ENTRY_ADMISSION;
+  (smartAttachmentImagesOn(env) || smartAutonomyEnabled(env)) && savV2EntrySmartOn(env) && snapshot.admission?.admission === SAV_SMART_ENTRY_ADMISSION;
 
 /** Reason codes kept in the trace for one turn (per file, then per call that had to drop them). */
 export const SAV_SMART_ATTACHMENT_TRACE_CODES = 12;

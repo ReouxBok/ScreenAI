@@ -7,11 +7,13 @@
 //   no alert  a resolved case, a question to the customer, a draft to validate, a refused or reviewed decision, an out-of-scope or withdrawn case, a retry in
 //             progress: none of these is a handoff decision, so none has a trigger
 // Free text is cut, stripped of e-mail addresses, links, long codes and Slack control characters, so a notice can neither copy a mail nor carry a secret.
+import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER, SMART_UNSENT_TRANSFER } from "./smart/smart-autonomy";
 import { createHash } from "node:crypto";
 import { crmRecordUrl } from "../intake/crm-display";
 import type { EffectIntent } from "../intake/execution-types";
 import { caseRequestSearchText, caseTeamPartRequests, SAV_CASE_AGENT_REQUESTS_PER_MAIL, type CaseSnapshot, type CaseTrial } from "./case-types";
 import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { readSmartTeamTask } from "./case-smart-team-tasks";
 import { buildCaseHandoffSummary, caseHandoffExchangeLines, type CaseHandoffSummary } from "./case-handoff-summary";
 import { caseTechnicalHandoffWait, investigationHandoffCommand, readCaseInvestigationProgress, SAV_CASE_INVESTIGATION_RECORD_KIND, type CaseInvestigationJournalEvent, type CaseTechnicalHandoffWait } from "./investigation-record";
 import type { SAV_SMART_HANDOFF_REASONS } from "./smart/smart-contract";
@@ -23,7 +25,7 @@ export const HANDOFF_NOTICE_KEY_PREFIX = "handoff-notice:";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Ugo (25/11): `admission:<event>` is the one input of a case refused at entry (born with the team): its first admission decision.
-const INPUT_KEY = /^(in|back|ticket|admission):[A-Za-z0-9._@<>=+-]{1,200}$/;
+const INPUT_KEY = /^(in|back|ticket|admission|task):[A-Za-z0-9._@<>=+-]{1,200}$/;
 /** One notice per final handoff decision: the case and the input the decision answers. A new customer mail is a new input, hence a new decision and a new key. */
 /**
  * Ugo (25/11, firm): Slack is only for cases the agent took and worked on. A case refused at entry (V1 already leaves it in « Nouveau » without owner) never gets
@@ -55,8 +57,8 @@ const SLACK_CHANNEL = /^C[A-Z0-9]{8,14}$/, NUMERIC = /^[0-9]{1,30}$/, SLACK_BOT_
  * Only the exact string `on` enables the notice. The channel, the bot token, the team owner and the HubSpot portal are all injected (nothing is read from a file or
  * committed): a value that is present and malformed is a refusal (`off`), never a guess; the token itself is not returned, the Slack adapter reads it from the same env.
  */
-export function readHandoffNoticeConfig(env: Readonly<Record<string, string | undefined>>): HandoffNoticeConfig {
-  if (env.SAV_HANDOFF_NOTICE !== "on") return { mode: "off", why: "disabled" };
+export function readHandoffNoticeConfig(env: Readonly<Record<string, string | undefined>>, durableSmartTask = false): HandoffNoticeConfig {
+  if (env.SAV_HANDOFF_NOTICE !== "on" && !smartAutonomyEnabled(env) && !durableSmartTask) return { mode: "off", why: "disabled" };
   if (!SLACK_BOT_TOKEN.test(env.SAV_HANDOFF_SLACK_BOT_TOKEN ?? "")) return { mode: "off", why: "token_missing" };
   if (!SLACK_CHANNEL.test(env.SAV_HANDOFF_SLACK_CHANNEL_ID ?? "")) return { mode: "off", why: "channel_invalid" };
   const owner = env.SAV_HANDOFF_TEAM_OWNER_ID, portal = env.HUBSPOT_PORTAL_ID;
@@ -95,7 +97,7 @@ export function withHandoffSlackMentions(text: string, env: Readonly<Record<stri
 // The trigger
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-export const HANDOFF_REASONS = ["explicit_human_request", "sensitive_request", "knowledge_missing", "knowledge_conflict", "evidence_inaccessible", "diagnosis_out_of_tools", "repeated_failure",
+export const HANDOFF_REASONS = [SMART_PARTIAL_TRANSFER, SMART_UNSENT_TRANSFER, "smart_sensitive_task", "smart_customer_notice", "smart_transferred_task", "explicit_human_request", "sensitive_request", "knowledge_missing", "knowledge_conflict", "evidence_inaccessible", "diagnosis_out_of_tools", "repeated_failure",
   // Ugo (14/11): not a model reason. The store hands the case over itself when the validator refused the decision of an input twice (`refusalHandoff`).
   "decision_refused",
   // SAV-92 (Ugo 14/11): not a model reason either. Part of a multi-request mail that no active block covers: the agent keeps the other requests and its one
@@ -115,6 +117,11 @@ export const HANDOFF_REASONS = ["explicit_human_request", "sensitive_request", "
   "entry_sensitive", "entry_team"] as const;
 export type HandoffReason = typeof HANDOFF_REASONS[number];
 export const HANDOFF_REASON_LABELS: Record<HandoffReason, string> = {
+  [SMART_PARTIAL_TRANSFER]: "reprendre la partie transmise après envoi de la réponse support",
+  [SMART_UNSENT_TRANSFER]: "réponse annulée, reprendre le mail",
+  smart_sensitive_task: "traiter la demande sensible confiée à l'équipe",
+  smart_customer_notice: "prévenir le client par e-mail que l'équipe reprend sa demande",
+  smart_transferred_task: "reprendre les demandes dont le transfert a été annoncé",
   explicit_human_request: "le client demande à parler à une personne",
   sensitive_request: "demande sensible, réservée à l'équipe",
   knowledge_missing: "aucune fiche de connaissance ne couvre la demande",
@@ -223,7 +230,7 @@ function wholeMailNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ticketI
 export function staleHandoffEventKinds(transferred: boolean, reason?: HandoffReason) {
   // SAV-92 (review of batch 2, finding 1): the customer was told this part went to the team. Nothing after the decision (a reply of the customer, a new
   // investigation, a re-admission) makes that promise void: only a person taking the case cancels the notice (`taken_by_person`, checked on its own).
-  if (reason === "outside_active_blocks") return [];
+  if (reason === "outside_active_blocks" || reason === SMART_PARTIAL_TRANSFER || reason === SMART_UNSENT_TRANSFER) return [];
   // The whole mail went to the team by the wait's own transfer: a customer follow-up belongs to that human case, as after any durable transfer.
   if (reason === "team_part_handoff_unavailable") transferred = true;
   // A case refused at entry was born with the team: a customer follow-up belongs to that human case too.
@@ -244,6 +251,16 @@ export function awaitingHandoff(snapshot: Pick<CaseSnapshot, "owner" | "phase" |
  * question, a person already took it). A case a person had from the start, one never taken by V2 and one out of scope have no investigation record, hence no trigger.
  */
 export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ticketId" | "body" | "owner" | "phase"> & Partial<Pick<CaseSnapshot, "admission">>, events: readonly CaseInvestigationJournalEvent[]): HandoffNoticeTrigger {
+  const pending = snapshot.body.handoff?.smartTransfer;
+  const transferReason = snapshot.body.handoff?.reason;
+  if (pending && (transferReason === SMART_PARTIAL_TRANSFER || transferReason === SMART_UNSENT_TRANSFER) &&
+      awaitingHandoff(snapshot, transferReason) && INPUT_KEY.test(pending.inputKey)) {
+    const event = events.find(row => row.kind === "owner_changed" && row.dedupeKey === `cmd:smart-transfer-v${pending.decisionVersion}`);
+    if (event) return { ok: true, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey: pending.inputKey,
+      recordedAtVersion: event.caseVersion, reason: transferReason,
+      report: { need: pending.note, expected: null, observed: null, trialIds: [], missingInformation: [], hypotheses: [],
+        expectedIntervention: pending.sent ? "Reprendre les demandes transmises." : "Reprendre le mail et répondre au client." } };
+  }
   const latest = events.filter(event => event.kind === "observation_recorded" && (event.detail?.record as { kind?: unknown } | undefined)?.kind === SAV_CASE_INVESTIGATION_RECORD_KIND)
     .sort((a, b) => b.caseVersion - a.caseVersion)[0];
   const inputKey = (latest?.detail?.record as { inputKey?: unknown } | undefined)?.inputKey;
@@ -259,7 +276,8 @@ export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ti
   const decided = refused ? refusedHandoffAction(snapshot, refused.rejections) : decision.validation.outcome === "accepted" ? decision.validation.decision.nextAction : null;
   // SAV-92: an accepted decision that keeps the case (an answer, a question...) still owes the team the part of the mail no active block covers: one notice per input,
   // the same key, fence and channel as a handoff, with nothing transferred. A handoff or a refusal already gives the whole case to the team.
-  const action = decided && decided.kind !== "handoff" ? teamPartHandoffAction(snapshot, decision.teamParts) : decided;
+  const isPartial = decision.validation.outcome === "accepted" && decision.validation.decision.smartAutonomy?.transfer;
+  const action = decided && decided.kind !== "handoff" ? isPartial ? null : teamPartHandoffAction(snapshot, decision.teamParts) : decided;
   if (!action || action.kind !== "handoff") return { ok: false, why: "not_handoff" };
   if (snapshot.body.handoff?.humanSince) return { ok: false, why: "taken_by_person" };
   // Review P2-4 and its counter-review: the whole mail went to the team at the bound of the team-part wait. Never the partial text saying the agent replied:
@@ -272,7 +290,7 @@ export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ti
     && event.detail?.transition === "handoff" && event.detail.reason === action.reason);
   const recordedAtVersion = transferred?.caseVersion ?? read.caseVersion;
   const staleKinds = staleHandoffEventKinds(Boolean(transferred) && awaitingHandoff(snapshot, action.reason), action.reason);
-  if (events.some(event => event.caseVersion > recordedAtVersion && staleKinds.includes(event.kind))) return { ok: false, why: "stale_input" };
+  if (events.some(event => event.caseVersion > recordedAtVersion && staleKinds.includes(event.kind) && !readSmartTeamTask(event))) return { ok: false, why: "stale_input" };
   if (!INPUT_KEY.test(inputKey)) return { ok: false, why: "no_record" };
   const { report } = action;
   return { ok: true, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey, recordedAtVersion, reason: action.reason,
@@ -293,7 +311,7 @@ function technicalHandoffTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ticket
     && event.detail?.transition === "handoff" && event.detail.reason === reason);
   if (!transferred || !awaitingHandoff(snapshot, reason)) return { ok: false, why: "no_decision" };
   const stale = staleHandoffEventKinds(true, reason);
-  if (events.some(event => event.caseVersion > transferred.caseVersion && stale.includes(event.kind))) return { ok: false, why: "stale_input" };
+  if (events.some(event => event.caseVersion > transferred.caseVersion && stale.includes(event.kind) && !readSmartTeamTask(event))) return { ok: false, why: "stale_input" };
   if (!INPUT_KEY.test(inputKey)) return { ok: false, why: "no_record" };
   const need = snapshot.body.openRequests.filter(row => row.status === "open").map(row => caseRequestSearchText(row) ?? row.summary).join(" ; ") || "voir le mail du client";
   return { ok: true, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey, recordedAtVersion: transferred.caseVersion, reason,
@@ -339,7 +357,7 @@ export function teamPartNoticeTriggers(snapshot: Pick<CaseSnapshot, "caseId" | "
     const read = readCaseInvestigationProgress(events, inputKey);
     if (read.state !== "found") return [];
     const decision = read.record.decision, recorded = events.find(event => event.kind === "observation_recorded" && event.caseVersion === read.caseVersion);
-    if (!decision?.teamParts?.length || decision.validation.outcome !== "accepted" || decision.validation.decision.nextAction.kind === "handoff" || recorded?.detail?.applied === false) return [];
+    if (!decision?.teamParts?.length || decision.validation.outcome !== "accepted" || decision.validation.decision.nextAction.kind === "handoff" || decision.validation.decision.smartAutonomy?.transfer || recorded?.detail?.applied === false) return [];
     // Review P2-4 and its counter-review: this input's reply never left and the whole mail went to the team at the wait's bound: the fixed whole-mail notice.
     const whole = wholeMailNoticeTrigger(snapshot, events, inputKey, read.caseVersion);
     if (whole) return whole.ok ? [whole] : [];
@@ -485,10 +503,11 @@ export type HandoffNoticeRender = Readonly<{ text: string; marker: string; key: 
 export const CONVERSATION_LINE_PREFIX = "*Conversation Limova :* ";
 
 /** The notice, deterministic for its inputs: a verification compares the marker, never the text. */
-export function renderHandoffNotice(sealed: HandoffNoticeFacts, crm: HandoffCrmVerdict, portalId: string | null, analysisSignal = false): HandoffNoticeRender {
+export function renderHandoffNotice(sealed: HandoffNoticeFacts, crm: HandoffCrmVerdict, portalId: string | null, analysisSignal = false,
+  key = handoffNoticeKey(sealed.caseId, sealed.inputKey)): HandoffNoticeRender {
   // Facts sealed under an older rule are cleaned again here: the text that leaves is never older than the rule.
   const facts = resanitizeNoticeFacts(sealed);
-  const key = handoffNoticeKey(facts.caseId, facts.inputKey), marker = handoffNoticeMarker(key);
+  const marker = handoffNoticeMarker(key);
   const contactUrl = crm.contact.status === "verified" ? crmRecordUrl(portalId ?? undefined, "contact", crm.contact.id) : null;
   const ticketUrl = crm.ticket.status === "verified" ? crmRecordUrl(portalId ?? undefined, "ticket", crm.ticket.id) : null;
   const client = crm.contact.status === "verified"
@@ -497,8 +516,10 @@ export function renderHandoffNotice(sealed: HandoffNoticeFacts, crm: HandoffCrmV
   const ticket = crm.ticket.status === "verified"
     ? (ticketUrl ? `<${ticketUrl}|ticket ${crm.ticket.id}>` : `ticket ${crm.ticket.id} vérifié, lien indisponible (portail HubSpot non configuré)`)
     : `ticket non vérifié (${UNVERIFIED_LABELS.ticket_not_found}), aucun lien proposé`;
+  const title = facts.reason === "smart_sensitive_task" ? "Demande sensible à traiter"
+    : facts.reason === "smart_customer_notice" ? "Avis de transfert à vérifier" : HANDOFF_NOTICE_TITLE;
   const sections = (exchanges: string) => [
-    `*${HANDOFF_NOTICE_TITLE}*`,
+    `*${title}*`,
     `*Client :* ${client}`,
     `*Demande :* ${facts.need || "non précisée"}`,
     exchanges,
@@ -557,6 +578,11 @@ function nextActionOf(facts: HandoffNoticeFacts): string {
 
 /** Why the case goes to the team, in plain words: no internal term (sheet, validator, block, model), no identifier. */
 const NOTE_REASON_SENTENCES: Record<HandoffReason, string> = {
+  [SMART_PARTIAL_TRANSFER]: "J'ai répondu à la partie support. L'équipe reprend la demande restante.",
+  [SMART_UNSENT_TRANSFER]: "Ma réponse n'a pas été envoyée. L'équipe reprend le message.",
+  smart_sensitive_task: "Cette demande sensible relève de l'équipe.",
+  smart_customer_notice: "L'équipe doit vérifier que le client a été prévenu.",
+  smart_transferred_task: "Le client a été informé que l'équipe reprend ces demandes.",
   explicit_human_request: "Le client souhaite échanger avec une personne.",
   sensitive_request: "La demande est sensible et relève de l'équipe.",
   knowledge_missing: "Je n'ai pas de solution adaptée à cette demande.",
@@ -614,7 +640,8 @@ export function handoffNoteText(facts: Pick<HandoffNoticeFacts, "reason" | "need
   if (files) lines.push(`Il a joint ${files === 1 ? "un fichier" : `${files} fichiers`} à ses messages.`);
   // Review Astra: « le problème persiste » already says the solutions did not suffice; the reason is not repeated.
   if (!(reason === "repeated_failure" && last?.outcome === "failed")) lines.push(NOTE_REASON_SENTENCES[reason]);
-  lines.push(reason === "outside_active_blocks" ? "Je passe cette partie de la demande à l'équipe." : "Je passe le dossier à l'équipe.");
+  if (reason === "smart_sensitive_task") lines.push("Cette tâche concerne uniquement la demande sensible indiquée.");
+  else if (reason !== "smart_customer_notice") lines.push(reason === "outside_active_blocks" ? "Je passe cette partie de la demande à l'équipe." : "Je passe le dossier à l'équipe.");
   return lines.join("\n");
 }
 
