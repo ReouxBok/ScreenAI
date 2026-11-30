@@ -8,7 +8,7 @@ import {
 import { readCaseCustomerAttachments } from "../investigation-customer-attachments-reader";
 import { buildCaseCustomerContext, type CaseCustomerContext } from "../investigation-customer-context";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
-import { SAV_SMART_FIRST_CONTACT_INSTRUCTION, SAV_SMART_QUALITY_REFUSAL_CODES, SAV_SMART_SAFETY_REFUSAL_CODES, smartSafeQuestionFallback, smartSafetyRefusal } from "./smart-agent";
+import { SAV_SMART_FIRST_CONTACT_INSTRUCTION, SAV_SMART_QUALITY_REFUSAL_CODES, SAV_SMART_SAFE_QUESTION_PROMPT, SAV_SMART_SAFETY_REFUSAL_CODES, smartSafeQuestionFallback, smartSafetyRefusal } from "./smart-agent";
 import { grantSmartCaseAttachments, SAV_SMART_INVENTORY_INSTRUCTION, type SmartFilesBudget } from "./smart-attachments";
 import { smartCaseDecisionProvider, smartCustomerReplied } from "./smart-case-provider";
 import { smartServerChecks } from "./smart-checks";
@@ -238,6 +238,49 @@ describe("correction 3: the team only after the customer answered, or when sensi
     const script: SmartScript = { understand: { output: READING }, decide: { output: ask(SERVICE_QUESTION) }, verify: { fail: "network" }, correct: { output: NOTICE } };
     expect((await run(ON, script, firstRequest())).answer.result.status).toBe("failed");
     expect((await run(OFF, script, firstRequest())).output?.nextAction.kind).toBe("handoff");
+  });
+
+  it("Astra 30/11: an action on the account or a documented bug on the first contact still goes to the team", async () => {
+    // A bug is documented when the mail carries its conversation link and a file (the existing `diagnostic_evidence_missing` rule asks for them otherwise).
+    const documented = firstRequest([CAPTURE], "L'agent plante sur cette conversation : https://new.limova.ai/conversations/fictive-42 (capture jointe).");
+    for (const [reason, request] of [["account_action", firstRequest()], ["real_bug", documented]] as const) {
+      const { output, brain } = await run(ON, { understand: { output: READING }, decide: { output: handoffDecision(reason) }, correct: { output: NOTICE },
+        verify: { output: SMART_CONFORME } }, request);
+      expect(output?.nextAction.kind).toBe("handoff");
+      expect(output?.reply?.text).not.toBe(smartSafeQuestionFallback(false));
+      expect(brain.calls.map(call => call.kind)).not.toContain("reverify");
+    }
+  });
+});
+
+describe("Astra 30/11: after the customer answered, no fixed question and no technical wait in place of today's ending", () => {
+  const REPLY = "Bonjour,\n\nAllez dans Paramètres > Messagerie avancée et cochez « IMAP forcé ».";
+  const refused = { output: { verdict: "non_conforme", problems: [{ code: "unlisted_claim", sentence: "Allez dans Paramètres > Messagerie avancée." }] } };
+  // The correction comes back refused; the model's safe question (no `previousDecision`) fails: the model is down.
+  const script = (): SmartScript => ({ understand: { output: READING }, decide: { output: ask(REPLY) }, verify: refused, reverify: refused,
+    correct: payload => ("previousDecision" in (payload as object) ? { output: ask(REPLY) } : { fail: "network" }) });
+
+  it("second turn, quality refusal and the model down: the fixed question is not sent again, the ending is today's", async () => {
+    const on = await run(ON, script(), secondRequest()), off = await run(OFF, script(), secondRequest());
+    expect(on.output?.reply?.text).not.toBe(smartSafeQuestionFallback(false));
+    expect(on.output?.reply?.text).not.toBe(smartSafeQuestionFallback(true));
+    expect(on.output?.nextAction.kind).not.toBe("ask");
+    expect(on.answer.result.status).toBe(off.answer.result.status);
+    expect(on.output?.nextAction.kind).toBe(off.output?.nextAction.kind);
+    // The same script on a first contact: the fixed question.
+    expect((await run(ON, script(), firstRequest())).output?.reply?.text).toBe(smartSafeQuestionFallback(false));
+  });
+
+  it("second turn, the counter-read down: today's hand-over, not a technical wait", async () => {
+    const down: SmartScript = { understand: { output: READING }, decide: { output: ask(SERVICE_QUESTION) }, verify: { fail: "network" }, correct: { output: NOTICE } };
+    const on = await run(ON, down, secondRequest()), off = await run(OFF, down, secondRequest());
+    expect(on.answer.result.status).toBe("ok");
+    expect(on.output?.nextAction.kind).toBe("handoff");
+    expect(on.output?.nextAction.kind).toBe(off.output?.nextAction.kind);
+  });
+
+  it("the safe-question prompt forbids asking again what the customer already gave", () => {
+    expect(SAV_SMART_SAFE_QUESTION_PROMPT).toContain("ne redemande jamais ce que le client a déjà indiqué (écran, message affiché, capture, étapes déjà faites)");
   });
 });
 
