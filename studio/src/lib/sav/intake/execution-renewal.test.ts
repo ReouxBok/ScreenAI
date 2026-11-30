@@ -113,7 +113,7 @@ it("an operational policy approved under 300 calls/day renews unchanged when the
   const [created] = (await policyRows()).filter(r => r.id === receipt.policyId);
   expect(decryptSavPayload(created.payloadCiphertext)).toEqual({ ...source, codeRevision: NEW });
   expect(await readIntakeExecutionAuthorityState(env(NEW, { maxCalls: 500 }, { SAV_INTAKE_EXECUTION_POLICY_ID: receipt.policyId, SAV_INTAKE_EXECUTION_POLICY_SHA256: receipt.policyHash }))).toBe("valid");
-  await expect(previewIntakeExecutionRenewal(randomUUID(), "", env(NEW, { maxCalls: 501 }))).rejects.toThrow("SAV_INTAKE_RENEWAL_RUNTIME_INVALID");
+  await expect(previewIntakeExecutionRenewal(randomUUID(), "", env(NEW, { maxCalls: 1501 }))).rejects.toThrow("SAV_INTAKE_RENEWAL_RUNTIME_INVALID");
   expect(fetch).not.toHaveBeenCalled();
 });
 
