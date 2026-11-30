@@ -12,7 +12,7 @@ import { savAckClosureEnabled } from "./ack-closure-rules";
 import { SAV_ACK_CLOSURE_REVISION } from "./ack-closure-guidelines";
 import { SAV_INTAKE_ROUTING_REVISION, savIntakeRoutingMode } from "./routing-rules";
 import { SAV_INTAKE_BOUNDED_CONVERSATION_REVISION, SAV_INTAKE_CITATION_REPAIR_REVISION, SAV_INTAKE_SAFE_ARCHIVE_REVISION, savIntakeBoundedConversationEnabled,
-  savIntakeCitationRepairEnabled, savIntakeSafeArchiveEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+  savIntakeCitationRepairEnabled, savIntakeIdentifyAndRouteEnabled, savIntakeSafeArchiveEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 
 export const SAV_INTAKE_RUNTIME_REVISION = "sav-intake-runtime-2026-10-21.v1";
 export const intakeRuntimeHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -72,6 +72,7 @@ export function intakeRuntimeConfigurationHash(p: z.infer<typeof savIntakeRuntim
     // V1 routing: shadow and live add the routing guideline to the understanding prompt (a new launch configuration); off keeps the previous hash.
     ...(savIntakeThreadAlwaysLinkEnabled(env) ? { threadAlwaysLink: true } : {}),
     ...(savIntakeZeroToValidateEnabled(env) ? { zeroToValidate: true } : {}),
+    ...(savIntakeIdentifyAndRouteEnabled(env) ? { identifyAndRoute: true } : {}),
     ...(savIntakeRoutingMode(env) !== "off" ? { routing: SAV_INTAKE_ROUTING_REVISION } : {}),
     // SAV-139: the safe-archive guideline changes the understanding prompt, only with routing on; off keeps the previous hash.
     ...(savIntakeRoutingMode(env) !== "off" && savIntakeSafeArchiveEnabled(env) ? { routingSafeArchive: SAV_INTAKE_SAFE_ARCHIVE_REVISION } : {}),
