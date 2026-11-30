@@ -2,6 +2,7 @@ import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { readConfirmedV1Context } from "./admission-context-reader";
 import { savV2EntrySmartOn } from "./smart-entry-switch";
+import { savV2SmartRequalifyOn } from "./smart-requalify";
 import { readSmartSentReplies, smartCaseTraceStore } from "./smart/smart-trace-store";
 import { smartCaseLiveSearch } from "./investigation-smart-live-search";
 import { createSmartLiveFoundRegistry, savV2SmartLiveSearchOn } from "./smart/smart-live-search";
@@ -129,7 +130,7 @@ export function createCaseInvestigationV2Deps(input: CaseInvestigationV2Input): 
     smartAutonomy: () => smartAutonomyEnabled(input.env()),
     smartLiveSearch: { on: () => savV2SmartLiveSearchOn(input.env()), take: liveFound.take },
     // SAV-97: `SAV_V2_ACCESS_SKILL=on` requalifies a return with the Access skill, `shadow` compares it in the logs; `off`: exactly the legacy rule, or none.
-    qualify: caseInvestigationReturnAwareQualify(v1Qualify, { readPolicyRecord, now, smartSupport: () => savV2EntrySmartOn(input.env()), ...((rules => rules ? { returnRules: rules } : {})(
+    qualify: caseInvestigationReturnAwareQualify(v1Qualify, { readPolicyRecord, now, smartSupport: () => savV2EntrySmartOn(input.env()), smartRequalify: () => savV2SmartRequalifyOn(input.env()), ...((rules => rules ? { returnRules: rules } : {})(
       caseReturnRulesForAccessSkill(input.env, now, input.returnRule ? caseReturnContentRule(input.returnRule, now) : undefined))) }),
     customerTexts: caseCustomerTextsReader(),
     // SAV-92: the customer's mails and V1's CRM snapshot, read only from the database (no HubSpot call), masked and bounded.
