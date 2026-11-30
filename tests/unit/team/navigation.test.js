@@ -209,4 +209,40 @@ describe('the agent sees what moves between dates and pages', () => {
     await read(browser);
     expect(chromeApi.tabs.update).toHaveBeenCalledWith(TAB_ID, { active: true });
   });
+  it('opens the agent\'s tabs in a Chrome window of its own, unfocused, and keeps at most three of them', async () => {
+    const chromeApi = createChromeFake({ tabs: [{ id: 5, url: 'https://mail.example.test/', title: 'Mail', windowId: 1 }], groupId: null });
+    const windows = new Map([[1, { id: 1 }]]);
+    chromeApi.windows.create = vi.fn(async ({ focused }) => {
+      const id = 2;
+      windows.set(id, { id, focused });
+      chromeApi._tabs.set(800, { id: 800, windowId: id, url: 'about:blank', status: 'complete', active: true, groupId: -1 });
+      return { id, tabs: [{ id: 800 }] };
+    });
+    chromeApi.windows.get = vi.fn(async id => {
+      if (!windows.has(id)) throw new Error('No window');
+      return windows.get(id);
+    });
+    const create = chromeApi.tabs.create;
+    chromeApi.tabs.create = vi.fn(async args => {
+      const tab = await create(args);
+      chromeApi._tabs.get(tab.id).windowId = args.windowId;
+      return { ...tab, windowId: args.windowId };
+    });
+    const browser = createBrowserEngine({ chromeApi, sleep: vi.fn(async () => {}), now: steppingClock(), random: () => 0.5 }).forProduct(LIMOVA_PRODUCT);
+    const opened = [];
+    for (let index = 0; index < 4; index += 1) {
+      const result = await browser.openTab({ url: `https://www.example.test/page${index}` });
+      expect(result.ok).toBe(true);
+      opened.push(result.data.tab.tab_id);
+    }
+    expect(chromeApi.windows.create).toHaveBeenCalledTimes(1);
+    expect(chromeApi.windows.create).toHaveBeenCalledWith(expect.objectContaining({ focused: false, state: 'normal' }));
+    expect(chromeApi.tabs.create).toHaveBeenCalledWith(expect.objectContaining({ windowId: 2, active: true }));
+    // The empty first tab of the new window and the oldest agent tab are closed; the
+    // person's mail tab is never touched.
+    expect(chromeApi._tabs.has(800)).toBe(false);
+    expect(chromeApi._tabs.has(opened[0])).toBe(false);
+    expect(opened.slice(1).every(id => chromeApi._tabs.has(id))).toBe(true);
+    expect(chromeApi._tabs.has(5)).toBe(true);
+  });
 });

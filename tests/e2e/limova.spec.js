@@ -94,6 +94,36 @@ const BANNER_PAGE = `<!doctype html><html><head><title>Médecins</title></head><
   </script>
 </body></html>`;
 
+// DEL-2348 (live test, Air France): a range picker whose day buttons only commit a day
+// that was hovered first (pointerover, as a person's pointer does) in a visible tab; the
+// « Dates de voyage » button shows the chosen dates.
+const RANGE_PAGE = `<!doctype html><html><head><title>Réserver un vol</title><style>
+  #picker{position:fixed;top:40px;left:20px;z-index:50;background:#fff;border:1px solid #ccc;padding:10px}
+</style></head><body>
+  <button id="dates" aria-haspopup="dialog" aria-expanded="false" aria-controls="picker">Dates de voyage</button>
+  <div id="picker" role="dialog" aria-label="Sélectionnez vos dates" hidden>
+    <h3>janvier 2027</h3><div id="grid" role="grid"></div>
+    <button id="confirm">Confirmer</button>
+  </div>
+  <script>
+    const picked=[];let hovered=null;
+    const label=d=>d+' January 2027';
+    const grid=document.getElementById('grid');
+    for(let d=1;d<=31;d++){
+      const b=document.createElement('button');b.textContent=String(d);b.setAttribute('aria-label',label(d));
+      b.addEventListener('pointerover',()=>{hovered=d;});
+      b.addEventListener('click',()=>{
+        if(hovered!==d||document.visibilityState!=='visible')return;
+        picked.push(d);
+        document.getElementById('dates').textContent=picked.map(x=>x+' janv.').join(' – ');
+      });
+      grid.append(b);
+    }
+    document.getElementById('dates').addEventListener('click',()=>{document.getElementById('picker').hidden=false;document.getElementById('dates').setAttribute('aria-expanded','true');});
+    document.getElementById('confirm').addEventListener('click',()=>{document.getElementById('picker').hidden=true;document.getElementById('dates').setAttribute('aria-expanded','false');});
+  </script>
+</body></html>`;
+
 let server;
 let SITE;
 test.beforeAll(async () => {
@@ -104,7 +134,8 @@ test.beforeAll(async () => {
       return;
     }
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    if (request.url.startsWith('/vols')) response.end(DATES_PAGE);
+    if (request.url.startsWith('/vols-range')) response.end(RANGE_PAGE);
+    else if (request.url.startsWith('/vols')) response.end(DATES_PAGE);
     else if (request.url.startsWith('/resultats')) response.end(RESULTS_PAGE);
     else if (request.url.startsWith('/medecins')) response.end(BANNER_PAGE);
     else if (request.url.startsWith('/exports')) response.end(EXPORTS_PAGE);
@@ -462,6 +493,33 @@ test.describe('« Limova » in Chrome', () => {
     expect(run.searched).toBe(true);
     const site = context.pages().find(page => page.url().startsWith(`${SITE}/medecins`));
     await expect(site.locator('#out')).toHaveText('Recherche lancée');
+    await host.close();
+  });
+  test('a range calendar that commits only hovered days keeps both dates, and the field is read back', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const act = async (data, steps) => browser.executeAction((await browser.prepareAction('browser.batch', {
+        tab_id: data.tab.tab_id, snapshot_id: data.snapshot_id, risk: 'write', risk_reason: null, steps, include_page: true
+      })).plan);
+      const opened = await browser.openTab({ url: `${site}/vols-range`, active: true });
+      const first = (await browser.readPage({ tab_id: opened.data.tab.tab_id })).data;
+      const field = first.elements.find(element => element.name === 'Dates de voyage');
+      const open = await act(first, [{ action: 'click', element_id: field.id, target: field.name }]);
+      const page = open.data.page;
+      const day = name => page.elements.find(element => element.name === name);
+      const picked = await act(page, [
+        { action: 'click', element_id: day('15 January 2027').id, target: '15 January 2027' },
+        { action: 'click', element_id: day('22 January 2027').id, target: '22 January 2027' }
+      ]);
+      return { steps: picked.data.steps.map(step => step.ok), valueAfter: picked.data.verification.value_after ?? null };
+    }, SITE);
+    expect(run.steps).toEqual([true, true]);
+    expect(run.valueAfter).toEqual(expect.arrayContaining([expect.objectContaining({ value: '15 janv. – 22 janv.' })]));
+    const site = context.pages().find(page => page.url().startsWith(`${SITE}/vols-range`));
+    await expect(site.locator('#dates')).toHaveText('15 janv. – 22 janv.');
     await host.close();
   });
 });

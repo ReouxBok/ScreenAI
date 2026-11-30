@@ -171,6 +171,38 @@ export function performPageAction(options) {
     };
   }
 
+  function isDatePick(node) {
+    if (kit.isCalendarCell?.(node)) return true;
+    const name = typeof kit.displayNameOf === 'function' ? kit.displayNameOf(node) : kit.nameOf(node);
+    if (/\b\d{4}-\d{2}-\d{2}\b/.test(name)) return true;
+    if (/\b\d{1,2}(?:er)?\s+(?:janv|févr|fevr|mars|avr|mai|juin|juil|août|aout|sept|oct|nov|déc|dec|jan|feb|mar|apr|may|jun|jul|aug|sep)[a-zéû]*\.?\s+\d{4}\b/i.test(name)) return true;
+    if (/\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2},?\s+\d{4}\b/i.test(name)) return true;
+    return /^\d{1,2}\b/.test(name) && Boolean(node.closest('[role="grid"], table, [class*="calendar" i], [class*="datepicker" i]'));
+  }
+
+  // The fields that show a calendar's dates: the controls that opened it, then the
+  // date-like fields outside it (a date input, « Dates de voyage », « Départ »).
+  function dateFieldsNear(node) {
+    const DATE_HINT = /(date|départ|depart|retour|aller|arriv|check.?in|check.?out|séjour|sejour|quand|when)/i;
+    const found = [];
+    const add = field => {
+      if (field && !found.includes(field) && found.length < 4 && !kit.isSensitive(field)) found.push(field);
+    };
+    const popup = node.closest('[role="dialog"], [role="grid"], [popover], [class*="calendar" i], [class*="datepicker" i]');
+    if (popup?.id && typeof CSS !== 'undefined' && CSS.escape) {
+      document.querySelectorAll(`[aria-controls~="${CSS.escape(popup.id)}"]`).forEach(add);
+    }
+    document.querySelectorAll('[aria-expanded="true"][aria-haspopup]').forEach(field => { if (!popup || !popup.contains(field)) add(field); });
+    for (const field of document.querySelectorAll('input, button, [role="combobox"], [role="button"]')) {
+      if (found.length >= 4) break;
+      if ((popup && popup.contains(field)) || !kit.isRendered(field)) continue;
+      const type = kit.inputType(field);
+      const hay = [kit.nameOf(field), field.getAttribute('name'), field.id, field.getAttribute('placeholder')].join(' ');
+      if (type === 'date' || type === 'datetime-local' || (field.matches('input, [aria-haspopup]') && DATE_HINT.test(hay))) add(field);
+    }
+    return found;
+  }
+
   function dispatchValueEvents(target, data) {
     const InputEventCtor = typeof InputEvent === 'function' ? InputEvent : Event;
     target.dispatchEvent(new InputEventCtor('input', { bubbles: true, composed: true, inputType: 'insertText', data }));
@@ -645,6 +677,10 @@ export function performPageAction(options) {
       const blocked = occluded(el);
       if (blocked) return blocked;
       startWatch();
+      // DEL-2348 (live test, Air France): a day picked in a calendar. The fields that
+      // show the chosen dates are read back after the click (`value_after`), so the
+      // agent sees whether the page kept the date before it searches.
+      if (isDatePick(el)) globalThis.__limovaBrowserWatch.dateFields = dateFieldsNear(el);
       clickElement(el);
       return { ok: true, field_state: kit.isEditable(el) ? kit.fieldState(el) : null };
     }
@@ -830,6 +866,15 @@ export function collectPageVerification(options) {
   const requests = watch && Number.isFinite(watch.resources)
     ? Math.max(0, (performance.getEntriesByType?.('resource')?.length || 0) - watch.resources)
     : 0;
+  // DEL-2348 (live test): what the date fields show now, after a day was picked.
+  const valueAfter = [];
+  if (kit && Array.isArray(watch?.dateFields)) {
+    for (const field of watch.dateFields) {
+      if (!field.isConnected || kit.isSensitive(field)) continue;
+      const shownValue = field instanceof HTMLInputElement ? field.value : kit.visibleText(field);
+      valueAfter.push({ field: clean(kit.nameOf(field), 60), value: clean(shownValue, 80) });
+    }
+  }
   let inputKept = null;
   if (watch?.expected?.el?.isConnected) inputKept = String(watch.expected.el.value ?? '') === String(watch.expected.value);
   const result = {
@@ -837,6 +882,7 @@ export function collectPageVerification(options) {
     busy,
     requests,
     ...(inputKept === false ? { input_kept: false } : {}),
+    ...(valueAfter.length ? { value_after: valueAfter } : {}),
     same_document: Boolean(watch),
     mutations: watch ? watch.mutations : 0,
     structural: watch ? watch.structural : 0,

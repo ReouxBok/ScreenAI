@@ -57,6 +57,15 @@ import { AGENT_CURSOR_TIMING, betweenStepsTime, typingTime } from './agent-curso
 import { buildFrameTree, frameTextHeader, parseElementId, publicFrames } from './frame-tree.js';
 
 const GROUPS_SESSION_KEY = 'limova_tab_groups_v1';
+// DEL-2348 (live test): the agent works in a Chrome window of its own, never in the
+// person's window (their mail tab stays in front). The window is normal and visible (a
+// minimised window would be slowed down like a hidden tab), opened without taking the
+// focus, and reused. The agent keeps at most AGENT_TABS_MAX of the tabs it opened; the
+// others, and any left unused for AGENT_TAB_IDLE_MS, close when it opens a new one. A tab
+// the person handed over (request_tab) is never closed.
+const WINDOWS_SESSION_KEY = 'limova_agent_windows_v1';
+const AGENT_TABS_MAX = 3;
+const AGENT_TAB_IDLE_MS = 15 * 60_000;
 const SCREENSHOT_MAX_BASE64 = 1_500_000;
 const NAVIGATION_SETTLE_MAX_MS = 20_000;
 // Verification polls the page instead of sleeping a fixed time (TEAM-726): it ends as
@@ -246,6 +255,11 @@ export function createBrowserEngine({
 } = {}) {
   const groupIds = new Map();
   let groupsLoaded = null;
+  // product id -> Chrome window id of the agent's own window; tab id -> last use, for the
+  // tabs the agent opened itself.
+  const windowIds = new Map();
+  let windowsLoaded = null;
+  const agentTabs = new Map();
   // A random start, so snapshot ids from before a service-worker restart never collide.
   let snapshotCounter = 1000 + Math.floor(random() * 9000);
 
@@ -435,6 +449,7 @@ export function createBrowserEngine({
       if (groupId === null || tab.groupId !== groupId) {
         return { error: toolError('not_in_group', `This tab is not in the ${product.groupTitle} tab group.`) };
       }
+      if (agentTabs.has(tab.id)) agentTabs.set(tab.id, now());
       return { tab };
     }
 
@@ -510,14 +525,86 @@ export function createBrowserEngine({
       return false;
     }
 
-    async function targetWindowId() {
+    async function agentWindowId() {
+      if (!windowsLoaded) {
+        windowsLoaded = Promise.resolve(chromeApi.storage?.session?.get(WINDOWS_SESSION_KEY))
+          .then(data => {
+            const saved = data?.[WINDOWS_SESSION_KEY];
+            if (saved && typeof saved === 'object') {
+              for (const [id, windowId] of Object.entries(saved)) if (Number.isInteger(windowId) && !windowIds.has(id)) windowIds.set(id, windowId);
+            }
+          })
+          .catch(() => {});
+      }
+      await windowsLoaded;
+      const known = windowIds.get(productKey);
+      if (!Number.isInteger(known)) return null;
+      const window = await Promise.resolve(chromeApi.windows?.get?.(known)).catch(() => null);
+      if (window?.id === known) return known;
+      windowIds.delete(productKey);
+      return null;
+    }
+
+    // The agent's own window: the known one, else a new normal window opened behind the
+    // person's (focused: false). Its first, empty tab is closed once a real tab is there.
+    async function ownWindow() {
+      const known = await agentWindowId();
+      if (known !== null) return { id: known, placeholder: null };
+      if (typeof chromeApi.windows?.create !== 'function') return null;
+      const created = await Promise.resolve(chromeApi.windows.create({ focused: false, state: 'normal', type: 'normal' })).catch(() => null);
+      if (!Number.isInteger(created?.id)) return null;
+      windowIds.set(productKey, created.id);
+      await chromeApi.storage?.session?.set({ [WINDOWS_SESSION_KEY]: Object.fromEntries(windowIds) }).catch?.(() => {});
+      const placeholder = Array.isArray(created.tabs) && Number.isInteger(created.tabs[0]?.id) ? created.tabs[0].id : null;
+      return { id: created.id, placeholder };
+    }
+
+    async function targetWindow() {
+      const own = await ownWindow();
       const groupId = await currentGroupId();
+      if (own) {
+        // A group left in the person's window from before: start a new one in Limova's.
+        if (groupId !== null) {
+          const group = await chromeApi.tabGroups.get(groupId).catch(() => null);
+          if (group?.windowId && group.windowId !== own.id) {
+            groupIds.delete(productKey);
+            await saveGroups();
+          }
+        }
+        return own;
+      }
       if (groupId !== null) {
         const group = await chromeApi.tabGroups.get(groupId).catch(() => null);
-        if (group?.windowId) return group.windowId;
+        if (group?.windowId) return { id: group.windowId, placeholder: null };
       }
       const window = await chromeApi.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-      return window?.id ?? undefined;
+      return window?.id !== undefined ? { id: window.id, placeholder: null } : null;
+    }
+
+    async function targetWindowId() {
+      return (await targetWindow())?.id;
+    }
+
+    // The tabs the agent opened beyond the newest AGENT_TABS_MAX, or unused for
+    // AGENT_TAB_IDLE_MS, close (never `keep`, never a tab the person handed over).
+    async function pruneAgentTabs(keep) {
+      const groupId = await currentGroupId();
+      const alive = [];
+      for (const [tabId, usedAt] of agentTabs) {
+        const tab = await chromeApi.tabs.get(tabId).catch(() => null);
+        if (!tab || (groupId !== null && tab.groupId !== groupId)) { agentTabs.delete(tabId); continue; }
+        alive.push({ tabId, usedAt });
+      }
+      alive.sort((a, b) => b.usedAt - a.usedAt);
+      const current = now();
+      for (const [rank, item] of alive.entries()) {
+        if (item.tabId === keep) continue;
+        if (rank >= AGENT_TABS_MAX || current - item.usedAt >= AGENT_TAB_IDLE_MS) {
+          await chromeApi.tabs.remove(item.tabId).catch(() => {});
+          agentTabs.delete(item.tabId);
+          latestSnapshots.delete(item.tabId);
+        }
+      }
     }
 
     // ---------------------------------------------------------------- read tools
@@ -538,15 +625,20 @@ export function createBrowserEngine({
       if (args.active !== undefined && typeof args.active !== 'boolean') return toolError('invalid_args', 'active must be a boolean');
       const verdict = classifyUrl(args.url, { fromAgent: true });
       if (!verdict.ok) return toolError(verdict.code, verdict.code === 'invalid_args' ? 'Only http(s) URLs can be opened.' : 'Limova does not open this site.');
-      const windowId = await targetWindowId();
+      const target = await targetWindow();
+      const windowId = target?.id;
       // A link that is a file downloads instead of opening a page: report it too.
       const watch = watchNewTabs(null);
       try {
         const created = await chromeApi.tabs.create({
           url: verdict.url.href,
-          active: args.active === true,
+          // In Limova's own window the new tab is shown there (a hidden tab is slowed down).
+          active: args.active === true || Boolean(target?.placeholder !== undefined && windowIds.get(productKey) === windowId),
           ...(windowId !== undefined ? { windowId } : {})
         });
+        agentTabs.set(created.id, now());
+        if (target?.placeholder) await chromeApi.tabs.remove(target.placeholder).catch(() => {});
+        await pruneAgentTabs(created.id);
         // Chrome closes a tab opened only to download a file: report the file.
         const grouped = await addToGroup(created.id, busy).then(() => true, () => false);
         const alive = grouped || Boolean(await chromeApi.tabs.get(created.id).catch(() => null));
@@ -955,6 +1047,7 @@ export function createBrowserEngine({
         messages: messages.slice(0, 5),
         field_state: infos.find(info => info.field_state !== null && info.field_state !== undefined)?.field_state ?? null,
         busy: infos.some(info => info.busy === true),
+        value_after: infos.flatMap(info => info.value_after || []).slice(0, 4),
         requests: infos.reduce((sum, info) => sum + (info.requests || 0), 0),
         ...(infos.some(info => info.input_kept === false) ? { input_kept: false } : {})
       };
@@ -1026,6 +1119,7 @@ export function createBrowserEngine({
           ...(noEffect ? { effect: 'none' } : {}),
           ...(info?.busy ? { busy: true } : {}),
           ...(info?.input_kept === false ? { input_kept: false } : {}),
+          ...(Array.isArray(info?.value_after) && info.value_after.length ? { value_after: info.value_after.slice(0, 4) } : {}),
           ...(usable ? {} : { loading: true }),
           ...(downloads.length ? { downloads } : {}),
           ...(newTabs?.omitted ? { downloads_omitted: newTabs.omitted } : {})
