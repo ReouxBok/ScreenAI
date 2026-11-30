@@ -121,6 +121,18 @@ describe('team service', () => {
     expect(service.links.size).toBe(0);
   });
 
+  it('after 4409 (another Chrome took over) the person can reconnect from Charly\'s menu', async () => {
+    const local = area({ [CONNECTIONS_STORAGE_KEY]: STORED });
+    const service = createTeamService({ chromeApi: fakeChrome(local), WebSocketImpl: FakeWebSocket, fetchImpl: vi.fn(), build: LIMOVA_BUILD });
+    await service.init();
+    FakeWebSocket.instances[0].onclose({ code: 4409 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const before = await service.handleMessage({ type: 'TEAM_GET_STATE' });
+    expect(before.state.products[0].connection.status).toBe('replaced');
+    expect(await service.handleMessage({ type: 'TEAM_RECONNECT', productId: 'limova' })).toEqual({ ok: true });
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
   it('refuses a message from a web page, and a pairing callback from anything but its own page', async () => {
     const service = createTeamService({ chromeApi: fakeChrome(area()), WebSocketImpl: FakeWebSocket, fetchImpl: vi.fn(), build: LIMOVA_BUILD });
     const web = { url: 'https://new.limova.ai/desktop/pair', tab: { id: 4 } };

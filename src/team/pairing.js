@@ -19,19 +19,19 @@
 // own pairing; neither has this extension's verifier, so neither can pair.
 
 import { DEFAULT_AUTONOMY, getEnvironment, getProduct } from './products.js';
-import { apiUrl, pairRequestBody, readPairAnswer } from './product-api.js';
+import { apiUrl, NETWORK_TIMEOUT_MS, pairRequestBody, readPairAnswer } from './product-api.js';
 
 export const PAIRING_SESSION_KEY = 'limova_pairing_v1';
 // A pairing the person did not finish within this long is dropped.
-export const PAIRING_MAX_AGE_MS = 15 * 60_000;
+const PAIRING_MAX_AGE_MS = 15 * 60_000;
 
-export function base64UrlEncode(bytes) {
+function base64UrlEncode(bytes) {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-export function randomBase64Url(byteLength, cryptoImpl = globalThis.crypto) {
+function randomBase64Url(byteLength, cryptoImpl = globalThis.crypto) {
   const bytes = new Uint8Array(byteLength);
   cryptoImpl.getRandomValues(bytes);
   return base64UrlEncode(bytes);
@@ -65,7 +65,7 @@ export async function defaultDeviceName(runtime = globalThis.chrome?.runtime) {
   return (os ? `Chrome · ${os}` : 'Chrome').slice(0, 120);
 }
 
-export function newMachineId(cryptoImpl = globalThis.crypto) {
+function newMachineId(cryptoImpl = globalThis.crypto) {
   // A UUID matches the backend's ^[A-Za-z0-9-]{8,64}$.
   return cryptoImpl.randomUUID();
 }
@@ -151,6 +151,7 @@ export function createPairing({
     try {
       response = await fetchImpl(apiUrl(env, '/devices/pair'), {
         method: 'POST',
+        signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS),
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         credentials: 'omit',
         cache: 'no-store',
@@ -181,9 +182,10 @@ export function createPairing({
       device_token: answer.device_token,
       machine_id: pending.machine_id,
       device_name: pending.device_name,
-      // Pairing again keeps the person's own level; a new connection asks before every
-      // action until the server sends the person's level.
-      autonomy: existing?.autonomy || DEFAULT_AUTONOMY,
+      // Pairing again as the same device keeps the person's own level; any other
+      // pairing (another account, a new device) asks before every action until the
+      // server sends the person's level.
+      autonomy: existing && existing.device_id === answer.device_id ? existing.autonomy || DEFAULT_AUTONOMY : DEFAULT_AUTONOMY,
       paused: false,
       paired_at: now()
     }).catch(() => {

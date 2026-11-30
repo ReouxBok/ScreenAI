@@ -206,7 +206,7 @@ describe('navigation waits for the page to be usable (DEL-2348)', () => {
   it('reads counts only, never the page content', () => {
     document.body.innerHTML = PAGE;
     const look = pageReadiness();
-    expect(Object.keys(look).sort()).toEqual(['busy', 'interactive', 'ok', 'path', 'ready_state', 'text']);
+    expect(Object.keys(look).sort()).toEqual(['busy', 'html', 'interactive', 'ok', 'path', 'ready_state', 'text']);
     expect(look.interactive).toBeGreaterThan(0);
     expect(JSON.stringify(look)).not.toContain('Loyer');
   });
@@ -219,9 +219,11 @@ describe('a quicker pointer and a quieter page (DEL-2348)', () => {
   });
   afterEach(() => resetIsolatedWorld());
 
-  it('keeps the whole pointer show before an action around a second', () => {
+  it('caps the whole pointer show before an action at presentTimeoutMs, typing included', () => {
+    // The engine races the show against presentTimeoutMs: a long typing is cut there.
     expect(AGENT_CURSOR_TIMING.presentTimeoutMs).toBeLessThanOrEqual(1000);
     expect(AGENT_CURSOR_TIMING.travelMaxMs + AGENT_CURSOR_TIMING.highlightMs).toBeLessThanOrEqual(AGENT_CURSOR_TIMING.presentTimeoutMs);
+    expect(AGENT_CURSOR_TIMING.travelMinMs + AGENT_CURSOR_TIMING.highlightMs + AGENT_CURSOR_TIMING.typingMinMs).toBeLessThanOrEqual(AGENT_CURSOR_TIMING.presentTimeoutMs);
     expect(AGENT_CURSOR_TIMING.travelMinMs).toBeGreaterThanOrEqual(150);
   });
 

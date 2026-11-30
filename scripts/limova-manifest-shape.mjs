@@ -1,6 +1,8 @@
 // DEL-2348: what a build that ships the « Limova » product adds to Charly's manifest
 // (scripts/limova-manifest.mjs writes it, scripts/validate-package.mjs checks it).
-export const LIMOVA_PERMISSIONS = Object.freeze(['tabGroups', 'alarms']);
+// `downloads` lets the agent report a file its action downloaded (Reouven, 2026-11-29); it
+// is only in builds with the product, so Charly's published manifest gains no warning.
+export const LIMOVA_PERMISSIONS = Object.freeze(['tabGroups', 'alarms', 'downloads']);
 // The service worker stays alive while the WebSocket talks from Chrome 116.
 export const LIMOVA_MINIMUM_CHROME = '116';
 export const LIMOVA_CONNECT = Object.freeze(['https://api.new.limova.ai', 'wss://api.new.limova.ai', 'https://api.staging.new.limova.ai', 'wss://api.staging.new.limova.ai']);

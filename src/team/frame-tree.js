@@ -20,10 +20,8 @@
 export const MAX_READ_FRAMES = 20;
 export const MAX_FRAME_DEPTH = 5;
 // The list itself is capped too: a page with a hundred ad frames must not flood the map.
-export const MAX_LISTED_FRAMES = 50;
-const FRAME_ID = /^fr(\d{1,2})$/;
+const MAX_LISTED_FRAMES = 50;
 const ELEMENT_ID = /^(?:(fr\d{1,2})\.)?(e\d{1,4})$/;
-const FORM_ID = /^(?:(fr\d{1,2})\.)?(f\d{1,4})$/;
 
 /**
  * Split an element id of a snapshot into its frame and its id inside that frame.
@@ -33,14 +31,6 @@ const FORM_ID = /^(?:(fr\d{1,2})\.)?(f\d{1,4})$/;
 export function parseElementId(value) {
   const match = typeof value === 'string' ? ELEMENT_ID.exec(value) : null;
   return match ? { frame: match[1] || null, local: match[2] } : null;
-}
-
-export function isFrameId(value) {
-  return typeof value === 'string' && FRAME_ID.test(value);
-}
-
-export function isFormId(value) {
-  return typeof value === 'string' && FORM_ID.test(value);
 }
 
 function originOf(url) {

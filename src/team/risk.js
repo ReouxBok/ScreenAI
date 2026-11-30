@@ -18,16 +18,16 @@
 // Everything here is pure and runs in the service worker; the page only reports facts
 // about the element (name, form, type), never a decision.
 
-export const RISK_REASONS = Object.freeze(['send', 'pay', 'publish', 'delete', 'account', 'external_form', 'upload']);
+const RISK_REASONS = Object.freeze(['send', 'pay', 'publish', 'delete', 'account', 'external_form', 'upload']);
 // The reason « Limova » refuses at every level.
-export const PAYMENT_REASONS = Object.freeze(['pay']);
-export const HINT_REASONS = Object.freeze(['send', 'pay', 'publish', 'delete', 'account']);
+const PAYMENT_REASONS = Object.freeze(['pay']);
+const HINT_REASONS = Object.freeze(['send', 'pay', 'publish', 'delete', 'account']);
 
-export const READ_TOOLS = Object.freeze([
+const READ_TOOLS = Object.freeze([
   'browser.list_tabs', 'browser.open_tab', 'browser.close_tab', 'browser.read_page',
   'browser.screenshot', 'browser.navigate', 'browser.scroll'
 ]);
-export const ACTION_TOOLS = Object.freeze([
+const ACTION_TOOLS = Object.freeze([
   'browser.click', 'browser.fill', 'browser.select', 'browser.submit', 'browser.download',
   'browser.batch', 'browser.press_key', 'browser.upload'
 ]);
@@ -38,10 +38,11 @@ export const PRESS_KEYS = Object.freeze([
 ]);
 // Keys that activate the element they are pressed on: the server must know which.
 export const ACTIVATING_KEYS = Object.freeze(['Enter', 'Space']);
-export const ACCESS_TOOLS = Object.freeze(['browser.request_tab']);
+const ACCESS_TOOLS = Object.freeze(['browser.request_tab']);
 
-// Higher wins when two readings disagree.
-const REASON_SEVERITY = { account: 6, pay: 6, delete: 5, send: 4, publish: 4, upload: 3, external_form: 3 };
+// Higher wins when two readings disagree. A payment wins over everything: « Limova »
+// refuses it at every level, so no other reading may hide it (DEL-2348).
+const REASON_SEVERITY = { pay: 7, account: 6, delete: 5, send: 4, publish: 4, upload: 3, external_form: 3 };
 
 export function toolKind(tool) {
   if (READ_TOOLS.includes(tool)) return 'read';
@@ -51,7 +52,7 @@ export function toolKind(tool) {
 }
 
 // Lower-case, no accents, punctuation as spaces: « Envoyer le message ! » -> « envoyer le message ».
-export function normalizeText(value) {
+function normalizeText(value) {
   return String(value ?? '')
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
@@ -74,13 +75,25 @@ const VOCABULARY = [
 const ACCOUNT_PATH = /\/(?:password|mot-de-passe|security|securite|billing|facturation|2fa|mfa|two-factor|account\/(?:delete|close|email))(?:\/|$)/i;
 const PAY_PATH = /\/(?:checkout|paiement|payment|pay|cart\/checkout|commande\/paiement)(?:\/|$)/i;
 
+// « moyen de paiement » names a setting, not a payment: it alone stays `account`.
+const PAYMENT_METHOD_WORDS = /\b(?:moyen(?:s)? de paiement|payment method(?:s)?|metodo de pago)\b/g;
+
 export function reasonFromName(name) {
   const text = normalizeText(name);
   if (!text) return null;
+  // A payment word anywhere wins (« Payer et enregistrer le moyen de paiement »).
+  if (VOCABULARY.find(([reason]) => reason === 'pay')[1].test(text.replace(PAYMENT_METHOD_WORDS, ' '))) return 'pay';
   for (const [reason, pattern] of VOCABULARY) {
-    if (pattern.test(text)) return reason;
+    if (reason !== 'pay' && pattern.test(text)) return reason;
   }
   return null;
+}
+
+// What a generated name (DEL-2348) says about the control itself: its kind and the
+// page's hint, never the « (where) » part, which is the row or section text around it.
+function classifiedName(element = {}) {
+  const name = String(element.name ?? '');
+  return element.generated_name === true ? name.replace(/\s*\([^()]*\)\s*$/, '') : name;
 }
 
 function strongestReason(...reasons) {
@@ -97,7 +110,7 @@ export function riskHint(element) {
   if (!element) return null;
   const role = element.role;
   if (!['button', 'link', 'menuitem', 'tab', 'option', 'switch'].includes(role) && !element.submits) return null;
-  const fromName = reasonFromName(element.name);
+  const fromName = reasonFromName(classifiedName(element));
   const fromForm = element.submits ? formReason(element.form) : null;
   const reason = strongestReason(fromName, fromForm === 'external_form' ? null : fromForm);
   return HINT_REASONS.includes(reason) ? reason : null;
@@ -131,7 +144,7 @@ export function classifyAction(tool, element = {}) {
     // A chat attachment is a write; on an account settings page it stays `account`.
     return ACCOUNT_PATH.test(page.path || '') ? { risk: 'risky', reason: 'account' } : { risk: 'write', reason: null };
   }
-  const nameReason = reasonFromName(element.name);
+  const nameReason = reasonFromName(classifiedName(element));
   if (tool === 'browser.submit') {
     const form = element.form || {};
     const reason = strongestReason(nameReason, formReason(form), pathReason);
@@ -168,7 +181,7 @@ export function classifyKey(key, element) {
   }
   if (key === 'Enter' && element.editable && element.multiline) {
     // A message composer sends on Enter: read its name (« Envoyer un message »).
-    const reason = reasonFromName(element.name);
+    const reason = reasonFromName(classifiedName(element));
     return reason ? { risk: 'risky', reason } : { risk: 'write', reason: null };
   }
   if (clicks) return classifyAction('browser.click', element);

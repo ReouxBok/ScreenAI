@@ -88,8 +88,13 @@ function typedText(value) {
 }
 
 function approvalStep(step) {
+  // A checkbox step says which way it goes: the person must see whether a consent box
+  // gets ticked or unticked.
+  const action = step.action === 'check' && typeof step.checked === 'boolean' ? (step.checked ? 'check_on' : 'check_off') : step.action;
   return {
-    action: step.action,
+    action,
+    // A name Limova made up for an unnamed control: the window says so.
+    ...(step.element?.generated_name === true ? { generated: true } : {}),
     target: approvalText(step.element?.name || step.target),
     value: step.action === 'fill' ? typedText(step.value) : step.action === 'select' ? approvalText(step.option) : '',
     key: step.action === 'key' ? String(step.key || '') : '',
@@ -268,12 +273,12 @@ export function createTeamController({
     const abort = new AbortController();
     let cancel;
     const cancelled = new Promise(resolve => {
-      cancel = () => {
+      cancel = (code = 'paused', message = 'Stopped by the person.') => {
         abort.abort();
-        resolve(toolError('paused', 'Stopped by the person.'));
+        resolve(toolError(code, message));
       };
     });
-    running.set(call.call_id, { cancel });
+    running.set(call.call_id, { cancel, kind: toolKind(call.tool) });
     busyChanged();
     try {
       return await Promise.race([
@@ -302,7 +307,20 @@ export function createTeamController({
     });
   }
 
+  // One drain at a time: handing back twice during a drain must not run held calls
+  // side by side or out of order.
+  let draining = false;
   async function drainHeld() {
+    if (draining) return;
+    draining = true;
+    try {
+      await drainQueue();
+    } finally {
+      draining = false;
+    }
+  }
+
+  async function drainQueue() {
     while (held.length) {
       if (state.control === 'owner') return;
       if (state.paused) {
@@ -346,6 +364,8 @@ export function createTeamController({
   function takeOver() {
     if (state.control !== 'owner') {
       state.control = 'owner';
+      // A batch already running stops before its next step: the person has the browser.
+      for (const entry of [...running.values()]) if (entry.kind === 'action') entry.cancel('taken_over', 'The person took over the browser; the rest of the action did not run. Ask them to hand back with « Rendre la main ».');
       sendState();
       busyChanged();
     }

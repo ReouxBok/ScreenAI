@@ -56,8 +56,8 @@ import { hideAgentCursor, presentAgentAction } from './page-cursor.js';
 import { AGENT_CURSOR_TIMING, betweenStepsTime, typingTime } from './agent-cursor.js';
 import { buildFrameTree, frameTextHeader, parseElementId, publicFrames } from './frame-tree.js';
 
-export const GROUPS_SESSION_KEY = 'limova_tab_groups_v1';
-export const SCREENSHOT_MAX_BASE64 = 1_500_000;
+const GROUPS_SESSION_KEY = 'limova_tab_groups_v1';
+const SCREENSHOT_MAX_BASE64 = 1_500_000;
 const NAVIGATION_SETTLE_MAX_MS = 20_000;
 // Verification polls the page instead of sleeping a fixed time (TEAM-726): it ends as
 // soon as the DOM has been quiet for VERIFY_QUIET_MS, after at least VERIFY_MIN_MS, and
@@ -73,7 +73,7 @@ const BATCH_NAVIGATION_PEEK_MS = 120;
 export const BATCH_MAX_STEPS = 20;
 const BATCH_ACTIONS = ['fill', 'select', 'check', 'click', 'key'];
 // `browser.upload` (TEAM-751).
-export const UPLOAD_MAX_FILES = 10;
+const UPLOAD_MAX_FILES = 10;
 // 5 MiB in all: the call's base64 must stay under Redis' 8 MB pub/sub soft limit.
 export const UPLOAD_MAX_INLINE_BYTES = 5 * 1024 * 1024;
 const ELEMENT_ID_HELP = 'element_id must look like e12 (or fr2.e12 in a frame)';
@@ -81,8 +81,10 @@ const OPEN_TAB_WAIT_MS = 10_000;
 // DEL-2348: downloads an action starts are reported in its verification (never the file's
 // contents): at most DOWNLOADS_MAX, names cut, and a download still running is awaited
 // for DOWNLOAD_SETTLE_MAX_MS at most.
-export const DOWNLOADS_MAX = 5;
+const DOWNLOADS_MAX = 5;
 const DOWNLOAD_NAME_MAX = 120;
+// The longest extension kept when a name is cut (« .xlsx », « .tar.gz » is cut to « .gz »).
+const DOWNLOAD_EXTENSION_MAX = 10;
 const DOWNLOAD_SETTLE_MAX_MS = 3_000;
 const DOWNLOAD_SETTLE_POLL_MS = 100;
 const DOWNLOAD_STATES = ['in_progress', 'complete', 'interrupted'];
@@ -100,7 +102,7 @@ const HINT_LIMITS = { input_type: 30, input_name: 100, autocomplete: 60, testid:
 
 // Keep only the descriptor fields of an element (label, placeholder, nearby text, hints),
 // cut to their limits. Never a value.
-export function descriptorFieldsOf(item) {
+function descriptorFieldsOf(item) {
   const out = {};
   for (const [key, max] of [['label', 200], ['placeholder', 200], ['nearby', 300]]) {
     if (typeof item?.[key] === 'string' && item[key]) out[key] = item[key].slice(0, max);
@@ -481,6 +483,8 @@ export function createBrowserEngine({
         const run = await execute(tabId, pageReadiness, {});
         const look = run.ok && run.result?.ok ? run.result : null;
         if (!look) return true;
+        // A JSON, text or image document has no controls to wait for.
+        if (look.html === false && look.ready_state !== 'loading') return true;
         const steady = previous
           && previous.path === look.path
           && previous.interactive === look.interactive
@@ -521,6 +525,8 @@ export function createBrowserEngine({
       const verdict = classifyUrl(args.url, { fromAgent: true });
       if (!verdict.ok) return toolError(verdict.code, verdict.code === 'invalid_args' ? 'Only http(s) URLs can be opened.' : 'Limova does not open this site.');
       const windowId = await targetWindowId();
+      // A link that is a file downloads instead of opening a page: report it too.
+      const watch = watchNewTabs(null);
       const created = await chromeApi.tabs.create({
         url: verdict.url.href,
         active: args.active === true,
@@ -529,8 +535,16 @@ export function createBrowserEngine({
       await addToGroup(created.id, busy);
       const loaded = await waitForLoad(created.id, OPEN_TAB_WAIT_MS, signal);
       const usable = loaded && !pageError(loaded) ? await waitUntilUsable(created.id, signal) : true;
+      const downloads = await settledDownloads(watch, signal);
+      watch.stop();
+      if (isCancelled(signal)) return toolError('paused', 'Stopped.');
       const fresh = await chromeApi.tabs.get(created.id).catch(() => loaded || created);
-      return ok({ tab: toTab(fresh || loaded || created), ...(usable ? {} : { loading: true }) });
+      return ok({
+        tab: toTab(fresh || loaded || created),
+        ...(usable ? {} : { loading: true }),
+        ...(downloads.length ? { downloads } : {}),
+        ...(watch.omitted ? { downloads_omitted: watch.omitted } : {})
+      });
     }
 
     async function closeTab(args) {
@@ -650,7 +664,7 @@ export function createBrowserEngine({
         // Label, placeholder, nearby text and hints help the agent tell elements apart.
         // Never a value.
         Object.assign(entry, descriptorFieldsOf(item));
-        const hint = riskHint({ name: item.name, role: item.role, submits: item.submits, form: formsById.get(item.form) });
+        const hint = riskHint({ name: item.name, generated_name: item.generated_name === true, role: item.role, submits: item.submits, form: formsById.get(item.form) });
         if (hint) entry.risk_hint = hint;
         return entry;
       });
@@ -811,11 +825,17 @@ export function createBrowserEngine({
     function watchNewTabs(openerTabId) {
       const opened = [];
       const downloads = new Map();
+      const watch = { opened, downloads, omitted: 0 };
       const listener = tab => {
         if (tab?.openerTabId === openerTabId) opened.push(tab);
       };
       const onDownload = item => {
-        if (!Number.isInteger(item?.id) || item.byExtensionId || downloads.size >= DOWNLOADS_MAX) return;
+        if (!Number.isInteger(item?.id) || item.byExtensionId) return;
+        // Past DOWNLOADS_MAX, the agent is still told how many more there were.
+        if (downloads.size >= DOWNLOADS_MAX) {
+          watch.omitted += 1;
+          return;
+        }
         downloads.set(item.id, { ...item });
       };
       const onDownloadChanged = delta => {
@@ -828,21 +848,23 @@ export function createBrowserEngine({
       chromeApi.tabs.onCreated?.addListener(listener);
       chromeApi.downloads?.onCreated?.addListener(onDownload);
       chromeApi.downloads?.onChanged?.addListener(onDownloadChanged);
-      return {
-        opened,
-        downloads,
+      return Object.assign(watch, {
         stop: () => {
           chromeApi.tabs.onCreated?.removeListener(listener);
           chromeApi.downloads?.onCreated?.removeListener(onDownload);
           chromeApi.downloads?.onChanged?.removeListener(onDownloadChanged);
         }
-      };
+      });
     }
 
     function downloadName(item) {
       const path = String(item.filename || '') || safeUrl(item.finalUrl || item.url || '') || '';
       const name = path.split(/[\\/]/).filter(Boolean).pop() || '';
-      return name.slice(0, DOWNLOAD_NAME_MAX);
+      if (name.length <= DOWNLOAD_NAME_MAX) return name;
+      // Cut the base name, never the extension: « rapport….csv » still says it is a CSV.
+      const dot = name.lastIndexOf('.');
+      const extension = dot > 0 && name.length - dot <= DOWNLOAD_EXTENSION_MAX ? name.slice(dot) : '';
+      return `${name.slice(0, DOWNLOAD_NAME_MAX - extension.length - 1)}…${extension}`;
     }
 
     function toDownload(item) {
@@ -931,7 +953,8 @@ export function createBrowserEngine({
           messages: Array.isArray(info?.messages) ? info.messages.slice(0, 5) : [],
           field_state: watched.some(target => target.elementId) && info?.same_document ? info.field_state ?? null : null,
           new_tab: newTab,
-          ...(downloads.length ? { downloads } : {})
+          ...(downloads.length ? { downloads } : {}),
+          ...(newTabs?.omitted ? { downloads_omitted: newTabs.omitted } : {})
         },
         snapshot_stale: urlChanged || newDocument || Boolean(info?.structural)
       };
@@ -999,6 +1022,7 @@ export function createBrowserEngine({
       newTabs.stop();
       const landed = await chromeApi.tabs.get(tab.id).catch(() => null);
       const usable = done && landed && !pageError(landed) ? await waitUntilUsable(tab.id, signal) : true;
+      if (isCancelled(signal)) return toolError('paused', 'Stopped.');
       return ok({
         tab: outcome.tab || toTab(tab),
         done,
@@ -1174,7 +1198,7 @@ export function createBrowserEngine({
       }
       if (action === 'select' && !element.is_select) return { error: toolError('invalid_args', 'This element is not a list of choices; use a click.') };
       if (action === 'submit' && !element.in_form && !element.is_form) return { error: toolError('invalid_args', 'This element is not in a form.') };
-      // A download is a click on a link or button the page offers; no `downloads` permission.
+      // A download is a click on a link or button the page offers.
       if (action === 'download' && !['link', 'button', 'menuitem'].includes(element.role)) {
         return { error: toolError('invalid_args', 'Only a link or a button can start a download.') };
       }

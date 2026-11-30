@@ -37,7 +37,8 @@
     const status = document.getElementById('limovaConnectStatus');
     if (!item || !label || !status) return;
     // data-i18n keeps the texts right when the language changes (applyTranslations).
-    label.dataset.i18n = connection ? 'limovaDisconnect' : 'limovaConnect';
+    const replaced = connection?.status === 'replaced';
+    label.dataset.i18n = replaced ? 'limovaReconnect' : connection ? 'limovaDisconnect' : 'limovaConnect';
     label.textContent = tr(label.dataset.i18n);
     status.dataset.i18n = connection ? (STATUS_KEYS[connection.status] || 'limovaStatusOffline') : 'limovaConnectFailed';
     status.textContent = tr(status.dataset.i18n);
@@ -90,15 +91,17 @@
 
   async function onClick() {
     if (busy) return;
-    const disconnecting = Boolean(connection);
+    const reconnecting = connection?.status === 'replaced';
+    const disconnecting = Boolean(connection) && !reconnecting;
     if (disconnecting && !window.confirm(tr('limovaDisconnectConfirm'))) return;
     const headerMenu = document.getElementById('headerMenu');
     if (headerMenu) headerMenu.hidden = true;
     busy = true;
     failed = false;
     render();
-    const response = await send({ type: disconnecting ? 'TEAM_DISCONNECT' : 'TEAM_CONNECT', productId: PRODUCT_ID });
-    failed = !disconnecting && !response?.ok;
+    const type = reconnecting ? 'TEAM_RECONNECT' : disconnecting ? 'TEAM_DISCONNECT' : 'TEAM_CONNECT';
+    const response = await send({ type, productId: PRODUCT_ID });
+    failed = type === 'TEAM_CONNECT' && !response?.ok;
     busy = false;
     await refresh();
   }

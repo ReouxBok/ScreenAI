@@ -29,12 +29,12 @@ import { DEVELOPER_TOGGLE_KEY, TEAM_BUILD } from './build-config.js';
 import { APPROVAL_PAGE, APPROVALS_CAPABILITY, createApprovalManager } from './approvals.js';
 
 export const RECONNECT_ALARM = 'limova-team-reconnect';
-export const HOLDS_SESSION_KEY = 'limova_socket_holds_v1';
+const HOLDS_SESSION_KEY = 'limova_socket_holds_v1';
 const ACTIVITY_LIMIT = 20;
 
-export const TEAM_MESSAGE_TYPES = Object.freeze([
+const TEAM_MESSAGE_TYPES = Object.freeze([
   'TEAM_GET_STATE', 'TEAM_CONNECT', 'TEAM_DISCONNECT', 'TEAM_PAIR_CALLBACK',
-  'TEAM_RESUME', 'TEAM_STOP_ALL', 'TEAM_TAKE_OVER', 'TEAM_HAND_BACK',
+  'TEAM_RECONNECT', 'TEAM_RESUME', 'TEAM_STOP_ALL', 'TEAM_TAKE_OVER', 'TEAM_HAND_BACK',
   // The approval window (approvals.js).
   'TEAM_APPROVAL_GET', 'TEAM_APPROVAL_DECIDE'
 ]);
@@ -54,7 +54,7 @@ const PAIRING_ERRORS = {
 };
 
 // The message names the product being connected.
-export function pairingMessage(code, productLabel) {
+function pairingMessage(code, productLabel) {
   const text = PAIRING_ERRORS[code] || PAIRING_ERRORS.invalid_response;
   return text.replace('{product}', productLabel || 'Limova');
 }
@@ -343,6 +343,17 @@ export function createTeamService({
         const outcome = await revokeConnection(store, productId, { fetchImpl });
         scheduleBroadcast();
         return { ok: true, ...outcome };
+      }
+
+      case 'TEAM_RECONNECT': {
+        // After a 4409 (another Chrome took this connection over) the socket stays held:
+        // only the person brings it back, from Charly's menu.
+        const link = links.get(productId);
+        if (!link) return { ok: false, error: 'not_connected' };
+        persistHold(productId, null);
+        link.socket.start({ force: true });
+        scheduleBroadcast();
+        return { ok: true };
       }
 
       case 'TEAM_RESUME': {

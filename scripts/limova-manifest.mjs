@@ -2,12 +2,12 @@
 // DEL-2348: turns a build's manifest into the manifest of a build that ships the
 // « Limova » product (LIMOVA_PRODUCT=on, never published). The published manifest stays
 // exactly Charly's. This adds:
-// - `tabGroups` (Limova's own tab group) and `alarms` (reconnect after a service-worker
-//   restart), and Chrome 116+ (the service worker stays alive while the WebSocket talks);
+// - `tabGroups` (Limova's own tab group), `alarms` (reconnect after a service-worker
+//   restart) and `downloads` (report the files an action downloads), and Chrome 116+ (the service worker stays alive while the WebSocket talks);
 // - the Limova api (production and staging) in connect-src;
 // - the pairing callback page, reachable only from the Limova site (production and
 //   staging).
-// With `--local` (LIMOVA_TEAM_ENV=local) it also lets the product reach the local api
+// With `--local` (LIMOVA_ENV=local) it also lets the product reach the local api
 // (http/ws localhost:3033) and the local site (localhost:3010) open the callback.
 // validate-package.mjs checks both shapes.
 import fs from 'node:fs';
@@ -39,4 +39,4 @@ manifest.web_accessible_resources = [
   { resources: [PAIR_CALLBACK], matches: [...LIMOVA_SITES, ...(local ? [LOCAL_SITE] : [])] }
 ];
 fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
-console.log(`    Limova manifest: tabGroups, alarms, Chrome 116, Limova api and site${local ? ', localhost:3033 and localhost:3010' : ''}`);
+console.log(`    Limova manifest: tabGroups, alarms, downloads, Chrome 116, Limova api and site${local ? ', localhost:3033 and localhost:3010' : ''}`);

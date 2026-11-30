@@ -58,11 +58,14 @@ export function performPageAction(options) {
     // every change, not only the last step's.
     if (options?.keepWatch && previous?.observer) return;
     try { previous?.observer?.disconnect(); } catch (_) { /* ignore */ }
-    const before = new Set();
+    // The messages already shown, by element: the same element showing the same text
+    // again after the action (« Modifications enregistrées » twice) still counts.
+    const before = new Map();
     document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="status"], [aria-live]:not([aria-live="off"]), output').forEach(node => {
       const text = kit.clean(node.textContent);
-      if (text) before.add(text);
+      if (text) before.set(node, text);
     });
+    const touched = new WeakSet();
     // DEL-2348: the controls shown before the action, so the next read can point at
     // the ones it revealed (a menu, a pop-up).
     const shownBefore = new WeakSet();
@@ -73,11 +76,17 @@ export function performPageAction(options) {
         if (kit.reachable(node)) shownBefore.add(node);
       }
     }
-    const watch = { mutations: 0, structural: 0, lastAt: 0, startedAt: Date.now(), before, shownBefore, observer: null };
+    const watch = { mutations: 0, structural: 0, lastAt: 0, startedAt: Date.now(), before, touched, shownBefore, observer: null };
     watch.observer = new MutationObserver(records => {
       watch.mutations += records.length;
       let meaningful = false;
       for (const record of records) {
+        // A message region the page rewrote during the action, even with the same words.
+        if (record.type !== 'attributes') {
+          const node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+          const region = node?.closest?.('[role="alert"], [role="alertdialog"], [role="status"], [aria-live]:not([aria-live="off"]), output');
+          if (region) touched.add(region);
+        }
         if (record.type === 'childList' && (record.addedNodes.length || record.removedNodes.length)) watch.structural += 1;
         // An animation rewrites `style` many times a second: it is not the page
         // answering (DEL-2348), so it does not keep the page from being quiet.
@@ -709,17 +718,23 @@ export function collectPageVerification(options) {
     return style.display !== 'none' && style.visibility !== 'hidden';
   }
   const watch = globalThis.__limovaBrowserWatch || null;
+  // At most this many shown message regions are read (hidden ones cost nothing).
+  const MESSAGE_REGIONS_MAX = 120;
   // DEL-2348: only what the page said after the action. A message already there before
   // (a badge count, an old banner) is not the page answering; neither is a bare number.
   const fresh = [];
   let scanned = 0;
   for (const node of document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="status"], [aria-live]:not([aria-live="off"]), output')) {
-    if (fresh.length >= 5 || scanned++ >= 40) break;
+    // The shown regions only count against the scan budget.
+    if (fresh.length >= 5 || scanned >= MESSAGE_REGIONS_MAX) break;
     if (!shown(node)) continue;
+    scanned += 1;
     const text = clean(typeof node.innerText === 'string' ? node.innerText : node.textContent, 200);
     if (!text || !/\p{L}/u.test(text)) continue;
     if (fresh.includes(text)) continue;
-    if (watch?.before?.has(clean(node.textContent))) continue;
+    // Already there, untouched by the action: not the page answering.
+    const earlier = watch?.before instanceof Map ? watch.before.get(node) : undefined;
+    if (earlier !== undefined && earlier === clean(node.textContent) && !watch?.touched?.has(node)) continue;
     fresh.push(text);
   }
   const messages = fresh;
@@ -771,7 +786,7 @@ export function scrollPage(options) {
 
   const previous = globalThis.__limovaBrowserWatch;
   try { previous?.observer?.disconnect(); } catch (_) { /* ignore */ }
-  const watch = { mutations: 0, structural: 0, lastAt: 0, startedAt: Date.now(), before: new Set(), observer: null };
+  const watch = { mutations: 0, structural: 0, lastAt: 0, startedAt: Date.now(), before: new Map(), touched: new WeakSet(), observer: null };
   watch.observer = new MutationObserver(records => {
     watch.mutations += records.length;
     for (const record of records) {

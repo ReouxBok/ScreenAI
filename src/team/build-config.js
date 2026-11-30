@@ -15,7 +15,8 @@
 // Developer toggle: on any build, running
 //   chrome.storage.local.set({ limova_team_developer_v1: true })
 // in the extension's service-worker console lets the service accept another environment
-// than the build's. Pages cannot set it: content scripts never write chrome.storage here.
+// than the build's. A web page cannot set it: only the extension's own code (its pages,
+// service worker and content scripts) reaches chrome.storage, and none of it writes this key.
 export const TEAM_BUILD = Object.freeze({
   defaultEnvironment: 'production',
   allowLocal: false,

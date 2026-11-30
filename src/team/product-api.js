@@ -9,6 +9,9 @@
 // through here.
 
 // {api}{path}, e.g. https://api.new.limova.ai/devices/pair.
+// Every call to the Limova api gives up after this long (pairing, owner, disconnect).
+export const NETWORK_TIMEOUT_MS = 10_000;
+
 export function apiUrl(env, path) {
   return `${env.api}${path}`;
 }

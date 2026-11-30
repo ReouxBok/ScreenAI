@@ -56,13 +56,13 @@ export const PRODUCTS = Object.freeze({
 
 // Sites Limova never drives in a person's browser. LinkedIn goes through the
 // LinkUp and DataForB2B tools on the server instead.
-export const ALWAYS_BLOCKED_HOSTS = Object.freeze(['linkedin.com', 'lnkd.in']);
+const ALWAYS_BLOCKED_HOSTS = Object.freeze(['linkedin.com', 'lnkd.in']);
 
 // Pages Chrome does not let extensions script, or that hold the person's
 // extensions and settings.
 const UNSCRIPTABLE_HOSTS = Object.freeze(['chromewebstore.google.com', 'chrome.google.com']);
 
-export const AUTONOMY_LEVELS = Object.freeze(['ask_every_time', 'approve_for_me', 'full_access']);
+const AUTONOMY_LEVELS = Object.freeze(['ask_every_time', 'approve_for_me', 'full_access']);
 // A new connection asks before every action until the server sends the person's level.
 export const DEFAULT_AUTONOMY = 'ask_every_time';
 
@@ -97,7 +97,7 @@ function hostMatches(host, suffix) {
 }
 
 // Parse an http(s) URL, or return null. Rejects credentials in the URL too.
-export function parseWebUrl(value) {
+function parseWebUrl(value) {
   if (typeof value !== 'string' || !value || value.length > 4096) return null;
   let url;
   try {

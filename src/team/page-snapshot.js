@@ -372,7 +372,8 @@ export function pageSnapshot(options) {
       }
       const labelled = el.querySelector?.('svg[aria-label], [role="img"][aria-label]');
       if (labelled && clean(labelled.getAttribute('aria-label'))) return clean(labelled.getAttribute('aria-label'), 60);
-      if (el.textContent && clean(el.textContent) && !clean(visibleText(el))) return clean(el.textContent, 60);
+      // Never a field's own contents: a pre-filled <textarea> keeps its text in textContent.
+      if (!isEditable(el) && !(el instanceof HTMLSelectElement) && el.textContent && clean(el.textContent) && !clean(visibleText(el))) return clean(el.textContent, 60);
       const use = el.querySelector?.('use');
       const ref = use && (use.getAttribute('href') || use.getAttribute('xlink:href'));
       if (ref && iconWord(ref)) return iconWord(ref);
@@ -400,6 +401,12 @@ export function pageSnapshot(options) {
       return 'bouton icône';
     }
 
+    // The words a generated name uses for a page region (French, like the rest of it).
+    const LANDMARK_WORDS = {
+      dialog: 'fenêtre', navigation: 'navigation', search: 'recherche', main: 'contenu principal',
+      complementary: 'contenu annexe', banner: 'en-tête de la page', contentinfo: 'pied de page'
+    };
+
     // A stable name for a control the page left unnamed, built from what a person sees
     // around it: « case à cocher (en-tête du tableau) », « bouton icône « more » (Factures) ».
     // Never a value. The same element gets the same name at read time and at action time.
@@ -416,7 +423,7 @@ export function pageSnapshot(options) {
           .find(node => !node.contains(el) && headingText(node));
         where = cell ? clean(headingText(cell), 50) : '';
       }
-      if (!where) where = clean(nearbyOf(el) || landmarkOf(el), 50);
+      if (!where) where = clean(nearbyOf(el) || LANDMARK_WORDS[landmarkOf(el)] || '', 50);
       return clean(`${kindOf(el)}${hint ? ` « ${hint} »` : ''}${where ? ` (${where})` : ''}`, 120);
     }
 
@@ -912,7 +919,9 @@ export function pageReadiness() {
   }
   const body = document.body;
   const text = body ? (typeof body.innerText === 'string' ? body.innerText : body.textContent || '').length : 0;
-  return { ok: true, interactive, busy, text, ready_state: document.readyState, path: `${location.origin}${location.pathname}` };
+  const type = String(document.contentType || 'text/html');
+  const html = type === 'text/html' || type === 'application/xhtml+xml';
+  return { ok: true, interactive, busy, text, html, ready_state: document.readyState, path: `${location.origin}${location.pathname}` };
 }
 
 // TEAM-751 (`browser.v2+frames`): where this frame sits, run in every frame before a

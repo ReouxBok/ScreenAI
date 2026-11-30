@@ -15,8 +15,7 @@
     "sidePanel",
     "storage",
     "scripting",
-    "webNavigation",
-    "downloads"
+    "webNavigation"
   ],
 
   "host_permissions": [

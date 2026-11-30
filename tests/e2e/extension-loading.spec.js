@@ -23,8 +23,11 @@ test.describe('Extension — loading and bootstrap', () => {
   test('required permissions are declared', async ({ serviceWorker }) => {
     const manifest = await serviceWorker.evaluate(() => chrome.runtime.getManifest());
     expect(manifest.permissions).toEqual(
-      expect.arrayContaining(['activeTab', 'sidePanel', 'storage', 'scripting', 'webNavigation', 'downloads'])
+      expect.arrayContaining(['activeTab', 'sidePanel', 'storage', 'scripting', 'webNavigation'])
     );
+    // DEL-2348: `downloads` only in builds with the « Limova » product.
+    const limovaBuild = manifest.permissions.includes('tabGroups');
+    expect(manifest.permissions.includes('downloads')).toBe(limovaBuild);
     expect(manifest.permissions).not.toContain('tabs');
     expect(manifest.permissions).not.toContain('cookies');
   });

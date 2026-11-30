@@ -100,6 +100,12 @@
   function stepItem(step) {
     const item = document.createElement('li');
     item.append(...stepNodes(step));
+    if (step.generated) {
+      const note = document.createElement('small');
+      note.className = 'generated';
+      note.textContent = ` ${tr('approvalGeneratedName')}`;
+      item.append(note);
+    }
     // The whole text that will be typed, as it will be typed.
     if (step.action === 'fill') {
       const typed = document.createElement('pre');

@@ -10,7 +10,7 @@
 // forgets it too: the token is no longer valid.
 
 import { DEFAULT_AUTONOMY, getEnvironment, getProduct, isAutonomyLevel } from './products.js';
-import { apiUrl, readOwnerAnswer } from './product-api.js';
+import { apiUrl, NETWORK_TIMEOUT_MS, readOwnerAnswer } from './product-api.js';
 
 export const CONNECTIONS_STORAGE_KEY = 'limova_connections_v1';
 const TOKEN_PATTERN = /^lmd_[A-Za-z0-9_-]{8,256}$/;
@@ -98,12 +98,12 @@ export function createConnectionStore({ storage = globalThis.chrome?.storage?.lo
 }
 
 // A device route of this connection's api.
-export function deviceRoute(connection, path) {
+function deviceRoute(connection, path) {
   const env = getEnvironment(connection?.product, connection?.environment);
   return env ? apiUrl(env, path) : null;
 }
 
-export function deviceAuthHeader(connection) {
+function deviceAuthHeader(connection) {
   return `Device ${connection.device_token}`;
 }
 
@@ -116,10 +116,14 @@ export function deviceAuthHeader(connection) {
 export async function revokeConnection(store, productId, { fetchImpl = globalThis.fetch } = {}) {
   const connection = await store.get(productId);
   if (!connection) return { forgotten: false, revoked: false, status: null };
+  // Forget first: the 1-minute reconnect alarm must not find the connection while the
+  // DELETE is in flight.
+  await store.forget(productId);
   let status = null;
   try {
     const response = await fetchImpl(deviceRoute(connection, '/devices/me'), {
       method: 'DELETE',
+      signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS),
       headers: { Authorization: deviceAuthHeader(connection) },
       credentials: 'omit',
       cache: 'no-store'
@@ -128,7 +132,6 @@ export async function revokeConnection(store, productId, { fetchImpl = globalThi
   } catch {
     status = null;
   }
-  await store.forget(productId);
   // 401 means the token was already revoked, which is the outcome we want.
   const revoked = status !== null && ((status >= 200 && status < 300) || status === 401 || status === 404);
   return { forgotten: true, revoked, status };
@@ -143,6 +146,7 @@ export async function fetchDeviceOwner(store, connection, { fetchImpl = globalTh
   try {
     const response = await fetchImpl(deviceRoute(connection, '/devices/me'), {
       method: 'GET',
+      signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS),
       headers: { Authorization: deviceAuthHeader(connection), Accept: 'application/json' },
       credentials: 'omit',
       cache: 'no-store'

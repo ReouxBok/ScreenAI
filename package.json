@@ -9,7 +9,7 @@
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
     "test:proxy": "vitest run tests/proxy",
-    "test:e2e": "npm run build && playwright test && LIMOVA_PRODUCT=on npm run build && playwright test",
+    "test:e2e": "npm run build && playwright test && LIMOVA_PRODUCT=on npm run build && playwright test && npm run build",
     "test:all": "npm run test && npm run test:e2e",
     "coverage": "vitest run --coverage",
     "build": "bash scripts/build-extension.sh",

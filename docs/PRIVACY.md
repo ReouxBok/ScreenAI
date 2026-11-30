@@ -37,7 +37,8 @@ Destinataire : l’API Limova (`api.new.limova.ai`, ou `api.staging.new.limova.a
 - le contenu des cadres visibles de la page, au plus 20 cadres sur 5 niveaux, lu de la même façon ; un cadre sur LinkedIn ou sur Limova est seulement nommé par son origine, jamais lu ;
 - les textes cachés qui ressemblent à des consignes adressées à un assistant (pour la protection contre l’injection de consignes) ;
 - une capture JPEG de la zone visible, avec tous les champs masqués, uniquement quand l’agent la demande ;
-- le nombre d’autres onglets ouverts, et ce que la page affiche après une action (alertes et messages de statut, au plus 5 lignes).
+- le nombre d’autres onglets ouverts, et ce que la page affiche après une action (alertes et messages de statut, au plus 5 lignes) ;
+- pour un fichier qu’une action de l’agent a téléchargé : son nom (sans le chemin), sa taille et son état (en cours, terminé, interrompu), 5 fichiers au plus, jamais son contenu.
 
 Jamais envoyé : les valeurs des champs, les mots de passe, numéros de carte et codes (l’extension refuse de les saisir), les cookies, les onglets hors du groupe. Un fichier que l’agent dépose dans un champ de fichier vient du serveur, jamais du disque, et n’est ni stocké ni renvoyé.
 
@@ -49,7 +50,7 @@ Jamais envoyé : les valeurs des champs, les mots de passe, numéros de carte et
 
 Conservé dans Chrome : dans `chrome.storage.local`, le jeton d’appareil `lmd_…`, l’identifiant d’appareil, un identifiant de machine aléatoire, le nom affiché (« Chrome · macOS »), l’environnement, le niveau et la pause ; dans `chrome.storage.session` (effacé à la fermeture de Chrome), le vérificateur PKCE et le `state` d’un appairage en cours, l’identifiant du groupe d’onglets et l’attente imposée par le serveur avant une reconnexion. L’adresse e-mail du compte reste en mémoire. Aucune capture, aucun texte de page ni aucune valeur de champ n’est écrit dans `chrome.storage` ni dans les journaux.
 
-Permissions des versions de test seulement : `tabGroups` crée et nomme le groupe d’onglets « Limova », seul endroit où l’agent agit ; `alarms` reconnecte la connexion chaque minute après un redémarrage du service worker ; Chrome 116 au minimum (le service worker reste actif tant que la connexion échange des messages).
+Permissions des versions de test seulement : `tabGroups` crée et nomme le groupe d’onglets « Limova », seul endroit où l’agent agit ; `alarms` reconnecte la connexion chaque minute après un redémarrage du service worker ; `downloads` signale à l’agent le nom, la taille et l’état d’un fichier que son action vient de télécharger (décidé le 29/11/2026), sans jamais lire le fichier ni l’historique des téléchargements ; Chrome 116 au minimum (le service worker reste actif tant que la connexion échange des messages).
 
 ## Cookies et statistiques d’utilisation
 
@@ -72,7 +73,6 @@ Le bouton « Vérifier Charly » contacte uniquement le endpoint public `/health
 - Mentionner PostHog (UE) comme sous-traitant des statistiques d’utilisation dans la politique publique.
 - Décrire Google Gemini et OpenAI comme prestataires de traitement et aligner la politique publique sur les flux ci-dessus.
 - Cocher l’engagement Limited Use et ne pas utiliser les données pour la publicité ou le scoring.
-- Fournir une justification distincte pour `storage`, `scripting`, `webNavigation`, `sidePanel`, `downloads` et les deux hôtes déclarés (application Limova et proxy IA). L’extension ne demande pas la permission sensible `tabs` ; l’authentification est appelée dans le contexte isolé de la page Limova.
+- Fournir une justification distincte pour `storage`, `scripting`, `webNavigation`, `sidePanel` et les deux hôtes déclarés (application Limova et proxy IA). L’extension ne demande pas la permission sensible `tabs` ; l’authentification est appelée dans le contexte isolé de la page Limova.
 - Vérifier la suppression/rétention dans les contrats et journaux du proxy avant publication.
-- `downloads` (DEL-2348, décidé le 29/11/2026) : sert uniquement à signaler à l’agent Limova le nom, la taille et l’état d’un fichier que son action vient de télécharger. L’extension ne lit jamais le contenu du fichier et ne liste pas l’historique des téléchargements. Cette permission ajoute un avertissement à la mise à jour pour tous les utilisateurs de Charly.
 - Avant la première publication qui active « Limova » (DEL-2348, pas encore livré) : mentionner l’API Limova (`api.new.limova.ai`) comme destinataire des données de page de ce produit, uniquement après sa connexion explicite, justifier `tabGroups` et `alarms`, et décrire la fenêtre d’accord de l’appareil.

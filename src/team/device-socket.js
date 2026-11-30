@@ -29,19 +29,19 @@
 // Everything Chrome-specific is injected, so tests drive it with a fake WebSocket and
 // fake timers.
 
-export const DEVICE_SUBPROTOCOL = 'limova-device.v1';
-export const CAPABILITIES = Object.freeze([
+const DEVICE_SUBPROTOCOL = 'limova-device.v1';
+const CAPABILITIES = Object.freeze([
   'browser.v1', 'browser.v2', 'browser.v2+keys', 'browser.v2+upload', 'browser.v2+frames',
   'autonomy.v1', 'browser_control.v1'
 ]);
 export const PING_INTERVAL_MS = 25_000;
 export const RESULT_CACHE_MS = 10 * 60_000;
-export const BACKOFF_MIN_MS = 1_000;
+const BACKOFF_MIN_MS = 1_000;
 export const BACKOFF_MAX_MS = 60_000;
 export const DISABLED_RETRY_MS = 10 * 60_000;
-export const BAD_HELLO_RETRY_MS = 5_000;
+const BAD_HELLO_RETRY_MS = 5_000;
 // The server closes with 4408 after 90 s of silence; give up on a silent socket a bit earlier.
-export const SILENCE_LIMIT_MS = 80_000;
+const SILENCE_LIMIT_MS = 80_000;
 
 const OPEN = 1;
 const KNOWN_ERROR_CODES = new Set([
