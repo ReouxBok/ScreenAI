@@ -51,8 +51,10 @@ import {
   ACTIVATING_KEYS, classifyAction, classifyKey, PRESS_KEYS, riskHint, strictestOf, targetMatches
 } from './risk.js';
 import { inspectPageElement, pageReadiness, pageSnapshot, preparePageCapture, probeFrame } from './page-snapshot.js';
-import { collectPageVerification, dismissPopup, performPageAction, probeFocus, scrollPage } from './page-actions.js';
+import { collectPageVerification, dismissPopup, performPageAction, probeFocus, scrollPage, scrollReadback } from './page-actions.js';
 import { hideAgentCursor, presentAgentAction } from './page-cursor.js';
+import { trustedFollowUp } from './page-trusted.js';
+import { createTrustedInput } from './trusted-input.js';
 import { AGENT_CURSOR_TIMING, betweenStepsTime, typingTime } from './agent-cursor.js';
 import { buildFrameTree, frameTextHeader, parseElementId, publicFrames } from './frame-tree.js';
 
@@ -68,6 +70,8 @@ const WINDOWS_SESSION_KEY = 'limova_agent_windows_v1';
 // the AGENT_TABS_MAX cap still holds after Chrome put the worker to sleep (DEL-2348).
 const AGENT_TABS_SESSION_KEY = 'limova_agent_tabs_v1';
 const AGENT_TABS_MAX = 3;
+// DEL-2348 (anti-bot pace): a person does not scroll ten times in a row.
+export const SCROLL_BURST = Object.freeze({ max: 3, windowMs: 10_000 });
 const BLANK_TAB_URL = /^(?:chrome:\/\/newtab\/?|about:blank)$/;
 const isBlankTab = tab => BLANK_TAB_URL.test(String(tab?.pendingUrl || tab?.url || ''));
 const AGENT_TAB_IDLE_MS = 15 * 60_000;
@@ -248,6 +252,9 @@ export function checkUploadFiles(files) {
  * @param {object} deps
  * @param {object} [deps.chromeApi] chrome.* (tabs, tabGroups, windows, scripting, storage)
  * @param {Function} deps.renderCapture background.js renderSilentVisualCapture
+ * @param {object} [deps.trustedInput] DEL-2348: a person's input through chrome.debugger
+ *   (trusted-input.js); without the `debugger` permission it is unavailable
+ * @param {object} [deps.scrollBurst] DEL-2348: at most `max` scrolls per `windowMs` on one tab
  * @param {Function} [deps.onAgentTab] DEL-2348: told (tabId, productId) when a tab joins
  *   the group, so Charly lets go of it
  */
@@ -257,7 +264,9 @@ export function createBrowserEngine({
   onAgentTab = () => {},
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
   now = () => Date.now(),
-  random = Math.random
+  random = Math.random,
+  trustedInput = createTrustedInput({ chromeApi, sleep, now, random }),
+  scrollBurst = SCROLL_BURST
 } = {}) {
   const groupIds = new Map();
   let groupsLoaded = null;
@@ -428,6 +437,54 @@ export function createBrowserEngine({
     async function stopAfterPointer(tabId, frame) {
       await execute(tabId, hideAgentCursor, {}, frame).catch(() => null);
       return toolError('paused', 'Stopped.');
+    }
+
+    // DEL-2348 (trusted input): run one action as a person's input when Chrome lets the
+    // debugger in (the top frame of the agent's own tab), else as page events. The page
+    // first checks the element exactly as for page events and says where it is; Chrome
+    // then clicks, types or presses there. `input` says which way it ran.
+    const TRUSTED_ACTIONS = new Set(['click', 'download', 'fill', 'key']);
+    const SCROLL_SETTLE_MS = 120;
+    const INSERT_FROM_CHARS = 200;
+
+    async function performStep(tab, options, frame) {
+      const synthetic = async () => ({ ...(await execute(tab.id, performPageAction, options, frame)), input: 'synthetic' });
+      const eligible = !frame && TRUSTED_ACTIONS.has(options.action) && trustedInput?.available?.()
+        && await isAgentTab(tab.id, [productKey]);
+      if (!eligible || !(await trustedInput.ensure(tab.id))) return synthetic();
+      const located = await execute(tab.id, performPageAction, { ...options, locate: true }, frame);
+      // An error, or the page acted with its own events (a checkbox behind its box).
+      if (!located.ok || !located.result?.ok || !located.result.locate) return { ...located, input: 'synthetic' };
+      const point = located.result.locate;
+      try {
+        if (options.action === 'key') {
+          await trustedInput.key(tab.id, options.key, { shift: options.shift === true });
+        } else {
+          await trustedInput.click(tab.id, point);
+          if (options.action === 'fill') {
+            const text = String(options.value ?? '');
+            if (located.result.replace) await trustedInput.selectAll(tab.id);
+            if (text.length > INSERT_FROM_CHARS) await trustedInput.insert(tab.id, text);
+            else if (text) await trustedInput.type(tab.id, text);
+          }
+        }
+      } catch {
+        // The debugger left in the middle (the person cancelled the bar): the page
+        // events finish the action.
+        return synthetic();
+      }
+      const follow = await execute(tab.id, trustedFollowUp, { fill: options.action === 'fill' }, frame);
+      const facts = follow.ok && follow.result?.ok ? follow.result : {};
+      return {
+        ok: true,
+        documentId: located.documentId,
+        input: 'trusted',
+        result: {
+          ok: true,
+          field_state: facts.field_state ?? located.result.field_state ?? null,
+          ...(options.action === 'key' ? { focused: facts.focused ?? null, cancelled: false } : {})
+        }
+      };
     }
 
     async function setGroupTitle(busy) {
@@ -1325,11 +1382,14 @@ export function createBrowserEngine({
         frame = located.frame;
         elementId = parsed.local;
       }
-      const run = await execute(tab.id, scrollPage, {
+      const deferredMs = await paceScroll(tab.id, signal);
+      if (signal?.aborted) return toolError('paused', 'Stopped.');
+      const scrollOptions = {
         productKey, direction: args.direction,
         snapshotId: usesElement ? args.snapshot_id : null,
         elementId
-      }, frame);
+      };
+      const run = await scrollStep(tab, scrollOptions, frame);
       if (run.gone) return toolError('stale_snapshot', 'This frame changed since the read. Read the page again.');
       if (!run.ok || !run.result) return toolError('page_unavailable', 'Chrome cannot scroll this page.');
       if (!run.result.ok) return toolError(run.result.code, run.result.code);
@@ -1337,12 +1397,57 @@ export function createBrowserEngine({
       return ok({
         tab: outcome.tab || toTab(tab),
         done: true,
+        input: run.input,
         verification: {
           ...outcome.verification,
-          scroll: { moved: run.result.moved, at_top: run.result.at_top, at_bottom: run.result.at_bottom, ...(run.result.region ? { region: true } : {}) }
+          scroll: {
+            moved: run.result.moved, at_top: run.result.at_top, at_bottom: run.result.at_bottom,
+            ...(run.result.region ? { region: true } : {}),
+            ...(deferredMs > 0 ? { deferred_ms: deferredMs } : {})
+          }
         },
         snapshot_stale: true
       });
+    }
+
+    // DEL-2348 (anti-bot pace): at most SCROLL_BURST.max scrolls in SCROLL_BURST.windowMs
+    // on one tab. A fourth waits until the oldest leaves the window (a person pauses to
+    // read); the result says how long (`scroll.deferred_ms`). Reading more of the page in
+    // one read_page is the better way to see more.
+    const scrollTimes = new Map();
+    async function paceScroll(tabId, signal) {
+      const recent = (scrollTimes.get(tabId) || []).filter(at => now() - at < scrollBurst.windowMs);
+      let waited = 0;
+      if (recent.length >= scrollBurst.max) {
+        waited = Math.max(0, scrollBurst.windowMs - (now() - recent[0]));
+        if (waited > 0 && !signal?.aborted) await sleep(waited);
+        recent.shift();
+      }
+      recent.push(now());
+      scrollTimes.set(tabId, recent);
+      return waited;
+    }
+
+    // DEL-2348 (trusted input): up and down go through Chrome's wheel when the debugger is
+    // in (the top frame of the agent's tab): the page says where and how far, Chrome
+    // scrolls there in notches, the page reads where the box now stands. Otherwise, and
+    // for top / bottom / an element brought into view, the page scrolls itself.
+    async function scrollStep(tab, options, frame) {
+      const synthetic = async () => ({ ...(await execute(tab.id, scrollPage, options, frame)), input: 'synthetic' });
+      const eligible = !frame && (options.direction === 'down' || options.direction === 'up')
+        && trustedInput?.available?.() && await isAgentTab(tab.id, [productKey]);
+      if (!eligible || !(await trustedInput.ensure(tab.id))) return synthetic();
+      const located = await execute(tab.id, scrollPage, { ...options, locate: true }, frame);
+      if (!located.ok || !located.result?.ok || !located.result.locate) return { ...located, input: 'synthetic' };
+      try {
+        await trustedInput.wheel(tab.id, located.result.locate, located.result.delta_y);
+      } catch {
+        return synthetic();
+      }
+      await sleep(SCROLL_SETTLE_MS);
+      const read = await execute(tab.id, scrollReadback, {}, frame);
+      if (!read.ok || !read.result?.ok) return synthetic();
+      return { ok: true, documentId: located.documentId, input: 'trusted', result: read.result };
     }
 
     // ---------------------------------------------------------------- actions
@@ -1511,7 +1616,7 @@ export function createBrowserEngine({
       if (isCancelled(signal)) return stopAfterPointer(tab.id, plan.frame);
       const newTabs = watchNewTabs(tab.id);
       const before = { url: tab.url || '' };
-      const run = await execute(tab.id, performPageAction, {
+      const run = await performStep(tab, {
         productKey,
         snapshotId: plan.snapshotId,
         elementId: plan.elementId,
@@ -1549,7 +1654,8 @@ export function createBrowserEngine({
         tab: outcome.tab || toTab(tab),
         done: true,
         verification,
-        snapshot_stale: outcome.snapshot_stale
+        snapshot_stale: outcome.snapshot_stale,
+        input: run.input || 'synthetic'
       }), tab.id, plan.page, signal);
     }
 
@@ -1601,7 +1707,7 @@ export function createBrowserEngine({
         // The focused frame may never have been read: install the page kit there first.
         await execute(tab.id, pageSnapshot, { installOnly: true }, target);
       }
-      const run = await execute(tab.id, performPageAction, {
+      const run = await performStep(tab, {
         productKey, snapshotId, elementId, action: 'key', key, shift, expectName, keepWatch
       }, target);
       return { run, frame: target };
@@ -1648,7 +1754,8 @@ export function createBrowserEngine({
         verification: outcome.verification,
         snapshot_stale: outcome.snapshot_stale,
         // The element that has the focus now: its role and name, never its value.
-        focused: run.result?.focused ?? null
+        focused: run.result?.focused ?? null,
+        input: run.input || 'synthetic'
       }), tab.id, plan.page, signal);
     }
 
@@ -1934,7 +2041,7 @@ export function createBrowserEngine({
           });
           return pressed.error ? { error: pressed.error } : pressed;
         }
-        const run = await execute(tab.id, performPageAction, {
+        const run = await performStep(tab, {
           productKey,
           snapshotId,
           elementId: step.local,
@@ -2015,7 +2122,7 @@ export function createBrowserEngine({
           results.push(stepResult(step, { ok: false, error: { code, message: run.result?.message || code } }));
           break;
         }
-        results.push(stepResult(step, { ok: true, ...(remapped ? { remapped: true } : {}) }));
+        results.push(stepResult(step, { ok: true, input: run.input || 'synthetic', ...(remapped ? { remapped: true } : {}) }));
         done += 1;
         lastFieldState = run.result.field_state ?? lastFieldState;
         if ((step.action === 'click' || step.action === 'key') && index < steps.length - 1) {

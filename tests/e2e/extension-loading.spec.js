@@ -28,6 +28,8 @@ test.describe('Extension — loading and bootstrap', () => {
     // DEL-2348: `downloads` only in builds with the « Limova » product.
     const limovaBuild = manifest.permissions.includes('tabGroups');
     expect(manifest.permissions.includes('downloads')).toBe(limovaBuild);
+    // DEL-2348: the agent's input as a person's, also only with the product.
+    expect(manifest.permissions.includes('debugger')).toBe(limovaBuild);
     expect(manifest.permissions).not.toContain('tabs');
     expect(manifest.permissions).not.toContain('cookies');
   });

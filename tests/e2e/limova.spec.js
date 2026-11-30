@@ -160,7 +160,7 @@ const AF_PAGE = `<!doctype html><html><head><title>Billets d'avion</title><style
         const td=document.createElement('td');const day=document.createElement('span');const b=document.createElement('button');
         b.setAttribute('aria-label',d+(month===11?' December 2026':' January 2027'));b.innerHTML='<span class="label">'+d+'</span>';
         let hovered=false;b.addEventListener('mouseenter',()=>{hovered=true;});
-        b.addEventListener('click',e=>{if(!hovered||e.detail<1||month!==0)return;picked.push(d);});
+        b.addEventListener('click',e=>{(window.__dayTrusted=window.__dayTrusted||[]).push(e.isTrusted);if(!hovered||e.detail<1||month!==0)return;picked.push(d);});
         day.append(b);td.append(day);row.append(td);
       }
       pane.append(grid);
@@ -195,6 +195,19 @@ const MENU_PAGE = `<!doctype html><html><head><title>Vols</title></head><body st
   <script>document.getElementById('nextm').addEventListener('click',()=>{document.getElementById('month').textContent='février 2027';});</script>
 </body></html>`;
 
+// DEL-2348 (anti-bot, after Leboncoin flagged the agent): what the page sees of the
+// agent's click and typing. A person's events are `isTrusted`; script events are not.
+const TRUST_PAGE = `<!doctype html><html><head><title>Confiance</title></head><body>
+  <label for="q">Recherche</label><input id="q" type="text">
+  <button id="go">Rechercher</button>
+  <script>
+    window.__trust=[];
+    const log=e=>window.__trust.push(e.type+':'+e.isTrusted);
+    for(const t of ['pointerdown','mousedown','mouseup','click'])document.getElementById('go').addEventListener(t,log);
+    for(const t of ['keydown','input','keyup'])document.getElementById('q').addEventListener(t,log);
+  </script>
+</body></html>`;
+
 let server;
 let SITE;
 test.beforeAll(async () => {
@@ -206,6 +219,7 @@ test.beforeAll(async () => {
     }
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (request.url.startsWith('/af')) response.end(AF_PAGE);
+    else if (request.url.startsWith('/confiance')) response.end(TRUST_PAGE);
     else if (request.url.startsWith('/vols-range')) response.end(RANGE_PAGE);
     else if (request.url.startsWith('/vols-menu')) response.end(MENU_PAGE);
     else if (request.url.startsWith('/vols')) response.end(DATES_PAGE);
@@ -461,6 +475,41 @@ test.describe('« Limova » in Chrome', () => {
     expect(run.revealed).toEqual(['Exporter']);
     await host.close();
   });
+  test('the agent clicks and types as a person: the page sees trusted events', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const opened = await browser.openTab({ url: `${site}/confiance`, active: true });
+      const tabId = opened.data.tab.tab_id;
+      const read = await browser.readPage({ tab_id: tabId });
+      const id = name => read.data.elements.find(element => element.name === name).id;
+      const fillStarted = performance.now();
+      const filled = await browser.executeAction((await browser.prepareAction('browser.fill', {
+        tab_id: tabId, snapshot_id: read.data.snapshot_id, element_id: id('Recherche'), target: 'Recherche', value: 'Lyon', risk: 'write', risk_reason: null
+      })).plan);
+      const fillMs = performance.now() - fillStarted;
+      const clickStarted = performance.now();
+      const clicked = await browser.executeAction((await browser.prepareAction('browser.click', {
+        tab_id: tabId, snapshot_id: read.data.snapshot_id, element_id: id('Rechercher'), target: 'Rechercher', risk: 'write', risk_reason: null
+      })).plan);
+      const clickMs = performance.now() - clickStarted;
+      const [seen] = await chrome.scripting.executeScript({
+        target: { tabId }, world: 'MAIN', func: () => ({ events: window.__trust, value: document.getElementById('q').value })
+      });
+      return { filled: filled.data?.input, clicked: clicked.data?.input, fillMs, clickMs, ...seen.result };
+    }, SITE);
+    expect(run.filled).toBe('trusted');
+    expect(run.clicked).toBe('trusted');
+    expect(run.value).toBe('Lyon');
+    expect(run.events.length).toBeGreaterThan(0);
+    expect(run.events.filter(event => event.endsWith(':false'))).toEqual([]);
+    expect(run.events).toEqual(expect.arrayContaining(['keydown:true', 'input:true', 'pointerdown:true', 'click:true']));
+    console.log(`trusted input: fill « Lyon » ${Math.round(run.fillMs)} ms, click ${Math.round(run.clickMs)} ms`);
+    await host.close();
+  });
+
   test('a click that downloads a file is reported with the action, by name, size and state', async ({ context, extensionId }) => {
     const host = await enginePage(context, extensionId);
     const run = await host.evaluate(async site => {
@@ -649,6 +698,7 @@ test.describe('« Limova » in Chrome', () => {
         nextBehind: next.behind === true,
         moved: moved.data.steps[0].ok,
         picked: picked.data.steps.map(step => step.ok),
+        inputs: picked.data.steps.map(step => step.input ?? null),
         valueAfter: picked.data.verification.value_after ?? null,
         closed: closed.data.steps[0]
       };
@@ -657,10 +707,13 @@ test.describe('« Limova » in Chrome', () => {
     expect(run.nextBehind).toBe(false);
     expect(run.moved).toBe(true);
     expect(run.picked).toEqual([true, true, true]);
+    // DEL-2348 (anti-bot): in a Limova build the days are clicked through Chrome's input.
+    expect(run.inputs).toEqual(['trusted', 'trusted', 'trusted']);
     expect(run.valueAfter).toEqual(expect.arrayContaining([expect.objectContaining({ value: 'janv. 15 - janv. 22' })]));
     expect(run.closed).toEqual(expect.objectContaining({ ok: true }));
     const site = context.pages().find(page => page.url().startsWith(`${SITE}/af`));
     await expect(site.locator('#val')).toHaveText('janv. 15 - janv. 22');
+    expect(await site.evaluate(() => window.__dayTrusted)).toEqual([true, true]);
     await expect(site.locator('#banner')).toHaveCount(0);
     await expect(site.locator('#overlay')).toHaveCount(0);
     await host.close();

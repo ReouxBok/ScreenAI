@@ -196,6 +196,24 @@ export function performPageAction(options) {
     mouse('click', { buttons: 0 });
   }
 
+  // DEL-2348 (trusted input): where a person's pointer lands on the element, in the top
+  // frame's viewport (CSS pixels, what Chrome's Input.dispatchMouseEvent takes). Null
+  // when the service worker should keep page events: a checkbox behind its styled box,
+  // an element off screen or with something else under its centre.
+  function locatePoint(node) {
+    if (kit.isCheckableInput?.(node) && !kit.isRendered(node)) return null;
+    node.scrollIntoView?.({ block: 'center', inline: 'center' });
+    const rect = node.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return null;
+    const hit = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(x, y) : null;
+    const host = node.getRootNode?.()?.host;
+    if (hit && hit !== node && !node.contains(hit) && hit !== host) return null;
+    return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+  }
+
   // DEL-2348 (navigation): something on top of the element (a cookie banner, a dialog,
   // an open calendar) would take a person's click. Say what, never click through it.
   function occluded(node) {
@@ -658,6 +676,9 @@ export function performPageAction(options) {
       }
     }
     startWatch();
+    // DEL-2348 (trusted input): the element has the focus; Chrome presses the key, and
+    // runs its own default action.
+    if (options?.locate) return { ok: true, locate: true, field_state: null };
     const init = {
       key: spec.key, code: spec.code, keyCode: spec.keyCode, which: spec.keyCode,
       shiftKey: shift, bubbles: true, cancelable: true, composed: true
@@ -744,6 +765,9 @@ export function performPageAction(options) {
       // A calendar's own buttons (« Confirmer », « Mois suivant ») are read back too: some
       // pickers write the dates into the field only when the range is confirmed.
       if (isDatePick(el) || inCalendar(el)) globalThis.__limovaBrowserWatch.dateFields = dateFieldsNear(el);
+      // DEL-2348 (trusted input): the service worker clicks there through Chrome.
+      const point = options?.locate ? locatePoint(el) : null;
+      if (point) return { ok: true, locate: point, field_state: kit.isEditable(el) ? kit.fieldState(el) : null };
       clickElement(el);
       return { ok: true, field_state: kit.isEditable(el) ? kit.fieldState(el) : null };
     }
@@ -768,6 +792,14 @@ export function performPageAction(options) {
         startWatch();
         el.scrollIntoView?.({ block: 'center' });
         el.focus({ preventScroll: true });
+        // DEL-2348 (trusted input): the service worker clicks into the field and types
+        // through Chrome; the verification compares what the page kept.
+        const point = options?.locate && !format ? locatePoint(el) : null;
+        if (point) {
+          const watching = globalThis.__limovaBrowserWatch;
+          if (watching) watching.expected = { el, value };
+          return { ok: true, locate: point, replace: String(el.value || '').length > 0 };
+        }
         const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
         const setValue = next => { if (setter) setter.call(el, next); else el.value = next; };
@@ -1008,27 +1040,60 @@ export function scrollPage(options) {
   watch.observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
   globalThis.__limovaBrowserWatch = watch;
 
-  function scrollBox(box, isWindow) {
-    const height = isWindow ? innerHeight : box.clientHeight;
-    const max = isWindow
+  function maxOf(box, isWindow) {
+    return isWindow
       ? (document.scrollingElement || document.documentElement).scrollHeight - innerHeight
       : box.scrollHeight - box.clientHeight;
-    const before = isWindow ? scrollY : box.scrollTop;
+  }
+  function positionOf(box, isWindow) {
+    return isWindow ? scrollY : box.scrollTop;
+  }
+  function nextOf(box, isWindow) {
+    const height = isWindow ? innerHeight : box.clientHeight;
+    const max = maxOf(box, isWindow);
+    const before = positionOf(box, isWindow);
     let next = before;
     if (direction === 'down') next = before + height * 0.85;
     if (direction === 'up') next = before - height * 0.85;
     if (direction === 'top') next = 0;
     if (direction === 'bottom') next = max;
-    next = Math.max(0, Math.min(Math.max(0, max), next));
+    return { before, max, next: Math.max(0, Math.min(Math.max(0, max), next)) };
+  }
+  function scrollBox(box, isWindow) {
+    const { before, max, next } = nextOf(box, isWindow);
     if (isWindow) scrollTo({ top: next, behavior: 'instant' }); else box.scrollTop = next;
-    const after = isWindow ? scrollY : box.scrollTop;
+    const after = positionOf(box, isWindow);
     return { moved: Math.abs(after - before) >= 1, at_top: after <= 1, at_bottom: after >= max - 1 };
+  }
+  // DEL-2348 (trusted input): with `locate`, the page does not scroll itself. It says
+  // where the wheel goes (the middle of the visible part of the box) and how far, and
+  // keeps the box so scrollReadback() tells what moved after Chrome's wheel.
+  function locateWheel(box, isWindow, region) {
+    if (!options?.locate || (direction !== 'down' && direction !== 'up')) return null;
+    const rect = isWindow
+      ? { left: 0, top: 0, right: innerWidth, bottom: innerHeight }
+      : box.getBoundingClientRect();
+    const left = Math.max(0, rect.left);
+    const top = Math.max(0, rect.top);
+    const right = Math.min(innerWidth, rect.right);
+    const bottom = Math.min(innerHeight, rect.bottom);
+    if (right - left < 8 || bottom - top < 8) return null;
+    const x = Math.round((left + right) / 2);
+    const y = Math.round((top + bottom) / 2);
+    // The wheel must land in the box: something on top (a dialog, a banner) would take it.
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || (!isWindow && !box.contains(hit))) return null;
+    const { before, next } = nextOf(box, isWindow);
+    // Nothing left to scroll that way: the page answers as before (moved: false).
+    if (Math.abs(next - before) < 1) return null;
+    globalThis.__limovaScrollProbe = { box: isWindow ? null : box, isWindow, region: Boolean(region), before };
+    return { ok: true, locate: { x, y }, delta_y: Math.round(next - before), ...(region ? { region: true } : {}) };
   }
 
   if (target) {
     const style = getComputedStyle(target);
     const scrollable = target.scrollHeight > target.clientHeight + 1 && /(auto|scroll|overlay)/.test(style.overflowY || '');
-    if (scrollable) return { ok: true, ...scrollBox(target, false) };
+    if (scrollable) return locateWheel(target, false, false) || { ok: true, ...scrollBox(target, false) };
     target.scrollIntoView({ block: 'center' });
     return { ok: true, moved: true, at_top: scrollY <= 1, at_bottom: false };
   }
@@ -1039,9 +1104,24 @@ export function scrollPage(options) {
   const windowMax = (document.scrollingElement || document.documentElement).scrollHeight - innerHeight;
   if ((surface || windowMax <= 1) && typeof kit?.primaryScrollContainer === 'function') {
     const region = kit.primaryScrollContainer();
-    if (region) return { ok: true, region: true, ...scrollBox(region, false) };
+    if (region) return locateWheel(region, false, true) || { ok: true, region: true, ...scrollBox(region, false) };
   }
-  return { ok: true, ...scrollBox(null, true) };
+  return locateWheel(null, true, false) || { ok: true, ...scrollBox(null, true) };
+}
+
+// DEL-2348 (trusted input): after Chrome's wheel, where the box scrolled by
+// scrollPage({ locate }) now stands.
+export function scrollReadback() {
+  const probe = globalThis.__limovaScrollProbe;
+  globalThis.__limovaScrollProbe = null;
+  if (!probe) return { ok: false };
+  const box = probe.box;
+  if (!probe.isWindow && (!box || !box.isConnected)) return { ok: false };
+  const max = probe.isWindow
+    ? (document.scrollingElement || document.documentElement).scrollHeight - innerHeight
+    : box.scrollHeight - box.clientHeight;
+  const after = probe.isWindow ? scrollY : box.scrollTop;
+  return { ok: true, moved: Math.abs(after - probe.before) >= 1, at_top: after <= 1, at_bottom: after >= max - 1, ...(probe.region ? { region: true } : {}) };
 }
 
 // DEL-2348 (navigation): close the open menu, list or calendar that covers a target

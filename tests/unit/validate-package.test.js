@@ -76,6 +76,7 @@ describe('validate-package.mjs', () => {
     expect(manifest.permissions).not.toContain('tabGroups');
     expect(manifest.permissions).not.toContain('alarms');
     expect(manifest.permissions).not.toContain('downloads');
+    expect(manifest.permissions).not.toContain('debugger');
     expect(manifest.minimum_chrome_version).toBe('114');
     expect(manifest.content_security_policy.extension_pages).not.toContain('api.new.limova.ai');
     expect(manifest.web_accessible_resources).toBeUndefined();
@@ -89,6 +90,13 @@ describe('validate-package.mjs', () => {
 
   it('refuses a store manifest that asks for downloads', () => {
     editManifest(next => { next.permissions = [...next.permissions, 'downloads']; });
+    const run = validate();
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('permissions must stay least-privilege');
+  });
+
+  it('refuses a store manifest that asks for the debugger', () => {
+    editManifest(next => { next.permissions = [...next.permissions, 'debugger']; });
     const run = validate();
     expect(run.status).toBe(1);
     expect(run.output).toContain('permissions must stay least-privilege');

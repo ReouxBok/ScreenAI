@@ -416,7 +416,7 @@ describe('browser engine: actions', () => {
       expect(result.ok).toBe(true);
       expect(result.data.done).toBe(1);
       expect(result.data.steps).toEqual([
-        { element_id: id('E-mail'), ok: true },
+        { element_id: id('E-mail'), ok: true, input: 'synthetic' },
         { element_id: id('Pays'), ok: false, error: expect.objectContaining({ code: 'invalid_args' }) }
       ]);
       expect(clicked).not.toHaveBeenCalled();
