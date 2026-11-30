@@ -16,6 +16,9 @@
 //
 // Outcomes: `approve`, `deny` (« Refuser », Escape, the window closed or could not
 // open), `timeout`, `cancelled` (« Tout arrêter » or the connection went away).
+// « Autoriser pour ce site pendant cette tâche » (`approve_site`, offered only when the
+// request says `site_grant`) answers `approve` with `scope: 'site'`; the controller then
+// keeps the grant (site-grants.js).
 
 export const APPROVAL_PAGE = 'src/team/approval.html';
 // Advertised in the hello when this window is how the device asks (the server then
@@ -28,8 +31,10 @@ export const APPROVAL_TIMING = Object.freeze({
   // A window closed in its last second has expired, it was not refused.
   closeGraceMs: 1_000
 });
-const DECISIONS = Object.freeze(['approve', 'deny']);
-const APPROVAL_WINDOW = Object.freeze({ width: 440, height: 460 });
+const DECISIONS = Object.freeze(['approve', 'approve_site', 'deny']);
+// The decisions that approve, each under the same minimum display time and focus rules.
+const APPROVING = Object.freeze(['approve', 'approve_site']);
+const APPROVAL_WINDOW = Object.freeze({ width: 440, height: 500 });
 // A higher level (DEL-2348) shows what Limova may then do, what stays protected and the risks.
 const CONSENT_WINDOW = Object.freeze({ width: 460, height: 600 });
 
@@ -52,7 +57,7 @@ export function createApprovalManager({
     timers.clearTimeout(entry.timer);
     entry.signal?.removeEventListener?.('abort', entry.onAbort);
     if (entry.windowId !== null && !entry.windowGone) Promise.resolve(windowsApi?.remove(entry.windowId)).catch(() => {});
-    entry.resolve({ decision });
+    entry.resolve(decision === 'approve_site' ? { decision: 'approve', scope: 'site' } : { decision });
     if (shownId === id) {
       shownId = null;
       showNext();
@@ -99,7 +104,7 @@ export function createApprovalManager({
   /**
    * @param {object} details what the window shows (product, domain, steps; text only)
    * @param {{deadlineMs?: number, signal?: AbortSignal}} options
-   * @returns {Promise<{decision: 'approve'|'deny'|'timeout'|'cancelled'}>}
+   * @returns {Promise<{decision: 'approve'|'deny'|'timeout'|'cancelled', scope?: 'site'}>}
    */
   function request(details, { deadlineMs, signal } = {}) {
     const id = randomId();
@@ -139,7 +144,9 @@ export function createApprovalManager({
       const entry = pending.get(id);
       if (!entry || !DECISIONS.includes(decision)) return { ok: false, error: 'unknown' };
       if (entry.windowId !== null && windowId !== entry.windowId) return { ok: false, error: 'unknown' };
-      if (decision === 'approve') {
+      // A site grant only where the window offered it.
+      if (decision === 'approve_site' && entry.details.site_grant !== true) return { ok: false, error: 'unknown' };
+      if (APPROVING.includes(decision)) {
         if (entry.shownAt === null || now() - entry.shownAt < timing.minDisplayMs) return { ok: false, error: 'too_early' };
         const window = entry.windowId === null ? null : await Promise.resolve(windowsApi?.get?.(entry.windowId)).catch(() => null);
         if (pending.get(id) !== entry) return { ok: false, error: 'unknown' };

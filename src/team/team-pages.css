@@ -45,3 +45,6 @@ body.approval .actions { position: sticky; bottom: 0; background: #fff; }
 body.approval.consenting h1::before { content: "\26A0\FE0E  "; }
 button.primary.warning { background: #FDE8E8; color: #B42318; }
 
+/* DEL-2348: « Autoriser pour ce site pendant cette tâche », a quieter second choice. */
+button.link { flex: none; align-self: center; background: none; color: var(--ink); padding: 6px 8px; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+.granted { font-size: 12px; color: #246648; }

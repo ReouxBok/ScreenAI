@@ -27,6 +27,7 @@ import { getEnvironment, getProduct, isProductInBuild, listProducts } from './pr
 import { socketUrl } from './product-api.js';
 import { DEVELOPER_TOGGLE_KEY, TEAM_BUILD } from './build-config.js';
 import { APPROVAL_PAGE, APPROVALS_CAPABILITY, createApprovalManager } from './approvals.js';
+import { createSiteGrants } from './site-grants.js';
 
 export const RECONNECT_ALARM = 'limova-team-reconnect';
 const HOLDS_SESSION_KEY = 'limova_socket_holds_v1';
@@ -80,6 +81,8 @@ export function createTeamService({
     timers,
     now
   });
+  // « Autoriser pour ce site pendant cette tâche » (DEL-2348), kept in storage.session.
+  const grants = createSiteGrants({ session: chromeApi.storage?.session, now });
   const links = new Map();
   let holds = null;
   let broadcastTimer = null;
@@ -207,6 +210,7 @@ export function createTeamService({
       store,
       browser,
       approvals,
+      grants,
       timers,
       now,
       onStateChange: scheduleBroadcast,

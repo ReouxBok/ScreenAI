@@ -14,11 +14,13 @@
     <ol class="steps" id="steps"></ol>
     <div class="consent" id="consent" hidden></div>
     <p class="countdown" id="countdown" aria-live="polite"></p>
+    <p class="granted" id="granted" hidden></p>
     <p class="notice" id="notice" role="status" hidden></p>
     <div class="actions">
       <button type="button" class="secondary" id="deny" data-i18n="approvalDeny">Refuser</button>
       <button type="button" class="primary" id="approve" data-i18n="approvalAllow" disabled>Autoriser</button>
     </div>
+    <button type="button" class="link" id="approveSite" hidden disabled>Autoriser pour ce site pendant cette tâche</button>
   </main>
   <script src="../sidebar/i18n.js"></script>
   <script src="approval.js"></script>

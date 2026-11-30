@@ -9,6 +9,8 @@
 // does not have the focus (the service worker checks both again). Closing the window
 // refuses (the service worker sees it go). On expiry the window stays and says so: the
 // service worker closes it and answers « no answer », never « refused ».
+// « Autoriser pour ce site pendant cette tâche » (DEL-2348) appears only when the request
+// offers it (`site_grant`), under the same minimum time and focus rules as « Autoriser ».
 (function approvalWindow() {
   const id = new URLSearchParams(location.search).get('id') || '';
   const $ = elementId => document.getElementById(elementId);
@@ -51,10 +53,15 @@
     setTimeout(() => window.close(), 150);
   }
 
+  function setApproving(disabled) {
+    $('approve').disabled = disabled;
+    $('approveSite').disabled = disabled;
+  }
+
   function disarm() {
     clearTimeout(armTimer);
     allowAfter = Infinity;
-    $('approve').disabled = true;
+    setApproving(true);
   }
 
   // « Autoriser » becomes usable after `waitMs` with the focus, never before allow_after.
@@ -62,16 +69,17 @@
     if (!details) return;
     clearTimeout(armTimer);
     allowAfter = Math.max(details.allow_after, Date.now() + waitMs);
-    $('approve').disabled = true;
-    armTimer = setTimeout(() => { if (details) $('approve').disabled = false; }, Math.max(0, allowAfter - Date.now()));
+    setApproving(true);
+    armTimer = setTimeout(() => { if (details) setApproving(false); }, Math.max(0, allowAfter - Date.now()));
   }
 
   async function decide(decision) {
     if (deciding || !details) return;
-    if (decision === 'approve' && (Date.now() < allowAfter || $('approve').disabled)) return;
+    const approving = decision === 'approve' || decision === 'approve_site';
+    if (approving && (Date.now() < allowAfter || $('approve').disabled)) return;
     deciding = true;
     const answer = await Promise.resolve(chrome.runtime.sendMessage({ type: 'TEAM_APPROVAL_DECIDE', id, decision })).catch(() => null);
-    if (decision === 'approve' && !answer?.ok) {
+    if (approving && !answer?.ok) {
       deciding = false;
       // Too early or without the focus for the service worker: the request stays open,
       // and the person learns why nothing happened.
@@ -84,7 +92,7 @@
       expired();
       return;
     }
-    $('approve').disabled = true;
+    setApproving(true);
     $('deny').disabled = true;
     closeSoon();
   }
@@ -122,6 +130,7 @@
     $('title').textContent = tr('approvalExpired');
     $('countdown').textContent = '';
     $('approve').hidden = true;
+    $('approveSite').hidden = true;
     $('deny').disabled = false;
     $('deny').textContent = tr('approvalClose');
     $('deny').onclick = closeSoon;
@@ -190,6 +199,13 @@
     $('reason').replaceChildren(...reasonNodes);
     $('reason').hidden = reasonNodes.length === 0;
     $('steps').replaceChildren(...(details.steps || []).map(stepItem));
+    // A grant of this task already covers this site, but this step always asks.
+    $('granted').replaceChildren(...(details.granted_site ? trNodes('approvalGrantActive', { site: details.granted_site }) : []));
+    $('granted').hidden = !details.granted_site;
+    if (details.site_grant === true && details.domain) {
+      $('approveSite').replaceChildren(...trNodes('approvalAllowSite', { site: details.domain }));
+      $('approveSite').hidden = false;
+    }
     startCountdown();
   }
 
@@ -233,6 +249,7 @@
   }
 
   $('approve').addEventListener('click', () => decide('approve'));
+  $('approveSite').addEventListener('click', () => decide('approve_site'));
   $('deny').addEventListener('click', () => decide('deny'));
   document.addEventListener('keydown', onKeydown, true);
   document.addEventListener('visibilitychange', onVisibilityChange);

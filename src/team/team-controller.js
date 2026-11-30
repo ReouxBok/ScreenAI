@@ -34,6 +34,13 @@
 // can only add a question, never remove one. The model's own words (`reason`) are shown
 // as the agent's.
 //
+// « Autoriser pour ce site pendant cette tâche » (DEL-2348, site-grants.js): the window
+// offers it for an action or a page to open on a site, never for a reason that always
+// asks (send, publish, delete, book), for `browser.request_tab` or a level raise. The
+// grant then covers the following calls of the same task (`turn_id`) on that site,
+// `needs_approval` included; it ends with the task, « Tout arrêter », a lower level or
+// the connection going away.
+//
 // `set_autonomy` (from the Limova app): a lower level applies at once; a higher one
 // (« Approuver pour moi », « Accès complet ») waits for the person's « Confirmer » in the
 // extension's window, like the Mac's consent card (DEL-2348): never more power without
@@ -46,6 +53,7 @@ import {
   classifyAction, isPaymentClass, needsDeviceApproval, readServerRisk, stricterRisk, toolKind
 } from './risk.js';
 import { BATCH_MAX_STEPS, toolError } from './browser-engine.js';
+import { isGrantable } from './site-grants.js';
 
 const DEFAULT_READ_DEADLINE_MS = 40_000;
 const DEFAULT_ACTION_DEADLINE_MS = 115_000;
@@ -154,6 +162,8 @@ export function createTeamController({
   browser,
   // approvals.js manager: the person's yes or no in the extension's window.
   approvals = null,
+  // site-grants.js: « Autoriser pour ce site pendant cette tâche ».
+  grants = null,
   timers = globalThis,
   now = () => Date.now(),
   onStateChange = () => {},
@@ -192,25 +202,35 @@ export function createTeamController({
 
   // Ask on the device; anything but « Autoriser » is the call's answer.
   // `deadlineKind`: the call's own kind, so a read (`browser.open_tab`) waits no longer
-  // than the server waits for a read.
+  // than the server waits for a read. Returns `{ error }` when the call must not run,
+  // `{ asked }` otherwise (`asked`: the person answered in the window, so what it showed
+  // is read again before acting). A site grant of this task covers the question.
   async function approveOnDevice(call, ctx, signal, risk, details, forced = false, deadlineKind = 'action') {
-    if (!forced && !needsDeviceApproval(state.autonomy, risk)) return null;
+    if (!forced && !needsDeviceApproval(state.autonomy, risk)) return { asked: false };
+    const request = { turnId: call.args?.turn_id, kind: details.kind, domain: details.domain || '', reason: risk.reason };
+    if (await grants?.covers(product.id, request)) return { asked: false };
     ctx.progress?.('waiting_approval');
+    const siteGrant = grants !== null && isGrantable(request);
+    const grantedSite = grants ? await grants.activeSite(product.id, request) : null;
     const outcome = approvals
       ? await approvals.request({
         productId: product.id,
         productLabel: product.label,
         productColor: product.color,
         reason: risk.reason,
-        ...details
+        ...details,
+        ...(siteGrant ? { site_grant: true } : {}),
+        ...(grantedSite ? { granted_site: grantedSite } : {})
       }, { deadlineMs: deadlineOf(call, deadlineKind), signal })
       : { decision: 'deny' };
     if (outcome.decision === 'approve') {
-      return state.paused || signal.aborted ? toolError('paused', 'Paused by the person.') : null;
+      if (state.paused || signal.aborted) return { error: toolError('paused', 'Paused by the person.') };
+      if (outcome.scope === 'site' && siteGrant) await grants.grant(product.id, request);
+      return { asked: true };
     }
-    if (outcome.decision === 'deny') return toolError('denied_by_owner', 'The person refused on this device.');
-    if (outcome.decision === 'timeout') return toolError('approval_timeout', 'The person did not answer in time.');
-    return toolError('paused', 'Stopped by the person.');
+    if (outcome.decision === 'deny') return { error: toolError('denied_by_owner', 'The person refused on this device.') };
+    if (outcome.decision === 'timeout') return { error: toolError('approval_timeout', 'The person did not answer in time.') };
+    return { error: toolError('paused', 'Stopped by the person.') };
   }
 
   // The tab is named before asking; after « Autoriser », that very tab joins
@@ -218,12 +238,12 @@ export function createTeamController({
   async function requestTabOnDevice(call, ctx, signal) {
     const found = await browser.findActiveTab();
     if (found.error) return found.error;
-    const refused = await approveOnDevice(call, ctx, signal, stricterRisk(readServerRisk(call.args || {}), ACCESS_RISK), {
+    const answer = await approveOnDevice(call, ctx, signal, stricterRisk(readServerRisk(call.args || {}), ACCESS_RISK), {
       kind: 'request_tab',
       domain: found.domain || '',
       explanation: approvalText(call.args?.reason)
     }, isAsked(call));
-    if (refused) return refused;
+    if (answer.error) return answer.error;
     return await browser.adoptTab(found.tab.id, true, { expectedUrl: found.tab.url || '' });
   }
 
@@ -237,11 +257,10 @@ export function createTeamController({
     const forced = isAsked(call);
     for (let round = 0; round < APPROVAL_MAX_ROUNDS; round += 1) {
       if (isPaymentClass(risk)) return { error: paymentRefused() };
-      const asked = forced || needsDeviceApproval(state.autonomy, risk);
       const shown = approvalView(call, plan);
-      const refused = await approveOnDevice(call, ctx, signal, risk, { kind: 'action', ...shown }, forced);
-      if (refused) return { error: refused };
-      if (!asked) return { plan };
+      const answer = await approveOnDevice(call, ctx, signal, risk, { kind: 'action', ...shown }, forced);
+      if (answer.error) return { error: answer.error };
+      if (!answer.asked) return { plan };
       const again = await browser.prepareAction(call.tool, args);
       if (again.error) return { error: again.error };
       const next = stricterRisk(readServerRisk(args), again.plan.local || classifyAction(call.tool, again.plan.element || {}));
@@ -267,8 +286,8 @@ export function createTeamController({
     const args = call.args || {};
     if (kind === 'read') {
       if (isAsked(call) && ASKED_READ_STEPS[call.tool]) {
-        const refused = await approveOnDevice(call, ctx, signal, NO_RISK, readApprovalStep(call), true, 'read');
-        if (refused) return refused;
+        const answer = await approveOnDevice(call, ctx, signal, NO_RISK, readApprovalStep(call), true, 'read');
+        if (answer.error) return answer.error;
       }
       return await browser.runRead(call.tool, args, { signal, busy: true });
     }
@@ -364,6 +383,8 @@ export function createTeamController({
   async function handleCall(call, ctx = {}) {
     if (!toolKind(call.tool)) return toolError('unsupported', `This version does not know ${String(call.tool).slice(0, 60)}.`);
     if (state.paused) return toolError('paused', 'Limova is paused in this browser.');
+    // A call of another task ends the site grants of the previous one.
+    await grants?.noteTurn(product.id, call.args?.turn_id);
     // While held calls are being drained (or still wait), a new call queues behind them
     // so nothing runs alongside or before them.
     if (state.control === 'owner' || draining || held.length) {
@@ -390,6 +411,8 @@ export function createTeamController({
     pendingRaise = null;
     if (level === state.autonomy) return { status: 'applied' };
     if (LEVEL_RANK[level] < LEVEL_RANK[state.autonomy]) {
+      // A lower level ends the site grants: the person wants to be asked more, not less.
+      await grants?.clear(product.id);
       await applyAutonomy(level);
       return { status: 'applied' };
     }
@@ -436,6 +459,7 @@ export function createTeamController({
 
   function stopAll() {
     state.paused = true;
+    grants?.clear(product.id);
     for (const entry of [...running.values()]) entry.cancel();
     for (const item of held.splice(0)) {
       timers.clearTimeout(item.timer);
@@ -467,6 +491,7 @@ export function createTeamController({
 
   // The connection is going away (Déconnecter, 4401): nothing may keep running.
   function dispose() {
+    grants?.clear(product.id);
     pendingRaise?.abort();
     pendingRaise = null;
     for (const entry of [...running.values()]) entry.cancel();

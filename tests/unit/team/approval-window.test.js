@@ -284,4 +284,26 @@ describe('« Limova » approval window', () => {
     expect([...document.querySelectorAll('#steps li')].map(label)).toEqual(['Écrire dans « Rechercher sur Wikipédia » :', 'Lancer la recherche « tour Eiffel »']);
     expect(document.getElementById('reason').hidden).toBe(true);
   });
+  it('offers « Autoriser pour ce site pendant cette tâche » only when the request does, armed like « Autoriser »', async () => {
+    details = DETAILS({ reason: null, site_grant: true, domain: 'www.doctolib.fr' });
+    await open();
+    const site = document.getElementById('approveSite');
+    expect(site.hidden).toBe(false);
+    expect(site.textContent).toBe('Autoriser pour www.doctolib.fr pendant cette tâche');
+    expect(site.disabled).toBe(true);
+    expect(document.activeElement.id).toBe('deny');
+    await vi.advanceTimersByTimeAsync(600);
+    expect(site.disabled).toBe(false);
+    site.click();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(decisions()).toEqual([{ type: 'TEAM_APPROVAL_DECIDE', id: 'req-1', decision: 'approve_site' }]);
+  });
+
+  it('hides the site choice when the request does not offer it, and says when a grant is already active', async () => {
+    details = DETAILS({ granted_site: 'doctolib.fr' });
+    await open();
+    expect(document.getElementById('approveSite').hidden).toBe(true);
+    expect(document.getElementById('granted').hidden).toBe(false);
+    expect(document.getElementById('granted').textContent).toBe('Accordé pour doctolib.fr jusqu’à la fin de la tâche, sauf ce qui demande toujours ton accord.');
+  });
 });
