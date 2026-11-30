@@ -208,9 +208,12 @@ export function createTeamController({
   async function approveOnDevice(call, ctx, signal, risk, details, forced = false, deadlineKind = 'action') {
     if (!forced && !needsDeviceApproval(state.autonomy, risk)) return { asked: false };
     const request = { turnId: call.args?.turn_id, kind: details.kind, domain: details.domain || '', reason: risk.reason };
-    if (await grants?.covers(product.id, request)) return { asked: false };
+    // `approval_strict`: the Limova api wants a yes for this very call (a page of this
+    // task carried hidden instructions), so no site grant covers it or is offered.
+    const strict = call.args?.approval_strict === true;
+    if (!strict && await grants?.covers(product.id, request)) return { asked: false };
     ctx.progress?.('waiting_approval');
-    const siteGrant = grants !== null && isGrantable(request);
+    const siteGrant = grants !== null && !strict && isGrantable(request);
     const grantedSite = grants ? await grants.activeSite(product.id, request) : null;
     const outcome = approvals
       ? await approvals.request({

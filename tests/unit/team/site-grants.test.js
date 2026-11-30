@@ -41,10 +41,15 @@ function setup({ autonomy = 'ask_every_time', decisions = [], domain = 'www.doct
   return { controller, browser, approvals, grants, session, clock };
 }
 
-const click = (target, { turn = 'turn-1', risk = 'write', domain, needs } = {}) => ({
+const click = (target, { turn = 'turn-1', risk = 'write', domain, needs, strict } = {}) => ({
   call_id: `c-${Math.random()}`,
   tool: 'browser.click',
-  args: { tab_id: 1, snapshot_id: 's1', element_id: 'e1', target, risk, domain, ...(turn ? { turn_id: turn } : {}), ...(needs ? { needs_approval: true } : {}) },
+  args: {
+    tab_id: 1, snapshot_id: 's1', element_id: 'e1', target, risk, domain,
+    ...(turn ? { turn_id: turn } : {}),
+    ...(needs ? { needs_approval: true } : {}),
+    ...(strict ? { approval_strict: true } : {})
+  },
   deadline_ms: Date.now() + 60_000
 });
 
@@ -88,6 +93,21 @@ describe('« Autoriser pour ce site pendant cette tâche » in the controller', 
     expect((await controller.handleCall(click('Rechercher', { needs: true }))).ok).toBe(true);
     expect((await controller.handleCall(click('Filtrer', { needs: true }))).ok).toBe(true);
     expect(approvals.request).toHaveBeenCalledTimes(1);
+  });
+
+  it('never covers a call the Limova api marks `approval_strict`, and offers no grant for it', async () => {
+    const { controller, approvals } = setup({ decisions: [SITE, { decision: 'approve' }, { decision: 'approve' }] });
+    await controller.handleCall(click('Rechercher'));
+    expect((await controller.handleCall(click('Filtrer', { needs: true, strict: true }))).ok).toBe(true);
+    expect(approvals.request).toHaveBeenCalledTimes(2);
+    expect(approvals.request.mock.calls[1][0].site_grant).toBeUndefined();
+  });
+
+  it('a yes for this site given on a strict call grants nothing', async () => {
+    const { controller, approvals } = setup({ decisions: [SITE, { decision: 'approve' }] });
+    await controller.handleCall(click('Rechercher', { needs: true, strict: true }));
+    await controller.handleCall(click('Filtrer'));
+    expect(approvals.request).toHaveBeenCalledTimes(2);
   });
 
   it('does not cover another site', async () => {
