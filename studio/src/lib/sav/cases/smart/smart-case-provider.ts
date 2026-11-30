@@ -12,13 +12,13 @@ import type { CaseInvestigationModelRequest } from "../investigation-runner";
 import type { CaseV2ModelTransport, CaseV2SpendUsage } from "../investigation-v2-spend";
 import { SAV_SMART_ENTRY_ADMISSION, savV2EntrySmartOn } from "../smart-entry-switch";
 import { runSmartTurn, SAV_SMART_THREAD_MESSAGE_CHARS, SAV_SMART_THREAD_MESSAGES, type SmartKnowledgePort, type SmartThreadMessage, type SmartTurnInput, type SmartTurnPorts, type SmartTurnResult } from "./smart-agent";
-import { SAV_SMART_ATTACHMENT_TRACE_CODES, smartCaseAttachments, type SmartFilesBudget } from "./smart-attachments";
+import { SAV_SMART_ATTACHMENT_TRACE_CODES, smartAttachmentInventory, smartCaseAttachments, type SmartFilesBudget } from "./smart-attachments";
 import type { SmartSource } from "./smart-checks";
 import type { SmartFact, SmartTeamNote } from "./smart-contract";
 import { savV2SmartLiveSearchOn, smartLiveKnowledge, type SmartLiveSearch } from "./smart-live-search";
 import { smartEmptyMemory, type SmartCaseMemory } from "./smart-memory";
 import type { SmartModelPort } from "./smart-model";
-import { smartCommercialForwardOn, smartCommercialSet } from "./smart-switch";
+import { smartCommercialForwardOn, smartCommercialSet, smartInvestigateFirstOn } from "./smart-switch";
 import { smartNoRepeatOn, smartWithCardGuidance, type SmartNoRepeat, type SmartSentReply } from "./smart-no-repeat";
 import { buildSmartCaseTrace, traceSmartKnowledge, type SmartCaseTraceSink, type SmartTraceSearch } from "./smart-trace";
 
@@ -74,6 +74,15 @@ export function smartMemoryFromCase(snapshot: CaseSnapshot, events: readonly Cas
     trials: body.trials.slice(-6).map((row, index) => ({ id: row.id.slice(0, 10), needId: needOf(row.requestId), what: `Procédure ${row.procedure.knowledgeId}`, cardId: row.procedure.knowledgeId,
       turn: index + 1, result: row.outcome === "succeeded" ? "worked" as const : row.outcome === "failed" ? "failed" as const : "pending" as const })),
   };
+}
+
+/**
+ * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST=on`): whether the customer has answered us at least once on this case, read from the journal only: a customer
+ * mail recorded after one of our outbound mails (a reply, a question, a follow-up). False: the first contact, the agent investigates before any hand-over.
+ */
+export function smartCustomerReplied(events: readonly CaseEvent[]): boolean {
+  const ours = events.filter(event => event.direction === "agent_outbound");
+  return ours.length > 0 && events.some(event => event.direction === "customer_inbound" && ours.some(out => out.caseVersion < event.caseVersion));
 }
 
 /** `SmartTurnInput` from the circuit's request: the latest customer mail, the thread before it, the memory derived from the case. Null: no mail to read. */
@@ -420,6 +429,8 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       })) : [];
     // Smart images: null unless the reader granted this context (flag on, smart case); then the admitted files, or text only with the reasons.
     const files = smartCaseAttachments(request.customerContext, deps.attachmentFit ?? (() => ({ model: "", mediaTokens: 0, budget: null })));
+    const investigateFirst = autonomy && smartInvestigateFirstOn(deps.env())
+      ? { investigateFirst: { customerReplied: smartCustomerReplied(request.events), inventory: smartAttachmentInventory(request.customerContext, files?.turn ?? null) } } : {};
     const noRepeat: SmartNoRepeat | null = noRepeatOn ? { sent: await readSentReplies(deps.sentReplies, request.caseId) } : null;
     const circuit = noRepeat ? smartCaseKnowledgeWithGuidance(request, autonomy) : smartCaseKnowledge(request);
     const live = deps.liveSearch && savV2SmartLiveSearchOn(deps.env())
@@ -430,7 +441,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       today: deps.now().toISOString().slice(0, 10), recordOwn: true, ...(deps.academy ? { academy: deps.academy } : {}), ...(deps.maxExchanges ? { maxExchanges: deps.maxExchanges } : {}),
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
       ...(smartCommercialForwardOn(deps.env()) ? { commercialForward: true } : {}),
-      ...(close ? { smartClose: true } : {}),
+      ...(close ? { smartClose: true } : {}), ...investigateFirst,
       ...(autonomy ? { autonomy: true, requiredTeamParts: sensitiveParts, caseRequests: request.snapshot.body.openRequests.map(row => ({
         id: row.id, summary: caseRequestSearchText(row) || row.summary, family: row.family, status: row.status === "handed_off" && isSensitiveCaseFamily(row.family) && !sensitiveParts.length ? "open" : row.status,
       })) } : {}),

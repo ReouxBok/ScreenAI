@@ -51,6 +51,8 @@ export async function readCaseCustomerAttachments(mails: readonly CaseStoredMail
   mode: CaseAttachmentMediaMode;
   owner: (mail: CaseStoredMail) => Promise<CaseAttachmentOwner | null>;
   download?: CaseAttachmentDownload;
+  /** `SAV_V2_SMART_INVESTIGATE_FIRST=on` (smart case): each file says whether it is inserted in the body (its stored reference); off: no such field. */
+  inline?: boolean;
 }>): Promise<{ attachments: CaseCustomerAttachments; media: CaseCustomerAttachmentMedia[] } | null> {
   const files: CaseCustomerRawAttachment[] = [], missing = new Set<CaseAttachmentsMissing>();
   let slots = 3;
@@ -85,7 +87,8 @@ export async function readCaseCustomerAttachments(mails: readonly CaseStoredMail
       const fallback: CaseCustomerRawAttachment["media"] = { ok: false, reason: !inlineCandidate(item.mimeType, options.mode === "off" ? "images_pdf" : options.mode) ? "unsupported_type"
         : options.mode === "off" ? "media_off" : slots <= 0 ? "image_limit" : "download_failed" };
       files.push({ message: mail.role, filename: item.filename, mimeType: item.mimeType, size: item.size,
-        reading: readings.get(attachmentSkeleton(item, index).sourceId) ?? null, media: media.get(index) ?? fallback });
+        reading: readings.get(attachmentSkeleton(item, index).sourceId) ?? null, media: media.get(index) ?? fallback,
+        ...(options.inline && item.reference ? { inline: item.reference.disposition === "inline" || item.reference.contentId !== null } : {}) });
     });
   }
   if (!files.length && !missing.size) return null;

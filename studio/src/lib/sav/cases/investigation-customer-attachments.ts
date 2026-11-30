@@ -72,6 +72,8 @@ export type CaseCustomerRawAttachment = {
   reading: { status: "analyzed" | "partial"; text: string; uncertainties: readonly string[] } | null;
   /** The admitted bytes, or why there are none. */
   media: { ok: true; value: CaseCustomerAttachmentMedia } | { ok: false; reason: CaseAttachmentReason };
+  /** `SAV_V2_SMART_INVESTIGATE_FIRST=on` only: the file is inserted in the mail's body (Content-ID or inline disposition); absent otherwise. */
+  inline?: boolean;
 };
 
 export type CaseCustomerAttachmentView = {
@@ -87,6 +89,8 @@ export type CaseCustomerAttachmentView = {
   notAttached: CaseAttachmentReason | null;
   /** V1's earlier automatic reading of the file: indicative, possibly wrong. */
   v1Reading: { status: "analyzed" | "partial"; text: string; uncertainties: string[] } | null;
+  /** `SAV_V2_SMART_INVESTIGATE_FIRST=on` only (the raw file carries it): inserted in the body, like a signature logo or a pasted capture. */
+  inline?: boolean;
 };
 export type CaseCustomerAttachments = {
   revision: typeof SAV_CASE_ATTACHMENTS_REVISION;
@@ -151,7 +155,8 @@ export function buildCaseCustomerAttachments(files: readonly CaseCustomerRawAtta
       }
     }
     return { id: `pj${index + 1}`, message: file.message, name, nameInstructionLike: instructionLike, type: cleanType(file.mimeType),
-      sizeKb: Math.max(0, Math.ceil((Number.isFinite(file.size) ? file.size : 0) / 1024)), kind: kindOf(file.mimeType), part, notAttached, v1Reading };
+      sizeKb: Math.max(0, Math.ceil((Number.isFinite(file.size) ? file.size : 0) / 1024)), kind: kindOf(file.mimeType), part, notAttached, v1Reading,
+      ...(file.inline === undefined ? {} : { inline: file.inline }) };
   });
   const missing = SAV_CASE_ATTACHMENTS_MISSING.filter(code => options.missing?.includes(code));
   return { attachments: { revision: SAV_CASE_ATTACHMENTS_REVISION, notice: SAV_CASE_ATTACHMENTS_NOTICE, files: views, filesOmitted: ordered.length - listed.length, missing }, media: parts };
