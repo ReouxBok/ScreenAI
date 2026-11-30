@@ -128,6 +128,41 @@
     details = null;
   }
 
+  // DEL-2348: a higher level asked from the Limova app, confirmed here like on the Mac's
+  // consent card: what Limova may then do in this Chrome, what stays protected, the risks.
+  function renderConsent() {
+    const level = details.level === 'approve_for_me' ? 'approve_for_me' : 'full_access';
+    document.body.classList.add('consenting');
+    $('title').textContent = tr(`consentTitle_${level}`);
+    $('reason').textContent = tr(`consentIntro_${level}`);
+    $('reason').hidden = false;
+    $('steps').replaceChildren();
+    $('steps').hidden = true;
+    const row = document.createElement('div');
+    row.className = 'row';
+    const icon = document.createElement('span');
+    icon.className = 'icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = '\u{1F310}\uFE0E';
+    const text = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = tr('consentRowBrowserTitle');
+    text.append(title, document.createTextNode(tr(`consentRowBrowser_${level}`)));
+    row.append(icon, text);
+    const rows = document.createElement('div');
+    rows.className = 'rows';
+    rows.append(row);
+    const kept = document.createElement('p');
+    kept.textContent = tr('consentProtected');
+    const risks = document.createElement('p');
+    risks.textContent = tr('consentRisks');
+    $('consent').replaceChildren(rows, kept, risks);
+    $('consent').hidden = false;
+    $('approve').textContent = tr('consentConfirm');
+    $('approve').classList.add('warning');
+    $('deny').textContent = tr('consentCancel');
+  }
+
   function titleNodes(product) {
     if (details.kind === 'request_tab') {
       return details.domain ? trNodes('approvalTitleTabSite', { product, site: details.domain }) : trNodes('approvalTitleTab', { product });
@@ -139,6 +174,11 @@
     document.documentElement.style.setProperty('--product', details.productColor || '#F15A24');
     $('productLabel').textContent = details.productLabel || 'Limova';
     const product = details.productLabel || 'Limova';
+    if (details.kind === 'autonomy') {
+      renderConsent();
+      startCountdown();
+      return;
+    }
     $('title').replaceChildren(...titleNodes(product));
     const reasonKey = details.reason ? `approvalReason_${details.reason}` : '';
     const reason = reasonKey && template(reasonKey) !== reasonKey ? tr(reasonKey) : '';
@@ -150,10 +190,14 @@
     $('reason').replaceChildren(...reasonNodes);
     $('reason').hidden = reasonNodes.length === 0;
     $('steps').replaceChildren(...(details.steps || []).map(stepItem));
+    startCountdown();
+  }
+
+  function startCountdown() {
     const tick = () => {
       const left = Math.max(0, Math.round((Number(details?.expires_at) - Date.now()) / 1000));
       if (left > 0) {
-        $('countdown').textContent = tr('approvalCountdown', { seconds: left });
+        $('countdown').textContent = tr(details?.kind === 'autonomy' ? 'consentCountdown' : 'approvalCountdown', { seconds: left });
         return;
       }
       // Too late to approve; the service worker closes the window and answers « no answer ».

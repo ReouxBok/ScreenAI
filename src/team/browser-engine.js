@@ -64,6 +64,9 @@ const GROUPS_SESSION_KEY = 'limova_tab_groups_v1';
 // others, and any left unused for AGENT_TAB_IDLE_MS, close when it opens a new one. A tab
 // the person handed over (request_tab) is never closed.
 const WINDOWS_SESSION_KEY = 'limova_agent_windows_v1';
+// The tabs the agent opened (tab id -> last use), kept across service-worker restarts so
+// the AGENT_TABS_MAX cap still holds after Chrome put the worker to sleep (DEL-2348).
+const AGENT_TABS_SESSION_KEY = 'limova_agent_tabs_v1';
 const AGENT_TABS_MAX = 3;
 const AGENT_TAB_IDLE_MS = 15 * 60_000;
 const SCREENSHOT_MAX_BASE64 = 1_500_000;
@@ -260,8 +263,30 @@ export function createBrowserEngine({
   const windowIds = new Map();
   let windowsLoaded = null;
   const agentTabs = new Map();
+  let agentTabsLoaded = null;
   // A random start, so snapshot ids from before a service-worker restart never collide.
   let snapshotCounter = 1000 + Math.floor(random() * 9000);
+
+  function loadAgentTabs() {
+    if (!agentTabsLoaded) {
+      agentTabsLoaded = Promise.resolve(chromeApi.storage?.session?.get(AGENT_TABS_SESSION_KEY))
+        .then(data => {
+          const saved = data?.[AGENT_TABS_SESSION_KEY];
+          if (saved && typeof saved === 'object') {
+            for (const [id, usedAt] of Object.entries(saved)) {
+              const tabId = Number(id);
+              if (Number.isInteger(tabId) && Number.isFinite(usedAt) && !agentTabs.has(tabId)) agentTabs.set(tabId, usedAt);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+    return agentTabsLoaded;
+  }
+
+  async function saveAgentTabs() {
+    await Promise.resolve(chromeApi.storage?.session?.set({ [AGENT_TABS_SESSION_KEY]: Object.fromEntries(agentTabs) })).catch(() => {});
+  }
 
   function loadGroups() {
     if (!groupsLoaded) {
@@ -449,7 +474,11 @@ export function createBrowserEngine({
       if (groupId === null || tab.groupId !== groupId) {
         return { error: toolError('not_in_group', `This tab is not in the ${product.groupTitle} tab group.`) };
       }
-      if (agentTabs.has(tab.id)) agentTabs.set(tab.id, now());
+      await loadAgentTabs();
+      if (agentTabs.has(tab.id)) {
+        agentTabs.set(tab.id, now());
+        await saveAgentTabs();
+      }
       return { tab };
     }
 
@@ -588,7 +617,18 @@ export function createBrowserEngine({
     // The tabs the agent opened beyond the newest AGENT_TABS_MAX, or unused for
     // AGENT_TAB_IDLE_MS, close (never `keep`, never a tab the person handed over).
     async function pruneAgentTabs(keep) {
+      await loadAgentTabs();
       const groupId = await currentGroupId();
+      // Rebuilt from the group in Limova's own window: a tab the agent opened before the
+      // worker last slept still counts (a tab handed over with request_tab stays in the
+      // person's own window, so it is never picked up here).
+      const ownWindowId = windowIds.get(productKey);
+      if (groupId !== null && Number.isInteger(ownWindowId)) {
+        const grouped = await Promise.resolve(chromeApi.tabs.query({ windowId: ownWindowId })).catch(() => []);
+        for (const tab of grouped || []) {
+          if (tab.groupId === groupId && tab.windowId === ownWindowId && Number.isInteger(tab.id) && !agentTabs.has(tab.id)) agentTabs.set(tab.id, Number(tab.lastAccessed) || 0);
+        }
+      }
       const alive = [];
       for (const [tabId, usedAt] of agentTabs) {
         const tab = await chromeApi.tabs.get(tabId).catch(() => null);
@@ -605,6 +645,7 @@ export function createBrowserEngine({
           latestSnapshots.delete(item.tabId);
         }
       }
+      await saveAgentTabs();
     }
 
     // ---------------------------------------------------------------- read tools
@@ -636,6 +677,7 @@ export function createBrowserEngine({
           active: args.active === true || Boolean(target?.placeholder !== undefined && windowIds.get(productKey) === windowId),
           ...(windowId !== undefined ? { windowId } : {})
         });
+        await loadAgentTabs();
         agentTabs.set(created.id, now());
         if (target?.placeholder) await chromeApi.tabs.remove(target.placeholder).catch(() => {});
         await pruneAgentTabs(created.id);
@@ -798,6 +840,8 @@ export function createBrowserEngine({
         if (entry.checked === undefined && (typeof item.checked === 'boolean' || item.checked === 'mixed')) entry.checked = item.checked;
         if (item.pagination === true) entry.pagination = true;
         if (item.behind === true) entry.behind = true;
+        // DEL-2348: a search field (Enter runs a search, it sends nothing in the person's name).
+        if (item.search === true) entry.search = true;
         // Label, placeholder, nearby text and hints help the agent tell elements apart.
         // Never a value.
         Object.assign(entry, descriptorFieldsOf(item));
@@ -813,7 +857,8 @@ export function createBrowserEngine({
         id: `${prefix}${form.id}`,
         method: form.method,
         action_origin: form.action_origin,
-        external: Boolean(form.external)
+        external: Boolean(form.external),
+        ...(form.is_search === true ? { search: true } : {})
       }));
     }
 
@@ -1811,6 +1856,9 @@ export function createBrowserEngine({
       let snapshotId = plan.snapshotId;
       const steps = [...plan.steps];
       let remapped = plan.relocated === true;
+      // One re-read at run time, even when the plan was already relocated before an
+      // approval (the page may change again while the person decides, DEL-2348).
+      let retried = false;
       let dismissed = false;
       const newTabs = watchNewTabs(tab.id);
       const before = { url: tab.url || '' };
@@ -1892,12 +1940,20 @@ export function createBrowserEngine({
             if (closing.ok && closing.result?.dismissed) continue;
           }
           // The ids went stale: read again, find the same controls, try once more.
-          if ((code === 'stale_snapshot' || code === 'element_not_found') && !remapped && !step.frame) {
+          if ((code === 'stale_snapshot' || code === 'element_not_found') && !retried && !step.frame) {
+            retried = true;
             remapped = true;
             const fresh = await remapSteps(tab, steps.slice(index), signal);
             if (fresh) {
               snapshotId = fresh.snapshotId;
               steps.splice(index, steps.length - index, ...fresh.steps);
+              continue;
+            }
+            // A key right after typing in that field (Enter to search): the field just
+            // typed in has the focus, so the key goes to the focused element.
+            const previous = index > 0 ? steps[index - 1] : null;
+            if (step.action === 'key' && previous?.action === 'fill' && previous.local === step.local && results.at(-1)?.ok) {
+              steps.splice(index, 1, { ...step, local: null });
               continue;
             }
           }

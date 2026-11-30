@@ -255,4 +255,33 @@ describe('« Limova » approval window', () => {
     expect(document.getElementById('title').textContent).toBe('Cette demande n’est plus valable.');
     expect(approve.hidden).toBe(true);
   });
+
+  it('asks to confirm a higher level like the Mac\'s consent card: Chrome row, payments refused, risks, « Annuler » focused', async () => {
+    details = DETAILS({ kind: 'autonomy', level: 'full_access', domain: '', reason: null, steps: undefined });
+    await open();
+    expect(document.getElementById('title').textContent).toBe('Activer l’accès complet ?');
+    expect(document.getElementById('reason').textContent).toBe('Limova pourra agir dans ce Chrome sans te demander ton accord. Cela inclut notamment :');
+    const consent = document.getElementById('consent');
+    expect(consent.hidden).toBe(false);
+    expect(consent.querySelector('.row strong').textContent).toBe('Ton navigateur');
+    expect(consent.textContent).toContain('Ouvrir des sites, remplir des formulaires, envoyer et publier');
+    expect(consent.textContent).toContain('Les paiements restent refusés.');
+    expect(consent.textContent).toContain('page piégée');
+    expect(document.getElementById('steps').hidden).toBe(true);
+    expect(document.getElementById('approve').textContent).toBe('Confirmer');
+    expect(document.getElementById('deny').textContent).toBe('Annuler');
+    expect(document.activeElement.id).toBe('deny');
+    expect(document.getElementById('countdown').textContent).toBe('Sans réponse dans 90 s, rien ne change.');
+  });
+
+  it('says « Lancer la recherche » for Enter in a search field, with the text typed', async () => {
+    details = DETAILS({ reason: null, steps: [
+      { action: 'fill', target: 'Rechercher sur Wikipédia', value: 'tour Eiffel', key: '', files: 0 },
+      { action: 'search', target: 'Rechercher sur Wikipédia', value: 'tour Eiffel', key: 'Enter', files: 0 }
+    ] });
+    await open();
+    const label = item => [...item.childNodes].filter(node => node.nodeName !== 'PRE').map(node => node.textContent).join('');
+    expect([...document.querySelectorAll('#steps li')].map(label)).toEqual(['Écrire dans « Rechercher sur Wikipédia » :', 'Lancer la recherche « tour Eiffel »']);
+    expect(document.getElementById('reason').hidden).toBe(true);
+  });
 });

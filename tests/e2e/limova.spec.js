@@ -124,6 +124,21 @@ const RANGE_PAGE = `<!doctype html><html><head><title>Réserver un vol</title><s
   </script>
 </body></html>`;
 
+// DEL-2348 (second live test, Air France): a closed side menu (« Menu principal », a
+// dialog parked off screen), a sticky header and a click-through overlay must not be
+// taken for something covering the calendar's « Mois suivant ».
+const MENU_PAGE = `<!doctype html><html><head><title>Vols</title></head><body style="margin:0">
+  <header style="position:sticky;top:0;z-index:60;background:#fff;height:60px">Air test</header>
+  <div role="dialog" aria-label="Menu principal" style="position:fixed;top:0;left:-400px;width:360px;height:100vh;z-index:100;background:#eee"><a href="/vols">Vols</a></div>
+  <div style="position:fixed;inset:0;z-index:90;pointer-events:none"></div>
+  <div style="height:900px"></div>
+  <div style="position:relative"><button id="dates">Dates de voyage</button>
+    <div style="position:absolute;top:30px;left:0;z-index:20;background:#fff"><h3 id="month">janvier 2027</h3><button aria-label="Mois suivant" id="nextm">›</button></div>
+  </div>
+  <div style="height:900px"></div>
+  <script>document.getElementById('nextm').addEventListener('click',()=>{document.getElementById('month').textContent='février 2027';});</script>
+</body></html>`;
+
 let server;
 let SITE;
 test.beforeAll(async () => {
@@ -135,6 +150,7 @@ test.beforeAll(async () => {
     }
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (request.url.startsWith('/vols-range')) response.end(RANGE_PAGE);
+    else if (request.url.startsWith('/vols-menu')) response.end(MENU_PAGE);
     else if (request.url.startsWith('/vols')) response.end(DATES_PAGE);
     else if (request.url.startsWith('/resultats')) response.end(RESULTS_PAGE);
     else if (request.url.startsWith('/medecins')) response.end(BANNER_PAGE);
@@ -520,6 +536,28 @@ test.describe('« Limova » in Chrome', () => {
     expect(run.valueAfter).toEqual(expect.arrayContaining([expect.objectContaining({ value: '15 janv. – 22 janv.' })]));
     const site = context.pages().find(page => page.url().startsWith(`${SITE}/vols-range`));
     await expect(site.locator('#dates')).toHaveText('15 janv. – 22 janv.');
+    await host.close();
+  });
+
+  test('a side menu parked off screen and a click-through overlay never « cover » the calendar\'s « Mois suivant »', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const opened = await browser.openTab({ url: `${site}/vols-menu`, active: true });
+      const read = (await browser.readPage({ tab_id: opened.data.tab.tab_id })).data;
+      const next = read.elements.find(element => element.name === 'Mois suivant');
+      const clicked = await browser.executeAction((await browser.prepareAction('browser.batch', {
+        tab_id: read.tab.tab_id, snapshot_id: read.snapshot_id, risk: 'write', risk_reason: null,
+        steps: [{ action: 'click', element_id: next.id, target: next.name }]
+      })).plan);
+      return { behind: next.behind === true, step: clicked.data.steps[0] };
+    }, SITE);
+    expect(run.behind).toBe(false);
+    expect(run.step).toEqual(expect.objectContaining({ ok: true }));
+    const site = context.pages().find(page => page.url().startsWith(`${SITE}/vols-menu`));
+    await expect(site.locator('#month')).toHaveText('février 2027');
     await host.close();
   });
 });

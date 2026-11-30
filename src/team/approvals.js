@@ -30,6 +30,8 @@ export const APPROVAL_TIMING = Object.freeze({
 });
 const DECISIONS = Object.freeze(['approve', 'deny']);
 const APPROVAL_WINDOW = Object.freeze({ width: 440, height: 460 });
+// A higher level (DEL-2348) shows what Limova may then do, what stays protected and the risks.
+const CONSENT_WINDOW = Object.freeze({ width: 460, height: 600 });
 
 export function createApprovalManager({
   windowsApi = globalThis.chrome?.windows,
@@ -59,11 +61,12 @@ export function createApprovalManager({
   }
 
   function openWindow(id) {
+    const size = pending.get(id)?.details?.kind === 'autonomy' ? CONSENT_WINDOW : APPROVAL_WINDOW;
     Promise.resolve(windowsApi?.create({
       type: 'popup',
       url: getUrl(`${APPROVAL_PAGE}?id=${encodeURIComponent(id)}`),
-      width: APPROVAL_WINDOW.width,
-      height: APPROVAL_WINDOW.height,
+      width: size.width,
+      height: size.height,
       focused: true
     })).then(window => {
       if (!Number.isInteger(window?.id)) {
@@ -76,6 +79,9 @@ export function createApprovalManager({
         return;
       }
       current.windowId = window.id;
+      // DEL-2348: Chrome may be behind the Limova app; bring the window (and Chrome)
+      // to the front, and flag it in the Dock if macOS keeps another app in front.
+      Promise.resolve(windowsApi?.update?.(window.id, { focused: true, drawAttention: true })).catch(() => {});
     }).catch(() => {
       // No window, no way to ask: refuse rather than act.
       finish(id, 'deny');

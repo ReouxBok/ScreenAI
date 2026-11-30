@@ -18,10 +18,10 @@
 // Everything here is pure and runs in the service worker; the page only reports facts
 // about the element (name, form, type), never a decision.
 
-const RISK_REASONS = Object.freeze(['send', 'pay', 'publish', 'delete', 'account', 'external_form', 'upload']);
+const RISK_REASONS = Object.freeze(['send', 'pay', 'publish', 'delete', 'account', 'book', 'external_form', 'upload']);
 // The reason « Limova » refuses at every level.
 const PAYMENT_REASONS = Object.freeze(['pay']);
-const HINT_REASONS = Object.freeze(['send', 'pay', 'publish', 'delete', 'account']);
+const HINT_REASONS = Object.freeze(['send', 'pay', 'publish', 'delete', 'account', 'book']);
 
 const READ_TOOLS = Object.freeze([
   'browser.list_tabs', 'browser.open_tab', 'browser.close_tab', 'browser.read_page',
@@ -42,7 +42,7 @@ const ACCESS_TOOLS = Object.freeze(['browser.request_tab']);
 
 // Higher wins when two readings disagree. A payment wins over everything: « Limova »
 // refuses it at every level, so no other reading may hide it (DEL-2348).
-const REASON_SEVERITY = { pay: 7, account: 6, delete: 5, send: 4, publish: 4, upload: 3, external_form: 3 };
+const REASON_SEVERITY = { pay: 7, account: 6, delete: 5, book: 4, send: 4, publish: 4, upload: 3, external_form: 3 };
 
 export function toolKind(tool) {
   if (READ_TOOLS.includes(tool)) return 'read';
@@ -67,6 +67,8 @@ const VOCABULARY = [
   ['account', /\b(?:mot(?:s)? de passe|password|passwort|contrasena|change(?:r)? (?:d |l |mon |votre |your |the )?(?:e ?mail|adresse e ?mail|email address)|modifier (?:l |mon |votre )?(?:adresse )?e ?mail|securite|security|seguridad|2fa|mfa|double authentification|two factor|authentification a deux facteurs|supprimer (?:mon |le |votre |ce )?compte|delete (?:my |your |the )?account|close (?:my |your )?account|fermer (?:mon |le |votre )?compte|eliminar (?:mi )?cuenta|facturation|billing|facturacion|moyen(?:s)? de paiement|payment method(?:s)?|metodo(?:s)? de pago)\b/],
   ['pay', /\b(?:payer|paiement|payment|pay|pay now|pagar|pago|acheter|achat|buy|buy now|purchase|comprar|commander|passer (?:la |ma )?commande|place (?:my |the |your )?order|valider (?:la |ma )?commande|confirmer (?:l )?achat|confirm (?:purchase|payment|order)|checkout|check out|finaliser (?:la |ma )?commande|faire un don|donate|souscrire|regler)\b/],
   ['delete', /\b(?:supprimer|suppression|delete|remove|effacer|erase|eliminar|borrar|retirer|vider|empty trash|corbeille|trash|discard)\b/],
+  // DEL-2348: booking an appointment, a table or a trip commits the person like sending.
+  ['book', /\b(?:reserver|book|book now|reservar|prendre (?:un )?rendez vous|confirmer (?:le |mon |votre )?rendez vous|confirm (?:the |my |your )?(?:appointment|booking)|schedule (?:the |an )?appointment|pedir cita)\b/],
   ['publish', /\b(?:publier|publication|publish|post|poster|tweet|tweeter|publicar|partager|share|compartir|mettre en ligne|go live|commenter|repost|reposter)\b/],
   ['send', /\b(?:envoyer|envoi|send|send message|enviar|soumettre|submit|reply|repondre|responder|transmettre|forward|reenvoyer|inviter|invite|invitar)\b/]
 ];
@@ -107,7 +109,7 @@ function strongestReason(...reasons) {
   return best;
 }
 
-// What `read_page` shows as `risk_hint`: send, pay, publish, delete, account or absent.
+// What `read_page` shows as `risk_hint`: send, pay, publish, delete, account, book or absent.
 export function riskHint(element) {
   if (!element) return null;
   const role = element.role;
@@ -150,8 +152,9 @@ export function classifyAction(tool, element = {}) {
   if (tool === 'browser.submit') {
     const form = element.form || {};
     const reason = strongestReason(nameReason, formReason(form), pathReason);
-    // A same-site GET form (a search box) is only a write.
-    const sameSiteGet = form.method === 'get' && !form.external;
+    // A same-site GET form, or a search form (DEL-2348), is only a write: a search sends
+    // nothing in the person's name.
+    const sameSiteGet = (form.method === 'get' && !form.external) || form.is_search === true;
     if (reason) return { risk: 'risky', reason };
     return { risk: sameSiteGet ? 'write' : 'risky', reason: null };
   }
@@ -177,6 +180,11 @@ const KEY_CLICK_ROLES = ['button', 'link', 'menuitem', 'menuitemcheckbox', 'menu
 export function classifyKey(key, element) {
   if (!element || !ACTIVATING_KEYS.includes(key)) return { risk: 'write', reason: null };
   const clicks = KEY_CLICK_ROLES.includes(element.role) || ['button', 'a', 'summary'].includes(element.tag) || element.submits;
+  if (key === 'Enter' && element.editable && !element.multiline && element.is_search === true) {
+    // Enter in a search field runs the search (DEL-2348): a write, unless its form pays.
+    const reason = element.form ? strongestReason(formReason(element.form) === 'pay' ? 'pay' : null) : null;
+    return reason ? { risk: 'risky', reason } : { risk: 'write', reason: null };
+  }
   if (key === 'Enter' && element.editable && !element.multiline && (element.in_form || element.form)) {
     // Enter in a form field submits its form.
     return classifyAction('browser.submit', element);

@@ -34,9 +34,12 @@
 // can only add a question, never remove one. The model's own words (`reason`) are shown
 // as the agent's.
 //
-// `set_autonomy` applies at once, in both directions (only the signed-in owner can send
-// it, from the Limova app). It sends `state` before answering and never resumes a paused
-// app.
+// `set_autonomy` (from the Limova app): a lower level applies at once; a higher one
+// (« Approuver pour moi », « Accès complet ») waits for the person's « Confirmer » in the
+// extension's window, like the Mac's consent card (DEL-2348): never more power without
+// the person's yes on this device. Answers `applied`, `rejected` (« Annuler », the window
+// closed, a newer level) or `timeout`. It sends `state` before answering an applied level
+// and never resumes a paused app.
 
 import { DEFAULT_AUTONOMY, isAutonomyLevel } from './products.js';
 import {
@@ -56,6 +59,8 @@ const FORMAT_CHARACTERS = /\p{Cf}/gu;
 const CONTROL_CHARACTERS = /[\u0000-\u0008\u000B-\u001F\u007F]/g;
 // A reading still changing after this many « Autoriser » ends the call.
 const APPROVAL_MAX_ROUNDS = 3;
+// Order of the levels: a move up asks the person, a move down applies at once.
+const LEVEL_RANK = Object.freeze({ ask_every_time: 0, approve_for_me: 1, full_access: 2 });
 // `browser.request_tab` hands the person's own tab to the agent: risky by itself.
 const ACCESS_RISK = Object.freeze({ risk: 'risky', reason: null });
 // The reads the api may ask the person about (`needs_approval`), and what the window says.
@@ -87,16 +92,24 @@ function typedText(value) {
   return String(value ?? '').replace(FORMAT_CHARACTERS, '').replace(CONTROL_CHARACTERS, '');
 }
 
-function approvalStep(step) {
+// Enter in a search field (DEL-2348) runs a search: the window says « Lancer la
+// recherche « … » » with the text typed just before, not « Appuyer sur Enter ».
+function isSearchKey(step) {
+  return step.action === 'key' && step.key === 'Enter' && step.element?.is_search === true;
+}
+
+function approvalStep(step, searched = '') {
   // A checkbox step says which way it goes: the person must see whether a consent box
   // gets ticked or unticked.
-  const action = step.action === 'check' && typeof step.checked === 'boolean' ? (step.checked ? 'check_on' : 'check_off') : step.action;
+  const action = step.action === 'check' && typeof step.checked === 'boolean'
+    ? (step.checked ? 'check_on' : 'check_off')
+    : isSearchKey(step) ? (searched ? 'search' : 'searchIn') : step.action;
   return {
     action,
     // A name Limova made up for an unnamed control: the window says so.
     ...(step.element?.generated_name === true ? { generated: true } : {}),
     target: approvalText(step.element?.name || step.target),
-    value: step.action === 'fill' ? typedText(step.value) : step.action === 'select' ? approvalText(step.option) : '',
+    value: step.action === 'fill' ? typedText(step.value) : step.action === 'select' ? approvalText(step.option) : action === 'search' ? approvalText(searched) : '',
     key: step.action === 'key' ? String(step.key || '') : '',
     files: step.action === 'upload' && Array.isArray(step.files) ? step.files.length : 0
   };
@@ -108,7 +121,15 @@ function approvalSteps(call, plan) {
   const steps = plan.kind === 'batch'
     ? plan.steps
     : [{ ...args, action: String(call.tool).replace('browser.', '').replace('press_key', 'key'), element: plan.element }];
-  return { steps: steps.slice(0, BATCH_MAX_STEPS).map(approvalStep) };
+  // The text a step typed in each field, for a search run on that field afterwards.
+  const typed = new Map();
+  return {
+    steps: steps.slice(0, BATCH_MAX_STEPS).map(step => {
+      const shown = approvalStep(step, typed.get(step.element_id) || '');
+      if (step.action === 'fill' && step.element_id) typed.set(step.element_id, String(step.value ?? ''));
+      return shown;
+    })
+  };
 }
 
 // What the window shows about an action: its site and its steps.
@@ -146,6 +167,8 @@ export function createTeamController({
   const running = new Map();
   const held = [];
   let socket = null;
+  // A higher level waiting for the person's « Confirmer » (DEL-2348).
+  let pendingRaise = null;
 
   function getState() {
     return { ...state };
@@ -359,12 +382,35 @@ export function createTeamController({
     await store?.update(product.id, { autonomy: level }).catch(() => null);
   }
 
-  // From the Limova app: applied at once, either way, without a window.
+  // From the Limova app. A newer level replaces a raise still waiting for the person.
   async function handleSetAutonomy(message) {
     const level = message?.autonomy;
     if (!isAutonomyLevel(level)) return { status: 'rejected' };
-    if (level !== state.autonomy) await applyAutonomy(level);
-    return { status: 'applied' };
+    pendingRaise?.abort();
+    pendingRaise = null;
+    if (level === state.autonomy) return { status: 'applied' };
+    if (LEVEL_RANK[level] < LEVEL_RANK[state.autonomy]) {
+      await applyAutonomy(level);
+      return { status: 'applied' };
+    }
+    const raise = new AbortController();
+    pendingRaise = raise;
+    const deadline = Number(message.deadline_ms);
+    const outcome = approvals
+      ? await approvals.request({
+        kind: 'autonomy',
+        level,
+        productId: product.id,
+        productLabel: product.label,
+        productColor: product.color
+      }, { deadlineMs: Number.isFinite(deadline) ? deadline : undefined, signal: raise.signal })
+      : { decision: 'deny' };
+    if (pendingRaise === raise) pendingRaise = null;
+    if (outcome.decision === 'approve' && !raise.signal.aborted) {
+      await applyAutonomy(level);
+      return { status: 'applied' };
+    }
+    return { status: outcome.decision === 'timeout' ? 'timeout' : 'rejected' };
   }
 
   function takeOver() {
@@ -421,6 +467,8 @@ export function createTeamController({
 
   // The connection is going away (Déconnecter, 4401): nothing may keep running.
   function dispose() {
+    pendingRaise?.abort();
+    pendingRaise = null;
     for (const entry of [...running.values()]) entry.cancel();
     for (const item of held.splice(0)) {
       timers.clearTimeout(item.timer);

@@ -31,7 +31,7 @@ export function pageSnapshot(options) {
   //    only a pop-up attribute or a tabindex marks (DEL-2348).
   // 5: calendar cells, ARIA state, pagination, modal surface, occlusion, open shadow
   //    roots, the window's own scroll region (DEL-2348, navigation).
-  const KIT_VERSION = 5;
+  const KIT_VERSION = 6;
 
   function buildKit() {
     const SENSITIVE_HINT = /(pass(?:word|wd|code|phrase)?\b|mot[ -]de[ -]passe|contrase|\bpin\b|\bcvv\d?\b|\bcvc\d?\b|\bcvn\b|security code|code de s[ée]curit|card.?num|num[ée]ro de carte|carte bancaire|credit.?card|\bcc.?num|\biban\b|\botp\b|one.?time|code de v[ée]rification|verification code|\b2fa\b|\bmfa\b|code (?:re[çc]u|sms)|\bsecret\b|api.?key|\btoken\b)/i;
@@ -212,6 +212,9 @@ export function pageSnapshot(options) {
       const passwords = form.querySelectorAll('input[type="password"]').length;
       return {
         method,
+        // DEL-2348: a search box (role=search, or one text field and nothing private):
+        // pressing Enter there runs a search, it sends nothing in the person's name.
+        is_search: isSearchForm(form, passwords),
         action_origin: actionOrigin,
         external,
         has_password: passwords > 0,
@@ -219,6 +222,15 @@ export function pageSnapshot(options) {
         has_card: Boolean(form.querySelector('[autocomplete^="cc-"], [autocomplete*=" cc-"]'))
           || [...form.querySelectorAll('input')].some(input => /card.?num|num[ée]ro de carte|\bcvv\b|\bcvc\b/i.test(`${input.name} ${input.id}`))
       };
+    }
+
+    function isSearchForm(form, passwords) {
+      if (passwords > 0) return false;
+      if (form.getAttribute('role') === 'search' || form.closest?.('[role="search"], search')) return true;
+      const fields = [...form.querySelectorAll('input, textarea, select')]
+        .filter(field => !(field instanceof HTMLInputElement) || !['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio'].includes(field.type));
+      return fields.length === 1 && fields[0] instanceof HTMLInputElement && ['search', 'text', ''].includes(fields[0].type)
+        && /\b(?:search|recherche|rechercher|buscar|query|q)\b/i.test(`${fields[0].name} ${fields[0].id} ${fields[0].getAttribute('aria-label') || ''} ${fields[0].placeholder || ''} ${form.getAttribute('action') || ''}`);
     }
 
     function formOf(el) {
@@ -503,6 +515,8 @@ export function pageSnapshot(options) {
         is_form: el instanceof HTMLFormElement,
         in_form: Boolean(form),
         form: formInfo(form),
+        // DEL-2348: a search field (type=search, role=searchbox, or the field of a search form).
+        is_search: roleOf(el) === 'searchbox' || Boolean(form && formInfo(form)?.is_search && el instanceof HTMLInputElement),
         href: safeHref(el),
         download: el.hasAttribute?.('download') || false,
         in_viewport: inViewport(rect)
@@ -785,6 +799,10 @@ export function pageSnapshot(options) {
       const rect = element.getBoundingClientRect();
       const style = getComputedStyle(element);
       if (rect.width <= 0 || rect.height <= 0 || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      // A closed drawer or menu is often still « rendered » off screen or hidden from
+      // assistive tech (Air France's « Menu principal », DEL-2348): never a surface.
+      if (element.closest('[aria-hidden="true"], [inert]')) return false;
+      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) return false;
       const role = element.getAttribute('role');
       if (role === 'dialog' || role === 'alertdialog' || element.getAttribute('aria-modal') === 'true') return true;
       if (element.tagName === 'DIALOG' && element.hasAttribute('open')) return true;
@@ -824,10 +842,12 @@ export function pageSnapshot(options) {
     // element, or null when the click lands on the element itself.
     function occluderOf(el) {
       const surface = modalSurface();
-      if (surface && !surface.contains(el)) return surface;
-      if (typeof document.elementFromPoint !== 'function') return null;
+      // Without a hit test (no layout), an open dialog the element is not part of covers it.
+      if (typeof document.elementFromPoint !== 'function') return surface && !surface.contains(el) ? surface : null;
       const rect = shownBoxOf(el).getBoundingClientRect();
-      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) return null;
+      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) {
+        return surface && !surface.contains(el) ? surface : null;
+      }
       const x = Math.max(0, Math.min(innerWidth - 1, rect.left + rect.width / 2));
       const y = Math.max(0, Math.min(innerHeight - 1, rect.top + rect.height / 2));
       let topmost = document.elementFromPoint(x, y);
@@ -843,8 +863,11 @@ export function pageSnapshot(options) {
       if (topmost instanceof HTMLLabelElement && topmost.control === el) return null;
       const host = el.getRootNode?.()?.host;
       if (host && (topmost === host || host.contains(topmost))) return null;
-      // Only a layer above the page (a banner, a dialog, an open list) takes the click:
-      // an in-flow neighbour the layout puts there is the page's own design.
+      // What really is under the element's centre decides (DEL-2348): a dialog that does
+      // not cover this point (a menu off to the side) takes nothing; a sticky header the
+      // centred element is clear of is not hit. Only a layer above the page (a banner, a
+      // dialog, an open list) takes the click; an in-flow neighbour is the page's design.
+      if (surface && !surface.contains(el) && surface.contains(topmost)) return surface;
       return isLayeredAbovePage(topmost) ? topmost : null;
     }
 
@@ -1048,6 +1071,7 @@ export function pageSnapshot(options) {
     Object.assign(entry, kit.ariaStateOf(item.el));
     if (item.pagination) entry.pagination = true;
     if (surface && !item.inSurface) entry.behind = true;
+    if (item.info.is_search) entry.search = true;
     if (item.info.editable || item.info.is_select || item.info.is_checkable) entry.state = kit.fieldState(item.el);
     if (item.info.is_checkable) entry.checked = item.el.checked === true;
     if (item.info.is_file) {

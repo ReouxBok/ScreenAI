@@ -17,6 +17,11 @@
     replaced: 'limovaStatusReplaced',
     revoked: 'limovaStatusOffline'
   };
+  const LEVEL_KEYS = {
+    ask_every_time: 'limovaLevel_ask_every_time',
+    approve_for_me: 'limovaLevel_approve_for_me',
+    full_access: 'limovaLevel_full_access'
+  };
   const tr = key => (typeof globalThis.t === 'function' ? globalThis.t(key) : key);
   let connection = null;
   let busy = false;
@@ -43,8 +48,10 @@
     label.dataset.i18n = connection ? 'limovaDisconnect' : 'limovaConnect';
     label.textContent = tr(label.dataset.i18n);
     const statusKey = failedKey || (connection ? (STATUS_KEYS[connection.status] || 'limovaStatusOffline') : null);
-    status.dataset.i18n = statusKey || '';
-    status.textContent = statusKey ? tr(statusKey) : '';
+    // DEL-2348: the level Limova has in this Chrome, as set from the app and confirmed here.
+    const levelKey = !failedKey && connection?.status === 'online' && LEVEL_KEYS[connection.autonomy];
+    status.dataset.i18n = levelKey ? '' : (statusKey || '');
+    status.textContent = statusKey ? (levelKey ? `${tr(statusKey)} · ${tr(levelKey)}` : tr(statusKey)) : '';
     status.hidden = !statusKey;
     item.title = connection?.email || '';
     item.disabled = busy;

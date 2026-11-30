@@ -65,14 +65,16 @@ describe('team controller: reads and engine errors', () => {
 });
 
 describe('team controller: set_autonomy', () => {
-  it('applies any level at once, without a window, then sends state before answering', async () => {
-    for (const [from, to] of [['full_access', 'ask_every_time'], ['ask_every_time', 'full_access'], ['approve_for_me', 'full_access']]) {
-      const { controller, store, socket } = setup({ autonomy: from });
+  it('applies a lower level at once and a confirmed higher one, then sends state before answering', async () => {
+    for (const [from, to, asked] of [['full_access', 'ask_every_time', false], ['ask_every_time', 'full_access', true], ['approve_for_me', 'full_access', true]]) {
+      const { controller, store, socket, approvals } = setup({ autonomy: from });
       const answer = await controller.handleSetAutonomy({ autonomy: to });
       expect(answer).toEqual({ status: 'applied' });
       expect(store.update).toHaveBeenCalledWith('limova', { autonomy: to });
       expect(socket.sendState).toHaveBeenCalledOnce();
       expect(controller.getState().autonomy).toBe(to);
+      // DEL-2348: a higher level waits for the person's « Confirmer » in the window.
+      expect(approvals.request).toHaveBeenCalledTimes(asked ? 1 : 0);
     }
   });
 
