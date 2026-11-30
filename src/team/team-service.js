@@ -235,7 +235,12 @@ export function createTeamService({
         scheduleBroadcast();
       },
       onRevoked: () => { forget(product.id); },
-      onHold: hold => persistHold(product.id, hold),
+      onHold: hold => {
+        // Held (another Chrome took over, or the api turned devices off): the tabs the
+        // person handed over go back to them, as on « Déconnecter ».
+        if (hold) void Promise.resolve(browser.releaseHandedTabs?.()).catch(() => {});
+        persistHold(product.id, hold);
+      },
       WebSocketImpl,
       timers,
       now,

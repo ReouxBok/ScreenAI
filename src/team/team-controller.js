@@ -463,6 +463,7 @@ export function createTeamController({
   function stopAll() {
     state.paused = true;
     grants?.clear(product.id);
+    void Promise.resolve(browser.releaseHandedTabs?.()).catch(() => {});
     for (const entry of [...running.values()]) entry.cancel();
     for (const item of held.splice(0)) {
       timers.clearTimeout(item.timer);
@@ -495,6 +496,7 @@ export function createTeamController({
   // The connection is going away (Déconnecter, 4401): nothing may keep running.
   function dispose() {
     grants?.clear(product.id);
+    void Promise.resolve(browser.releaseHandedTabs?.()).catch(() => {});
     pendingRaise?.abort();
     pendingRaise = null;
     for (const entry of [...running.values()]) entry.cancel();

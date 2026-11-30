@@ -56,20 +56,18 @@ const click = (target, { turn = 'turn-1', risk = 'write', domain, needs, strict 
 const SITE = { decision: 'approve', scope: 'site' };
 
 describe('site of a grant', () => {
-  it('is the registrable domain', () => {
-    expect(siteOf('www.doctolib.fr')).toBe('doctolib.fr');
-    expect(siteOf('partners.doctolib.fr')).toBe('doctolib.fr');
-    expect(siteOf('doctolib.fr')).toBe('doctolib.fr');
-    expect(siteOf('www.bbc.co.uk')).toBe('bbc.co.uk');
-    expect(siteOf('service-public.gouv.fr')).toBe('service-public.gouv.fr');
-    expect(siteOf('WWW.Example.COM.')).toBe('example.com');
+  it('is the exact host, never a wider domain', () => {
+    expect(siteOf('www.doctolib.fr')).toBe('www.doctolib.fr');
+    expect(siteOf('partners.doctolib.fr')).toBe('partners.doctolib.fr');
+    expect(siteOf('docs.google.com')).toBe('docs.google.com');
+    expect(siteOf('alice.github.io')).toBe('alice.github.io');
+    expect(siteOf('WWW.Example.COM.')).toBe('www.example.com');
     expect(siteOf('')).toBe('');
   });
 
-  it('is offered for an action on a site, never for a reason that always asks or a tab hand-over', () => {
+  it('is offered only for a step with no risk reason, never for a tab hand-over', () => {
     expect(isGrantable({ kind: 'action', domain: 'www.doctolib.fr', reason: null })).toBe(true);
-    expect(isGrantable({ kind: 'action', domain: 'www.doctolib.fr', reason: 'external_form' })).toBe(true);
-    for (const reason of ['send', 'publish', 'delete', 'book', 'pay']) {
+    for (const reason of ['send', 'publish', 'delete', 'book', 'pay', 'account', 'external_form', 'upload']) {
       expect(isGrantable({ kind: 'action', domain: 'www.doctolib.fr', reason })).toBe(false);
     }
     expect(isGrantable({ kind: 'request_tab', domain: 'www.doctolib.fr', reason: null })).toBe(false);
@@ -83,7 +81,7 @@ describe('« Autoriser pour ce site pendant cette tâche » in the controller', 
     const { controller, approvals, browser } = setup({ decisions: [SITE] });
     expect((await controller.handleCall(click('Rechercher'))).ok).toBe(true);
     expect(approvals.request.mock.calls[0][0]).toEqual(expect.objectContaining({ site_grant: true, domain: 'www.doctolib.fr' }));
-    expect((await controller.handleCall(click('Page suivante', { domain: 'partners.doctolib.fr' }))).ok).toBe(true);
+    expect((await controller.handleCall(click('Page suivante'))).ok).toBe(true);
     expect(approvals.request).toHaveBeenCalledTimes(1);
     expect(browser.executeAction).toHaveBeenCalledTimes(2);
   });
@@ -110,22 +108,23 @@ describe('« Autoriser pour ce site pendant cette tâche » in the controller', 
     expect(approvals.request).toHaveBeenCalledTimes(2);
   });
 
-  it('does not cover another site', async () => {
-    const { controller, approvals } = setup({ decisions: [SITE, { decision: 'approve' }] });
+  it('does not cover another site, nor another host of the same domain', async () => {
+    const { controller, approvals } = setup({ decisions: [SITE, { decision: 'approve' }, { decision: 'approve' }] });
     await controller.handleCall(click('Rechercher'));
     expect((await controller.handleCall(click('Rechercher', { domain: 'www.maiia.com' }))).ok).toBe(true);
-    expect(approvals.request).toHaveBeenCalledTimes(2);
+    expect((await controller.handleCall(click('Page suivante', { domain: 'partners.doctolib.fr' }))).ok).toBe(true);
+    expect(approvals.request).toHaveBeenCalledTimes(3);
   });
 
-  it('never covers sending, publishing, deleting or booking: those ask every time, and the window says a grant is active', async () => {
-    for (const risk of ['send', 'publish', 'delete', 'book']) {
+  it('never covers a step with a risk reason: it asks every time, and the window says a grant is active', async () => {
+    for (const risk of ['send', 'publish', 'delete', 'book', 'account', 'external_form']) {
       const { controller, approvals } = setup({ decisions: [SITE, { decision: 'approve' }] });
       await controller.handleCall(click('Rechercher'));
       expect((await controller.handleCall(click('Bouton', { risk }))).ok).toBe(true);
       expect(approvals.request).toHaveBeenCalledTimes(2);
       const second = approvals.request.mock.calls[1][0];
       expect(second.site_grant).toBeUndefined();
-      expect(second.granted_site).toBe('doctolib.fr');
+      expect(second.granted_site).toBe('www.doctolib.fr');
     }
   });
 
@@ -199,7 +198,7 @@ describe('« Autoriser pour ce site pendant cette tâche » in the controller', 
     const { controller, session } = setup({ decisions: [SITE] });
     await controller.handleCall(click('Rechercher'));
     await Promise.resolve();
-    expect(session.data[SITE_GRANTS_SESSION_KEY].limova.sites['doctolib.fr']).toBeTruthy();
+    expect(session.data[SITE_GRANTS_SESSION_KEY].limova.sites['www.doctolib.fr']).toBeTruthy();
     const restarted = createSiteGrants({ session, now: () => 1_000_000 });
     expect(await restarted.covers('limova', { turnId: 'turn-1', kind: 'action', domain: 'www.doctolib.fr', reason: null })).toBe(true);
   });

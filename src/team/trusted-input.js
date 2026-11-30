@@ -101,6 +101,10 @@ export function createTrustedInput({
   const attached = new Map();
   // tabId -> time until which page events are used (the person cancelled the bar).
   const refused = new Map();
+  // tabId -> acting inputs sent so far. Kept apart from `attached` so a detach (the
+  // person cancelling the bar mid-action) never resets it: the engine compares it
+  // before and after a step and must never replay a step that already acted.
+  const acted = new Map();
   let listening = false;
 
   function listen() {
@@ -151,7 +155,7 @@ export function createTrustedInput({
     } catch {
       return false;
     }
-    attached.set(tabId, { timer: null, pointer: null, acted: 0, fresh: true });
+    attached.set(tabId, { timer: null, pointer: null, fresh: true });
     scheduleDetach(tabId);
     return true;
   }
@@ -159,20 +163,17 @@ export function createTrustedInput({
   // Each command pushes the idle detach back, so a long typing never loses the debugger
   // halfway (DEL-2348 review: the bar used to go at 10 s, mid-text). Input that acts on
   // the page (a press, a key, text, a wheel notch) is counted, so the engine knows
-  // whether anything went out before a failure.
+  // whether anything went out before a failure. It is counted before the command is
+  // sent: an input that may have reached the page counts as acted.
   async function send(tabId, method, params) {
     scheduleDetach(tabId);
-    const result = await debuggerApi.sendCommand({ tabId }, method, params);
-    if (ACTING.has(method) && params?.type !== 'mouseMoved') {
-      const entry = attached.get(tabId);
-      if (entry) entry.acted += 1;
-    }
-    return result;
+    if (ACTING.has(method) && params?.type !== 'mouseMoved') acted.set(tabId, (acted.get(tabId) ?? 0) + 1);
+    return await debuggerApi.sendCommand({ tabId }, method, params);
   }
 
   // How many acting inputs went to this tab so far (compare before and after a step).
   function actedCount(tabId) {
-    return attached.get(tabId)?.acted ?? 0;
+    return acted.get(tabId) ?? 0;
   }
 
   // True once, right after a new attach: Chrome shows its bar then, and the page's

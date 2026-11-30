@@ -3,8 +3,9 @@
 // One yes in the approval window can cover the following actions on the same site for
 // the rest of the agent's current task, so a search on one site does not open a window
 // per step (Reouven, 2026-11-30). A grant is keyed by the connection, the task and the
-// site (its registrable domain: « doctolib.fr » covers « www.doctolib.fr » and
-// « partners.doctolib.fr »).
+// exact host shown in the window (« www.doctolib.fr » covers only « www.doctolib.fr »:
+// widening to a registrable domain would let « docs.google.com » cover
+// « mail.google.com », or « alice.github.io » cover every github.io site).
 //
 // The task is the agent's turn: the Limova api sends `turn_id` with every browser call.
 // A call with another `turn_id` ends the grants of the previous one. Without `turn_id`
@@ -12,40 +13,27 @@
 // covers. Every grant ends after GRANT_MAX_MS, on « Tout arrêter », when the connection
 // goes away and when the level is lowered.
 //
-// Never covered: the reasons that always ask (send, publish, delete, book; a payment is
-// refused anyway), `browser.request_tab` (it hands the person's own tab) and a raise of
-// the level. Grants live in chrome.storage.session: a service worker restart keeps
+// Covered: only plain steps, read or written with no risk reason. Never covered: any
+// step with a reason (send, publish, delete, book, account, external form, upload…;
+// a payment is refused anyway), `browser.request_tab` (it hands the person's own tab)
+// and a raise of the level. Grants live in chrome.storage.session: a service worker restart keeps
 // them, closing Chrome forgets them.
 
 export const SITE_GRANTS_SESSION_KEY = 'limova_site_grants_v1';
 export const GRANT_IDLE_MS = 10 * 60_000;
 export const GRANT_MAX_MS = 30 * 60_000;
-// The reasons a grant never covers: each one asks every time.
-export const UNGRANTED_REASONS = Object.freeze(['pay', 'send', 'publish', 'delete', 'book']);
 // The calls a site grant may cover.
 const GRANTED_KINDS = Object.freeze(['action', 'read']);
-// Second-level public suffixes common for Limova's people; others count as the last label.
-const TWO_LABEL_SUFFIXES = Object.freeze([
-  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'com.au', 'net.au', 'org.au', 'co.nz', 'co.jp', 'co.za',
-  'com.br', 'com.mx', 'com.ar', 'com.tr', 'com.cn', 'com.hk', 'com.sg', 'co.in', 'co.il', 'co.kr',
-  'gouv.fr', 'asso.fr', 'nom.fr', 'com.es', 'gob.es', 'org.es', 'co.it', 'com.pt', 'com.be'
-]);
 const NO_TURN = '';
 
-/** The site a grant covers: the registrable domain of a host (« www.doctolib.fr » -> « doctolib.fr »). */
+/** The site a grant covers: the exact host, lowercased (« www.doctolib.fr »). */
 export function siteOf(host) {
-  const name = String(host || '').trim().toLowerCase().replace(/\.$/, '');
-  if (!name || name.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(name)) return name;
-  const labels = name.split('.').filter(Boolean);
-  if (labels.length <= 2) return labels.join('.');
-  const lastTwo = labels.slice(-2).join('.');
-  const keep = TWO_LABEL_SUFFIXES.includes(lastTwo) ? 3 : 2;
-  return labels.slice(-keep).join('.');
+  return String(host || '').trim().toLowerCase().replace(/\.$/, '');
 }
 
-/** Can the window offer a grant for this request? */
+/** Can the window offer a grant for this request? Only a step with no risk reason. */
 export function isGrantable({ kind, domain, reason } = {}) {
-  return GRANTED_KINDS.includes(kind) && Boolean(siteOf(domain)) && !UNGRANTED_REASONS.includes(reason);
+  return GRANTED_KINDS.includes(kind) && Boolean(siteOf(domain)) && (reason === null || reason === undefined);
 }
 
 function turnOf(turnId) {

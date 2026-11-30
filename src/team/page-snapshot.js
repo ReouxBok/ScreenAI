@@ -929,14 +929,23 @@ export function pageSnapshot(options) {
         const rect = frame.getBoundingClientRect();
         if (rect.width >= 60 && rect.height >= 20 && isRendered(frame)) return 'captcha';
       }
+      // A rendered Turnstile widget still waiting for its answer (its frame may sit in a
+      // closed shadow root): any unsolved widget blocks, whatever another one says.
+      for (const widget of document.querySelectorAll('.cf-turnstile')) {
+        const box = widget.getBoundingClientRect();
+        if (!isRendered(widget) || box.width < 60 || box.height < 20) continue;
+        const response = widget.querySelector('[name="cf-turnstile-response"]');
+        if (response && String(response.value || '').length === 0) return 'captcha';
+      }
       // Cloudflare's « Just a moment » page itself.
       if (document.querySelector('#challenge-form, #challenge-running')) return 'captcha';
       return null;
     }
 
+    // Only the widget's own answer counts: one solved widget never hides an unsolved one.
     function turnstilePassed(frame) {
       const widget = frame.closest('.cf-turnstile') || frame.parentElement;
-      const response = widget?.querySelector?.('[name="cf-turnstile-response"]') || document.querySelector('[name="cf-turnstile-response"]');
+      const response = widget?.querySelector?.('[name="cf-turnstile-response"]');
       return Boolean(response && String(response.value || '').length > 0);
     }
 

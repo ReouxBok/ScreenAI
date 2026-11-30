@@ -973,19 +973,30 @@ export function collectPageVerification(options) {
   // own field showing a date (digits and separators). Any other value stays in the page
   // (PRIVACY.md, DEL-2348 review).
   const DATE_TYPES = new Set(['date', 'datetime-local', 'month', 'week', 'time']);
-  const DATE_LIKE = /^(?=.*\d)[\d\s/.,:\-–a-zà-ÿ]{4,40}$/i;
+  // A date, strictly: « 15/01/2027 », « 2027-01-15 », « 15 janv. 2027 », « janv. 15 »,
+  // or a range of two. A whole month word only (« Marseille » is not « mars »).
+  const MONTH = '(?:janvier|janv|février|fevrier|févr|fevr|mars|avril|avr|mai|juin|juillet|juil|août|aout|septembre|sept|octobre|oct|novembre|nov|décembre|decembre|déc|dec|january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sep|october|november)\\.?(?![a-zà-ÿ])';
+  const NUMERIC = '\\d{1,4}[/.\\-]\\d{1,2}(?:[/.\\-]\\d{1,4})?';
+  const WORDED = `(?:\\d{1,2}\\s*${MONTH}(?:\\s*\\d{4})?|${MONTH}\\s*\\d{1,2}(?:,?\\s*\\d{4})?)`;
+  const DATE_PART = `(?:${NUMERIC}|${WORDED})`;
+  const STRICT_DATE = new RegExp(`^${DATE_PART}(?:\\s*(?:-|–|au|to|→)\\s*${DATE_PART})?$`, 'i');
+  const DATE_FIELD_HINT = /(date|départ|depart|retour|aller|arriv|check.?in|check.?out|séjour|sejour|quand|when)/i;
+  const CONTAINS_DATE = new RegExp(`(?:^|[^\\d])${DATE_PART}`, 'i');
   const shownValueOf = field => {
     if (field instanceof HTMLTextAreaElement) return '';
     if (field instanceof HTMLInputElement) {
-      const value = String(field.value || '');
-      return DATE_TYPES.has(kit.inputType(field)) || DATE_LIKE.test(value.trim()) ? value : '';
+      const value = String(field.value || '').trim();
+      if (DATE_TYPES.has(kit.inputType(field))) return value;
+      const hay = [kit.nameOf(field), field.getAttribute('name'), field.id, field.getAttribute('placeholder')].join(' ');
+      return DATE_FIELD_HINT.test(hay) && STRICT_DATE.test(value) ? value : '';
     }
     const own = kit.visibleText(field);
-    if (own) return own;
+    if (own) return CONTAINS_DATE.test(own) ? own : '';
     const parts = (field.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
       .map(id => document.getElementById(id)).filter(Boolean)
       .map(node => kit.visibleText(node) || node.textContent || '');
-    return parts.length > 1 ? parts.slice(1).join(' ') : '';
+    const labelled = parts.length > 1 ? parts.slice(1).join(' ') : '';
+    return CONTAINS_DATE.test(labelled) ? labelled : '';
   };
   if (kit && Array.isArray(watch?.dateFields)) {
     for (const field of watch.dateFields) {

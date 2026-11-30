@@ -305,6 +305,11 @@ export function createBrowserEngine({
     await Promise.resolve(chromeApi.storage?.session?.set({ [HANDED_TABS_SESSION_KEY]: Object.fromEntries(handedTabs) })).catch(() => {});
   }
 
+  // A handed tab the person closed is forgotten at once.
+  chromeApi.tabs?.onRemoved?.addListener?.(tabId => {
+    if (handedTabs.delete(tabId)) void saveHandedTabs();
+  });
+
   async function isHandedTab(tabId, productIds = null) {
     await loadHandedTabs();
     const owner = handedTabs.get(tabId);
@@ -879,14 +884,31 @@ export function createBrowserEngine({
       }
     }
 
+    // Give handed tabs back to the person: out of the agent's group, no longer the
+    // agent's. On « Fermer », « Tout arrêter » and when the connection goes away.
+    async function releaseHanded(tabIds) {
+      await loadHandedTabs();
+      for (const tabId of tabIds) {
+        if (handedTabs.get(tabId) !== productKey) continue;
+        handedTabs.delete(tabId);
+        latestSnapshots.delete(tabId);
+        await Promise.resolve(chromeApi.tabs.ungroup?.(tabId)).catch(() => {});
+      }
+      await saveHandedTabs();
+    }
+
+    async function releaseHandedTabs() {
+      await loadHandedTabs();
+      const mine = [...handedTabs].filter(([, owner]) => owner === productKey).map(([tabId]) => tabId);
+      if (mine.length) await releaseHanded(mine);
+    }
+
     async function closeTab(args) {
       const { tab, error } = await groupTab(args.tab_id);
       if (error) return error;
       // The person's tab stays open: Limova only lets go of it.
       if (await isHandedTab(tab.id, [productKey])) {
-        handedTabs.delete(tab.id);
-        await saveHandedTabs();
-        latestSnapshots.delete(tab.id);
+        await releaseHanded([tab.id]);
         return ok({ closed: false, released: true });
       }
       await chromeApi.tabs.remove(tab.id).catch(() => {});
@@ -1503,6 +1525,8 @@ export function createBrowserEngine({
       const eligible = !frame && (options.direction === 'down' || options.direction === 'up')
         && trustedInput?.available?.() && await isAgentTab(tab.id, [productKey]);
       if (!eligible || !(await trustedInput.ensure(tab.id))) return synthetic();
+      // Same settle as a click: the bar may still be shrinking the viewport.
+      if (trustedInput.takeFreshAttach?.(tab.id)) await sleep(TRUSTED_ATTACH_SETTLE_MS);
       const located = await execute(tab.id, scrollPage, { ...options, locate: true }, frame);
       if (!located.ok || !located.result?.ok || !located.result.locate) return { ...located, input: 'synthetic' };
       const sentBefore = trustedInput.actedCount?.(tab.id) ?? 0;
@@ -1514,7 +1538,14 @@ export function createBrowserEngine({
       }
       await sleep(SCROLL_SETTLE_MS);
       const read = await execute(tab.id, scrollReadback, {}, frame);
-      if (!read.ok || !read.result?.ok) return synthetic();
+      if (!read.ok || !read.result?.ok) {
+        // Notches went out: the page did scroll; only the read-back failed (the box was
+        // remounted). Scrolling again by page events would go twice as far.
+        if ((trustedInput.actedCount?.(tab.id) ?? 0) > sentBefore) {
+          return { ok: true, documentId: located.documentId, input: 'trusted', result: { ok: true, moved: null } };
+        }
+        return synthetic();
+      }
       return { ok: true, documentId: located.documentId, input: 'trusted', result: read.result };
     }
 
@@ -1540,6 +1571,32 @@ export function createBrowserEngine({
       if (named || needElement) {
         if (!parseElementId(source.element_id)) return ELEMENT_ID_HELP;
         if (typeof source.target !== 'string' || !source.target.trim() || source.target.length > 300) return 'target must name the element';
+      }
+      return null;
+    }
+
+    // What an action may not do on this element, whatever was approved: checked when the
+    // step is prepared and again when a stale id is remapped to a live control.
+    function actionRefusal(action, element) {
+      // A file field takes files, not clicks: a click would only try to open the file dialog.
+      if (element.is_file) return toolError('invalid_args', 'This is a file field: use browser.upload.');
+      if (action === 'fill') {
+        if (element.sensitive) return toolError('sensitive_field', 'Limova never types passwords, card numbers or codes. Ask the person to take over.');
+        if (!element.editable) return toolError('invalid_args', 'This element is not a text field.');
+      }
+      if (action === 'select' && !element.is_select) return toolError('invalid_args', 'This element is not a list of choices; use a click.');
+      if (action === 'submit' && !element.in_form && !element.is_form) return toolError('invalid_args', 'This element is not in a form.');
+      // A download is a click on a link or button the page offers.
+      if (action === 'download' && !['link', 'button', 'menuitem'].includes(element.role)) {
+        return toolError('invalid_args', 'Only a link or a button can start a download.');
+      }
+      if (element.href) {
+        const verdict = classifyUrl(element.href, { fromAgent: true });
+        if (!verdict.ok && verdict.code === 'blocked_site') return toolError('blocked_site', 'This link leads to a site Limova does not act on.');
+      }
+      if (element.form?.action_origin && (action === 'submit' || element.submits)) {
+        const verdict = classifyUrl(element.form.action_origin, { fromAgent: true });
+        if (!verdict.ok && verdict.code === 'blocked_site') return toolError('blocked_site', 'This form sends to a site Limova does not act on.');
       }
       return null;
     }
@@ -1636,26 +1693,8 @@ export function createBrowserEngine({
       if (inspected.error) return { error: inspected.error };
       const { element } = inspected;
       if (!targetMatches(args.target, element.name)) return { error: targetError(element) };
-      // A file field takes files, not clicks: a click would only try to open the file dialog.
-      if (element.is_file) return { error: toolError('invalid_args', 'This is a file field: use browser.upload.') };
-      if (action === 'fill') {
-        if (element.sensitive) return { error: toolError('sensitive_field', 'Limova never types passwords, card numbers or codes. Ask the person to take over.') };
-        if (!element.editable) return { error: toolError('invalid_args', 'This element is not a text field.') };
-      }
-      if (action === 'select' && !element.is_select) return { error: toolError('invalid_args', 'This element is not a list of choices; use a click.') };
-      if (action === 'submit' && !element.in_form && !element.is_form) return { error: toolError('invalid_args', 'This element is not in a form.') };
-      // A download is a click on a link or button the page offers.
-      if (action === 'download' && !['link', 'button', 'menuitem'].includes(element.role)) {
-        return { error: toolError('invalid_args', 'Only a link or a button can start a download.') };
-      }
-      if (element.href) {
-        const verdict = classifyUrl(element.href, { fromAgent: true });
-        if (!verdict.ok && verdict.code === 'blocked_site') return { error: toolError('blocked_site', 'This link leads to a site Limova does not act on.') };
-      }
-      if (element.form?.action_origin && (action === 'submit' || element.submits)) {
-        const verdict = classifyUrl(element.form.action_origin, { fromAgent: true });
-        if (!verdict.ok && verdict.code === 'blocked_site') return { error: toolError('blocked_site', 'This form sends to a site Limova does not act on.') };
-      }
+      const refusal = actionRefusal(action, element);
+      if (refusal) return { error: refusal };
       return {
         plan: {
           tool, action, tab, args, element, page,
@@ -2075,9 +2114,13 @@ export function createBrowserEngine({
         if (same.length !== 1) return null;
         // The person approved the old control: the new one is read again, and a stricter
         // reading (now inside a payment form, an external form) asks again (DEL-2348 review).
+        // The live control gets the checks the approved one passed (a blocked link or
+        // form, a password field, a file field), whatever its risk reading.
+        const inspected = await inspectElement(tab, read.data.snapshot_id, same[0].id);
+        if (inspected.error) return null;
+        const refusal = step.action === 'key' ? keyRefusal(step.key, inspected.element) : actionRefusal(step.action, inspected.element);
+        if (refusal) return { refused: refusal };
         if (step.reading) {
-          const inspected = await inspectElement(tab, read.data.snapshot_id, same[0].id);
-          if (inspected.error) return null;
           const fresh = step.action === 'key'
             ? localReading(item => classifyKey(step.key, item), inspected.element)
             : localReading(item => classifyAction(step.action === 'click' ? 'browser.click' : 'browser.fill', item), inspected.element);
@@ -2187,6 +2230,10 @@ export function createBrowserEngine({
             retried = true;
             remapped = true;
             const fresh = await remapSteps(tab, steps.slice(index), signal);
+            if (fresh?.refused) {
+              results.push(stepResult(step, { ok: false, error: { code: fresh.refused.error?.code || 'invalid_args', message: fresh.refused.error?.message || 'This control cannot be used this way.' } }));
+              break;
+            }
             if (fresh?.stricter) {
               results.push(stepResult(step, { ok: false, error: { code: 'approval_stale', message: 'This control changed since the approval and now reads as riskier. Ask again.' } }));
               break;
@@ -2308,6 +2355,7 @@ export function createBrowserEngine({
       executeAction,
       findActiveTab,
       adoptTab,
+      releaseHandedTabs,
       setGroupTitle,
       currentGroupId,
       runRead(tool, args, options) {
