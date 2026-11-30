@@ -68,8 +68,11 @@ const WINDOWS_SESSION_KEY = 'limova_agent_windows_v1';
 // the AGENT_TABS_MAX cap still holds after Chrome put the worker to sleep (DEL-2348).
 const AGENT_TABS_SESSION_KEY = 'limova_agent_tabs_v1';
 const AGENT_TABS_MAX = 3;
+const BLANK_TAB_URL = /^(?:chrome:\/\/newtab\/?|about:blank)$/;
+const isBlankTab = tab => BLANK_TAB_URL.test(String(tab?.pendingUrl || tab?.url || ''));
 const AGENT_TAB_IDLE_MS = 15 * 60_000;
 const SCREENSHOT_MAX_BASE64 = 1_500_000;
+const EXECUTE_RETRY_PAUSES_MS = [200, 600, 1200];
 const NAVIGATION_SETTLE_MAX_MS = 20_000;
 // Verification polls the page instead of sleeping a fixed time (TEAM-726): it ends as
 // soon as the DOM has been quiet for VERIFY_QUIET_MS, after at least VERIFY_MIN_MS, and
@@ -376,11 +379,19 @@ export function createBrowserEngine({
 
     // Inject once; if the page was still loading (the frame was being replaced),
     // wait for it to settle and try once more.
+    // A page can replace its document just after it loaded (a bot check that reloads, a
+    // client redirect): the script then runs nowhere and comes back empty. Wait for the
+    // new document and try again, a few times (DEL-2348, live test on Air France).
     async function executeWhenReady(tabId, func, args, signal) {
-      const first = await execute(tabId, func, args);
-      if (first.ok) return first;
-      await waitForLoad(tabId, 5_000, signal);
-      return execute(tabId, func, args);
+      let run = await execute(tabId, func, args);
+      for (const pauseMs of EXECUTE_RETRY_PAUSES_MS) {
+        if (run.ok && run.result !== null && run.result !== undefined) return run;
+        if (signal?.aborted) return run;
+        await waitForLoad(tabId, 5_000, signal);
+        await new Promise(resolve => setTimeout(resolve, pauseMs));
+        run = await execute(tabId, func, args);
+      }
+      return run;
     }
 
     async function currentGroupId() {
@@ -567,11 +578,50 @@ export function createBrowserEngine({
       }
       await windowsLoaded;
       const known = windowIds.get(productKey);
-      if (!Number.isInteger(known)) return null;
-      const window = await Promise.resolve(chromeApi.windows?.get?.(known)).catch(() => null);
-      if (window?.id === known) return known;
-      windowIds.delete(productKey);
-      return null;
+      if (Number.isInteger(known)) {
+        const window = await Promise.resolve(chromeApi.windows?.get?.(known)).catch(() => null);
+        if (window?.id === known) return known;
+        windowIds.delete(productKey);
+      }
+      // The window was forgotten (the extension reloaded and its session storage with it):
+      // adopt a window that only holds the agent's tabs rather than open another one.
+      const [adopted] = (await agentOnlyWindows()).sort((left, right) => right.lastUsed - left.lastUsed);
+      if (!adopted) return null;
+      windowIds.set(productKey, adopted.windowId);
+      await Promise.resolve(chromeApi.storage?.session?.set({ [WINDOWS_SESSION_KEY]: Object.fromEntries(windowIds) })).catch(() => {});
+      return adopted.windowId;
+    }
+
+    // The agent's tab groups (by title and colour) in every window, and the windows that
+    // hold nothing else (blank tabs aside): Limova's own window, and any left over from
+    // before the extension or its worker restarted (DEL-2348, live test: one stayed open
+    // with 7 tabs). A group in the person's own window is never treated as the agent's.
+    async function agentGroupIds() {
+      // Without tabGroups.query (an older Chrome): the current group only, or « unknown ».
+      if (typeof chromeApi.tabGroups?.query !== 'function') {
+        const groupId = await currentGroupId();
+        return groupId === null ? null : [await chromeApi.tabGroups.get(groupId).catch(() => ({ id: groupId, windowId: windowIds.get(productKey) }))];
+      }
+      const groups = await Promise.resolve(chromeApi.tabGroups.query({ color: product.groupColor })).catch(() => []);
+      return (groups || []).filter(group => group.title === product.groupTitle || group.title === product.groupBusyTitle);
+    }
+    async function agentOnlyWindows() {
+      const byWindow = new Map();
+      for (const group of (await agentGroupIds()) || []) {
+        if (!byWindow.has(group.windowId)) byWindow.set(group.windowId, new Set());
+        byWindow.get(group.windowId).add(group.id);
+      }
+      const windows = [];
+      for (const [windowId, groupSet] of byWindow) {
+        const tabs = await Promise.resolve(chromeApi.tabs.query({ windowId })).catch(() => []);
+        const own = (tabs || []).filter(tab => groupSet.has(tab.groupId));
+        // A tab the agent just opened is not grouped yet: it is the agent's, not the person's.
+        const others = (tabs || []).filter(tab => !groupSet.has(tab.groupId) && !isBlankTab(tab) && !agentTabs.has(tab.id));
+        if (own.length && !others.length) {
+          windows.push({ windowId, tabs: own, lastUsed: Math.max(...own.map(tab => Number(tab.lastAccessed) || 0)) });
+        }
+      }
+      return windows;
     }
 
     // The agent's own window: the known one, else a new normal window opened behind the
@@ -618,21 +668,22 @@ export function createBrowserEngine({
     // AGENT_TAB_IDLE_MS, close (never `keep`, never a tab the person handed over).
     async function pruneAgentTabs(keep) {
       await loadAgentTabs();
-      const groupId = await currentGroupId();
-      // Rebuilt from the group in Limova's own window: a tab the agent opened before the
-      // worker last slept still counts (a tab handed over with request_tab stays in the
-      // person's own window, so it is never picked up here).
-      const ownWindowId = windowIds.get(productKey);
-      if (groupId !== null && Number.isInteger(ownWindowId)) {
-        const grouped = await Promise.resolve(chromeApi.tabs.query({ windowId: ownWindowId })).catch(() => []);
-        for (const tab of grouped || []) {
-          if (tab.groupId === groupId && tab.windowId === ownWindowId && Number.isInteger(tab.id) && !agentTabs.has(tab.id)) agentTabs.set(tab.id, Number(tab.lastAccessed) || 0);
+      // Rebuilt from the agent's groups in every window that holds only them: a tab the
+      // agent opened before the worker slept, or in a window left from before a reload,
+      // still counts (a tab handed over with request_tab stays in the person's own window,
+      // so it is never picked up here).
+      for (const window of await agentOnlyWindows()) {
+        for (const tab of window.tabs) {
+          if (Number.isInteger(tab.id) && !agentTabs.has(tab.id)) agentTabs.set(tab.id, Number(tab.lastAccessed) || 0);
         }
       }
+      const groups = await agentGroupIds();
+      const ours = groups ? new Set(groups.map(group => group.id)) : null;
       const alive = [];
       for (const [tabId, usedAt] of agentTabs) {
         const tab = await chromeApi.tabs.get(tabId).catch(() => null);
-        if (!tab || (groupId !== null && tab.groupId !== groupId)) { agentTabs.delete(tabId); continue; }
+        // The tab just opened is not grouped yet: it counts, and is never closed here.
+        if (!tab || (ours && tabId !== keep && !ours.has(tab.groupId))) { agentTabs.delete(tabId); continue; }
         alive.push({ tabId, usedAt });
       }
       alive.sort((a, b) => b.usedAt - a.usedAt);
@@ -799,6 +850,8 @@ export function createBrowserEngine({
         // Chrome hides (its page may not have rendered everything).
         ...(raw.surface ? { surface: { kind: 'dialog', name: String(raw.surface.name || '').slice(0, 80) } } : {}),
         ...(raw.visibility === 'hidden' ? { hidden_tab: true } : {}),
+        // A robot check (captcha) only the person can get through, in Chrome (DEL-2348).
+        ...(raw.blocked_by_site === 'captcha' ? { blocked_by_site: 'captcha' } : {}),
         suspicious
       });
     }
@@ -1093,6 +1146,7 @@ export function createBrowserEngine({
         field_state: infos.find(info => info.field_state !== null && info.field_state !== undefined)?.field_state ?? null,
         busy: infos.some(info => info.busy === true),
         value_after: infos.flatMap(info => info.value_after || []).slice(0, 4),
+        ...(infos.some(info => info.blocked_by_site === 'captcha') ? { blocked_by_site: 'captcha' } : {}),
         requests: infos.reduce((sum, info) => sum + (info.requests || 0), 0),
         ...(infos.some(info => info.input_kept === false) ? { input_kept: false } : {})
       };
@@ -1165,6 +1219,7 @@ export function createBrowserEngine({
           ...(info?.busy ? { busy: true } : {}),
           ...(info?.input_kept === false ? { input_kept: false } : {}),
           ...(Array.isArray(info?.value_after) && info.value_after.length ? { value_after: info.value_after.slice(0, 4) } : {}),
+          ...(info?.blocked_by_site === 'captcha' ? { blocked_by_site: 'captcha' } : {}),
           ...(usable ? {} : { loading: true }),
           ...(downloads.length ? { downloads } : {}),
           ...(newTabs?.omitted ? { downloads_omitted: newTabs.omitted } : {})

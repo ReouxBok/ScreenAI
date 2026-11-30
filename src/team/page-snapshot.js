@@ -31,7 +31,9 @@ export function pageSnapshot(options) {
   //    only a pop-up attribute or a tabindex marks (DEL-2348).
   // 5: calendar cells, ARIA state, pagination, modal surface, occlusion, open shadow
   //    roots, the window's own scroll region (DEL-2348, navigation).
-  const KIT_VERSION = 6;
+  // 7: robot checks in front of the page (`blocked_by_site`), a page-sized « dialog » is
+  //    no surface (DEL-2348, live tests).
+  const KIT_VERSION = 7;
 
   function buildKit() {
     const SENSITIVE_HINT = /(pass(?:word|wd|code|phrase)?\b|mot[ -]de[ -]passe|contrase|\bpin\b|\bcvv\d?\b|\bcvc\d?\b|\bcvn\b|security code|code de s[ée]curit|card.?num|num[ée]ro de carte|carte bancaire|credit.?card|\bcc.?num|\biban\b|\botp\b|one.?time|code de v[ée]rification|verification code|\b2fa\b|\bmfa\b|code (?:re[çc]u|sms)|\bsecret\b|api.?key|\btoken\b)/i;
@@ -804,8 +806,14 @@ export function pageSnapshot(options) {
       if (element.closest('[aria-hidden="true"], [inert]')) return false;
       if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) return false;
       const role = element.getAttribute('role');
-      if (role === 'dialog' || role === 'alertdialog' || element.getAttribute('aria-modal') === 'true') return true;
       if (element.tagName === 'DIALOG' && element.hasAttribute('open')) return true;
+      if (role === 'dialog' || role === 'alertdialog' || element.getAttribute('aria-modal') === 'true') {
+        // A « dialog » that is the page itself is not a layer over the page: Air France
+        // wraps its whole site in a `mat-sidenav-container` labelled « Menu principal »
+        // (role="dialog", aria-modal), in the flow and taller than the window. Its date
+        // picker opens in an overlay outside it, which was then « behind » it (DEL-2348).
+        return isLayeredAbovePage(element) || !(rect.height > innerHeight * 1.5 || element.contains(document.querySelector('main, [role="main"]')));
+      }
       const zIndex = Number.parseInt(style.zIndex, 10) || 0;
       const coversCenter = rect.left <= innerWidth / 2 && rect.right >= innerWidth / 2 && rect.top <= innerHeight / 2 && rect.bottom >= innerHeight / 2;
       const coverage = (rect.width * rect.height) / Math.max(1, innerWidth * innerHeight);
@@ -903,6 +911,25 @@ export function pageSnapshot(options) {
 
     // Charly's primaryScrollContainer: the largest region that scrolls inside the
     // active surface, when the window itself does not (lists, calendar dialogs, apps).
+    // DEL-2348 (live test): a site that put a robot check in front of its page (DataDome's
+    // « Accès temporairement restreint », hCaptcha, reCAPTCHA's challenge, Cloudflare's
+    // « Just a moment »). Only a person can get through it, in Chrome: say so, never retry.
+    const CAPTCHA_FRAME_HOST = /(?:^|\.)(?:captcha-delivery\.com|hcaptcha\.com|challenges\.cloudflare\.com|arkoselabs\.com|funcaptcha\.com)$/i;
+    function blockedBySite() {
+      for (const frame of document.querySelectorAll('iframe[src]')) {
+        let url;
+        try { url = new URL(frame.src, location.href); } catch (_) { continue; }
+        const recaptcha = /(?:^|\.)(?:google\.com|recaptcha\.net)$/i.test(url.hostname) && /\/recaptcha\//.test(url.pathname);
+        if (!CAPTCHA_FRAME_HOST.test(url.hostname) && !recaptcha) continue;
+        // reCAPTCHA v3's badge is a corner logo, not a check to pass.
+        if (frame.closest('.grecaptcha-badge')) continue;
+        const rect = frame.getBoundingClientRect();
+        if (rect.width >= 60 && rect.height >= 20 && isRendered(frame)) return 'captcha';
+      }
+      if (document.querySelector('#challenge-form, #challenge-running, [name="cf-turnstile-response"], .cf-turnstile')) return 'captcha';
+      return null;
+    }
+
     function primaryScrollContainer() {
       const surface = modalSurface() || document;
       const candidates = [...surface.querySelectorAll('main, [role="main"], [class*="content"], [class*="scroll"], section, div')]
@@ -953,7 +980,7 @@ export function pageSnapshot(options) {
       isFileInput, fileOpenerOf, fileReachable, fileInputFor, uploadTargetOf, framePath, frameOrigin,
       isCheckableInput, checkableWrapperOf, checkableReachable, shownBoxOf, generatedNameOf, displayNameOf,
       INTERACTIVE_SELECTOR, reachable, ariaStateOf, isPaginationControl, isCalendarCell, modalSurface,
-      occluderOf, transientPopup, primaryScrollContainer, queryAllDeep
+      occluderOf, transientPopup, primaryScrollContainer, queryAllDeep, blockedBySite
     };
   }
 
@@ -1164,6 +1191,7 @@ export function pageSnapshot(options) {
     if (INSTRUCTION.test(content)) suspicious.push({ kind: 'hidden_instructions', text: kit.clean(content, 300) });
   }
 
+  const blockedBySite = kit.blockedBySite();
   return {
     ok: true,
     url: kit.pagePath(),
@@ -1177,6 +1205,7 @@ export function pageSnapshot(options) {
     elements_truncated: candidates.length > chosen.length,
     ...(surface ? { surface: { kind: 'dialog', name: kit.clean(surface.getAttribute('aria-label') || surface.querySelector('h1, h2, h3, [role="heading"]')?.textContent || '', 80) } } : {}),
     visibility: document.visibilityState,
+    ...(blockedBySite ? { blocked_by_site: blockedBySite } : {}),
     suspicious
   };
 }

@@ -124,6 +124,62 @@ const RANGE_PAGE = `<!doctype html><html><head><title>Réserver un vol</title><s
   </script>
 </body></html>`;
 
+// DEL-2348 (live, airfrance.fr): the real shape. The whole site sits in a « Menu
+// principal » dialog (role="dialog", aria-modal, taller than the window); the date picker
+// opens in an overlay outside it, over a bare backdrop that closes it on a click; a day is
+// kept only after its own mouseenter and a click with a position (detail 1), never on
+// element.click(); « Confirmer » writes the range next to the field, which shows it
+// through its labels.
+const AF_PAGE = `<!doctype html><html><head><title>Billets d'avion</title><style>
+  body{margin:0} #page{position:relative;z-index:1}
+  #overlay{position:fixed;inset:0;z-index:1000;pointer-events:none}
+  #backdrop{position:absolute;inset:0;pointer-events:auto}
+  #pane{position:absolute;top:120px;left:300px;z-index:1001;background:#fff;border:1px solid #ccc;padding:12px;pointer-events:auto}
+  #pane button{width:40px;height:32px}
+</style></head><body>
+  <div id="page" role="dialog" aria-modal="true" aria-label="Menu principal">
+    <div id="banner">Situation au Proche-Orient <button id="close-banner" aria-label="Fermer la bannière">×</button></div>
+    <main style="height:2400px">
+      <span id="lbl">Dates de voyage</span> <span id="val"></span>
+      <button id="dates" aria-haspopup="dialog" aria-expanded="false" aria-labelledby="lbl val"><svg width="16" height="16" aria-hidden="true"></svg></button>
+    </main>
+  </div>
+  <script>
+    const banner=document.getElementById('banner');
+    document.getElementById('close-banner').addEventListener('click',()=>banner.remove());
+    let month=11, picked=[], overlay=null;
+    const names=['décembre 2026','janvier 2027'];
+    function close(){overlay?.remove();overlay=null;document.getElementById('dates').setAttribute('aria-expanded','false');}
+    function render(pane){
+      pane.innerHTML='';
+      const h=document.createElement('h3');h.textContent=names[month===11?0:1];pane.append(h);
+      const next=document.createElement('button');next.setAttribute('aria-label','Mois suivant');next.innerHTML='<span>›</span>';
+      next.addEventListener('click',e=>{if(e.detail<1)return;month=0;render(pane);});pane.append(next);
+      const grid=document.createElement('table');grid.setAttribute('role','grid');const row=document.createElement('tr');grid.append(row);
+      for(const d of [15,22]){
+        const td=document.createElement('td');const day=document.createElement('span');const b=document.createElement('button');
+        b.setAttribute('aria-label',d+(month===11?' December 2026':' January 2027'));b.innerHTML='<span class="label">'+d+'</span>';
+        let hovered=false;b.addEventListener('mouseenter',()=>{hovered=true;});
+        b.addEventListener('click',e=>{if(!hovered||e.detail<1||month!==0)return;picked.push(d);});
+        day.append(b);td.append(day);row.append(td);
+      }
+      pane.append(grid);
+      const ok=document.createElement('button');ok.textContent='Confirmer';ok.className='calendar__confirm';
+      ok.addEventListener('click',e=>{if(e.detail<1)return;if(picked.length===2)document.getElementById('val').textContent='janv. '+picked[0]+' - janv. '+picked[1];close();});
+      pane.append(ok);
+    }
+    document.getElementById('dates').addEventListener('click',()=>{
+      overlay=document.createElement('div');overlay.id='overlay';
+      const backdrop=document.createElement('div');backdrop.id='backdrop';backdrop.addEventListener('click',close);
+      const pane=document.createElement('div');pane.id='pane';pane.className='date-picker-overlay';
+      overlay.append(backdrop,pane);document.body.append(overlay);
+      document.getElementById('dates').setAttribute('aria-expanded','true');render(pane);
+    });
+    document.addEventListener('keydown',e=>{if(e.key==='Escape')close();});
+  </script>
+</body></html>`;
+
+
 // DEL-2348 (second live test, Air France): a closed side menu (« Menu principal », a
 // dialog parked off screen), a sticky header and a click-through overlay must not be
 // taken for something covering the calendar's « Mois suivant ».
@@ -149,7 +205,8 @@ test.beforeAll(async () => {
       return;
     }
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    if (request.url.startsWith('/vols-range')) response.end(RANGE_PAGE);
+    if (request.url.startsWith('/af')) response.end(AF_PAGE);
+    else if (request.url.startsWith('/vols-range')) response.end(RANGE_PAGE);
     else if (request.url.startsWith('/vols-menu')) response.end(MENU_PAGE);
     else if (request.url.startsWith('/vols')) response.end(DATES_PAGE);
     else if (request.url.startsWith('/resultats')) response.end(RESULTS_PAGE);
@@ -558,6 +615,84 @@ test.describe('« Limova » in Chrome', () => {
     expect(run.step).toEqual(expect.objectContaining({ ok: true }));
     const site = context.pages().find(page => page.url().startsWith(`${SITE}/vols-menu`));
     await expect(site.locator('#month')).toHaveText('février 2027');
+    await host.close();
+  });
+
+  test('on an Air France–shaped page the dates stay picked and are read back; a click behind the open calendar closes it first', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const browser = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      const act = async (data, steps) => browser.executeAction((await browser.prepareAction('browser.batch', {
+        tab_id: data.tab.tab_id, snapshot_id: data.snapshot_id, risk: 'write', risk_reason: null, steps, include_page: true
+      })).plan);
+      const by = (data, name) => data.elements.find(element => element.name === name);
+      const opened = await browser.openTab({ url: `${site}/af`, active: true });
+      const first = (await browser.readPage({ tab_id: opened.data.tab.tab_id })).data;
+      const open = await act(first, [{ action: 'click', element_id: by(first, 'Dates de voyage').id, target: 'Dates de voyage' }]);
+      const calendar = open.data.page;
+      const next = by(calendar, 'Mois suivant');
+      const moved = await act(calendar, [{ action: 'click', element_id: next.id, target: next.name }]);
+      const days = moved.data.page;
+      const picked = await act(days, [
+        { action: 'click', element_id: by(days, '15 January 2027').id, target: '15 January 2027' },
+        { action: 'click', element_id: by(days, '22 January 2027').id, target: '22 January 2027' },
+        { action: 'click', element_id: by(days, 'Confirmer').id, target: 'Confirmer' }
+      ]);
+      const field = picked.data.page.elements.find(element => element.name.startsWith('Dates de voyage'));
+      const again = await act(picked.data.page, [{ action: 'click', element_id: field.id, target: field.name }]);
+      const behindBanner = by(again.data.page, 'Fermer la bannière');
+      const closed = await act(again.data.page, [{ action: 'click', element_id: behindBanner.id, target: behindBanner.name }]);
+      return {
+        surface: first.surface ?? null,
+        nextBehind: next.behind === true,
+        moved: moved.data.steps[0].ok,
+        picked: picked.data.steps.map(step => step.ok),
+        valueAfter: picked.data.verification.value_after ?? null,
+        closed: closed.data.steps[0]
+      };
+    }, SITE);
+    expect(run.surface).toBeNull();
+    expect(run.nextBehind).toBe(false);
+    expect(run.moved).toBe(true);
+    expect(run.picked).toEqual([true, true, true]);
+    expect(run.valueAfter).toEqual(expect.arrayContaining([expect.objectContaining({ value: 'janv. 15 - janv. 22' })]));
+    expect(run.closed).toEqual(expect.objectContaining({ ok: true }));
+    const site = context.pages().find(page => page.url().startsWith(`${SITE}/af`));
+    await expect(site.locator('#val')).toHaveText('janv. 15 - janv. 22');
+    await expect(site.locator('#banner')).toHaveCount(0);
+    await expect(site.locator('#overlay')).toHaveCount(0);
+    await host.close();
+  });
+
+  test('after the extension reloads (its session storage gone), the agent reuses its own window and keeps at most three tabs', async ({ context, extensionId }) => {
+    const host = await enginePage(context, extensionId);
+    const run = await host.evaluate(async site => {
+      const { createBrowserEngine } = await import(chrome.runtime.getURL('src/team/browser-engine.js'));
+      const { PRODUCTS } = await import(chrome.runtime.getURL('src/team/products.js'));
+      const before = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      for (let index = 0; index < 3; index += 1) await before.openTab({ url: `${site}/annonces?a=${index}` });
+      const windowsBefore = (await chrome.windows.getAll({ windowTypes: ['normal'] })).length;
+      // The reload: a new worker, nothing left in session storage.
+      await chrome.storage.session.clear();
+      const after = createBrowserEngine({}).forProduct(PRODUCTS.limova);
+      await after.openTab({ url: `${site}/annonces?b=1` });
+      await after.openTab({ url: `${site}/annonces?b=2` });
+      const groups = await chrome.tabGroups.query({ title: 'Limova' });
+      const tabs = (await chrome.tabs.query({})).filter(tab => groups.some(group => group.id === tab.groupId));
+      return {
+        windowsBefore,
+        windowsAfter: (await chrome.windows.getAll({ windowTypes: ['normal'] })).length,
+        agentTabs: tabs.length,
+        windows: [...new Set(tabs.map(tab => tab.windowId))].length,
+        urls: tabs.map(tab => new URL(tab.url).search).sort()
+      };
+    }, SITE);
+    expect(run.windowsAfter).toBe(run.windowsBefore);
+    expect(run.agentTabs).toBeLessThanOrEqual(3);
+    expect(run.windows).toBe(1);
+    expect(run.urls).toEqual(expect.arrayContaining(['?b=1', '?b=2']));
     await host.close();
   });
 });

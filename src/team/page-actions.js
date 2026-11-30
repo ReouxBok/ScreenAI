@@ -127,9 +127,46 @@ export function performPageAction(options) {
     clickAt(node);
   }
 
+  // The way a browser moves the pointer onto a node: « out »/« leave » on what it leaves,
+  // « over » on the node, and the non-bubbling « enter » on every element it enters,
+  // outermost first (DEL-2348). A calendar that keeps a day only after its own
+  // `mouseenter` (Air France's range picker listens on the day, not on its inner label)
+  // never sees one fired on the label alone, so the day was « clicked » but not kept.
+  function composedChain(node) {
+    const chain = [];
+    for (let current = node; current && current.nodeType === 1; current = current.parentElement || current.getRootNode?.()?.host || null) {
+      chain.push(current);
+    }
+    return chain;
+  }
+  function hoverInto(node, pointerOn, mouseOn) {
+    const previous = globalThis.__limovaHovered?.isConnected ? globalThis.__limovaHovered : null;
+    const entering = composedChain(node);
+    const leaving = previous && previous !== node ? composedChain(previous) : [];
+    const kept = new Set(entering.filter(element => leaving.includes(element)));
+    if (previous && previous !== node) {
+      pointerOn(previous, 'pointerout');
+      mouseOn(previous, 'mouseout');
+      for (const element of leaving) {
+        if (kept.has(element)) break;
+        pointerOn(element, 'pointerleave', { bubbles: false });
+        mouseOn(element, 'mouseleave', { bubbles: false });
+      }
+    }
+    pointerOn(node, 'pointerover');
+    mouseOn(node, 'mouseover');
+    for (const element of entering.filter(element => !kept.has(element)).reverse()) {
+      pointerOn(element, 'pointerenter', { bubbles: false });
+      mouseOn(element, 'mouseenter', { bubbles: false });
+    }
+    pointerOn(node, 'pointermove');
+    mouseOn(node, 'mousemove');
+    globalThis.__limovaHovered = node;
+  }
+
   // Charly's dispatchCompletePointerClick (content.js): the browser's event order,
   // hover first, aimed at the deepest node under the centre when it belongs to the
-  // target (a calendar day's inner span holds the handler), then one native click so a
+  // target (a calendar day's inner span holds the handler), then one click event so a
   // framework's delegated onClick runs exactly once.
   function clickAt(target) {
     target.scrollIntoView?.({ block: 'center', inline: 'center' });
@@ -140,19 +177,23 @@ export function performPageAction(options) {
     const eventTarget = point instanceof HTMLElement && target.contains(point) ? point : target;
     const shared = { bubbles: true, cancelable: true, composed: true, clientX, clientY, button: 0, buttons: 1, detail: 1 };
     const PointerCtor = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
-    const pointer = type => eventTarget.dispatchEvent(new PointerCtor(type, { ...shared, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
-    const mouse = (type, overrides = {}) => eventTarget.dispatchEvent(new MouseEvent(type, { ...shared, ...overrides }));
-    pointer('pointerover');
-    pointer('pointerenter');
-    mouse('mouseover');
-    mouse('mouseenter');
+    const pointerOn = (node, type, overrides = {}) => node.dispatchEvent(new PointerCtor(type, { ...shared, buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, ...overrides }));
+    const mouseOn = (node, type, overrides = {}) => node.dispatchEvent(new MouseEvent(type, { ...shared, buttons: 0, ...overrides }));
+    const pointer = type => pointerOn(eventTarget, type, { buttons: type === 'pointerup' ? 0 : 1 });
+    const mouse = (type, overrides = {}) => mouseOn(eventTarget, type, { buttons: 1, ...overrides });
+    hoverInto(eventTarget, pointerOn, mouseOn);
     pointer('pointerdown');
     mouse('mousedown');
     const focusTarget = target.matches?.('input, textarea, select, [contenteditable="true"]') ? target : eventTarget;
     try { focusTarget.focus?.({ preventScroll: true }); } catch (_) { /* ignore */ }
     pointer('pointerup');
     mouse('mouseup', { buttons: 0 });
-    eventTarget.click();
+    // A click event with the pointer's position and `detail: 1`, as a person's click
+    // has — not `element.click()`, whose event has no position and `detail: 0`: Air
+    // France's calendar ignores that one, so the day never stayed picked (DEL-2348).
+    // A dispatched click still runs the element's default action (a link, a checkbox,
+    // a submit button), once.
+    mouse('click', { buttons: 0 });
   }
 
   // DEL-2348 (navigation): something on top of the element (a cookie banner, a dialog,
@@ -162,12 +203,21 @@ export function performPageAction(options) {
     const cover = typeof kit.occluderOf === 'function' ? kit.occluderOf(node) : null;
     if (!cover) return null;
     const popup = typeof kit.transientPopup === 'function' ? kit.transientPopup() : null;
-    const name = kit.clean(cover.getAttribute?.('aria-label') || kit.visibleText(cover) || cover.tagName.toLowerCase(), 60);
+    // An open calendar or menu often lays a bare, invisible backdrop over the page so a
+    // click outside closes it (Air France's date picker, DEL-2348). That backdrop is the
+    // open popup's, not a layer of its own: say so, and let the batch close it.
+    // The layer holding that popup counts as the popup too (a click on it lands outside
+    // the calendar, which closes it).
+    const backdrop = Boolean(popup) && !popup.popup.contains(cover) && (cover.contains?.(popup.popup)
+      || (!kit.visibleText(cover) && !cover.querySelector?.('a[href], button, input, select, textarea, [role]')));
+    const name = backdrop
+      ? kit.clean(popup.popup.getAttribute?.('aria-label') || '', 60) || 'une fenêtre ouverte'
+      : kit.clean(cover.getAttribute?.('aria-label') || kit.visibleText(cover) || cover.tagName.toLowerCase(), 60);
     return {
       ok: false,
       code: 'target_occluded',
       message: `« ${name} » est au-dessus de cet élément.`,
-      popup: Boolean(popup && (popup.popup === cover || popup.popup.contains(cover)))
+      popup: backdrop || Boolean(popup && (popup.popup === cover || popup.popup.contains(cover)))
     };
   }
 
@@ -178,6 +228,17 @@ export function performPageAction(options) {
     if (/\b\d{1,2}(?:er)?\s+(?:janv|févr|fevr|mars|avr|mai|juin|juil|août|aout|sept|oct|nov|déc|dec|jan|feb|mar|apr|may|jun|jul|aug|sep)[a-zéû]*\.?\s+\d{4}\b/i.test(name)) return true;
     if (/\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2},?\s+\d{4}\b/i.test(name)) return true;
     return /^\d{1,2}\b/.test(name) && Boolean(node.closest('[role="grid"], table, [class*="calendar" i], [class*="datepicker" i]'));
+  }
+
+  function inCalendar(node) {
+    // A calendar's own button (« Confirmer », « Mois suivant »): some ancestor a few levels
+    // up holds day cells. Its nearest « calendar » wrapper may be only its footer.
+    for (let current = node.parentElement, level = 0; current && current !== document.body && level < 8; current = current.parentElement, level += 1) {
+      for (const cell of current.querySelectorAll('button, [role="gridcell"], td')) {
+        if (cell !== node && isDatePick(cell)) return true;
+      }
+    }
+    return false;
   }
 
   // The fields that show a calendar's dates: the controls that opened it, then the
@@ -680,7 +741,9 @@ export function performPageAction(options) {
       // DEL-2348 (live test, Air France): a day picked in a calendar. The fields that
       // show the chosen dates are read back after the click (`value_after`), so the
       // agent sees whether the page kept the date before it searches.
-      if (isDatePick(el)) globalThis.__limovaBrowserWatch.dateFields = dateFieldsNear(el);
+      // A calendar's own buttons (« Confirmer », « Mois suivant ») are read back too: some
+      // pickers write the dates into the field only when the range is confirmed.
+      if (isDatePick(el) || inCalendar(el)) globalThis.__limovaBrowserWatch.dateFields = dateFieldsNear(el);
       clickElement(el);
       return { ok: true, field_state: kit.isEditable(el) ? kit.fieldState(el) : null };
     }
@@ -868,10 +931,21 @@ export function collectPageVerification(options) {
     : 0;
   // DEL-2348 (live test): what the date fields show now, after a day was picked.
   const valueAfter = [];
+  // A field drawn as a button shows its value next to it, through the elements that
+  // label it (Air France: « Dates de voyage » + « janv. 15 - janv. 22 »), not as text.
+  const shownValueOf = field => {
+    if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) return field.value;
+    const own = kit.visibleText(field);
+    if (own) return own;
+    const parts = (field.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+      .map(id => document.getElementById(id)).filter(Boolean)
+      .map(node => kit.visibleText(node) || node.textContent || '');
+    return parts.length > 1 ? parts.slice(1).join(' ') : '';
+  };
   if (kit && Array.isArray(watch?.dateFields)) {
     for (const field of watch.dateFields) {
       if (!field.isConnected || kit.isSensitive(field)) continue;
-      const shownValue = field instanceof HTMLInputElement ? field.value : kit.visibleText(field);
+      const shownValue = shownValueOf(field);
       valueAfter.push({ field: clean(kit.nameOf(field), 60), value: clean(shownValue, 80) });
     }
   }
@@ -883,6 +957,7 @@ export function collectPageVerification(options) {
     requests,
     ...(inputKept === false ? { input_kept: false } : {}),
     ...(valueAfter.length ? { value_after: valueAfter } : {}),
+    ...(kit?.blockedBySite?.() === 'captcha' ? { blocked_by_site: 'captcha' } : {}),
     same_document: Boolean(watch),
     mutations: watch ? watch.mutations : 0,
     structural: watch ? watch.structural : 0,
