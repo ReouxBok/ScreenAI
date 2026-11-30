@@ -98,12 +98,15 @@ async function manifest(db: Db, sourcePolicyId: string, options: ExecutionOption
     inArray(savIntakeExecutions.state, ["pending", "waiting", "running", "uncertain"]))).orderBy(savIntakeExecutions.id).limit(101);
   if (!executions.length || executions.length > 100 || selected && executions.length !== selected.length) return fault();
   const bindings: Grant["bindings"] = [];
+  // One source runtime per old hash: executions share it, so the maxCalls search runs once per manifest (route maxDuration 30 s).
+  const runtimes = new Map<string, IntakeRuntimeConfig>();
   for (const e of executions) {
     if (options.signal.aborted || e.policyHash !== source.policyHash || e.leaseUntil && e.leaseUntil > new Date()) return fault();
     const payload = decryptSavPayload<ExecutionPayload>(e.payloadCiphertext);
     // This release supports a direct transition, never a chain of old grants.
     if (payload.authorityContinuityId) return fault();
-    const runtime = sourceRuntime(options.runtime, previous.codeRevision, payload.runtimeConfigHash, options.env());
+    const runtime = runtimes.get(payload.runtimeConfigHash) ?? sourceRuntime(options.runtime, previous.codeRevision, payload.runtimeConfigHash, options.env());
+    runtimes.set(payload.runtimeConfigHash, runtime);
     const run = await localBinding(db, e, payload, runtime);
     if (!await intakeRunConfigurationBound(run, runtime, db)) return fault();
     const effects = await db.select().from(savIntakeEffects).where(eq(savIntakeEffects.executionId, e.id)).orderBy(savIntakeEffects.id);
