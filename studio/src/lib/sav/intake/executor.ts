@@ -295,7 +295,7 @@ async function live(lease: ExecutionLease, options: ExecutionOptions, permission
     // Checked before every marker and every provider dispatch, like the authority below.
     await assertSavAgentActionsAllowed(requireDb());
     const [boundRun] = await requireDb().select().from(savIntakeRuns).where(eq(savIntakeRuns.id, lease.payload.lastRunId));
-    if (!boundRun || !await intakeExecutionConfigurationBound(lease.row, lease.payload, runtime)) return fault("VERSION_INCOMPATIBLE");
+    if (!boundRun || !await intakeExecutionConfigurationBound(lease.row, lease.payload, runtime, undefined, options.env())) return fault("VERSION_INCOMPATIBLE");
     const { policy } = await readIntakeExecutionAuthority(config);
     if (permission && !policy.mutations.includes(permission as typeof policy.mutations[number]))
         return fault("MUTATION_NOT_GRANTED");

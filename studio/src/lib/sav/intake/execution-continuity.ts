@@ -9,6 +9,8 @@ import { encryptSavPayload, decryptSavPayload } from "../crypto";
 import { readSavExternalCompletion } from "../external-completion";
 import { intakeRuntimeHash, intakeRuntimeConfigurationHash, savIntakeRuntimePins, savIntakeRuntimeConfig, type IntakeRuntimeConfig } from "./runtime-contract";
 import { executionAdministrator, executionPolicySchema, intakeExecutionConfig } from "./execution-policy";
+import { addedMutations, continuityAddedRightsEnabled, policyContinuity } from "./execution-policy-compat";
+import { savIntakeMutationSchema } from "./contract";
 import { intakeRunConfigurationBound } from "./human-binding";
 import { admissionLock, executionMessageHash, executionJournal, assertNoLegacyConflict } from "./execution-store";
 import { savIntakeSourceSnapshot, intakeSourceMatches } from "./runtime-store";
@@ -24,13 +26,14 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const bindingSchema = z.object({ executionId: z.uuid(), runId: z.uuid(), runHash: hash, oldRuntimeHash: hash,
   planHash: hash, inputHash: hash, executionHash: hash,
   effects: z.array(z.object({ id: z.uuid(), intentHash: hash, receiptHash: hash.nullable() }).strict()).max(8) }).strict();
-const grantSchema = z.object({ revision: z.literal("sav-intake-continuity.v1"), actorId: z.uuid(), sourcePolicyId: z.uuid(), sourcePolicyHash: hash,
+const grantFields = { actorId: z.uuid(), sourcePolicyId: z.uuid(), sourcePolicyHash: hash,
   targetPolicyId: z.uuid(), targetPolicyHash: hash, targetRuntimeHash: hash, sourceCodeRevision: z.string().regex(/^[a-f0-9]{40}$/),
-  bindings: z.array(bindingSchema).min(1).max(100) }).strict();
+  bindings: z.array(bindingSchema).min(1).max(100) };
+// v1: identical policies except codeRevision (unchanged). v2 (SAV_INTAKE_CONTINUITY_ADDED_RIGHTS=on): the target also ADDS the listed rights.
+const grantSchema = z.discriminatedUnion("revision", [z.object({ revision: z.literal("sav-intake-continuity.v1"), ...grantFields }).strict(),
+  z.object({ revision: z.literal("sav-intake-continuity.v2"), ...grantFields, addedMutations: z.array(savIntakeMutationSchema).min(1) }).strict()]);
 type Grant = z.infer<typeof grantSchema>;
 const active = (s: typeof staffUsers.$inferSelect | undefined) => Boolean(s?.active && ["admin", "owner"].includes(s.role) && canAccessSav(s.email, s.role));
-const policyFacts = (raw: unknown) => { const { codeRevision, ...rest } = executionPolicySchema.parse(raw); void codeRevision;
-  return { ...rest, mutations: [...rest.mutations].sort() }; };
 const receipt = (e: typeof savIntakeEffects.$inferSelect) => e.state === "confirmed"
   ? intakeRuntimeHash({ ack: e.ackCiphertext, verification: e.verificationCiphertext, at: e.confirmedAt }) : null;
 
@@ -82,7 +85,7 @@ async function manifest(db: Db, sourcePolicyId: string, options: ExecutionOption
   const previous = source && executionPolicySchema.parse(decryptSavPayload(source.payloadCiphertext));
   const [owner] = source ? await db.select().from(staffUsers).where(eq(staffUsers.id, source.administratorId)) : [];
   if (!source || source.state !== "approved" || !previous || !active(owner) || intakeRuntimeHash(previous) !== source.policyHash
-    || Date.parse(previous.expiresAt) <= Date.now() || intakeRuntimeHash(policyFacts(previous)) !== intakeRuntimeHash(policyFacts(policy))
+    || Date.parse(previous.expiresAt) <= Date.now() || !policyContinuity(previous, policy, continuityAddedRightsEnabled(options.env()))
     || policy.codeRevision !== options.runtime.codeRevision || policy.enginePolicyHash !== options.runtime.policyHash || policy.resourcesHash !== options.runtime.resourcesHash) return fault();
   const selected = executionIds ? z.array(z.uuid()).min(1).max(100).parse([...executionIds]).sort() : null;
   if (selected && new Set(selected).size !== selected.length) return fault();
@@ -104,8 +107,10 @@ async function manifest(db: Db, sourcePolicyId: string, options: ExecutionOption
       planHash: intakeRuntimeHash(payload.plan), inputHash: intakeRuntimeHash(payload.input), executionHash: intakeRuntimeHash(e.payloadCiphertext),
       effects: effects.map(f => ({ id: f.id, intentHash: f.intentHash, receiptHash: receipt(f) })) });
   }
-  return grantSchema.parse({ revision: "sav-intake-continuity.v1", actorId, sourcePolicyId: source.id, sourcePolicyHash: source.policyHash,
-    targetPolicyId: target.id, targetPolicyHash: target.policyHash, targetRuntimeHash: options.runtime.configHash, sourceCodeRevision: previous.codeRevision, bindings });
+  const common = { actorId, sourcePolicyId: source.id, sourcePolicyHash: source.policyHash,
+    targetPolicyId: target.id, targetPolicyHash: target.policyHash, targetRuntimeHash: options.runtime.configHash, sourceCodeRevision: previous.codeRevision, bindings };
+  return grantSchema.parse(policyContinuity(previous, policy, false) ? { revision: "sav-intake-continuity.v1", ...common }
+    : { revision: "sav-intake-continuity.v2", ...common, addedMutations: addedMutations(previous, policy) });
 }
 
 /** No provider call. The operator approves the exact bounded manifest, including
@@ -156,7 +161,8 @@ export async function approveIntakeExecutionContinuity(sourcePolicyId: string, e
 }
 
 /** Execution-only witness. The original run/config and AI ledger stay intact. */
-export async function intakeExecutionConfigurationBound(e: Execution, payload: ExecutionPayload, runtime: IntakeRuntimeConfig, db: Db = requireDb()) {
+export async function intakeExecutionConfigurationBound(e: Execution, payload: ExecutionPayload, runtime: IntakeRuntimeConfig, db: Db = requireDb(),
+  env: Record<string, string | undefined> = process.env) {
   if (!e.runId) return false;
   const [run] = await db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, e.runId));
   if (!run) return false;
@@ -176,7 +182,9 @@ export async function intakeExecutionConfigurationBound(e: Execution, payload: E
     const oldPolicy = executionPolicySchema.parse(decryptSavPayload(previous.payloadCiphertext)), newPolicy = executionPolicySchema.parse(decryptSavPayload(target.payloadCiphertext));
     if (intakeRuntimeHash(oldPolicy) !== previous.policyHash || intakeRuntimeHash(newPolicy) !== target.policyHash
       || oldPolicy.codeRevision !== grant.sourceCodeRevision || newPolicy.codeRevision !== runtime.codeRevision
-      || intakeRuntimeHash(policyFacts(oldPolicy)) !== intakeRuntimeHash(policyFacts(newPolicy)) || Date.parse(oldPolicy.expiresAt) <= Date.now()) return false;
+      || policyContinuity(oldPolicy, newPolicy, grant.revision === "sav-intake-continuity.v2" && continuityAddedRightsEnabled(env)) !== (grant.revision === "sav-intake-continuity.v2" ? "added" : "same")
+      || grant.revision === "sav-intake-continuity.v2" && intakeRuntimeHash(grant.addedMutations) !== intakeRuntimeHash(addedMutations(oldPolicy, newPolicy))
+      || Date.parse(oldPolicy.expiresAt) <= Date.now()) return false;
     const staff = await db.select().from(staffUsers).where(inArray(staffUsers.id, [...new Set([grant.actorId, previous.administratorId, target.administratorId])]));
     if ([grant.actorId, previous.administratorId, target.administratorId].some(id => !active(staff.find(s => s.id === id)))) return false;
     const [revoked] = await db.select({ id: auditLogs.id }).from(auditLogs).where(and(eq(auditLogs.entityType, "sav_intake_execution_policy"),

@@ -8,6 +8,7 @@ import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { intakeAdmissionUsage, SAV_INTAKE_OPERATIONAL_PROFILE } from "../intake/budget-profile";
 import { admissionLock, confirmExecutionEffect, deferExecutionEffect, executionJournal, recordEffectAck, type ExecutionTx } from "../intake/execution-store";
 import type { Effect } from "../intake/execution-types";
+import { adoptablePredecessorPolicy } from "../intake/execution-policy-compat";
 import { lockCaseForWrite, hasLocalThreadForTicket, readCase, readCaseThreadlessSource, appendCaseEvent, updateCaseRecord, transitionCaseOwner } from "./case-store";
 import { finalizeSmartTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
 import { enqueueCaseHandoffStage } from "./case-handoff-stage";
@@ -311,7 +312,14 @@ async function passOne(parent: Parent, deps: PassDeps) {
         || signal.aborted || !await threadlessActionAllowed(deps.env(), tx)
         || !await threadlessAuthorityStillGranted(tx, authority, permission)) return null;
     if (kind === SEND_KIND) {
-      if (locked.policyId !== authority.config.policyId || locked.policyHash !== authority.config.policyHash) return null;
+      if (locked.policyId !== authority.config.policyId || locked.policyHash !== authority.config.policyHash) {
+        // Ugo 30/11 (SAV_INTAKE_CONTINUITY_ADDED_RIGHTS=on): a first mail queued under the previous policy, never marked (this branch only runs
+        // with no send effect), is adopted by the current one when it only adds rights. Off, or any other change: nothing moves, as before.
+        if (!await adoptablePredecessorPolicy(tx, locked.policyId, locked.policyHash, authority.policy, deps.env())) return null;
+        await tx.update(parents).set({ policyId: authority.config.policyId, policyHash: authority.config.policyHash, updatedAt: new Date() }).where(eq(parents.id, locked.id));
+        await executionJournal(tx, locked.id, "authority_adopted", { priorPolicyId: locked.policyId, policyId: authority.config.policyId, neverDispatched: true });
+        locked.policyId = authority.config.policyId; locked.policyHash = authority.config.policyHash;
+      }
       const facts = await readCaseReplyFacts(tx, proposal, accessRevision, { lockCase: true });
       if (!facts.admission.admitted || facts.storedSender !== proposal.recipient || await hasLocalThreadForTicket(input.source.ticketId, tx)) return null;
       if (smartReply || smartAutonomyEnabled(deps.env())) {
