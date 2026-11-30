@@ -140,6 +140,9 @@ export type CaseCustomerContextInput = {
   strictLatestMessage?: boolean;
   /** Smart autonomy reads the complete verified latest body within the smart transport's own limits. */
   fullLatestMessage?: boolean;
+  /** 30/11 `SAV_V2_SMART_READ_QUOTED_HISTORY=on` (with `fullLatestMessage`): a whole latest mail whose quoted history has unmarked lines (an Outlook
+   * reply, where the customer may also have written inside the history) is given whole, history included and labelled, instead of unreadable. */
+  readQuotedHistory?: boolean;
 };
 
 const cut = (text: string, max: number) => text.length <= max ? { text, truncated: false } : { text: `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`, truncated: true };
@@ -214,12 +217,19 @@ export function caseCustomerCompleteGmailId(view: CaseCustomerMessageView | null
   return view && !view.truncated ? completeGmailIds.get(view) : undefined;
 }
 
-function strictCustomerText(row: CaseCustomerRawMessage, raw: string) {
+/** Bound of a latest mail read with its quoted history (`readQuotedHistory`): beyond it the mail stays unreadable, as today. */
+export const SAV_CASE_QUOTED_HISTORY_MAX_CHARS = 12_000;
+export const SAV_CASE_QUOTED_HISTORY_LABEL = "[Historique cité dans ce mail : il peut aussi contenir des réponses écrites par le client]";
+function strictCustomerText(row: CaseCustomerRawMessage, raw: string, readQuotedHistory = false) {
   const split = splitSavMessageText(raw, { preserveInterleaved: true });
-  return {
-    text: [split.currentText, split.signatureText].filter(Boolean).join("\n"),
-    complete: row.completeBody === true && raw.length <= SAV_MESSAGE_SPLIT_MAX_CHARS && split.uncertainAttribution !== true,
-  };
+  const own = [split.currentText, split.signatureText].filter(Boolean).join("\n");
+  const whole = row.completeBody === true && raw.length <= SAV_MESSAGE_SPLIT_MAX_CHARS;
+  if (readQuotedHistory && whole && split.uncertainAttribution === true) {
+    // Nothing the customer may have written is hidden: their own part, then the whole history as written, labelled.
+    const text = [own, SAV_CASE_QUOTED_HISTORY_LABEL, split.quotedText].filter(Boolean).join("\n\n");
+    return { text, complete: text.length <= SAV_CASE_QUOTED_HISTORY_MAX_CHARS };
+  }
+  return { text: own, complete: whole && split.uncertainAttribution !== true };
 }
 
 /** Builds the bounded, masked context. Never throws on content: what is unusable is listed in `missing`. */
@@ -231,7 +241,7 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
   let latestMessage: CaseCustomerContext["latestMessage"] = null;
   if (latestIndex >= 0 && ordered[latestIndex]!.text !== null) {
     const row = ordered[latestIndex]!, raw = row.text!;
-    const strict = input.strictLatestMessage || input.fullLatestMessage ? strictCustomerText(row, raw) : null;
+    const strict = input.strictLatestMessage || input.fullLatestMessage ? strictCustomerText(row, raw, input.fullLatestMessage === true && input.readQuotedHistory === true) : null;
     const own = maskCaseCustomerText(strict?.text ?? caseCustomerOwnText(raw));
     const body = input.fullLatestMessage && strict?.complete ? { text: own, truncated: false } : cut(own, L.latestMessageChars);
     if (body.text || input.fullLatestMessage && strict?.complete) latestMessage = { at: iso(row.at)!, from: "customer", subject: cut(maskCaseCustomerText(row.subject).replace(/\s+/g, " "), L.subjectChars).text,
