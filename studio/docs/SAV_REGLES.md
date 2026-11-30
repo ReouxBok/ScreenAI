@@ -81,7 +81,9 @@ On mesure deux chiffres : les tickets fermés de bout en bout par l'agent, et le
 
 ## Lot A : fermeture
 
-_À remplir par le lot A (SAV-161)._
+`SAV_V2_SMART_CLOSE=on` active cette règle sur les dossiers smart. La clôture repose sur le texte propre complet du dernier mail, une citation et une seconde lecture. Les réponses intercalées sous une citation sont conservées. La fermeture exige que les deux lectures disposent du texte MIME intégral et vérifié de chaque mail entrant encore sans réponse depuis le dernier envoi confirmé. Un aperçu, une coupure dans l’historique, une attribution incertaine, un mail manquant ou un ancien mail sans preuve d’origine laisse le dossier ouvert. L'étape « fermé » et sa note suivent la confirmation d'envoi du texte standard. Si ce texte est déjà le dernier message envoyé, la clôture se fait en silence. Une nouvelle demande est traitée normalement. Si le client annonce son retour, l'échéance J+2 d'une question encore ouverte est conservée, même si elle est déjà due après une pause et que la relance reste à planifier. Aucun mail ne part à ce tour.
+
+La relance J+2 utilise la file existante. `SAV_V2_J2_CONTEXTUAL=on` arme aussi la relance pour une réponse sans procédure et active la fermeture à l'envoi confirmé. Les dossiers sensibles, les dossiers qui appartiennent à un humain et ceux dont une partie attend l'équipe restent exclus de la clôture.
 
 ## Lot B : recherche
 

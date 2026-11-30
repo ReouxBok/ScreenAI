@@ -43,7 +43,7 @@ import {
   humanDueAt,
   assertSavPilotReplyApprovalAllowed,
   normalizeEmailAddress,
-  sanitizeInboundText,
+  sanitizeInboundText, SAV_GMAIL_BODY_TEXT_SOURCE_HEADER, SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER,
 } from "./policy";
 import { savEffectiveReceivedAt } from "@/lib/sav/message-order";
 
@@ -187,6 +187,8 @@ export async function ingestInboundMessage(rawInput: unknown, source?: "gmail_fu
     delete headers["x-studio-automation-headers"];
     delete headers["x-studio-automation-body"];
     delete headers["x-studio-noise-headers"];
+    delete headers[SAV_GMAIL_BODY_TEXT_SOURCE_HEADER];
+    delete headers[SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER];
   }
   if (input.autoSubmitted !== undefined) headers["auto-submitted"] = input.autoSubmitted;
 

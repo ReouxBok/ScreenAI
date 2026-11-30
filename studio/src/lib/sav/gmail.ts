@@ -23,7 +23,8 @@ import {
   updateMailboxCursor,
   updateMailboxWatch,
 } from "./service";
-import { assertSavOutboundRecipientAllowed, ensureAiTransparency, normalizeEmailAddress, sanitizeInboundText } from "./policy";
+import { assertSavOutboundRecipientAllowed, boundInboundText, ensureAiTransparency, normalizeEmailAddress,
+  SAV_GMAIL_BODY_TEXT_SOURCE_HEADER, SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER, SAV_INBOUND_TEXT_MAX_CHARS } from "./policy";
 import { savActionFailurePlan } from "./retry-policy";
 import { redactSavLearningText } from "./learning-extraction";
 import { getSavV0Cutover } from "./cutover";
@@ -352,13 +353,13 @@ export function normalizeReferencesHeader(value: string, maxLength = 2_000) {
 /** A single full plain text MIME body is the only representation the gate may
  * use to discard an automatic reply. Snippets, HTML alternatives, attached
  * text and complex MIME retain their usual handling in the intake. */
-function completeSinglePlainBody(part?: GmailPart) {
+function completeSinglePlainBody(part?: GmailPart, maxEncodedLength = 24_000) {
   if (!part || part.mimeType?.toLowerCase() !== "text/plain" || part.parts?.length || part.filename
     || headerValue(part.headers, "Content-Disposition") || part.body?.attachmentId) return false;
   const contentType = headerValue(part.headers, "Content-Type");
   if (contentType && !/^text\/plain(?:\s*;|$)/i.test(contentType)) return false;
   const encoded = part.body?.data;
-  if (!encoded || encoded.length > 24_000 || !Number.isSafeInteger(part.body?.size) || !part.body!.size) return false;
+  if (!encoded || encoded.length > maxEncodedLength || !Number.isSafeInteger(part.body?.size) || !part.body!.size) return false;
   const bytes = Buffer.from(encoded, "base64url");
   if (bytes.length !== part.body!.size || bytes.toString("base64url") !== encoded.replace(/=+$/, "")) return false;
   try { return !new TextDecoder("utf-8", { fatal: true }).decode(bytes).includes("\0"); }
@@ -403,7 +404,11 @@ export function parseGmailMessage(mailboxEmail: string, message: GmailMessage, n
   const to = normalizeRecipientHeader(headerValue(headers, "To"), intakeRecipients);
   const subject = boundedHeader(headerValue(headers, "Subject") || "Sans objet", 1_000);
   const bodies = collectMimeBodies(message.payload);
-  const bodyText = sanitizeInboundText(bodies.text.join("\n\n") || htmlToText(bodies.html.join("\n\n")) || message.snippet || "");
+  const plain = bodies.text.join("\n\n"), html = plain ? "" : htmlToText(bodies.html.join("\n\n"));
+  const { text: bodyText, truncated } = boundInboundText(plain || html || message.snippet || "");
+  const automationBodyComplete = completeSinglePlainBody(message.payload);
+  const verifiedPlain = plain && !truncated && (automationBodyComplete || completeSinglePlainBody(message.payload, 4 * SAV_INBOUND_TEXT_MAX_CHARS));
+  const bodyTextSource = verifiedPlain ? "verified_plain" : plain ? "mime_plain" : html ? "mime_html" : message.snippet ? "snippet" : "missing";
   return {
     mailboxEmail,
     gmailMessageId: message.id,
@@ -411,13 +416,15 @@ export function parseGmailMessage(mailboxEmail: string, message: GmailMessage, n
     from,
     to,
     subject,
-    bodyText: bodyText.slice(0, 100_000),
+    bodyText,
     ...collectSavAttachmentInventory(message.payload, { mailboxEmail, gmailMessageId: message.id, gmailThreadId: message.threadId }),
     ...(bodies.html.length ? { bodyHtml: bodies.html.join("\n\n").slice(0, 300_000) } : {}),
     autoSubmitted: boundedHeader(headerValue(headers, "Auto-Submitted"), 200) || undefined,
     headers: {
       "x-studio-automation-headers": unambiguous ? "singleton-v1" : "ambiguous",
-      ...(completeSinglePlainBody(message.payload) ? { "x-studio-automation-body": "complete-plain-v1" } : {}),
+      ...(automationBodyComplete ? { "x-studio-automation-body": "complete-plain-v1" } : {}),
+      [SAV_GMAIL_BODY_TEXT_SOURCE_HEADER]: bodyTextSource,
+      [SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER]: String(truncated),
       "auto-submitted": boundedHeader(headerValue(headers, "Auto-Submitted"), 200),
       "from-display-name": boundedHeader(from.includes("<") ? from.split("<")[0].trim().replace(/^"|"$/g, "") : "", 100),
       "content-type": boundedHeader(headerValue(headers, "Content-Type") || message.payload?.mimeType || "", 2_000),

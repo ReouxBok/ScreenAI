@@ -695,7 +695,7 @@ describe("lock order: the case is locked before the validation on every path of 
     // C6: the reads moved from `gate` into `eligibility`, which `gate` (marker / plan) and `localFenceAfterRead` (final look) both call: one reader, the same order.
     const gate = text.slice(text.indexOf("async function eligibility("), text.indexOf("async function gate("));
     expect(gate.indexOf("readCaseReplyFacts(tx, proposal")).toBeGreaterThan(-1);
-    expect(gate).toContain("readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true })"); // the case row is LOCKED in the gate and in the final look
+    expect(gate).toMatch(/readCaseReplyFacts\(tx, proposal, policyRevision, \{ lockCase: true(?:,| \})/); // the case row is LOCKED in the gate and in the final look
     expect(gate.indexOf("readCaseReplyFacts(tx, proposal")).toBeLessThan(gate.indexOf("durableApproval(tx, lease, payload)"));
     expect(text).toMatch(/\.for\("share"\)/);
     const caller = text.slice(text.indexOf("async function gate("), text.indexOf("async function assertLocal("));

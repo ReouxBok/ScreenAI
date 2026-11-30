@@ -38,6 +38,7 @@ import { caseReplyPayloadHash, type CaseReplyProposal } from "./case-effects";
 import { caseReplyFinalTextProblem, readCaseReplyDisclosure } from "./case-reply-outbound";
 import { decideCaseReply, submitCaseReplyProposal } from "./case-reply-store";
 import { J2_REMINDER_TEXT, readJ2Origin, readJ2ReminderText } from "./j2-auto-reminder";
+import * as j2OriginReader from "./j2-auto-reminder";
 import { readPilotReplyProvenance } from "./pilot-passage-provenance";
 import type { CaseReplyAuthorizer } from "./case-reply-validation";
 import { proposeCaseReplyFromDraft, queueValidatedCaseReply, runCaseEffectsPass } from "./case-runtime-effects";
@@ -568,4 +569,21 @@ it("keeps the original J2 valid when browser and device arrive without the share
     expect(await readJ2ReminderText(mail.caseId, trigger, { SAV_V2_J2_CONTEXTUAL: "on" }, await readJ2Origin(mail.caseId, trigger, SYN_POLICY.revision, new Date(), { SAV_V2_J2_CONTEXTUAL: "on" }))).toBeTruthy();
     expect(sendRequests()).toBe(1);
   } finally { vi.useRealTimers(); }
+});
+
+it("keeps historical contextual J2 provenance for a singular question with SMART_CLOSE off", async () => {
+  const { mail, stored } = await questionQueued();
+  expect(stored).toMatchObject({ question: { id: expect.stringMatching(/^(?:in|back):.+:q1$/) } });
+  expect(stored.questions).toBeUndefined();
+  expect((await pass()).supervised).toEqual([expect.objectContaining({ state: "confirmed" })]);
+  await v1Mail({ ticketId: mail.ticketId, threadId: mail.threadId });
+  const env = { SAV_V2_J2_CONTEXTUAL: "on", SAV_V2_SMART_CLOSE: "off" };
+  // Isolate provenance from timer eligibility: assume the timer already supplied this origin.
+  const readOrigin = vi.spyOn(j2OriginReader, "readJ2Origin").mockResolvedValue(stored);
+  try {
+    expect(await readPilotReplyProvenance({ caseId: mail.caseId, triggerEventId: "timer:fixture", purpose: "reminder", text: J2_REMINDER_TEXT }, {
+      accessScope: async () => ({ schema: SAV_CASE_ACCESS_SCOPE_REVISION, policyRevision: SYN_POLICY.revision, revision: "syn-scope-r1", family: "access", sources: [{ knowledgeId: card.id, contentVersionId: card.contentVersionId, use: "answer" }] }),
+      currentPolicyRevision: admissionPolicyRevision, readActiveSource: async () => null, now: () => new Date(), env: () => env,
+    })).toMatchObject({ status: "unproven", reasons: ["decision_missing"] });
+  } finally { readOrigin.mockRestore(); }
 });

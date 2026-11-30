@@ -72,7 +72,7 @@ export type J2CaseView = Readonly<{
   }>;
 }>;
 // `detail` is read only for owner_changed (its `transition`). An unreadable or unknown transition fails closed: it makes the follow-up obsolete.
-export type J2CaseEventView = Readonly<{ kind: string; direction: string; occurredAt: string; caseVersion?: number; detail?: Readonly<{ transition?: unknown; applied?: unknown; record?: unknown }> | null }>;
+export type J2CaseEventView = Readonly<{ id?: string; kind: string; direction: string; occurredAt: string; caseVersion?: number; detail?: Readonly<{ transition?: unknown; applied?: unknown; record?: unknown }> | null }>;
 
 // Q9 (Ugo, 2026-10-28): a technical or organisational hold keeps J2; a person taking the case over cancels it. Only these two transitions are
 // organisational (they never mean "a person took it"). A hold release that hands the case to a human ends in owner "human" and is obsolete by owner.
@@ -346,7 +346,7 @@ const TIMED_DEFERRALS: ReadonlySet<J2DeferReason> = new Set(["not_due", "technic
  */
 export function revalidateFiredJ2(input: Readonly<{
   timer: J2Timer; view: J2CaseView; events: readonly J2CaseEventView[]; activeHolds: readonly J2ActiveHold[];
-  pauses: readonly J2PauseWindow[]; reminderEffect: J2ReminderEffect; now: Date;
+  pauses: readonly J2PauseWindow[]; reminderEffect: J2ReminderEffect; now: Date; smartClose?: boolean;
 }>): J2Revalidation {
   requireDate(input.now, "now");
   const { timer, view } = input;
@@ -388,6 +388,16 @@ export function revalidateFiredJ2(input: Readonly<{
     if (Number.isNaN(occurredMs)) { obsolete.add("invalid_time"); continue; }
     const recordedAfterWait = event.caseVersion !== undefined && event.caseVersion > timer.scheduledAtCaseVersion;
     if (event.kind === "inbound_confirmed" && event.direction === "customer_inbound" && (occurredMs >= sentMs || recordedAfterWait)) {
+      const waiting = input.smartClose && event.id && input.events.some(observation => {
+        const record = observation.detail?.record as { kind?: string; inputKey?: string; decision?: { validation?: {
+          outcome?: string; decision?: { smartWait?: boolean; nextAction?: { kind?: string } };
+        } } } | undefined;
+        const validation = record?.decision?.validation;
+        return observation.kind === "observation_recorded" && observation.detail?.applied === true &&
+          record?.kind === "sav-case-investigation.v1" && record.inputKey === `in:${event.id}` &&
+          validation?.outcome === "accepted" && validation.decision?.smartWait === true && validation.decision.nextAction?.kind === "observe_only";
+      });
+      if (waiting) continue;
       if (batch.length <= 1) obsolete.add("inbound_after_question");
       else {
         const processed = event.caseVersion !== undefined && input.events.some(observation => {

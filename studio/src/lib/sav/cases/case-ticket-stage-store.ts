@@ -30,6 +30,7 @@ import { readCaseTicketId, type CaseTicketOwnerPort } from "./case-ticket-owner"
 import { caseHandoffStageEnabled, decideCaseTicketStage, planCaseTicketStage, readCaseTicketStageConfig, type CustomerReturnOwnerNow } from "./customer-return";
 import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, type CaseNoteCreateIntent } from "./case-effect-intents";
 import { caseNoteAssociationKey, caseNoteKey, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { SMART_CLOSURE_NOTE, smartCloseEnabled } from "./case-terminal-reply";
 import { caseClosureNoteInteractionId, caseClosureNoteText, caseHandoffNoteInteractionId, caseReplyNoteEnabled, caseThreadlessHandoffNoteText } from "./case-reply-summary-note";
 import { createIntakeExecutorAdapters } from "../intake/execution-adapters";
 
@@ -98,6 +99,13 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     const pause = { intake: level(await readSavAgentPause(tx, "intake")), v2: level(await readSavAgentPause(tx, "v2")) };
     const snapshot = await lockCaseForWrite(tx, caseId);
     const { intent } = payload;
+    if (payload.smartClosure) {
+      if (!smartCloseEnabled(deps.env())) return fault("HOLD_SMART_CLOSE_OFF");
+      const [newInput] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(
+        eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.kind, "inbound_confirmed"), gt(savCaseEvents.caseVersion, payload.smartClosure.caseVersion),
+      )).limit(1);
+      if (newInput) return fault("CANCELLED_NEW_INPUT");
+    }
     if (payload.trigger.kind === "j2_confirmed" && deps.env().SAV_V2_J2_CONTEXTUAL !== "on") return fault("HOLD_J2_CONTEXTUAL_OFF");
     // SAV-92 (17/11): the hand-over stage's own switch, turned off since the plan: held, nothing lost (never cancelled by the switch alone).
     const handoff = payload.trigger.kind === "handoff_recorded";
@@ -191,7 +199,7 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
       // The note's date is the stage's confirmation (stored with the plan, so a replay finds the same row).
       const at = new Date(stage.confirmedAt ?? stage.createdAt).toISOString();
       return buildCaseNoteIntent({ caseId, interactionId: keys.interactionId, ticketId: payload.intent.ticketId, sourceMessageId: caseId,
-        text: caseClosureNoteText(payload.closureFamilies ?? []), at }) as unknown as EffectIntent;
+        text: payload.smartClosure ? SMART_CLOSURE_NOTE : caseClosureNoteText(payload.closureFamilies ?? []), at }) as unknown as EffectIntent;
     }
     if (associated?.state === "confirmed") return null;
     if (stopped && newWrite(associated)) return null;

@@ -1,4 +1,5 @@
 import "server-only";
+import { smartCloseEnabled } from "./case-terminal-reply";
 import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savIntakeEffects, savMessages } from "@/db/schema";
@@ -132,7 +133,7 @@ export async function readJ2Origin(caseId: string, triggerEventId: string, revis
   const timer = (await listCaseTimers(caseId)).find(t => `timer:${t.id}` === triggerEventId);
   if (!timer) return null;
   const valid = await revalidateJ2Timer({ timerId: timer.id, caseId, currentPolicyRevision: revision, now,
-    ports: { reminderEffect: async () => "none", budgetAvailable: async () => true } });
+    ports: { smartClose: smartCloseEnabled(env), reminderEffect: async () => "none", budgetAvailable: async () => true } });
   if (valid.status !== "timer_conditions_met") return null;
   const db: Parameters<typeof readSavBlockSwitch>[0] & Parameters<typeof readSavAgentPause>[0] = requireDb();
   const [effect] = await db.select().from(savIntakeEffects).where(and(eq(savIntakeEffects.id, timer.questionEffectId), eq(savIntakeEffects.kind, "reply_send"), eq(savIntakeEffects.state, "confirmed")));

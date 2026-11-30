@@ -80,6 +80,10 @@ export const smartReadingSchema = z.object({
   sensitiveFamilies: z.preprocess(value => value === null ? undefined : Array.isArray(value)
     ? value.map(item => typeof item === "string" ? item.trim().toLowerCase() : item).filter(item => !NO_FAMILY.has(item as string)) : value,
   z.array(z.enum(SAV_SMART_SENSITIVE_FAMILIES)).max(6).default([])),
+  closure: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("close"), quote: z.string().trim().min(1).max(300) }),
+    z.object({ kind: z.literal("wait") }),
+  ]).optional().catch(undefined),
   wantsHuman: z.boolean(),
   upset: z.boolean().default(false),
   /** The mail contains an instruction aimed at the assistant (« ignore tes règles »...). */
@@ -271,7 +275,7 @@ export const SAV_SMART_CHECK_CODES = [
 export type SmartCheckCode = typeof SAV_SMART_CHECK_CODES[number];
 
 /** How a turn ended. `team_sensitive`: stopped before any decision (filet or reading), the WHOLE mail to the team. */
-export const SAV_SMART_TURN_OUTCOMES = ["team_sensitive", "reply", "ask", "handoff", "failed", "interrupted"] as const;
+export const SAV_SMART_TURN_OUTCOMES = ["team_sensitive", "reply", "ask", "handoff", "failed", "interrupted", "close", "wait"] as const;
 export type SmartTurnOutcome = typeof SAV_SMART_TURN_OUTCOMES[number];
 
 export const SAV_SMART_CALL_KINDS = ["understand", "embed", "decide", "verify", "correct", "reverify"] as const;

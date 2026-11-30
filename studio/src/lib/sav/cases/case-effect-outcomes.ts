@@ -7,6 +7,8 @@ import { createHash } from "node:crypto";
 import { trialRecipientBinding } from "./case-trial-return";
 import { appendCaseEvent, CaseVersionStaleError, readCase, updateCaseRecord, type CaseTx } from "./case-store";
 import { caseReplyQuestions, type CaseReplyProposal } from "./case-effects";
+import { SMART_CLOSING_REPLY } from "./case-terminal-reply";
+import { caseReplyEditableBody } from "./case-reply-outbound";
 import { scheduleJ2ForConfirmedQuestion } from "./timer-store";
 
 export type ConfirmedReply = Readonly<{
@@ -55,6 +57,7 @@ export async function recordConfirmedCaseReply(input: ConfirmedReply, options: R
     caseId: proposal.caseId, kind: "outbound_observed", direction: "agent_outbound", dedupeKey: `outbound:${input.gmailMessageId}`,
     sourceRef: { type: "email", id: input.gmailMessageId }, occurredAt: sentAt,
     detail: { effectId: input.effectId, purpose: proposal.purpose, triggerEventId: proposal.triggerEventId, gmailThreadId: input.gmailThreadId,
+      ...(proposal.purpose === "closing" && caseReplyEditableBody(proposal.text) === SMART_CLOSING_REPLY ? { smartClosure: true } : {}),
       ...(proposal.purpose === "answer" && proposal.procedures?.length === 1 ? { trialRecipient: trialRecipientBinding(proposal.caseId, proposal.recipient) } : {}) },
   }, tx));
   const event = appended.appended ? "appended" : "already_recorded";

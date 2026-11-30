@@ -47,13 +47,21 @@ export function normalizeEmailAddress(value: string) {
   return (angle?.[1] ?? value).trim().toLocaleLowerCase("en");
 }
 
-export function sanitizeInboundText(value: string) {
-  return String(value || "")
+export const SAV_INBOUND_TEXT_MAX_CHARS = 100_000;
+export const SAV_GMAIL_BODY_TEXT_SOURCE_HEADER = "x-studio-body-text-source";
+export const SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER = "x-studio-body-text-truncated";
+
+export function boundInboundText(value: string) {
+  const normalized = String(value || "")
     .replace(/\0/g, "")
     .replace(/\r\n/g, "\n")
     .replace(/\n{4,}/g, "\n\n\n")
-    .trim()
-    .slice(0, 100_000);
+    .trim();
+  return { text: normalized.slice(0, SAV_INBOUND_TEXT_MAX_CHARS), truncated: normalized.length > SAV_INBOUND_TEXT_MAX_CHARS };
+}
+
+export function sanitizeInboundText(value: string) {
+  return boundInboundText(value).text;
 }
 
 export function containsPromptInjection(value: string) {

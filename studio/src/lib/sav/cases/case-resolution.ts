@@ -13,10 +13,12 @@ import { readSavAgentPause, savAgentPauseCode } from "../intake/agent-pause";
 import { caseAdmissionStatus } from "./admission-policy";
 import { judgeCurrentTicketOwner, type CaseTicketOwnerPort } from "./case-ticket-owner";
 import { caseDecisionAttachmentMail, type CaseDecisionProposal } from "./decision-contract";
-import { enqueueCaseTicketStage, type EnqueueTicketStageResult } from "./case-ticket-stage-queue";
+import { caseTeamPartPending, enqueueCaseTicketStage, type EnqueueTicketStageResult } from "./case-ticket-stage-queue";
 import { SAV_CASE_INVESTIGATION_RECORD_KIND, readCaseInvestigationProgress } from "./investigation-record";
 import { listCaseEvents, lockCaseForWrite, readCase, updateCaseRecord } from "./case-store";
 import type { CaseBody, CaseEvent } from "./case-types";
+import { smartCloseEnabled } from "./case-terminal-reply";
+import { caseReplyTriggerOf } from "./investigation-intent";
 import { readCaseTicketStageConfig } from "./customer-return";
 
 /** Events after the decision that make it no longer the final word. */
@@ -80,6 +82,14 @@ export async function applyProvenResolution(input: ResolutionPorts & Readonly<{ 
   if (action.kind !== "confirm_resolution") return no("not_confirm_resolution");
   if (decision.closure?.plan !== "soft_close" || decision.closure.reason !== "checked") return no("closure_not_soft");
   if (decision.actionsPaused) return no("decided_while_paused");
+  const smartClosure = decision.validation.decision.smartClosure;
+  if (smartClosure) {
+    if (!smartCloseEnabled(input.env())) return no("smart_close_off");
+    const trigger = caseReplyTriggerOf(events, inputKey);
+    if (smartClosure === "acknowledge" && (!trigger || !events.some(event => event.caseVersion > read.caseVersion &&
+      event.direction === "agent_outbound" && event.detail?.smartClosure === true && event.detail.triggerEventId === trigger)))
+      return no("closing_reply_unconfirmed");
+  }
   // Already ended on this proof: only the ticket stage may still be missing.
   const ended = snapshot.phase === "resolved" && snapshot.body.cycle.endedBy === "resolved";
   if (!ended && events.some(event => event.caseVersion > read.caseVersion && (STALE_EVENT_KINDS as readonly string[]).includes(event.kind))) return no("stale_input");
@@ -100,6 +110,8 @@ export async function applyProvenResolution(input: ResolutionPorts & Readonly<{ 
     // Optimistic read, judged under the lock: if anything was written to the case since the journal was read, nothing is applied now (the next sweep decides again).
     const locked = await lockCaseForWrite(tx, snapshot.caseId);
     if (locked.version !== snapshot.version) return no("version_moved");
+    if (smartClosure && (locked.body.openRequests.some(request => request.status === "handed_off") || await caseTeamPartPending(tx, locked)))
+      return no("team_part_pending");
     let current = locked;
     if (!ended) {
       if (!caseAdmissionStatus(locked, revision).admitted) return no("not_admitted");
@@ -113,7 +125,7 @@ export async function applyProvenResolution(input: ResolutionPorts & Readonly<{ 
     }
     // SAV-92 (16/11): the families of the requests THIS proof resolved, sealed for the closure note (no text, no id).
     const closureFamilies = current.body.openRequests.filter(request => resolvedIds.has(request.id)).map(request => request.family);
-    const stage = await enqueueCaseTicketStage(tx, { snapshot: current, trigger: { kind: "resolution_recorded", cycle: current.body.cycle.number }, policy: input.policy, env: input.env, closureFamilies });
+    const stage = await enqueueCaseTicketStage(tx, { snapshot: current, trigger: { kind: "resolution_recorded", cycle: current.body.cycle.number }, policy: input.policy, env: input.env, closureFamilies, ...(smartClosure ? { smartClosure: { caseVersion: read.caseVersion } } : {}) });
     return { ok: true, applied: ended ? "already_resolved" : "resolved", cycle: current.body.cycle.number, stage };
   });
 }

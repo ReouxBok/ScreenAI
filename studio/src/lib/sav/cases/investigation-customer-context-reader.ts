@@ -4,6 +4,8 @@ import { z } from "zod";
 import { requireDb } from "@/db";
 import { savIntakeExecutions, savMailboxes, savMessages, savThreads } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
+import { SAV_GMAIL_BODY_TEXT_SOURCE_HEADER, SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER } from "../policy";
+import type { SavMessageBody } from "../service";
 import type { CaseEvent, CaseSnapshot } from "./case-types";
 import {
   buildCaseCustomerContext, caseCustomerContextUnavailable, SAV_CASE_CUSTOMER_CONTEXT_LIMITS,
@@ -15,6 +17,8 @@ import {
   type CaseAttachmentDownload, type CaseStoredMail, type CaseStoredMailBody,
 } from "./investigation-customer-attachments-reader";
 import { grantSmartCaseAttachments, smartCaseWantsAttachments } from "./smart/smart-attachments";
+import { smartCloseEnabled } from "./smart/smart-close";
+import { smartAdmission } from "./smart/smart-send-fence";
 
 /*
  * SAV-92: the runner's `customerContext` port, READ ONLY, from what V1 already stored. No HubSpot, Gmail or model call:
@@ -37,8 +41,9 @@ const payloadSchema = z.object({
   baseline: z.object({ tickets: z.record(z.string(), z.array(z.unknown())), histories: z.record(z.string(), z.unknown()) }).passthrough().optional(),
 }).passthrough();
 
-function decryptBody(ciphertext: string): CaseStoredMailBody | null {
-  try { const body = decryptSavPayload<CaseStoredMailBody>(ciphertext); return body && typeof body === "object" ? body : null; } catch { return null; }
+type StoredBody = CaseStoredMailBody & Pick<SavMessageBody, "headers">;
+function decryptBody(ciphertext: string): StoredBody | null {
+  try { const body = decryptSavPayload<StoredBody>(ciphertext); return body && typeof body === "object" ? body : null; } catch { return null; }
 }
 const textOf = (body: CaseStoredMailBody | null) => typeof body?.text === "string" ? body.text : null;
 
@@ -85,8 +90,10 @@ async function readV1CrmSnapshot(snapshot: CaseSnapshot, gmailIds: readonly stri
 export function caseCustomerContextReader(options: Readonly<{ env?: () => Readonly<Record<string, string | undefined>>; download?: CaseAttachmentDownload }> = {}) {
   return async (snapshot: CaseSnapshot, events: readonly CaseEvent[]): Promise<CaseCustomerContext> => {
     try {
+      const env = options.env?.() ?? {};
+      const strictLatestMessage = smartCloseEnabled(env) && smartAdmission(snapshot.admission);
       const inbound = events.filter(event => event.direction === "customer_inbound" && event.sourceRef.type === "email")
-        .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt) || b.caseVersion - a.caseVersion);
+        .sort((a, b) => strictLatestMessage ? b.caseVersion - a.caseVersion : b.occurredAt.localeCompare(a.occurredAt) || b.caseVersion - a.caseVersion);
       if (!snapshot.threadIds.length) return buildCaseCustomerContext({ latestMessageId: null, messages: [], crm: { status: "missing", reason: "crm_unavailable" } });
       const db = requireDb(), missing: CaseCustomerContextMissing[] = [];
       const columns = { id: savMessages.id, direction: savMessages.direction, at: savMessages.receivedAt, subject: savMessages.subject, body: savMessages.bodyCiphertext,
@@ -99,13 +106,18 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
         .where(and(inArray(savMessages.threadId, snapshot.threadIds), ...(latest ? [lte(savMessages.receivedAt, latest.at)] : [])))
         .orderBy(desc(savMessages.receivedAt), desc(savMessages.createdAt)).limit(MESSAGE_ROWS);
       const bodies = new Map(rows.map(row => [row.id, decryptBody(row.body)]));
-      const messages: CaseCustomerRawMessage[] = rows.map(row => ({ id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(bodies.get(row.id) ?? null) }));
+      const messages: CaseCustomerRawMessage[] = rows.map(row => {
+        const body = bodies.get(row.id) ?? null;
+        const completeBody = body?.headers?.[SAV_GMAIL_BODY_TEXT_SOURCE_HEADER] === "verified_plain"
+          && body.headers[SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER] === "false";
+        return { id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(body), completeBody, ...(strictLatestMessage ? { gmailMessageId: row.gmailMessageId } : {}) };
+      });
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
-      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing });
+      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage });
       // SAV-92 review P2-2 (Ugo 14/11): the whole attachments feature (file view, evidence, its instruction with the "screenshot or link" rule) rides on
       // SAV_V2_ATTACHMENT_MEDIA. Off (the default, any unknown value): the context and the prompt stay exactly the v4 ones.
-      const env = options.env?.() ?? {}, mode = caseAttachmentMediaMode(env);
+      const mode = caseAttachmentMediaMode(env);
       // Smart images (`SAV_V2_SMART_ATTACHMENT_IMAGES=on`, smart cases only): the same read, images at least, and the context granted to the brain.
       const smart = smartCaseWantsAttachments(env, snapshot);
       if (mode === "off" && !smart) return context;

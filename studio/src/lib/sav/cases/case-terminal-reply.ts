@@ -1,11 +1,24 @@
+import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart/smart-close";
+export { SMART_CLOSING_REPLY, SMART_CLOSURE_NOTE, smartCloseEnabled } from "./smart/smart-close";
 import { isSensitiveCaseFamily } from "./decision-contract";
 import type { CaseSnapshot, CaseEvent } from "./case-types";
 import { handoffNoticeTrigger } from "./case-handoff-notice";
+import { caseReplyEditableBody } from "./case-reply-outbound";
 import { readCaseInvestigationProgress } from "./investigation-record";
 
 export const closingHandoffReplyEnabled = (env: Readonly<Record<string, string | undefined>>) => env.SAV_V2_CLOSING_HANDOFF_REPLY === "on";
 export const isTerminalReply = (purpose: string) => purpose === "closing" || purpose === "handoff";
 export const CLOSING_REPLY = "Merci pour votre confirmation, nous sommes ravis que le problème soit résolu. Si le problème revient, vous pouvez répondre à ce message.";
+
+export function terminalReplyEnabled(env: Readonly<Record<string, string | undefined>>, purpose: string, text?: string) {
+  if (purpose !== "closing") return closingHandoffReplyEnabled(env);
+  if (text === undefined) return closingHandoffReplyEnabled(env) || smartCloseEnabled(env);
+  try {
+    return caseReplyEditableBody(text) === SMART_CLOSING_REPLY ? smartCloseEnabled(env) : closingHandoffReplyEnabled(env);
+  } catch {
+    return closingHandoffReplyEnabled(env);
+  }
+}
 export const HANDOFF_REPLY = "Bonjour,\n\nMerci pour votre retour. Je transmets votre demande à un membre de l'équipe support Limova, qui reprend la suite et reviendra vers vous par email dès que possible. Vous n'avez rien à renvoyer : il dispose de tout l'historique de nos échanges.";
 
 /**
@@ -51,13 +64,14 @@ export function terminalReplyInput(events: readonly CaseEvent[], inputKey: strin
 }
 
 /** A closing acknowledgement needs the same accepted, independently checked customer confirmation as the closed stage. */
-export function provenClosingReply(snapshot: CaseSnapshot, events: readonly CaseEvent[], triggerEventId: string) {
+export function provenClosingReply(snapshot: CaseSnapshot, events: readonly CaseEvent[], triggerEventId: string, smart = false) {
   if (snapshot.owner !== "agent" || snapshot.sensitivity !== "none" || snapshot.body.openRequests.some(row => isSensitiveCaseFamily(row.family))) return false;
   const latest = [...events].filter(e => e.kind === "observation_recorded" && (e.detail?.record as { kind?: unknown } | undefined)?.kind === "sav-case-investigation.v1").sort((a, b) => b.caseVersion - a.caseVersion)[0];
   const key = (latest?.detail?.record as { inputKey?: unknown } | undefined)?.inputKey;
   if (typeof key !== "string" || latest?.detail?.applied === false) return false;
   const read = readCaseInvestigationProgress(events, key), decision = read.state === "found" ? read.record.decision : null;
   if (!decision || decision.validation.outcome !== "accepted" || decision.validation.decision.nextAction.kind !== "confirm_resolution" || decision.actionsPaused || decision.closure?.plan !== "soft_close" || decision.closure.reason !== "checked") return false;
+  if (smart ? decision.validation.decision.smartClosure !== "acknowledge" : decision.validation.decision.smartClosure !== undefined) return false;
   const resolved = new Set(decision.validation.decision.nextAction.requestIds);
   if (snapshot.body.openRequests.some(row => row.status === "open" && !resolved.has(row.id))) return false;
   if (events.some(e => e.caseVersion > latest!.caseVersion && (e.kind === "human_command" || e.kind === "owner_changed" || e.kind === "inbound_confirmed" || e.direction === "human_outbound"))) return false;
