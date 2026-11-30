@@ -1,8 +1,9 @@
 import "server-only";
-import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
-import { auditLogs, savActions, savDecisions, savMessages, savPilotItems, savThreads, savIntakeHumanEvents, savIntakeExecutions, savIntakeEffects, savIntakeRuns, staffUsers } from "@/db/schema";
+import { auditLogs, savActions, savDecisions, savMessages, savPilotItems, savThreads, savIntakeHumanEvents, savIntakeExecutions, savIntakeEffects, savIntakeJournal, savIntakeRuns, staffUsers } from "@/db/schema";
+import { encryptSavPayload } from "./crypto";
 import { intakeConsoleInstalled } from "./intake/console-capability";
 import { savV0EligibleMessageFilter } from "./cutover";
 import { executionAdministrator } from "./intake/execution-policy";
@@ -87,13 +88,42 @@ export async function hasUnsettledSavIntakeWork(threadId: string, db: Reader = r
   const work = await unsettledSavIntakeWork(threadId, db, currentReaderEvent);
   return work.command || work.effect;
 }
-async function unsettledSavIntakeWork(threadId: string, db: Reader, currentReaderEvent?: string) {
-  if (!await intakeConsoleInstalled(db)) return { command: false, effect: false };
-  const [command] = await db.select({ id: savIntakeHumanEvents.id }).from(savIntakeHumanEvents).where(and(eq(savIntakeHumanEvents.threadId, threadId), inArray(savIntakeHumanEvents.state, ["pending", "reading", "waiting"]), currentReaderEvent ? ne(savIntakeHumanEvents.id, currentReaderEvent) : undefined) ).limit(1);
+/** SAV_INTAKE_CLOSE_CANCELS_STALE_COMMANDS (Ugo 30/11): only the exact value "on" lets « Terminés » (close_handled_outside)
+ * end the open human commands no worker reads any more. Anything else keeps today's behaviour strictly. */
+export const savIntakeCloseCancelsStaleCommandsEnabled = (env: Partial<Record<string, string | undefined>> = process.env) =>
+  env.SAV_INTAKE_CLOSE_CANCELS_STALE_COMMANDS === "on";
+/** Final state of an open command ended by an administrative close. No reader treats it as open. */
+export const SAV_INTAKE_HUMAN_COMMAND_SUPERSEDED = "superseded";
+const openCommandStates = ["pending", "reading", "waiting"];
+// Really being read: a reading lease still alive. Everything else open (waiting, never started, expired lease) is stale.
+const activeCommand = (now: Date) => and(eq(savIntakeHumanEvents.state, "reading"), gt(savIntakeHumanEvents.leaseUntil, now));
+const staleCommand = (now: Date) => or(ne(savIntakeHumanEvents.state, "reading"), isNull(savIntakeHumanEvents.leaseUntil), lte(savIntakeHumanEvents.leaseUntil, now));
+async function unsettledSavIntakeWork(threadId: string, db: Reader, currentReaderEvent?: string, splitStale = false) {
+  if (!await intakeConsoleInstalled(db)) return { command: false, staleCommand: false, effect: false };
+  const now = new Date();
+  const [command] = await db.select({ id: savIntakeHumanEvents.id }).from(savIntakeHumanEvents).where(and(eq(savIntakeHumanEvents.threadId, threadId), inArray(savIntakeHumanEvents.state, openCommandStates), currentReaderEvent ? ne(savIntakeHumanEvents.id, currentReaderEvent) : undefined, splitStale ? activeCommand(now) : undefined) ).limit(1);
+  const [stale] = splitStale ? await db.select({ id: savIntakeHumanEvents.id }).from(savIntakeHumanEvents)
+    .where(and(eq(savIntakeHumanEvents.threadId, threadId), inArray(savIntakeHumanEvents.state, openCommandStates), currentReaderEvent ? ne(savIntakeHumanEvents.id, currentReaderEvent) : undefined, staleCommand(now))).limit(1) : [];
   const [effect] = await db.select({ id: savIntakeEffects.id }).from(savIntakeEffects)
     .innerJoin(savIntakeExecutions, eq(savIntakeExecutions.id, savIntakeEffects.executionId))
     .where(and(eq(savIntakeExecutions.threadId, threadId), unsettledIntakeEffect)).limit(1);
-  return { command: Boolean(command), effect: Boolean(effect) };
+  return { command: Boolean(command), staleCommand: Boolean(stale), effect: Boolean(effect) };
+}
+/** Under the close's locks: end every stale open command of the thread (never a live reading lease), with one journal
+ * row per command on its parent run and a structured log. No model, HubSpot or Gmail call. */
+async function supersedeStaleHumanCommands(tx: CompletionTx, threadId: string, batchId: string) {
+  const now = new Date();
+  const stale = await tx.select({ id: savIntakeHumanEvents.id, state: savIntakeHumanEvents.state, parentRunId: savIntakeHumanEvents.parentRunId,
+    readAttempts: savIntakeHumanEvents.readAttempts, kind: savIntakeHumanEvents.kind }).from(savIntakeHumanEvents)
+    .where(and(eq(savIntakeHumanEvents.threadId, threadId), inArray(savIntakeHumanEvents.state, openCommandStates), staleCommand(now))).orderBy(asc(savIntakeHumanEvents.id)).for("update");
+  for (const command of stale) {
+    await tx.update(savIntakeHumanEvents).set({ state: SAV_INTAKE_HUMAN_COMMAND_SUPERSEDED, leaseToken: null, leaseUntil: null })
+      .where(and(eq(savIntakeHumanEvents.id, command.id), eq(savIntakeHumanEvents.state, command.state)));
+    await tx.insert(savIntakeJournal).values({ runId: command.parentRunId, kind: "human_command_superseded", payloadCiphertext: encryptSavPayload({
+      eventId: command.id, previousState: command.state, readAttempts: command.readAttempts, kind: command.kind, batchId, reason: "closed_handled_outside" }) });
+    console.info("sav_intake_human_command_superseded", { threadId, eventId: command.id, previousState: command.state, readAttempts: command.readAttempts, batchId });
+  }
+  return stale.length;
 }
 
 const technicalCompletionKinds = new Set(["spam", "automatic_reply", "bounce", "internal_notification", "duplicate"]);
@@ -128,8 +158,9 @@ export async function readSavCompletionBlockers(threadId: string, db: Reader = r
   const actions = threadActions ?? await db.select().from(savActions).where(eq(savActions.threadId, threadId));
   const blockers: SavCompletionBlocker[] = [];
   if (hasUnsettledSavHumanAction(actions)) blockers.push("human_action");
-  const work = await unsettledSavIntakeWork(threadId, db);
+  const work = await unsettledSavIntakeWork(threadId, db, undefined, savIntakeCloseCancelsStaleCommandsEnabled());
   if (work.command) blockers.push("human_command");
+  if (work.staleCommand) blockers.push("stale_command");
   if (work.effect) blockers.push("intake_effect");
   if (await intakeConsoleInstalled(db)) {
     const runs = await db.select({ leaseUntil: savIntakeRuns.leaseUntil }).from(savIntakeRuns).where(eq(savIntakeRuns.threadId, threadId));
@@ -216,7 +247,7 @@ export async function completeSavDossierManually(raw: unknown, underLock?: Compl
   assertOperator(actor.email);
   const input = manualSchema.parse(raw);
   return applyExternalCompletion({ batchId: input.requestKey, receivedBefore: new Date().toISOString(),
-    messages: [{ threadId: input.threadId, messageId: input.messageId }] }, actor.email, actor, underLock);
+    messages: [{ threadId: input.threadId, messageId: input.messageId }] }, actor.email, actor, underLock, savIntakeCloseCancelsStaleCommandsEnabled());
 }
 
 /** Authenticated single-message "Autres" classification. Same owner, boundary,
@@ -235,7 +266,7 @@ export async function classifySavDossierOtherManually(raw: unknown, underLock?: 
 export async function markSavDossiersHandledExternally(raw: unknown, actorEmail: string) {
   return applyExternalCompletion(raw, actorEmail);
 }
-async function applyExternalCompletion(raw: unknown, actorEmail: string, actor?: CompletionActor, underLock?: CompletionGuard) {
+async function applyExternalCompletion(raw: unknown, actorEmail: string, actor?: CompletionActor, underLock?: CompletionGuard, cancelStaleCommands = false) {
   assertOperator(actorEmail);
   const input = batchSchema.parse(raw);
   if (Date.parse(input.receivedBefore) > Date.now()) throw new Error("SAV_EXTERNAL_COMPLETION_FUTURE_BOUNDARY");
@@ -274,7 +305,8 @@ async function applyExternalCompletion(raw: unknown, actorEmail: string, actor?:
       if (!reason && message) {
         // Same reader as the console/MCP availability (night V1, A): unsettled work first, then an active lease.
         const blockers = await readSavCompletionBlockers(message.threadId, tx, actions.filter(action => action.threadId === message.threadId));
-        if (blockers.some(blocker => blocker !== "active_worker")) reason = "unsettled_action";
+        // A stale command is ended below by this close (flag on, « Terminés » only); every other disposition still waits for it.
+        if (blockers.some(blocker => blocker !== "active_worker" && !(cancelStaleCommands && blocker === "stale_command"))) reason = "unsettled_action";
         else if (blockers.includes("active_worker")) reason = "active_worker";
       }
       const guarded = !reason && underLock ? await underLock(tx, message!) : true;
@@ -284,9 +316,10 @@ async function applyExternalCompletion(raw: unknown, actorEmail: string, actor?:
       if (previous && savExternalDisposition(previous).view === input.disposition) { alreadyCompleted++; continue; }
       // A reverted batch is never silently re-applied on retry.
       if (events.some(event => event.entityId === requested.messageId && event.technicalMetadata.batchId === input.batchId)) { skipped.previously_applied_batch = (skipped.previously_applied_batch ?? 0) + 1; continue; }
+      const superseded = cancelStaleCommands ? await supersedeStaleHumanCommands(tx, message!.threadId, input.batchId) : 0;
       rows.push({ actorEmail: actorEmail.toLowerCase(), action: SAV_EXTERNAL_COMPLETION, entityType: "sav_message", entityId: message!.id,
         technicalMetadata: { version: 1, threadId: message!.threadId, batchId: input.batchId, receivedBefore: input.receivedBefore, reason: "processed_outside_studio", disposition: input.disposition,
-          ...manualOtherAudit(guarded) } });
+          ...manualOtherAudit(guarded), ...(superseded ? { supersededHumanCommands: superseded } : {}) } });
     }
     if (rows.length) {
       await tx.insert(auditLogs).values(rows);
