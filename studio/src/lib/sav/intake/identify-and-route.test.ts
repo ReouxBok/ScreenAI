@@ -114,6 +114,37 @@ describe("rule 2: a sender without a HubSpot contact gets the identification ema
     expect(plan.decision.disposition).toMatchObject({ kind: "ticket", target: { operation: "create", contactId: "102" } });
     expect(plan.steps.map(step => step.mutation)).not.toContain("send_identity_template");
   });
+  // Astra 30/11: the identification email only for a support request the model actually understood.
+  it("an empty body from an unknown sender: sender ticket, no identification email", async () => {
+    const f = fixture([]); delete f.contacts["101"]; f.policy.toValidate = zeroOn;
+    f.input.message.currentText = ""; f.input.conversation = read([f.input.message]);
+    expect((await f.run()).decision.disposition.kind).toBe("sender_ticket");
+  });
+  it("the model down for an unknown sender: sender ticket, no identification email", async () => {
+    const f = fixture(["support"]); delete f.contacts["101"]; f.policy.toValidate = zeroOn;
+    f.adapters.analyseMessage = async () => { throw Error("SAV_AI_TIMEOUT"); };
+    expect((await f.run()).decision.disposition.kind).toBe("sender_ticket");
+  });
+  it("a thanks from an unknown sender: sender ticket, no identification email", async () => {
+    const f = fixture(["acknowledgement"], route("acknowledgement")); delete f.contacts["101"]; f.policy.toValidate = zeroOn;
+    expect((await f.run()).decision.disposition.kind).toBe("sender_ticket");
+  });
+  it("a mixed routing class from an unknown sender: sender ticket, no identification email", async () => {
+    const f = fixture(["support"], route("mixed")); delete f.contacts["101"]; f.policy.toValidate = zeroOn;
+    expect((await f.run()).decision.disposition.kind).toBe("sender_ticket");
+  });
+  it("a reply to the identification email without an address: sender ticket, never a second identification email", async () => {
+    const f = fixture(["support"], route("support")); delete f.contacts["101"];
+    const initial = { ...f.input.message, id: otherMid, receivedAt: "2026-10-19T10:00:00.000Z" };
+    f.input.message.currentText = "C'est bien cette adresse, merci de regarder";
+    f.input.conversation = read([initial, f.input.message]);
+    f.input.previousIdentification = { messageId: otherMid, address: f.input.message.fromEmail, state: "confirmed" };
+    f.input.identificationContinuation = { initialMessageId: otherMid, confirmedEffectId: "30000000-0000-4000-8000-000000000001" };
+    f.policy.toValidate = zeroOn;
+    const plan = await f.run();
+    expect(plan.decision.disposition.kind).toBe("sender_ticket");
+    expect(plan.steps.map(step => step.mutation)).not.toContain("send_identity_template");
+  });
 });
 
 describe("rule 3: notification, noise and advertising keep the existing safe archive", () => {

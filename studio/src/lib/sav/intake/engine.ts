@@ -35,8 +35,8 @@ const observationTimeSchema = z.iso.datetime({ offset: true });
 const DAY = 86_400_000;
 /** 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE): the model's routing classes forwarded to a colleague, as V1's supervised outside kind (Sacha or Nathan, `routing-rules.ts`). */
 const ROUTED_KINDS = { lead_commercial: "commercial", candidature: "commercial", investisseur: "investor", partenariat: "partnership" } as const;
-/** Routing classes that never get the identification email (a colleague's mail, the archive, a sensitive subject). */
-const NO_IDENTIFICATION_ROUTING: readonly string[] = ["lead_commercial", "candidature", "investisseur", "partenariat", "demarchage", "notification_auto", "phishing", "finance", "cancellation"];
+/** Routing classes that never get the identification email (a colleague's mail, the archive, a sensitive subject, a mixed mail). */
+const NO_IDENTIFICATION_ROUTING: readonly string[] = ["lead_commercial", "candidature", "investisseur", "partenariat", "demarchage", "notification_auto", "phishing", "finance", "cancellation", "mixed"];
 
 /** Content binding, not a signature, dispatch authorization or idempotency store. */
 export function savIntakePlanFingerprint(plan: Pick<IntakePlan, "decision" | "noteText" | "newTicket" | "supervisedResource" | "candidateTicketIds" | "originalThreadId" | "originalRecipientEmails" | "referenceMode">): string {
@@ -617,9 +617,13 @@ export async function planSavIntake(
     const expectedHumanCandidates = input.humanResolution?.equivalentContactIds;
     if (expectedHumanCandidates?.some(id => !contacts.some(contact => contact.id === id))) return context("contact_ambiguous");
     if (!contacts.length) {
-      // 30/11: with SAV_INTAKE_IDENTIFY_AND_ROUTE a support request goes back to the identification email (every guard below kept). Finance,
-      // cancellation and a mail the routing names for a colleague or the archive keep the sender ticket.
-      if (zero && !(identifyAndRoute && classification === "support" && !NO_IDENTIFICATION_ROUTING.includes(analysis.routing?.class ?? "")))
+      // 30/11: with SAV_INTAKE_IDENTIFY_AND_ROUTE a support request the model understood (typed support request or support routing class) goes
+      // back to the identification email (every guard below kept). An unavailable understanding (empty body, model down), a thanks, finance,
+      // cancellation, a mixed mail and a mail the routing names for a colleague or the archive keep the sender ticket.
+      const identifiable = identifyAndRoute && Boolean(parsedAnalysis?.success) && !analysisUnavailable && classification === "support"
+        && (analysis.requests.some(request => request.kind === "support") || analysis.routing?.class === "support")
+        && !NO_IDENTIFICATION_ROUTING.includes(analysis.routing?.class ?? "");
+      if (zero && !identifiable)
         return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
       if (threadCommercial) return context("contact_lookup_incomplete", "request_scope_uncertain");
       // SAV-128: never an identification email in answer to a thank-you (the thread's ticket was identified before).
@@ -628,6 +632,8 @@ export async function planSavIntake(
       // Night V1 (D): never an automatic identification email to an address that declares it cannot receive replies
       // (RFC 3834 spirit). Nothing is discarded: a person qualifies the message (notification or real request).
       if (addressOrigin === "sender" && savIntakeNoReplyAddress(address)) return identityRefusal("classification_incomplete");
+      // 30/11 (flag on): a reply to the identification email that declares no address is never answered with the same email again.
+      if (identifyAndRoute && continuation && addressOrigin === "sender") return identityRefusal("contact_lookup_incomplete");
       const resource = addressOrigin === "sender" ? policy.resources.identification : policy.resources.registrationNotFound;
       if (!resource) return identityRefusal("private_resource_unavailable");
       savIntakePrivateResourceSchema.parse(resource);
