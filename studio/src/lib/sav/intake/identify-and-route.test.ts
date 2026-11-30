@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { planSavIntake } from "./engine";
 import { decideIntakeRouting, intakeRoutingPlanFacts, SAV_INTAKE_ROUTING_RECIPIENTS, type SavIntakeRoutingAnalysis } from "./routing-rules";
 import { savIntakeSafeArchiveFacts, savIntakeToValidatePolicy } from "./to-validate-rules";
+import { intakeRuntimeConfigurationHash } from "./runtime-contract";
 import type { EngineInput, EnginePolicy, IntakeAdapters, IntakeContact, IntakePlan, MessageAnalysis, ReadResult } from "./engine-types";
 
 const at = "2026-10-20T10:00:00.000Z";
@@ -129,6 +130,55 @@ describe("rule 3: notification, noise and advertising keep the existing safe arc
     const safeArchive = savIntakeSafeArchiveFacts({ plan: on, message: f.input.message, routing: model });
     expect(decideIntakeRouting({ messageId: mid, zeroToValidate: true, identifyAndRoute: true, model, plan: intakeRoutingPlanFacts(on), ...(safeArchive ? { safeArchive } : {}),
       thread: { conversationLength: 1, ticketId: null, humanContext: false, quotedReply: false, supportReply: false } })).toMatchObject({ action: "archive" });
+  });
+});
+
+describe("rule 3 bis: a high-confidence archive class whose support only came from V1's default is archived, never a ticket", () => {
+  const notification = { ...route("notification_auto"), customerSignal: false, customerSignalQuote: "Texte synthétique" };
+  /** The stored plan's routing decision, with the same safe-archive facts as the runtime. */
+  const archiveRouting = (plan: IntakePlan, message: EngineInput["message"], model: SavIntakeRoutingAnalysis) => {
+    const safeArchive = savIntakeSafeArchiveFacts({ plan, message, routing: model });
+    return decideIntakeRouting({ messageId: mid, analysisWaiting: plan.decision.disposition.kind === "collect_context" && plan.progress.kind !== "human_choice",
+      zeroToValidate: true, identifyAndRoute: true, model, plan: intakeRoutingPlanFacts(plan), ...(safeArchive ? { safeArchive } : {}),
+      thread: { conversationLength: 1, ticketId: null, humanContext: false, quotedReply: false, supportReply: false } });
+  };
+  it.each([[["unknown"]], [["other"]], [["acknowledgement"]], [[]]] as const)("notification_auto high, typed %j, nature request: archived (flag on), ticket (flag off)", async kinds => {
+    const f = fixture([...kinds], notification); delete f.contacts["101"];
+    f.analysis.nature = "request";
+    const off = await f.run();
+    expect(off.decision.disposition.kind).toBe("sender_ticket");
+    f.policy.toValidate = zeroOn;
+    const plan = await f.run();
+    expect(plan.decision.disposition.kind).toBe("collect_context");
+    expect(plan.steps).toEqual([]);
+    expect(plan.newTicket).toBeUndefined();
+    expect(plan.noteText).toBeNull();
+    expect(plan.decision.requests.every(request => request.kind === "other")).toBe(true);
+    expect(archiveRouting(plan, f.input.message, notification)).toMatchObject({ action: "archive", class: "notification_auto" });
+  });
+  it("keeps every safe-archive guard: a customer signal, a known sender or a medium confidence keep today's ticket", async () => {
+    const signal = fixture(["unknown"], { ...notification, customerSignal: true }); delete signal.contacts["101"]; signal.policy.toValidate = zeroOn;
+    expect((await signal.run()).decision.disposition.kind).not.toBe("collect_context");
+    const known = fixture(["unknown"], notification); known.policy.toValidate = zeroOn;
+    expect((await known.run()).decision.disposition.kind).toBe("ticket");
+    const medium = fixture(["unknown"], { ...notification, confidence: "medium" }); delete medium.contacts["101"]; medium.policy.toValidate = zeroOn;
+    expect((await medium.run()).decision.disposition.kind).not.toBe("collect_context");
+  });
+  it("a real typed support request keeps its ticket whatever the archive class", async () => {
+    const f = fixture(["support"], notification);
+    f.policy.toValidate = zeroOn;
+    const plan = await f.run();
+    expect(plan.decision.disposition.kind).toBe("ticket");
+    expect(routingOf(plan, notification)).toMatchObject({ action: "keep", reason: "support_request" });
+  });
+});
+
+describe("launch configuration", () => {
+  it("the switch does not change the runtime configuration hash (V1 continuity unaffected)", () => {
+    const pins = { mailboxId: "30000000-0000-4000-8000-000000000001", receivedAfter: "2026-11-30T00:00:00.000Z", createdAfter: "2026-11-30T00:00:00.000Z",
+      expiresAt: "2026-12-01T00:00:00.000Z", codeRevision: "a".repeat(40), policyHash: "b".repeat(64), resourcesHash: "c".repeat(64), maxNanoUsd: 1, maxCalls: 1 };
+    const env = { SAV_INTAKE_ZERO_TO_VALIDATE: "on", SAV_INTAKE_ROUTING_MODE: "live" };
+    expect(intakeRuntimeConfigurationHash(pins, { ...env, SAV_INTAKE_IDENTIFY_AND_ROUTE: "on" })).toBe(intakeRuntimeConfigurationHash(pins, env));
   });
 });
 

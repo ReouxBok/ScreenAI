@@ -9,6 +9,7 @@ import { SAV_ACK_TICKET_NOTE_VERSION, savAckTicketNote, type SavAckTicketOutcome
 import { savEvidenceContains } from "../evidence-text";
 import { savIntakeAccountConflict, savIntakeDeclaredAccount } from "./registration-declaration";
 import { intakeCrmTransientFailure } from "./read-recovery";
+import { SAV_INTAKE_ROUTING_ARCHIVED } from "./routing-rules";
 import { savIntakeDecideTicketChoice, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
 import {
   intakeMessageSchema, intakeContactSchema, intakeAssociationSchema, intakeTicketSchema, intakeHistorySchema,
@@ -444,12 +445,18 @@ export async function planSavIntake(
       }
       threadAckViaTicket = threadAck && Boolean(policy.acknowledgementTicket?.ticketId);
     }
+    // 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE): an archive class with high confidence and no typed support/finance/cancellation request (only V1's
+    // default would make it support) is offered to the existing safe archive; every check of `savIntakeSafeArchiveRefusal` still decides.
+    const archiveByModel = identifyAndRoute && analysis.routing?.confidence === "high" && SAV_INTAKE_ROUTING_ARCHIVED.includes(analysis.routing.class)
+      && requests.every(request => ["other", "unknown", "acknowledgement"].includes(request.kind));
+    const archiveRequests = archiveByModel ? requests.map(request => ({ ...request, kind: "other" as const })) : requests;
     if (zero && toValidate?.liveRouting && conversation.length === 1 && !supportThread && !policy.quotedTeamReply
-      && analysis.nature !== "request" && requests.every(request => request.kind === "other") && analysis.routing) {
-      const reason = toValidate.deliveryReport ? "history_incomplete" : requests.length ? "other_rule_not_applicable" : "classification_incomplete";
-      const facts = savIntakeSafeArchiveFacts({ plan: { decision: { requests, disposition: { kind: "collect_context", reasons: [reason] } },
+      && (archiveByModel || analysis.nature !== "request") && archiveRequests.every(request => request.kind === "other") && analysis.routing) {
+      const reason = toValidate.deliveryReport ? "history_incomplete" : archiveRequests.length ? "other_rule_not_applicable" : "classification_incomplete";
+      const facts = savIntakeSafeArchiveFacts({ plan: { decision: { requests: archiveRequests, disposition: { kind: "collect_context", reasons: [reason] } },
         senderContact: await lookupSender() }, message: { ...message, subject: toValidate.sourceSubject }, routing: analysis.routing, deliveryReport: toValidate.deliveryReport });
       if (facts && !savIntakeSafeArchiveRefusal({ model: analysis.routing, safeArchive: facts })) {
+        if (archiveByModel && archiveRequests.length) { requests = archiveRequests; classification = "other"; }
         const plan = context(reason);
         return { ...plan, progress: { kind: "processing", phase: "decision", view: null } };
       }
