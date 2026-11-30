@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart-autonomy";
 import { normalizeSavEvidenceText, savEvidenceContains } from "../../evidence-text";
 import type { SmartCheckCode, SmartDecision, SmartReading } from "./smart-contract";
 
@@ -49,7 +50,7 @@ export const smartMemoryFromThread = (thread: ReadonlyArray<Readonly<{ from: "cu
 /** `SAV_V2_SMART_MAX_EXCHANGES`: 4 or 5, anything else is the default 5. */
 export function smartMaxExchanges(env: Readonly<Record<string, string | undefined>>): number {
   const raw = env[SAV_SMART_MAX_EXCHANGES_ENV];
-  return raw === "4" || raw === "5" ? Number(raw) : SAV_SMART_DEFAULT_MAX_EXCHANGES;
+  return raw === "4" || raw === "5" ? Number(raw) : smartAutonomyEnabled(env) ? 8 : SAV_SMART_DEFAULT_MAX_EXCHANGES;
 }
 
 const words = (value: string) => new Set(normalizeSavEvidenceText(value).split(/[^\p{L}\p{N}]+/u).filter(word => word.length > 3));

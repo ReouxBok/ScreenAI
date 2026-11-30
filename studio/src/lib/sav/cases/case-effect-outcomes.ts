@@ -48,7 +48,7 @@ async function cas<T>(step: () => Promise<T>): Promise<T> {
  * version throws and rolls the caller's whole transaction back; a retry in another transaction would be a partial commit). Without it the behaviour is the historical one:
  * each step in its own transaction with a bounded compare-and-set retry. Returned refusals ("already recorded", owner, J2 refusal) are the caller's to judge.
  */
-export async function recordConfirmedCaseReply(input: ConfirmedReply, options: Readonly<{ tx?: CaseTx; contextualJ2?: boolean }> = {}): Promise<ConfirmedReplyOutcome> {
+export async function recordConfirmedCaseReply(input: ConfirmedReply, options: Readonly<{ tx?: CaseTx; contextualJ2?: boolean; outboundOnly?: boolean }> = {}): Promise<ConfirmedReplyOutcome> {
   const { proposal } = input, { tx } = options;
   const step = <T>(run: () => Promise<T>): Promise<T> => tx ? run() : cas(run);
   const sentAt = input.sentAt.toISOString();
@@ -61,6 +61,7 @@ export async function recordConfirmedCaseReply(input: ConfirmedReply, options: R
       ...(proposal.purpose === "answer" && proposal.procedures?.length === 1 ? { trialRecipient: trialRecipientBinding(proposal.caseId, proposal.recipient) } : {}) },
   }, tx));
   const event = appended.appended ? "appended" : "already_recorded";
+  if (options.outboundOnly) return { event, question: "not_applicable", j2: "not_applicable" };
   let trials: ConfirmedReplyOutcome["trials"];
   if (proposal.purpose !== "question") {
     const procedures = proposal.purpose === "answer" ? proposal.procedures ?? [] : [];

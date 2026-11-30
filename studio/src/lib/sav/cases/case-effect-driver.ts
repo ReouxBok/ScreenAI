@@ -3,11 +3,13 @@
 // where the parent row lives, what is checked before every marker, what is recorded once the reply is confirmed — and never sends, marks,
 // acknowledges or verifies anything itself. Not wired to any route, cron or action: OFF until `SAV_CASE_EFFECTS=supervised` AND a person approved a payload.
 import "server-only";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
+import { finalizeSmartTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
 import { closeAfterConfirmedJ2 } from "./j2-confirmed-closure";
 import { isTerminalReply, smartCloseEnabled, terminalReplyEnabled } from "./case-terminal-reply";
 import { j2AutoGate } from "./j2-auto-reminder";
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNull, lte, notLike, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, ne, notLike, or } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCases, savIntakeEffects } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
@@ -17,8 +19,9 @@ import { confirmExecutionEffect, deferExecutionEffect, executionJournal, type Ex
 import type { PassDriver, VerificationSettlement } from "../intake/executor";
 import type { Effect, EffectAck, EffectIntent, Execution, ExecutionPayload } from "../intake/execution-types";
 import { savV2QualificationCaseAllowed } from "./qualification-scope";
+import { customerNoticeWithTeamState } from "./case-customer-notice-store";
 import { HANDOFF_NOTICE_KEY_PREFIX } from "./case-handoff-notice";
-import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, buildReplySendIntent, type CaseNoteCreateIntent } from "./case-effect-intents";
+import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, buildReplySendIntent, type CaseNoteCreateIntent, type CaseReplySendIntent } from "./case-effect-intents";
 import { recordConfirmedCaseReply } from "./case-effect-outcomes";
 import { enqueueCaseTicketStage } from "./case-ticket-stage-queue";
 import { recordCaseComponentOutcome } from "./case-component-outcome";
@@ -89,6 +92,7 @@ const projectionBlockedByPause = (intake: SavAgentPauseState, v2: SavAgentPauseS
 async function commitReceipt(
   lease: ExecutionLease, proposal: CaseEffectPayload["proposal"], seen: Effect[], deps: CaseEffectRecoveryDriverDeps,
   conclude: (tx: ExecutionTx, reply: Effect) => Promise<void>,
+  smartReply?: SmartReplyObligation,
 ): Promise<Effect> {
   const key = caseReplyKey(proposal.caseId, proposal.triggerEventId);
   const before = seen.find(effect => effect.businessKey === key);
@@ -106,26 +110,32 @@ async function commitReceipt(
       const ack = reply && ackOf(reply);
       if (!owned.row.threadId) return fault("THREAD_REQUIRED");
       if (!reply || reply.businessKey !== key || reply.state !== "confirmed" || reply.ackCiphertext !== before.ackCiphertext || !reply.dispatchedAt || !ack?.id || !ack.threadId) return fault("RECEIPT_CHANGED");
-      if (locked.owner !== "agent" && !(proposal.purpose === "handoff" && (await readCaseReplyFacts(tx, proposal, currentPolicyRevision, { lockCase: true })).owner === "agent")) throw new ReceiptOwnerChanged();
+      if (smartReply?.transfer && (effectIntent(reply) as CaseReplySendIntent).caseEffect?.smartTransferHash !== smartReplyTransferHash(smartReply))
+        return fault("RECEIPT_SMART_TRANSFER_CHANGED");
+      if (locked.owner !== "agent" && !smartReply?.transfer && !(proposal.purpose === "handoff" && (smartReply || (await readCaseReplyFacts(tx, proposal, currentPolicyRevision, { lockCase: true, env: env() })).owner === "agent"))) throw new ReceiptOwnerChanged();
       if (projectionBlockedByPause(await readSavAgentPause(tx, "intake"), await readSavAgentPause(tx, "v2"))) return fault("RECEIPT_HELD_BY_PAUSE");
       // The J2 counts from the mail's real send time (Gmail's own date, verified within a window of the marker); without it, from the marker.
       const verified = typeof ack.sentAt === "string" ? new Date(ack.sentAt) : null;
       const sentAt = verified && Number.isFinite(verified.getTime()) && verified.getTime() >= reply.dispatchedAt.getTime() - 60_000 && verified.getTime() <= reply.dispatchedAt.getTime() + 600_000 ? verified : reply.dispatchedAt;
-      const outcome = await recordConfirmedCaseReply({ proposal, effectId: reply.id, gmailMessageId: ack.id, gmailThreadId: ack.threadId, sentAt, currentPolicyRevision }, { tx, contextualJ2: env().SAV_V2_J2_CONTEXTUAL === "on" });
+      const receipt = { proposal, effectId: reply.id, gmailMessageId: ack.id, gmailThreadId: ack.threadId, sentAt, currentPolicyRevision };
+      const outcome = smartReply?.transfer
+        ? await recordConfirmedCaseReply(receipt, { tx, outboundOnly: true })
+        : await recordConfirmedCaseReply(receipt, { tx, contextualJ2: env().SAV_V2_J2_CONTEXTUAL === "on" });
       if (typeof outcome.question === "object" || typeof outcome.trials === "object") throw new ReceiptOwnerChanged();
       if (typeof outcome.j2 === "object" && outcome.j2.refused !== "inbound_after_question") return fault(`RECEIPT_J2_${outcome.j2.refused.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`);
       if (owned.leaseUntil <= new Date()) return fault("LEASE_LOST");
       // « Waiting for the customer » (OFF unless `SAV_V2_TICKET_STAGES=on`): queued in THIS transaction, from the same locked case and the reply's own policy, so a confirmed reply
       // and its ticket state are born together and a replay or a recovery finds the same execution. Its own pass moves the ticket; nothing is sent from here.
       const closure = await closeAfterConfirmedJ2(tx, proposal, key, sentAt, env());
-      if (!isTerminalReply(proposal.purpose) && (closure || proposal.purpose !== "reminder" || env().SAV_V2_J2_CONTEXTUAL !== "on")) {
+      const transferred = await finalizeSmartTransfer(tx, proposal, smartReply, true);
+      if (!transferred && !isTerminalReply(proposal.purpose) && (closure || proposal.purpose !== "reminder" || env().SAV_V2_J2_CONTEXTUAL !== "on")) {
         const stage = await enqueueCaseTicketStage(tx, { snapshot: closure?.snapshot ?? locked, trigger: closure?.trigger ?? { kind: "reply_confirmed", replyKey: key, sentAt: sentAt.toISOString() }, policy: { id: owned.row.policyId, hash: owned.row.policyHash }, env, threadId: owned.row.threadId });
         await recordCaseComponentOutcome(tx, lease.row.id, "status", stage.ok ? { state: "queued", executionId: stage.executionId } : { state: stage.reason === "stages_disabled" ? "skipped" : "blocked", reason: stage.reason });
       }
       // SAV-92 (Ugo 17/11): the hand-over reply is confirmed, so the ticket may now go back to the team (« Nouveau », no owner), queued in THIS transaction under the reply's
       // policy. Only under `SAV_V2_HANDOFF_STAGE=on` (off: nothing is read or written here); the same key as the sweep's, so the hand-over is moved once.
-      if (proposal.purpose === "handoff" && caseHandoffStageEnabled(env()))
-        await enqueueCaseHandoffStage(tx, { snapshot: locked, policy: { id: owned.row.policyId, hash: owned.row.policyHash }, env, threadId: owned.row.threadId });
+      if ((transferred || proposal.purpose === "handoff") && caseHandoffStageEnabled(env()))
+        await enqueueCaseHandoffStage(tx, { snapshot: transferred ?? locked, policy: { id: owned.row.policyId, hash: owned.row.policyHash }, env, threadId: owned.row.threadId });
       await conclude(tx, reply);
       return reply;
     });
@@ -202,8 +212,14 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
   async function eligibility(tx: ExecutionTx, lease: ExecutionLease, phase: Phase, policyRevision: string | null, pauses: readonly [SavAgentPauseState, SavAgentPauseState]) {
     const payload = payloads.get(lease)!;
     const { proposal } = payload;
+    if (phase === "reply" && payload.smartReply?.transfer && !smartAutonomyEnabled(deps.env())) return fault("CANCELLED_SMART_AUTONOMY_OFF");
     if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
-    const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()) });
+    const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
+    if (phase === "reply" && (payload.smartReply || proposal.purpose === "handoff")) {
+      const manual = await customerNoticeWithTeamState(tx, proposal.caseId, proposal.triggerEventId);
+      if (manual === "confirmed") return fault("CANCELLED_CUSTOMER_NOTICE_WITH_TEAM");
+      if (manual) return fault("HOLD_CUSTOMER_NOTICE_WITH_TEAM");
+    }
     // SAV-123: the reminder's gate reads the case's admission (a smart case is gated by the smart switches and block, any other by the Access block).
     if (phase === "reply" && proposal.purpose === "reminder") {
       const blocked = await j2AutoGate(deps.env(), tx, facts.admissionRecord as Parameters<typeof j2AutoGate>[2]);
@@ -420,7 +436,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
         // Planning a reply that has no ledger row yet: the approval is read from the stored validation (the marker's own transaction re-reads it under lock).
         const { check, approval } = await requireDb().transaction(tx => durableApproval(tx, lease, payload));
         if (check !== "ok" || !approval) return fault(`CANCELLED_${check.toUpperCase()}`);
-        return buildReplySendIntent(proposal, approval, context);
+        return buildReplySendIntent(proposal, approval, context, smartReplyTransferHash(payload.smartReply));
       }
       if (!note) return null;
       const createKey = caseNoteKey(proposal.caseId, note.interactionId), associateKey = caseNoteAssociationKey(proposal.caseId, note.interactionId);
@@ -440,7 +456,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
           if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return skipNote(lease, "mutation_not_granted");
           // Review (16/11): the receipt and the ticket stage are recorded FIRST (the same idempotent transaction the end of the pass commits again), so the note's
           // ticket sentence is resolved from the confirmed stage below. The execution stays running.
-          await commitReceipt(lease, proposal, effects, deps, async () => {});
+          await commitReceipt(lease, proposal, effects, deps, async () => {}, payload.smartReply);
         }
         const [row] = await requireDb().select({ ticketId: savCases.ticketId }).from(savCases).where(eq(savCases.id, proposal.caseId));
         if (!row) return fault("CASE_MISSING");
@@ -490,7 +506,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
         await tx.update(savCaseEffectExecutions).set({ state: "confirmed", leaseToken: null, leaseUntil: null, reason: null, updatedAt: new Date() })
           .where(and(eq(savCaseEffectExecutions.id, lease.row.id), eq(savCaseEffectExecutions.leaseToken, lease.token)));
         await executionJournal(tx, lease.row.id, "execution_confirmed", { replyEffectId: reply.id });
-      });
+      }, payload.smartReply);
     },
     async end(lease, state, reason) {
       await requireDb().transaction(async tx => {
@@ -499,6 +515,19 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
         const [row] = await tx.update(savCaseEffectExecutions).set({
           state: cancelled ? "refused" : state, reason: reason.slice(0, 200), leaseToken: null, leaseUntil: null, updatedAt: new Date(),
         }).where(and(eq(savCaseEffectExecutions.id, lease.row.id), eq(savCaseEffectExecutions.leaseToken, lease.token))).returning({ id: savCaseEffectExecutions.id });
+        if (row && cancelled) {
+          const payload = payloads.get(lease);
+          if (payload?.smartReply) {
+            const { proposal } = payload;
+            const [engaged] = await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(and(
+              eq(savIntakeEffects.businessKey, caseReplyKey(proposal.caseId, proposal.triggerEventId)), ne(savIntakeEffects.state, "planned"),
+            )).limit(1);
+            if (!engaged) {
+              await lockCaseForWrite(tx, proposal.caseId);
+              await finalizeSmartTransfer(tx, proposal, payload.smartReply, false, reason.endsWith("_OWNER_HUMAN"));
+            }
+          }
+        }
         await executionJournal(tx, lease.row.id, row ? (cancelled ? "case_effect_cancelled" : "pass_waiting") : "obsolete_pass", { state, reason });
       });
     },
@@ -524,6 +553,11 @@ export async function ownerBeforeClaim(executionId: string, port: CaseTicketOwne
     if (engaged.length) return false;
     await tx.update(savCaseEffectExecutions).set({ state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN", leaseToken: null, leaseUntil: null, updatedAt: new Date() })
       .where(eq(savCaseEffectExecutions.id, executionId));
+    const payload = payloadOf(row);
+    if (payload.smartReply) {
+      await lockCaseForWrite(tx, payload.proposal.caseId);
+      await finalizeSmartTransfer(tx, payload.proposal, payload.smartReply, false, true);
+    }
     await executionJournal(tx, executionId, "case_effect_cancelled", { state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN", beforeClaim: true });
     return true;
   });
@@ -603,7 +637,7 @@ export function createCaseEffectRecoveryDriver(deps: CaseEffectRecoveryDriverDep
     async preflight(_lease, _options, intent) { if (intent) noDispatch(); },
     async live(_lease, _options, permission) { if (permission) noDispatch(); },
     async finish(lease, effects) {
-      const { proposal, note } = payloads.get(lease)!;
+      const { proposal, note, smartReply } = payloads.get(lease)!;
       const engaged = effects.some(effect => (ENGAGED as readonly string[]).includes(effect.state));
       if (!confirmedKey(effects, caseReplyKey(proposal.caseId, proposal.triggerEventId)))
         return end(lease, engaged ? "uncertain" : "waiting", engaged ? "SAV_CASE_EFFECT_RECOVERY_NOT_DUE" : "SAV_CASE_EFFECT_RECOVERY_NOTHING_TO_VERIFY");
@@ -619,7 +653,7 @@ export function createCaseEffectRecoveryDriver(deps: CaseEffectRecoveryDriverDep
         await tx.update(savCaseEffectExecutions).set({ state, reason: CASE_RECOVERY_NOTE_PENDING, leaseToken: null, leaseUntil: null, updatedAt: new Date() })
           .where(and(eq(savCaseEffectExecutions.id, lease.row.id), eq(savCaseEffectExecutions.leaseToken, lease.token)));
         await executionJournal(tx, lease.row.id, "pass_waiting", { state, reason: CASE_RECOVERY_NOTE_PENDING });
-      });
+      }, smartReply);
       return;
     },
     end,

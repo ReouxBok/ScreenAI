@@ -1,3 +1,5 @@
+import { smartAutonomyEnabled, smartSensitiveParts } from "./smart/smart-autonomy";
+import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
 import { smartCloseEnabled } from "./case-terminal-reply";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { hasMultiQuestionWait } from "./case-question-followup";
@@ -14,7 +16,7 @@ import { readCaseBlockHold } from "./case-block-hold";
 import { readCaseTeamPartWait } from "./case-team-part-wait";
 import { caseAdmissionStatus, caseRequestFamilyProven, decideCaseAdmission, type CaseAdmissionInput } from "./admission-policy";
 import {
-  SAV_CASE_ADMISSION_TEAM_REASONS, SAV_SMART_NO_THREAD_WAIT, isSmartSupportProvenance, SAV_CASE_CONTRACT_REVISION, SAV_CASE_DEDUPE_PATTERNS, SAV_CASE_EVENT_DIRECTIONS, SAV_CASE_EVENT_KIND_DIRECTIONS, SAV_CASE_OWNER_TRANSITIONS, SAV_CASE_OWNERS,
+  SAV_CASE_ADMISSION_TEAM_REASONS, SAV_SMART_ENTRY_ADMISSION, SAV_SMART_NO_THREAD_WAIT, isSmartSupportProvenance, SAV_CASE_CONTRACT_REVISION, SAV_CASE_DEDUPE_PATTERNS, SAV_CASE_EVENT_DIRECTIONS, SAV_CASE_EVENT_KIND_DIRECTIONS, SAV_CASE_OWNER_TRANSITIONS, SAV_CASE_OWNERS,
   SAV_CASE_CONTRACT_UPGRADES, SAV_CASE_INBOUND_SETTLE_SECONDS, SAV_CASE_PHASES, SAV_CASE_SENSITIVITIES, SAV_CASE_TIMER_CANCEL_REASONS, SAV_CASE_TIMER_STATES, caseAdmissionQualificationSchema, caseBodySchema, caseDedupeKey,
   SAV_CASE_ATTACHMENT_REF, SAV_CASE_AWAITING_V2_ATTRIBUTION, SAV_CASE_CRM_CHANGES, caseAttributionProofSchema, caseAwaitsV2Attribution, SAV_CASE_HOLDS_KEEPING_TIMERS, SAV_CASE_OPEN_REQUESTS_MAX, SAV_CASE_RETIRED_TRANSITIONS, SAV_CASE_SENSITIVE_FAMILIES, caseEventIsAdmissionInput, caseObservationSchema, caseOwnerAllowsPhase, caseSensitivityForFamily, caseTimerKey, emptyCaseBody, sourceRefSchema,
   type CaseActor, type CaseAdmissionDecision, type CaseAdmissionQualification, type CaseAdmissionRecord, type CaseBody, type CaseClaim, type CaseClaimRefusal, type CaseEvent,
@@ -25,7 +27,7 @@ import {
 import { trialsOnCustomerReturn } from "./case-trial-return";
 import { caseQualificationPrecheck } from "./qualification-diagnostic";
 import { savV2NewThreadEnabled } from "./threadless-config";
-import { appTicketSmartFirstMail } from "./app-tickets-config";
+import { threadlessSmartFirstMail } from "./app-tickets-config";
 import type { ThreadlessTicketEvent, ThreadlessTicketSource } from "./threadless-source";
 
 type Db = ReturnType<typeof requireDb>;
@@ -174,7 +176,8 @@ type CaseUpdate = Partial<typeof savCases.$inferInsert>;
 async function recordAdmission(tx: CaseTx, row: CaseRow, decision: CaseAdmissionDecision, qualification: CaseAdmissionQualification, sourceRef: SourceRef, extra: CaseUpdate = {}) {
   const appended = await appendLocked(tx, row, validEvent({
     kind: "admission_decided", dedupeKey: caseDedupeKey.admission(row.version + 1, decision.policyRevision), sourceRef,
-    detail: { target: decision.target, reasons: decision.reasons, policyRevision: decision.policyRevision },
+    detail: { target: decision.target, reasons: decision.reasons, policyRevision: decision.policyRevision,
+      ...(smartAutonomyEnabled(process.env) && decision.admission === SAV_SMART_ENTRY_ADMISSION ? { smartRequestQualifications: qualification.requests } : {}) },
   }));
   if (!appended.appended) throw new CaseVersionStaleError(row.version);
   const recordedAt = new Date();
@@ -255,6 +258,17 @@ async function openRequestsLocked(tx: CaseTx, row: CaseRow, opens: CaseOpenedReq
   return next;
 }
 
+/** The task is an actionable, encrypted outbox item for the existing team notice worker. */
+async function appendTeamTaskLocked(tx: CaseTx, row: CaseRow, sourceRef: SourceRef, task: SmartTeamTask) {
+  return (await appendLocked(tx, row, validEvent({
+    kind: "observation_recorded", dedupeKey: smartTeamTaskKey(task), sourceRef, detail: { smartTeamTask: task },
+  }))).row;
+}
+
+export async function recordSmartTeamTask(tx: CaseTx, caseId: string, task: SmartTeamTask, sourceRef: SourceRef) {
+  return toSnapshot(await appendTeamTaskLocked(tx, await lockedCase(tx, caseId), sourceRef, task));
+}
+
 /** V1's intent hash (`intakeRuntimeHash`), restated here: the case store never imports the intake
  * runtime, which pulls the HubSpot readers. The V1 chain test proves both agree on a real effect. */
 export const v1IntentHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -302,7 +316,7 @@ async function attributeLocked(tx: CaseTx, row: CaseRow, proof: CaseAttributionP
   const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(proof.kind === "hubspot_owner_read" ? `v2-attribution.owner-read.${proof.messageId}` : `v2-attribution.${proof.effectId}`), sourceRef });
   const [done] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, row.id), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
   const current = toSnapshot(row);
-  if (done || !caseAwaitsV2Attribution(current) || current.sensitivity !== "none" || current.body.openRequests.length >= SAV_CASE_OPEN_REQUESTS_MAX) return row;
+  if (done || !caseAwaitsV2Attribution(current) || (current.sensitivity !== "none" && !(smartAutonomyEnabled(process.env) && smartSensitiveParts(current))) || current.body.openRequests.length >= SAV_CASE_OPEN_REQUESTS_MAX) return row;
   const decision = decideCaseAdmission({ policy: admission.policy, qualification: admission.qualification, caseSensitivity: current.sensitivity });
   if (decision.target !== "agent" || !await attributionProven(tx, proof, current.ticketId)) return row;
   const moved = await recordAdmission(tx, row, decision, admission.qualification, sourceRef, {
@@ -366,12 +380,29 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
       }).returning();
     }
     const appended = await appendLocked(tx, row!, event, input.threadId);
+    const autonomy = smartAutonomyEnabled(process.env) && process.env.SAV_V2_ENTRY_SMART === "on";
     let reevaluate = appended.appended;
     if (reevaluate && !created && input.admissionMode === "exclusions_only") {
       const decision = decideCaseAdmission({ policy: input.admission.policy, qualification, caseSensitivity: toSnapshot(appended.row).sensitivity });
-      reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!);
+      reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!) || autonomy && decision.reasons[0] === "admitted_smart_mixed";
     }
     row = reevaluate ? await applyAdmission(tx, appended.row, { ...input.admission, qualification }, event.sourceRef) : appended.row;
+    if (autonomy && appended.appended && event.kind === "inbound_confirmed") {
+      let hasSensitive = false;
+      for (const request of input.opens ?? []) {
+        const family = openedFamily(request.id, qualification, input.admission.policy);
+        const sensitive = SAV_CASE_SENSITIVE_FAMILIES.find(value => value === family);
+        if (!sensitive) continue;
+        hasSensitive = true;
+        row = await appendTeamTaskLocked(tx, row, event.sourceRef, {
+          kind: "sensitive_request", requestId: request.id, family: sensitive, need: request.subject?.status === "available" ? request.subject.text : request.summary,
+        });
+      }
+      if (hasSensitive && toSnapshot(row).admission?.target !== "agent")
+        row = await appendTeamTaskLocked(tx, row, event.sourceRef, {
+          kind: "customer_notice", inputKey: event.dedupeKey, need: "Prévenir le client par e-mail que l'équipe reprend sa demande.",
+        });
+    }
     if (appended.appended && input.opens?.length) row = await openRequestsLocked(tx, row, input.opens, { ...input.admission, qualification }, event);
     if (input.attribution && input.attribution !== "pending") row = await attributeLocked(tx, row, proof!, { ...input.admission, qualification }, event.sourceRef, input.attributionPhase);
     return { case: toSnapshot(row), created, appended: appended.appended };
@@ -407,7 +438,7 @@ export async function openCaseFromHubspotTicket(input: ThreadlessCaseStart): Pro
   // SAV-123 (N8): a ticket the smart entry admitted with no mail thread is not answered by the agent (the first mail of a ticket is the Access pilot's, not the
   // smart brain's, limit RAPPORT_N8): its case is born with the team (`smart_no_thread`), and the existing hand-over stage gives the ticket back.
   // SAV-138 (Ugo 25/11): an app ticket this path assigned (its key's marker), mode `live`: the smart brain writes its first mail, the case is born with the agent.
-  const smartFirstMail = appTicketSmartFirstMail(env, input.ownerTransitionKey);
+  const smartFirstMail = threadlessSmartFirstMail(env, input.ownerTransitionKey);
   const waitReason = input.waitReason ?? (!smartFirstMail && admission?.qualification.requests.some(request => isSmartSupportProvenance(request.provenance)) ? SAV_SMART_NO_THREAD_WAIT : undefined);
   const detail = threadlessTicketEventSchema.parse({ source: input.source, ownerTransitionKey: input.ownerTransitionKey,
     observedAt: input.observedAt, ...(waitReason ? { waitReason } : {}) });
@@ -439,6 +470,13 @@ export async function openCaseFromHubspotTicket(input: ThreadlessCaseStart): Pro
         source: { kind: source.kind, revision: source.revision }, sourceCiphertext: encryptSavPayload(detail), crmChange: "owner_changed",
       } });
     const { row: versioned } = await appendLocked(tx, row!, event);
+    if (owner === "human" && smartAutonomyEnabled(env) && detail.waitReason === "sensitive_request") {
+      const stored = await readCaseThreadlessSource(tx, versioned.id);
+      const tasked = await appendTeamTaskLocked(tx, versioned, sourceRef, {
+        kind: "customer_notice", inputKey: `ticket:${stored!.eventId}`, need: "Prévenir le client par e-mail que l'équipe reprend sa demande.",
+      });
+      return { status: "created", case: toSnapshot(tasked) };
+    }
     if (owner === "human" || !admission || !input.request) return { status: "created", case: toSnapshot(versioned) };
     const admitted = await applyAdmission(tx, versioned, admission, sourceRef);
     const opened = await openRequestsLocked(tx, admitted, [input.request], admission, event);
@@ -625,6 +663,8 @@ async function waitKeptThroughHold(tx: CaseTx, current: CaseSnapshot) {
 export async function transitionCaseOwner(input: {
   caseId: string; expectedVersion: number; transition: CaseOwnerTransition; actor: CaseActor; commandKey: string; reason: string;
   to?: "agent" | "human"; sourceRef?: SourceRef;
+  smartTransfer?: NonNullable<NonNullable<CaseBody["handoff"]>["smartTransfer"]>;
+  handedRequestIds?: readonly string[];
   /** Required to give the case to the agent: re-evaluated under the same lock and CAS. */
   admission?: CaseAdmissionInput;
 }, tx?: CaseTx) {
@@ -646,7 +686,15 @@ export async function transitionCaseOwner(input: {
     let target = transitionTarget(input.transition, current, input.to);
     if (input.transition === "hold_release" && target.owner === "agent" && await waitKeptThroughHold(tx, current)) target = { owner: "agent", phase: current.phase };
     const body = { ...current.body };
-    if (input.transition === "handoff") body.handoff = { reason: input.reason };
+    if (input.transition === "handoff") {
+      body.handoff = { reason: input.reason };
+      if (input.smartTransfer && input.actor.type === "agent") {
+        body.handoff.smartTransfer = input.smartTransfer;
+        body.waiting = null;
+        const handed = new Set(input.handedRequestIds ?? []);
+        body.openRequests = body.openRequests.map(row => handed.has(row.id) && row.status === "open" ? { ...row, status: "handed_off" } : row);
+      }
+    }
     if (input.transition === "human_takeover") body.handoff = { ...(body.handoff ?? { reason: input.reason }), humanSince: new Date().toISOString() };
     if (target.owner === "agent") body.handoff = null;
     const moves: CaseUpdate = { owner: target.owner, phase: target.phase, payloadCiphertext: encryptSavPayload(parseBody(body)), updatedAt: new Date(), ...(target.owner === "agent" ? {} : NO_CLAIM) };
@@ -867,13 +915,13 @@ export async function readCaseByTicket(ticketId: string, tx?: CaseTx) {
 }
 /** Without options the whole journal (short cases); a long case is read by pages of at most
  * 500 events after a known version, so no reader has to decrypt everything each time. */
-export async function listCaseEvents(caseId: string, page?: { afterVersion?: number; limit?: number }): Promise<CaseEvent[]> {
+export async function listCaseEvents(caseId: string, page?: { afterVersion?: number; limit?: number }, tx?: Pick<CaseTx, "select">): Promise<CaseEvent[]> {
   if (!UUID.test(caseId)) return [];
   const limit = page?.limit ?? (page ? 500 : undefined);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) fault("PAGE_INVALID");
   const afterVersion = page?.afterVersion ?? 0;
   if (!Number.isInteger(afterVersion) || afterVersion < 0) fault("PAGE_INVALID");
-  const query = requireDb().select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, afterVersion))).orderBy(asc(savCaseEvents.caseVersion));
+  const query = (tx ?? requireDb()).select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, afterVersion))).orderBy(asc(savCaseEvents.caseVersion));
   const rows = limit === undefined ? await query : await query.limit(limit);
   return rows.map(row => {
     const payload = decryptSavPayload<{ sourceRef: SourceRef; detail: Record<string, unknown> | null }>(row.payloadCiphertext);

@@ -1,3 +1,4 @@
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -83,13 +84,21 @@ export function caseInvestigationReturnAwareQualify(v1Qualify: CaseInvestigation
     const messageId = event.detail?.messageId, relay = event.detail?.relay as { messageId?: unknown } | undefined;
     if (event.kind !== "inbound_confirmed" || event.caseVersion !== inputVersion || typeof messageId !== "string" || relay?.messageId !== messageId) throw refuse("relay_proof_invalid");
     const db = requireDb();
-    let text: string, sender: string, subject: string, storedMail: typeof savMessages.$inferSelect;
+    const smartOpen = caseSmartSupportOpen(snapshot);
+    const smart = deps.smartSupport?.() === true && smartOpen;
+    const autonomyEnabled = smartAutonomyEnabled(process.env);
+    const autonomy = smart && autonomyEnabled;
+    let text = "", sender: string, subject: string, storedMail: typeof savMessages.$inferSelect;
     try {
       const [mail] = await db.select().from(savMessages).where(eq(savMessages.id, messageId));
       if (!mail || mail.direction !== "inbound" || mail.gmailMessageId !== latest.gmail || !snapshot.threadIds.includes(mail.threadId)) throw refuse("relay_proof_invalid");
-      const body = decryptSavPayload<{ text?: unknown }>(mail.bodyCiphertext);
-      if (typeof body.text !== "string" || !body.text.trim()) throw refuse("rule_unavailable");
-      text = body.text; sender = lower(mail.fromEmail); subject = mail.subject; storedMail = mail;
+      // In autonomy the verified body is read by the smart provider, which can hand an unreadable mail to the team.
+      if (!autonomy) {
+        const body = decryptSavPayload<{ text?: unknown }>(mail.bodyCiphertext);
+        if (typeof body.text !== "string" || !body.text.trim() && !(autonomyEnabled && smartOpen)) throw refuse("rule_unavailable");
+        text = body.text;
+      }
+      sender = lower(mail.fromEmail); subject = mail.subject; storedMail = mail;
     } catch (error) {
       if (error instanceof CaseQualificationUnavailableError) throw error;
       throw refuse("rule_unavailable");
@@ -110,12 +119,10 @@ export function caseInvestigationReturnAwareQualify(v1Qualify: CaseInvestigation
     // The return continues the case's open requests; its own words decide their families again. A model hint never admits.
     const open = snapshot.body.openRequests.filter(row => row.status === "open").map(row => ({ requestId: row.id, family: row.family as CaseRequestFamily }));
     if (!open.length) return null;
-    // Smart return (25/11): a case the smart entry admitted, switch on, read BEFORE this return changes anything.
-    const smart = deps.smartSupport?.() === true && caseSmartSupportOpen(snapshot);
     const hints: CaseAdmissionQualification = { requests: open.map(row => ({ requestId: row.requestId, family: row.family, provenance: { kind: "intake_hint", source: event.sourceRef } })),
       identity, crmContext, teamSignals: [] };
     let qualification = hints;
-    if (deps.returnRules) {
+    if (deps.returnRules && !autonomy) {
       let ruled: CaseAdmissionQualification["requests"];
       // A reply prefix alone does not establish that the subject is old. A new subject may veto a continuation.
       const topic = (raw: string) => lower(raw).replace(/^(?:(?:re|rép|aw|sv)\s*:\s*)+/u, "").replace(/\s+/gu, " ").trim();
@@ -130,8 +137,8 @@ export function caseInvestigationReturnAwareQualify(v1Qualify: CaseInvestigation
       // A sensitive family the rules found stays, whatever the earlier access request was.
       qualification = { ...qualification, requests: qualification.requests.filter(row => row.provenance.kind === "qualified_rule" || sensitive(row.family) || !ruled.some(r => r.requestId === row.requestId)) };
     }
-    // Smart return: the rules above still run, and a sensitive family they name stays (the case goes to the team). Otherwise every open request keeps
-    // the smart entry's provenance, dated from this mail, so the case stays smart-admitted and the smart brain reads the return (it judges sensitivity again).
+    // A sensitive family named by the return rules stays with the team. Otherwise the smart entry's
+    // provenance is dated from this mail so the smart brain can read the return and judge sensitivity.
     if (smart && !qualification.requests.some(row => sensitive(row.family))) {
       const at = new Date(Date.parse(event.occurredAt)).toISOString();
       qualification = { ...qualification, requests: open.map(row => ({ requestId: row.requestId, family: row.family, provenance: smartSupportProvenance(at) })) };

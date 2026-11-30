@@ -5,7 +5,8 @@ import type { SavRetrievalCandidate } from "./request-retrieval";
 export const SAV_CASE_RELEVANCE_SEMANTIC_FLOOR = 0.65;
 type Env = Readonly<Record<string, string | undefined>>;
 export const SAV_V2_SMART_LIVE_SEARCH_ENV = "SAV_V2_SMART_LIVE_SEARCH";
-export const savV2SmartLiveSearchOn = (env: Env) => env[SAV_V2_SMART_LIVE_SEARCH_ENV] === "on";
+// SAV-163: autonomy implies live search (same test as smartAutonomyEnabled, inlined to keep this module free of case imports).
+export const savV2SmartLiveSearchOn = (env: Env) => env[SAV_V2_SMART_LIVE_SEARCH_ENV] === "on" || env.SAV_V2_SMART_AUTONOMY === "on";
 export const smartSearchPrecisionOn = (env: Env = process.env) => env.SAV_V2_SMART_SEARCH_PRECISION === "on";
 export const smartLiveSearchPrecisionOn = (env: Env = process.env) => savV2SmartLiveSearchOn(env) && smartSearchPrecisionOn(env);
 

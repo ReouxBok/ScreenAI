@@ -28,7 +28,7 @@ export type CaseReplyFacts = Readonly<{
   admissionRecord?: unknown;
 }>;
 
-export async function readCaseReplyFacts(tx: ExecutionTx, proposal: CaseReplyProposal, policyRevision: string | null, options: Readonly<{ lockCase: boolean; smartClose?: boolean }>): Promise<CaseReplyFacts> {
+export async function readCaseReplyFacts(tx: ExecutionTx, proposal: CaseReplyProposal, policyRevision: string | null, options: Readonly<{ lockCase: boolean; smartClose?: boolean; env?: Record<string, string | undefined> }>): Promise<CaseReplyFacts> {
   const query = tx.select().from(savCases).where(eq(savCases.id, proposal.caseId));
   const [row] = options.lockCase ? await query.for("update") : await query;
   // A customer message recorded after the version the person saw makes the prepared reply stale, even though the case was re-admitted for that
@@ -39,7 +39,7 @@ export async function readCaseReplyFacts(tx: ExecutionTx, proposal: CaseReplyPro
   const terminalEvents = terminalRows.map(e => ({ ...e, kind: e.kind as CaseEvent["kind"], direction: e.direction as CaseEvent["direction"], occurredAt: e.occurredAt.toISOString(), createdAt: e.createdAt.toISOString(),
     ...decryptSavPayload<{ sourceRef: CaseEvent["sourceRef"]; detail: CaseEvent["detail"] }>(e.payloadCiphertext) }));
   const snapshot = row && isTerminalReply(proposal.purpose) ? { caseId: row.id, ticketId: row.ticketId, owner: row.owner, phase: row.phase, sensitivity: row.sensitivity, admission: row.admissionCiphertext ? decryptSavPayload(row.admissionCiphertext) : null, body: decryptSavPayload(row.payloadCiphertext) } as CaseSnapshot : null;
-  const pending = snapshot && terminalRows.length <= 5000 && proposal.purpose === "handoff" && pendingHandoffReply(snapshot, terminalEvents, proposal.triggerEventId);
+  const pending = snapshot && terminalRows.length <= 5000 && proposal.purpose === "handoff" && pendingHandoffReply(snapshot, terminalEvents, proposal.triggerEventId, options.env, proposal.text);
   const smartClosing = proposal.purpose === "closing" && caseReplyEditableBody(proposal.text) === SMART_CLOSING_REPLY;
   const closing = snapshot && terminalRows.length <= 5000 && proposal.purpose === "closing" &&
     provenClosingReply(snapshot, terminalEvents, proposal.triggerEventId, smartClosing) && (!smartClosing || !await caseTeamPartPending(tx, snapshot));

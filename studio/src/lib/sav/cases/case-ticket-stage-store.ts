@@ -29,7 +29,7 @@ import { lockCaseForWrite, readCase } from "./case-store";
 import { readCaseTicketId, type CaseTicketOwnerPort } from "./case-ticket-owner";
 import { caseHandoffStageEnabled, decideCaseTicketStage, planCaseTicketStage, readCaseTicketStageConfig, type CustomerReturnOwnerNow } from "./customer-return";
 import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, type CaseNoteCreateIntent } from "./case-effect-intents";
-import { caseNoteAssociationKey, caseNoteKey, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { caseNoteAssociationKey, caseNoteKey, caseReplyKey, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
 import { SMART_CLOSURE_NOTE, smartCloseEnabled } from "./case-terminal-reply";
 import { caseClosureNoteInteractionId, caseClosureNoteText, caseHandoffNoteInteractionId, caseReplyNoteEnabled, caseThreadlessHandoffNoteText } from "./case-reply-summary-note";
 import { createIntakeExecutorAdapters } from "../intake/execution-adapters";
@@ -49,7 +49,7 @@ export function closureNoteKeys(payload: TicketStagePayload, caseId: string) {
  * did not take); null otherwise: a mail case's hand-over writes no note here, exactly as before.
  */
 export function handoffNoteKeys(payload: TicketStagePayload, caseId: string, threadIds: readonly string[]) {
-  if (payload.intent.target !== "handoff" || payload.trigger.kind !== "handoff_recorded" || threadIds.length) return null;
+  if (payload.intent.target !== "handoff" || payload.trigger.kind !== "handoff_recorded" || threadIds.length && !payload.smartHandoffNote) return null;
   const interactionId = caseHandoffNoteInteractionId(payload.trigger.caseVersion);
   return { interactionId, create: caseNoteKey(caseId, interactionId), associate: caseNoteAssociationKey(caseId, interactionId) };
 }
@@ -110,6 +110,14 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     // SAV-92 (17/11): the hand-over stage's own switch, turned off since the plan: held, nothing lost (never cancelled by the switch alone).
     const handoff = payload.trigger.kind === "handoff_recorded";
     if (handoff && !caseHandoffStageEnabled(deps.env())) return fault("HOLD_HANDOFF_STAGE_OFF");
+    const transfer = snapshot.body.handoff?.smartTransfer;
+    if (handoff && ownerNow === "v2" && transfer?.sent && transfer.inputKey.startsWith("ticket:")) {
+      // Logging the confirmed first mail in HubSpot still requires the V2 owner.
+      const [firstMail] = await tx.select({ state: savCaseEffectExecutions.state }).from(savCaseEffectExecutions)
+        .where(eq(savCaseEffectExecutions.replyKey, caseReplyKey(caseId, transfer.inputKey)));
+      if (firstMail && firstMail.state !== "confirmed" && firstMail.state !== "refused")
+        return fault("HOLD_FIRST_MAIL_CRM_PENDING");
+    }
     // What the execution was sealed for must still be what A's rule plans now (same ticket, same key, same stage): otherwise the case or the configuration moved.
     let still = false;
     try {
@@ -230,7 +238,7 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
       const { policy } = await readIntakeExecutionAuthority(options.config);
       if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return null;
       return buildCaseNoteIntent({ caseId, interactionId: keys.interactionId, ticketId: payload.intent.ticketId, sourceMessageId: caseId,
-        text: caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason), at: new Date().toISOString() }) as unknown as EffectIntent;
+        text: payload.smartHandoffNote ?? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason), at: new Date().toISOString() }) as unknown as EffectIntent;
     }
     if (associated?.state === "confirmed") return null;
     if (stopped && newWrite(associated)) return null;

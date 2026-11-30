@@ -47,7 +47,7 @@ export const SMART_LOW_RELEVANCE_NOTE = "faible : fiche retrouvée seulement par
 /** The model's view of a card's relevance: the note on a low-relevance card, nothing otherwise (every other card is shown as before). */
 export const smartRelevanceView = (card: Pick<SmartSource, "lowRelevance">) => card.lowRelevance ? { pertinence: SMART_LOW_RELEVANCE_NOTE } : {};
 export type SmartCheckInput = Readonly<{
-  decision: SmartDecision; reading: SmartReading;
+  decision: SmartDecision; reading: SmartReading; autonomy?: boolean;
   /** SAV-122 (PORTE 2E, P1): the instruction the reading found in the mail (`reading.instructionText` by default). */
   instruction?: string | null;
   /** The customer's masked texts (subject, mail, thread) as given to the model. */
@@ -346,9 +346,22 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
 
   // Coverage.
   if (decision.outcome !== "handoff" && !reply) codes.add("reply_missing");
+  if (input.autonomy && reading.needs.length && decision.outcome === "reply" && !decision.facts.some(fact =>
+      fact.sourceKind === "fiche" || fact.sourceKind === "academy" || fact.type === "dit_par_le_client"
+      || fact.type === "conseil" && fact.sourceKind === "diagnostic")) codes.add("fact_source_invalid");
   if (decision.coverage.some(row => !needIds.has(row.needId)) || new Set(decision.coverage.map(row => row.needId)).size !== decision.coverage.length) codes.add("coverage_invalid");
   if ([...needIds].some(id => !decision.coverage.some(row => row.needId === id))) codes.add("need_not_covered");
-  if ((decision.outcome === "handoff" || decision.coverage.some(row => row.status === "handed")) && !decision.teamNote) codes.add("team_note_missing");
+  const handing = decision.outcome === "handoff" || decision.coverage.some(row => row.status === "handed");
+  if (handing && !decision.teamNote) codes.add("team_note_missing");
+  if (input.autonomy && handing && (decision.handoffReason === "real_bug" || decision.teamNote?.raison === "real_bug")) {
+    const conversation = linksOf(input.customerText).urls.some(link => {
+      try {
+        const url = new URL(link);
+        return url.protocol === "https:" && url.hostname === "new.limova.ai" && url.pathname !== "/";
+      } catch { return false; }
+    });
+    if (!conversation || !input.files?.length) codes.add("diagnostic_evidence_missing");
+  }
 
   // Facts and their sources.
   const cited = new Map<string, SmartSource>(), citedAcademy = new Map<string, SmartAcademyEvidence>();
@@ -359,6 +372,9 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
   /** Smart images: what the customer showed on a file the model saw (accepted file facts, V1's readings of the sent files); empty without files. */
   const fileTexts: string[] = (input.files ?? []).flatMap(row => row.reading ? [row.reading] : []);
   for (const fact of decision.facts) {
+    if (input.autonomy && reading.needs.some(need => need.id === fact.needId && need.sensitiveFamily)) {
+      flag("sensitive_commitment", factLabel(fact)); continue;
+    }
     // SAV-122 (prod bench 21/11): no `fact_sentence_missing` any more. It only checked that a DECLARED fact's sentence was copied into the
     // reply (never an undeclared invention) and refused good replies the model had reworded. A fact's `sentence` is a hint for the
     // counter-read; the excerpt in its source, the card retrieved for the need and the counter-read's `unlisted_claim` / `source_mismatch` stay.
@@ -443,7 +459,8 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
     const match = foldedReply.match(new RegExp(pattern.source, "g")) ?? [];
     if (match.some(hit => !promiseSupport.includes(squash(hit)))) { codes.add("promise_unsourced"); break; }
   }
-  if (ACCOUNT_ACTION.test(foldedReply) || (decision.outcome !== "handoff" && HANDOFF_CLAIM.test(foldedReply))) codes.add("account_action_claimed");
+  if (ACCOUNT_ACTION.test(foldedReply) || (decision.outcome !== "handoff" &&
+      !(input.autonomy && decision.coverage.some(row => row.status === "handed")) && HANDOFF_CLAIM.test(foldedReply))) codes.add("account_action_claimed");
   if (reply && smartSensitiveCommitment(reply)) codes.add("sensitive_commitment");
   if (input.memory) for (const code of smartRepeatCodes(input.memory, decision)) codes.add(code);
   // SAV-122 (PORTE 2E, P1): a sentence of OUR reply that takes up the instruction found in the mail (never a word list on the mail).

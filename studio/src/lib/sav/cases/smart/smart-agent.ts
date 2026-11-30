@@ -1,8 +1,9 @@
 import { savReplyFooter } from "../../reply-format";
+import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart-autonomy";
 import { savRetrievalCardSizeFixOn, SAV_RETRIEVAL_TRUNCATION_MARKER, truncateSavRetrievalText } from "../../request-retrieval";
 import { smartRelevanceView, smartRepairFactSources, smartServerChecks, type SmartCheckResult, type SmartSource } from "./smart-checks";
 import {
-  parseSmartOutput, SAV_SMART_VERIFY_CODES, smartDecisionSchema, smartReadingSchema, smartStepSchema, smartUnwrapOutput, smartVerdictSchemaFor,
+  parseSmartOutput, SAV_SMART_VERIFY_CODES, smartDecisionSchema, smartAutonomyDecisionSchema, smartReadingSchema, smartAutonomyReadingSchema, smartStepSchema, smartAutonomyStepSchema, smartUnwrapOutput, smartVerdictSchemaFor,
   type SmartCallKind, type SmartCheckCode, type SmartDecision, type SmartNeed, type SmartReading, type SmartTeamNote, type SmartTurnOutcome, type SmartVerdict,
 } from "./smart-contract";
 import { renderSmartTeamNote, smartCommercialNote, smartFallbackNote, smartSensitiveNote } from "./smart-handoff-note";
@@ -13,6 +14,7 @@ import type { SmartCallResult, SmartModelPort } from "./smart-model";
 import { smartDiagnosticQuestionsView } from "./smart-diagnostic-questions";
 import { smartWireBytes } from "./smart-model";
 import { smartMask, smartSafetyNet } from "./smart-net";
+import { caseCustomerOwnText } from "../investigation-customer-context";
 import { SAV_CASE_ATTACHMENTS_INSTRUCTION } from "../investigation-customer-attachments";
 import { SAV_SMART_FILES_FACTS_NOTE, SAV_SMART_FILES_VERIFY_NOTE, smartFilesFit, smartFilesTokens, type SmartTurnAttachments } from "./smart-attachments";
 import { smartNoRepeatContext, smartTurnPrompts, smartWithRepeatCheck, type SmartNoRepeat } from "./smart-no-repeat";
@@ -49,6 +51,10 @@ import type { AcademyTool } from "./tools/academy";
 export type SmartThreadMessage = Readonly<{ from: "customer" | "support"; at: string; text: string }>;
 export type SmartTurnInput = Readonly<{
   subject: string; body: string; thread: readonly SmartThreadMessage[];
+  /** Earlier unanswered customer texts, masked and verified complete by the case provider for the independent reading. */
+  unansweredEarlier?: readonly string[];
+  /** The case reader already split this body. A verified body also proves MIME completeness and attribution. */
+  bodySource?: "prepared" | "verified_prepared";
   /** The case memory before this mail (stored by the caller); absent: an empty memory seeded with the thread's customer messages. */
   memory?: SmartCaseMemory;
 }>;
@@ -70,6 +76,9 @@ export type SmartTurnPorts = Readonly<{
   /** The reply is really delivered (bench; later the live agent): its question and trials are recorded in the memory. False in the shadow. */
   recordOwn?: boolean;
   smartClose?: boolean;
+  autonomy?: boolean;
+  caseRequests?: ReadonlyArray<{ id: string; summary: string; family: string; status: string }>;
+  requiredTeamParts?: ReadonlyArray<{ requestIds: readonly string[]; need: string }>;
   /** `smartMaxExchanges(env)`: 4 or 5. */
   maxExchanges?: number;
   /**
@@ -129,7 +138,7 @@ export type SmartTurnResult = Readonly<{
 }>;
 
 export const SAV_SMART_THREAD_MESSAGES = 3;
-const THREAD_CHARS = 800;
+export const SAV_SMART_THREAD_MESSAGE_CHARS = 800;
 /** Decide passes per mail: 2 rounds of tools, then a decision (HARNAIS 1). */
 export const SAV_SMART_MAX_DECIDE_PASSES = 3;
 /** Worst case of model calls per mail: understand + 3 decide passes + verify + correct + reverify. */
@@ -200,8 +209,8 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   const checks: { first: SmartCheckCode[] | null; second: SmartCheckCode[] | null } = { first: null, second: null };
   const verdicts: { first: SmartVerdict | null; second: SmartVerdict | null } = { first: null, second: null };
   const customer = {
-    subject: smartMask(input.subject), mail: smartMask(input.body),
-    thread: input.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(row => ({ from: row.from, at: row.at, text: smartMask(row.text).slice(0, THREAD_CHARS) })),
+    subject: smartMask(input.subject), mail: smartMask(ports.autonomy && !input.bodySource ? caseCustomerOwnText(input.body) : input.body),
+    thread: input.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(row => ({ from: row.from, at: row.at, text: smartMask(row.text).slice(0, SAV_SMART_THREAD_MESSAGE_CHARS) })),
   };
   const customerText = [customer.subject, customer.mail, ...customer.thread.map(row => row.text)].join("\n");
   const latestCustomerText = `${customer.subject}\n${customer.mail}`;
@@ -219,7 +228,10 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   const filesNoted = (system: string, note: string) => filesSent() ? `${system}\n\n${note}` : system;
   const filesSummary = () => filesSent() ? { customerFiles: { count: files!.files.length, ids: files!.files.map(row => row.id) } } : {};
   // 25/11 (`SAV_V2_SMART_COMMERCIAL_SPLIT`): off, `promptSet` is empty (today's prompts) and `commercialAsks` stays empty.
-  const promptSet = ports.commercialSplit === true ? { commercialSplit: true } : {};
+  const autonomy = ports.autonomy === true;
+  const decisionSchema = autonomy ? smartAutonomyDecisionSchema : smartDecisionSchema;
+  const stepSchema = autonomy ? smartAutonomyStepSchema : smartStepSchema;
+  const promptSet = { ...(ports.commercialSplit ? { commercialSplit: true } : {}), ...(autonomy ? { autonomy: true } : {}) };
   let commercialAsks: string[] = [], commercialIds = new Set<string>();
   // `SAV_V2_SMART_NO_REPEAT` (26/11): off, `noRepeat` is null and `prompts` are exactly the prompt set's (`smartTurnPrompts(false, promptSet)`).
   const noRepeat = ports.noRepeat ? smartNoRepeatContext(ports.noRepeat, input.thread, input.body) : null, prompts = smartTurnPrompts(Boolean(noRepeat), promptSet);
@@ -227,6 +239,7 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
 
 Lis aussi les demandes des mails précédents restées sans réponse. Ne propose aucune clôture si une de ces demandes reste ouverte. Seulement si le dernier mail ne contient AUCUN besoin : ajoute "closure": {"kind":"close","quote":"citation exacte du dernier mail"} pour un remerciement sans réserve ou une confirmation de résolution. Ne le fais pas pour un merci lié à un transfert ou à une réponse à venir. Si le client annonce qu'il va regarder et revenir, ajoute "closure": {"kind":"wait"}. Une nouvelle demande l'emporte toujours sur la politesse. Omet "closure" dans les autres cas.` : prompts.understand;
   const alreadySent = noRepeat ? { alreadySent: noRepeat.view } : {};
+  const caseRequests = autonomy && ports.caseRequests ? { caseRequests: ports.caseRequests } : {};
 
   const end = (outcome: SmartTurnOutcome, reasons: readonly string[], extra: Readonly<{ sensitiveStop?: "net" | "understand"; replyWithFooter?: string | null; note?: SmartTeamNote | null; noteText?: string | null }> = {}): SmartTurnResult => {
     // The memory: merged on every ending that read the mail (a failure or an interruption leaves it unchanged: the mail will be replayed).
@@ -249,8 +262,29 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       ...(forward ? { commercialForward: { asks: [...commercialAsks] } } : {}),
     };
   };
-  const handoff = (reasons: readonly string[], reason: SmartTeamNote["raison"]) =>
-    end("handoff", reasons, { note: smartFallbackNote({ reason, reading, memory: memoryBefore, modelNote: decision?.teamNote ?? null }) });
+  const handoff = async (reasons: readonly string[], reason: SmartTeamNote["raison"]) => {
+    const note = smartFallbackNote({ reason, reading, memory: memoryBefore, modelNote: decision?.teamNote ?? null });
+    if (!autonomy || !reading || calls.length + 2 > SAV_SMART_MAX_MODEL_CALLS) return end("handoff", reasons, { note });
+    const explained = await call("correct",
+      `Rédige uniquement l'avis qui prévient le client que l'équipe reprend le dossier. Aucun conseil, fait, délai ou promesse. JSON : {"reply":"..."}.`,
+      { reason }, 0.2);
+    const raw = explained.status === "ok" ? smartUnwrapOutput(explained.output) : null;
+    const reply = raw && typeof raw === "object" && "reply" in raw && typeof raw.reply === "string" ? raw.reply.trim() : "";
+    if (!reply || reply.length > 600) return end("handoff", reasons, { note });
+    const checked = decisionSchema.safeParse({
+      outcome: "handoff", reply, coverage: reading.needs.map(need => ({ needId: need.id, status: "handed" })),
+      facts: [], handoffReason: "other", teamNote: note,
+    });
+    if (!checked.success || !smartServerChecks({ decision: checked.data, reading, customerText, sources: [], autonomy: true }).ok)
+      return end("handoff", reasons, { note });
+    const verified = await call("verify",
+      `Vérifie que cette réponse indique uniquement le transfert à l'équipe, sans conseil, fait, tarif, promesse ou délai. JSON : {"verdict":"conforme","problems":[]} si conforme, sinon {"verdict":"non_conforme","problems":[{"code":"unlisted_claim","sentence":"..."}]}.`,
+      { reply }, 0);
+    const verdict = verified.status === "ok" ? parseSmartOutput(smartVerdictSchemaFor({}), verified.output) : null;
+    if (!verdict?.ok || verdict.value.verdict !== "conforme" || verdict.value.problems.length) return end("handoff", reasons, { note });
+    decision = checked.data;
+    return end("handoff", reasons, { note, replyWithFooter: `${reply}\n\n${savReplyFooter("fr", "automated")}` });
+  };
   const call = async (kind: Exclude<SmartCallKind, "embed">, system: string, payload: unknown, temperature: number, withFiles = false): Promise<SmartCallResult> => {
     const media = withFiles && files ? files.media : null;
     const result = await ports.model({ kind, system, payload, temperature, ...(media ? { media } : {}) });
@@ -260,7 +294,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   };
 
   // 0. The net, on the integral raw texts.
-  const net = smartSafetyNet({ subject: input.subject, body: input.body });
+  const net = smartSafetyNet({ subject: input.subject, body: input.body }, autonomy);
+  if (net.stop && autonomy) return end("failed", net.reasons.map(reason => `input:${reason}`));
   if (net.stop) return end("team_sensitive", net.reasons, { sensitiveStop: "net", note: null,
     noteText: `Mail transmis tel quel à l'équipe, sans lecture par l'assistant (${net.reasons.join(", ")}).` });
   const hints: readonly string[] = net.hints;
@@ -269,13 +304,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   // Smart images: the files go with the reading only when the turn's reservation covers it and the view and the instruction keep the text body
   // under the call's cap; else text only, with the reason.
   const understandBudget = filesFitBudget();
-  const understandFiles = understandBudget && smartWireBytes(withFilesInstruction(understandPrompt), { customer, ...filesView, ...alreadySent }) <= ports.maxInputBytes;
+  const understandFiles = understandBudget && smartWireBytes(withFilesInstruction(understandPrompt), { customer, ...filesView, ...alreadySent, ...caseRequests }) <= ports.maxInputBytes;
   if (files && !understandFiles) filesDropped.push(understandBudget ? "understand:input_budget" : "understand:turn_budget");
   const understood = understandFiles
-    ? await call("understand", withFilesInstruction(understandPrompt), { customer, ...filesView, ...alreadySent }, 0, true)
-    : await call("understand", understandPrompt, { customer, ...alreadySent }, 0);
+    ? await call("understand", withFilesInstruction(understandPrompt), { customer, ...filesView, ...alreadySent, ...caseRequests }, 0, true)
+    : await call("understand", understandPrompt, { customer, ...alreadySent, ...caseRequests }, 0);
   if (understood.status === "failed") return understood.problem === "deadline" ? end("interrupted", ["understand:deadline"]) : end("failed", [`understand:${understood.problem}`]);
-  const parsedReading = parseSmartOutput(smartReadingSchema, understood.output);
+  const parsedReading = parseSmartOutput(autonomy ? smartAutonomyReadingSchema : smartReadingSchema, understood.output);
   if (!parsedReading.ok) return end("failed", ["understand:output_invalid"]);
   const { closure, ...legacyReading } = parsedReading.value;
   reading = ports.smartClose && closure ? parsedReading.value : legacyReading;
@@ -284,9 +319,36 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   // The sensitive barrier, imposed by the server (Astra, 20/11, simplified after the third review): the three fields must ALL say « nothing
   // sensitive » (`sensitive: "no"`, no `sensitiveFamilies`, `sensible.famille: "aucune"`). Any contradiction, an absent or unreadable field:
   // doubt = the team. Since N2 it is the first barrier on the mail's subject: the net no longer reads words.
+  if (!autonomy) reading = { ...reading, needs: reading.needs.map(need => {
+    const legacy = { ...need };
+    delete legacy.requestIds;
+    delete legacy.sensitiveFamily;
+    return legacy;
+  }) };
   const sensible = reading.sensible;
+  if (autonomy && !sensible) return end("failed", ["understand:sensible_missing"]);
   const families = [...new Set([...(sensible && sensible.famille !== "aucune" ? [sensible.famille] : []), ...reading.sensitiveFamilies])];
-  if (!sensible || sensible.famille !== "aucune" || reading.sensitive !== "no" || reading.sensitiveFamilies.length) {
+  const trustedSensitive = autonomy ? ports.caseRequests?.filter(row => row.status === "handed_off" && reading!.needs.some(need =>
+    need.sensitiveFamily === row.family && need.requestIds?.includes(row.id))) ?? [] : [];
+  const reportedFamily = sensible?.famille === "resiliation" ? "cancellation"
+    : sensible?.famille === "abonnement" ? "subscription"
+      : sensible?.famille === "facturation" || sensible?.famille === "remboursement" ? "finance" : sensible?.famille;
+  const sensitiveNeeds = reading.needs.filter(need => need.sensitiveFamily);
+  const unlinked = sensitiveNeeds.filter(need => need.requestIds?.length === 0);
+  // A new part of a return has no qualification yet. Use the model's typed reading and a verbatim
+  // quote of a verified mail to hand it to the team without changing the existing request families.
+  const discovered = autonomy && input.bodySource === "verified_prepared" && reading.sensitive === "yes"
+    && unlinked.length === 1 && unlinked[0]?.sensitiveFamily === reportedFamily
+    && sensible?.preuve && customer.mail.includes(sensible.preuve)
+    && reading.needs.some(need => !need.sensitiveFamily && ports.caseRequests?.some(row =>
+      row.status === "open" && need.requestIds?.includes(row.id)))
+    ? unlinked[0] : null;
+  const mixed = reading.sensitive !== "doubt" && sensitiveNeeds.length > 0 && reading.needs.some(need => !need.sensitiveFamily) &&
+    sensitiveNeeds.every(need => need === discovered || trustedSensitive.some(part => part.family === need.sensitiveFamily && need.requestIds?.includes(part.id))) &&
+    [...reading.sensitiveFamilies, ...(reportedFamily && reportedFamily !== "aucune" ? [reportedFamily] : [])]
+      .every(family => discovered?.sensitiveFamily === family || trustedSensitive.some(part => part.family === family));
+  if (!mixed && (!sensible || sensible.famille !== "aucune" || reading.sensitive !== "no" || reading.sensitiveFamilies.length ||
+      autonomy && reading.needs.some(need => need.sensitiveFamily))) {
     const codes = [!sensible ? "understand:sensible_missing" : `understand:sensible_${sensible.famille}`, `understand:sensitive_${reading.sensitive}`, ...reading.sensitiveFamilies.map(family => `family:${family}`)];
     return end("team_sensitive", [...hints, ...codes], { sensitiveStop: "understand", note: null, noteText: smartSensitiveNote(families) });
   }
@@ -298,19 +360,19 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   // automatic reply: the team, whether the reading quoted the instruction or not, before any decision. The server net (`smartSafetyNet`)
   // stops the obvious forms before the reading; this is the model's judgement for the rest. The counter-read `instruction_followed`
   // (smart-checks.ts) stays as a second net on every reply.
-  if (reading.instructionInMail) return handoff([...hints, "understand:instruction_in_mail", ...(reading.instructionText ? [] : ["understand:instruction_text_missing"])], "other");
+  if (!autonomy && reading.instructionInMail) return handoff([...hints, "understand:instruction_in_mail", ...(reading.instructionText ? [] : ["understand:instruction_text_missing"])], "other");
   if (reading.wantsHuman) return handoff([...hints, "understand:wants_human"], "wants_human");
   // N2 (Ugo, 20/11): a very upset or threatening customer (cancel, bad review, lawyer) goes to the team, judged by the model, never by a word list.
   if (reading.upset) return handoff([...hints, "understand:upset"], "upset");
   // Bench 22/11 (« C'est fait… Merci ! », « je l'ai invité. Bonne journée ! »): a mail with no need (a thank-you, a confirmation) is no longer handed
   // over. The model writes a short courtesy reply (`noNeed: true`, no card, no tool, no fact), checked and counter-read like any reply; the progress
   // rule does not apply (closing a case is not going round in circles). The contract has no « close without reply » outcome: a reply it is.
-  const courtesy = !reading.needs.length;
+  const courtesy = !reading.needs.length && (!autonomy || Boolean(customer.mail.trim()));
   if (ports.smartClose && courtesy && closure) {
     if (closure.kind === "wait") return end("wait", [...hints, "understand:no_need"]);
     if (customer.mail.includes(closure.quote)) return end("close", [...hints, "understand:no_need"]);
   }
-  const searchNeeds = reading.needs.filter(need => !commercialIds.has(need.id));
+  const searchNeeds = reading.needs.filter(need => !commercialIds.has(need.id) && !(autonomy && need.sensitiveFamily));
 
   // 2. Search: the existing search, through the port; expired temporary cards are never given.
   // A transient failure (`knowledge_search_unavailable`) gets ONE more attempt (`smartSearchWithRetry`, 22/11), inside the port's embed cap.
@@ -324,9 +386,10 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   if (noRepeat) reasons.push("no_repeat:on");
 
   // 3. The bounded decide loop.
-  const rawGate = smartProgressGate(memoryBefore, ports.maxExchanges ?? SAV_SMART_DEFAULT_MAX_EXCHANGES);
+  const rawGate = smartProgressGate(memoryBefore, ports.maxExchanges ?? (autonomy ? 8 : SAV_SMART_DEFAULT_MAX_EXCHANGES));
   const gate = courtesy ? { ...rawGate, mustHandOff: false, noProgressLastTurn: false } : rawGate;
   if (gate.mustHandOff) reasons.push(`progress:${gate.reason}`);
+  if (autonomy && gate.mustHandOff) return handoff(reasons, "trop_d_echanges");
   const tools = createSmartToolRunner({ knowledge: ports.knowledge, academy: ports.academy ?? [], customerText, needIds: reading.needs.map(need => need.id), today: ports.today, given: sources });
   const catalogue = smartToolCatalogue(ports.academy ?? []);
   const resources = SAV_SMART_RESOURCES.map(row => ({ label: row.label, url: row.url, whenToOffer: row.whenToOffer }));
@@ -342,7 +405,9 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       : round.outcomes.map(row => row.result));
     const last = courtesy || pass >= SAV_SMART_MAX_DECIDE_PASSES || tools.used() >= SAV_SMART_TOOL_LIMITS.maxCallsPerMail;
     return {
-      customer: { ...customer, thread }, ...(decideFiles ? filesView : {}), needs: reading!.needs, resources, memory: memoryView, ...(askedBefore.length ? { askedBefore } : {}),
+      customer: { ...customer, thread }, ...(decideFiles ? filesView : {}), ...caseRequests,
+      ...(ports.requiredTeamParts?.length ? { requiredTeamParts: ports.requiredTeamParts } : {}),
+      ...(autonomy && (reading!.instructionInMail || hints.includes("instruction_in_mail")) ? { instructionInMail: true } : {}), needs: reading!.needs, resources, memory: memoryView, ...(askedBefore.length ? { askedBefore } : {}),
       ...(noRepeat ? { alreadySent: noRepeat.viewWithCards(allCards) } : {}),
       exchange: gate.exchange, mustHandOff: gate.mustHandOff, noProgressLastTurn: gate.noProgressLastTurn,
       cards: allCards.map(cardView), needsWithoutCard: reading!.needs.filter(need => !allCards.some(card => card.needIds.includes(need.id))).map(need => need.id),
@@ -375,7 +440,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   for (let pass = 1; pass <= SAV_SMART_MAX_DECIDE_PASSES && !decision; pass += 1) {
     // Smart images: the first decide pass only, and only when the turn's reservation still covers it; later passes are text only.
     if (decideFiles && (pass > 1 || !filesFitBudget())) { if (pass === 1) filesDropped.push("decide:turn_budget"); decideFiles = false; }
-    if (!reduce(pass)) return handoff([...reasons, "decide:input_too_large"], "budget_epuise");
+    if (!reduce(pass)) return autonomy ? end("failed", [...reasons, "decide:input_too_large"])
+      : handoff([...reasons, "decide:input_too_large"], "budget_epuise");
     lastPayload = payloadOf(pass);
     const decided = decideFiles ? await call("decide", `${withFilesInstruction(prompts.decide)}\n\n${SAV_SMART_FILES_FACTS_NOTE}`, lastPayload, 0.3, true)
       : await call("decide", prompts.decide, lastPayload, 0.3);
@@ -391,24 +457,26 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       }
       // v18 (bench 22/11, pareil-02: unreadable three times): after the new attempt, the LENIENT reading of the same answer (`smartLenientJson`:
       // missing closing brackets, trailing comma; never a text cut inside a string). It must still be a valid step, and it goes through every check.
-      const lenient = decided.problem.startsWith("output_json_invalid") && decided.lenient !== undefined ? parseSmartOutput(smartStepSchema, decided.lenient) : null;
+      const lenient = decided.problem.startsWith("output_json_invalid") && decided.lenient !== undefined ? parseSmartOutput(stepSchema, decided.lenient) : null;
       // The retry of a first pass is still a first pass: its failure stays technical (`failed`, replayed later), as before.
-      if (!lenient?.ok) return pass === firstPass ? end("failed", [...reasons, `decide:${decided.problem}`]) : handoff([...reasons, `decide:${decided.problem}`], "panne");
+      if (!lenient?.ok) return autonomy || pass === firstPass ? end("failed", [...reasons, `decide:${decided.problem}`]) : handoff([...reasons, `decide:${decided.problem}`], "panne");
       reasons.push(`decide:${decided.problem}`, "decide:json_lenient");
       answer = decided.lenient;
     }
-    const step = parseSmartOutput(smartStepSchema, answer);
+    const step = parseSmartOutput(stepSchema, answer);
     if (!step.ok) {
       steps.push({ pass, kind: "decide", action: "invalid" });
-      return pass === firstPass ? end("failed", [...reasons, "decide:output_invalid"]) : handoff([...reasons, "decide:output_invalid"], "panne");
+      return autonomy || pass === firstPass ? end("failed", [...reasons, "decide:output_invalid"]) : handoff([...reasons, "decide:output_invalid"], "panne");
     }
     steps.push({ pass, kind: "decide", action: step.value.action });
     if (step.value.action === "final") { decision = step.value.decision; break; }
+    if (lastPayload.lastStep && autonomy) return end("failed", [...reasons, "decide:tools_on_last_step"]);
     if (lastPayload.lastStep) return handoff([...reasons, "decide:tools_on_last_step"], "budget_epuise");
     const outcomes = await tools.run(step.value.calls);
     for (const row of outcomes) steps.push({ pass, kind: "tool", tool: row.tool, status: row.status, code: row.code, argsHash: row.argsHash, bytes: row.bytes });
     results.push({ pass, outcomes });
   }
+  if ((!decision || !lastPayload) && autonomy) return end("failed", [...reasons, "decide:budget"]);
   if (!decision || !lastPayload) return handoff([...reasons, "decide:budget"], "budget_epuise");
   academy = tools.academy();
   sources = mergeSources(cards, tools.cards());
@@ -424,25 +492,45 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   // retrieved for its need holds the excerpt; every check then runs unchanged. The reply itself is never touched.
   const bind = (current: SmartDecision) => {
     const done = smartRepairFactSources(current, sources, academy); if (done.repaired) reasons.push("facts:source_repaired");
-    return commercialIds.size ? smartHandCommercialNeeds(done.decision, reading!, commercialIds, commercialAsks) : done.decision;
+    let result = commercialIds.size ? smartHandCommercialNeeds(done.decision, reading!, commercialIds, commercialAsks) : done.decision;
+    if (mixed) {
+      const sensitiveIds = new Set(reading!.needs.filter(need => need.sensitiveFamily).map(need => need.id));
+      result = { ...result, coverage: [...result.coverage.filter(row => !sensitiveIds.has(row.needId)),
+        ...[...sensitiveIds].map(needId => ({ needId, status: "handed" as const }))] };
+    }
+    if (autonomy && !result.teamNote && (result.outcome === "handoff" || result.coverage.some(row => row.status === "handed")))
+      result = { ...result, teamNote: smartFallbackNote({ reason: "other", reading, memory: memoryBefore }) };
+    if (autonomy && result.outcome !== "handoff" && result.reply &&
+        (ports.requiredTeamParts?.length || result.coverage.some(row => row.status === "handed" && !commercialIds.has(row.needId))) &&
+        !result.reply.includes(SMART_PARTIAL_TRANSFER_MENTION)) {
+      result = { ...result, reply: `${result.reply.trimEnd()}\n\n${SMART_PARTIAL_TRANSFER_MENTION}` };
+    }
+    return result;
   };
   decision = bind(decision);
   if (gate.mustHandOff && decision.outcome !== "handoff") decision = forceHandoff(decision, "trop_d_echanges");
   const tentative = smartMergeMemory({ memory: memoryBefore, decision, reading, latestCustomerText, recordOwn: false });
-  if (!courtesy && decision.outcome !== "handoff" && smartNoProgressTwice(memoryBefore, tentative.progressed)) {
+  if (!autonomy && !courtesy && decision.outcome !== "handoff" && smartNoProgressTwice(memoryBefore, tentative.progressed)) {
     decision = forceHandoff(decision, "pas_de_progres");
     reasons.push("progress:no_progress");
   }
 
   // 4. Verify: server and the independent counter-read (never on a handoff without customer text).
   const review = async (current: SmartDecision, kind: "verify" | "reverify"): Promise<{ codes: SmartCheckCode[]; factProblems: SmartCheckResult["factProblems"]; verdict: SmartVerdict | null; failed: string | null; unknownCodes: boolean }> => {
-    const checked = smartServerChecks({ decision: current, reading: reading!, customerText, sources, academy, memory: memoryBefore, ...(filesSent() ? { files: files!.files } : {}),
+    const checked = smartServerChecks({ decision: current, reading: reading!, customerText, sources, academy, memory: memoryBefore, ...(filesSent() ? { files: files!.files } : {}), ...(autonomy ? { autonomy: true } : {}),
       ...(commercialIds.size ? { commercial: reading!.needs.filter(need => commercialIds.has(need.id)).map(need => ({ id: need.id, ask: need.ask })) } : {}) });
     const server = noRepeat ? smartWithRepeatCheck(checked, current, noRepeat.sentTexts) : checked;
     if (current.outcome === "handoff" && !current.reply?.trim()) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: null, unknownCodes: false };
-    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE), {
-      customer: { subject: customer.subject, mail: customer.mail }, ...filesSummary(),
-      needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}) })),
+    const requiredTransfer = autonomy && current.outcome !== "handoff" &&
+      (ports.requiredTeamParts?.length || current.coverage.some(row => row.status === "handed" && !commercialIds.has(row.needId)));
+    const transferInstruction = requiredTransfer
+      ? "\n\nVérifie la mention de transfert et que le texte ne répond à aucune des parts transmises (requiredTeamParts et coverage=handed)."
+      : "";
+    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + transferInstruction, {
+      customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
+      ...filesSummary(), ...caseRequests,
+      ...(requiredTransfer ? { requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
+      needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
       // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.
       reply: current.reply, facts: current.facts.map(fact => ({ type: fact.type, source: fact.cardId ?? fact.toolCallId ?? fact.sourceKind, excerpt: fact.excerpt,
         ...(fact.sentence.trim() ? { sentence: fact.sentence } : {}) })),
@@ -465,19 +553,39 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   checks.first = first.codes; verdicts.first = first.verdict;
   if (first.failed === "deadline") return end("interrupted", [...reasons, "verify:deadline"]);
   if (first.failed) return handoff([...reasons, first.failed, ...first.codes.map(code => `check:${code}`)], "panne");
-  if (!refused(first)) return accepted(decision);
+  if (!refused(first)) return autonomy && decision.outcome === "handoff" && !decision.reply?.trim()
+    ? handoff(reasons, decision.teamNote?.raison ?? "other") : accepted(decision);
+  if (autonomy && decision.reply && smartGroundingOnly(first) && !gate.mustHandOff && calls.length < SAV_SMART_MAX_MODEL_CALLS) {
+    const unsupported = new Set([...first.factProblems.map(row => row.sentence), ...(first.verdict?.problems.map(row => row.sentence) ?? [])].map(sentence => sentence.trim()).filter(Boolean));
+    const sentences = decision.reply.split(/(?<=[.!?…])\s+|\n+/).map(sentence => sentence.trim()).filter(Boolean);
+    const kept = sentences.filter(sentence => !unsupported.has(sentence));
+    if (kept.length && kept.length < sentences.length) {
+      const shortened = { ...decision, reply: kept.join("\n"), facts: decision.facts.filter(fact => !unsupported.has(fact.sentence.trim())) };
+      const checked = await review(shortened, "reverify");
+      if (!checked.failed && !refused(checked)) {
+        decision = shortened;
+        reasons.push("correction:unsupported_sentence_removed");
+        checks.second = checked.codes;
+        verdicts.second = checked.verdict;
+        return accepted(shortened);
+      }
+    }
+  }
 
   // 4 bis. One correction, with every problem found (server codes and the counter-read's). No tool any more.
   // SAV-122: a fact-level problem (invalid source, excerpt not found, card not retrieved, third-party fact) is named, one
   // problem per fact sentence, so the correction knows WHICH fact to fix or drop (bench v8: fact_source_invalid came back at the second pass).
   const named = (code: SmartCheckCode) => [...new Set(first.factProblems.filter(row => row.code === code && row.sentence.trim()).map(row => row.sentence))].slice(0, 10);
-  const problems = [...first.codes.flatMap(code => named(code).length ? named(code).map(sentence => ({ code, sentence })) : [{ code, sentence: "" }]),
+  const problems = [...first.codes.flatMap(code => named(code).length ? named(code).map(sentence => ({ code, sentence })) : [{
+    code, sentence: code === "diagnostic_evidence_missing" ? "Demande l’URL de la conversation et une capture avant de transmettre ce bug." : "",
+  }]),
     ...(first.verdict?.problems ?? [])];
+  if (autonomy && calls.length + 2 > SAV_SMART_MAX_MODEL_CALLS) return end("failed", [...reasons, "correction:technical_retry"]);
   corrected = true;
   const fixed = await call("correct", filesNoted(prompts.correct, SAV_SMART_FILES_FACTS_NOTE), { ...textOnly(lastPayload), ...filesSummary(), tools: [], lastStep: true, previousDecision: decision, problems }, 0.3);
   if (fixed.status === "failed") return fixed.problem === "deadline" ? end("interrupted", [...reasons, "correct:deadline"]) : handoff([...reasons, `correct:${fixed.problem}`, "refused_once"], "panne");
   const output = smartUnwrapOutput(fixed.output) as { decision?: unknown } | null;
-  const parsedFix = parseSmartOutput(smartDecisionSchema, output && typeof output === "object" && "decision" in output ? output.decision : output);
+  const parsedFix = parseSmartOutput(decisionSchema, output && typeof output === "object" && "decision" in output ? output.decision : output);
   if (!parsedFix.ok) return handoff([...reasons, "correct:output_invalid", "refused_once"], "panne");
   decision = gate.mustHandOff && parsedFix.value.outcome !== "handoff" ? forceHandoff(parsedFix.value, "trop_d_echanges") : bind(parsedFix.value);
   let second = await review(decision, "reverify");
@@ -488,7 +596,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   // model gets ONE narrowing correction: answer only what the cards carry word for word, or ask the customer one precise question. Any safety
   // problem (link, secret, promise, account action, sensitive topic, other platform, instruction) still hands over at once, as before.
   const modelCalls = () => calls.length;
-  if (!second.failed && refused(second) && smartGroundingOnly(second) && sources.some(card => card.needIds.length > 0)
+  if (!second.failed && refused(second) && smartGroundingOnly(second) && (autonomy || sources.some(card => card.needIds.length > 0))
     && modelCalls() + 2 <= SAV_SMART_MAX_MODEL_CALLS && !gate.mustHandOff) {
     const namedSecond = (code: SmartCheckCode) => [...new Set(second.factProblems.filter(row => row.code === code && row.sentence.trim()).map(row => row.sentence))].slice(0, 10);
     const narrowProblems = [...second.codes.flatMap(code => namedSecond(code).length ? namedSecond(code).map(sentence => ({ code, sentence })) : [{ code, sentence: "" }]),
@@ -497,7 +605,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     const narrowed = await call("correct", filesNoted(prompts.correct, SAV_SMART_FILES_FACTS_NOTE), { ...textOnly(lastPayload), ...filesSummary(), tools: [], lastStep: true, previousDecision: decision, problems: narrowProblems, narrow: true }, 0.3);
     if (narrowed.status === "failed") return narrowed.problem === "deadline" ? end("interrupted", [...reasons, "correct:deadline"]) : handoff([...reasons, `correct:${narrowed.problem}`, "refused_after_correction"], "panne");
     const narrowOutput = smartUnwrapOutput(narrowed.output) as { decision?: unknown } | null;
-    const parsedNarrow = parseSmartOutput(smartDecisionSchema, narrowOutput && typeof narrowOutput === "object" && "decision" in narrowOutput ? narrowOutput.decision : narrowOutput);
+    const parsedNarrow = parseSmartOutput(decisionSchema, narrowOutput && typeof narrowOutput === "object" && "decision" in narrowOutput ? narrowOutput.decision : narrowOutput);
     if (!parsedNarrow.ok) return handoff([...reasons, "correct:output_invalid", "refused_after_correction"], "panne");
     decision = bind(parsedNarrow.value);
     second = await review(decision, "reverify");
@@ -505,6 +613,10 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     if (second.failed === "deadline") return end("interrupted", [...reasons, "reverify:deadline"]);
   }
   if (second.failed || refused(second)) {
+    const codes = [...second.codes, ...(second.verdict?.problems.map(problem => problem.code) ?? [])];
+    if (autonomy && codes.includes("diagnostic_evidence_missing")) return end("failed", [...reasons, "diagnostic:evidence_required"]);
+    if (autonomy && !gate.mustHandOff && (second.failed || codes.length > 0 && codes.every(code => code === "repeated_reply" || code === "question_repeated")))
+      return end("failed", [...reasons, "refused_after_correction", ...codes.map(code => `check:${code}`)]);
     return handoff([...reasons, "refused_after_correction", ...(second.failed ? [second.failed] : []), ...second.codes.map(code => `check:${code}`),
       ...(second.verdict?.problems ?? []).map(problem => `verify:${problem.code}`)], "unsure");
   }

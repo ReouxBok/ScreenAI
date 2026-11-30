@@ -13,6 +13,7 @@ import { caseAskBeforeHandoffEnabled, caseReaskBeforeHandoff } from "./ask-befor
 import { accessSkillKernelHits } from "./access-skill/access-skill-kernel";
 import { readAccessSkillMode } from "./access-skill/access-skill-mode";
 import { temporaryKnowledgePromise } from "./temporary-knowledge-promise";
+import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
 
 /*
  * Pure and deterministic: no model, network, database, clock or effect. `now` is an argument.
@@ -430,6 +431,7 @@ export const validateCaseDecision = (input: unknown, context: CaseDecisionValida
 function withTeamPartMention(result: CaseDecisionValidation, context: CaseDecisionValidationContext): CaseDecisionValidation {
   if (result.outcome !== "accepted" || !context.teamParts?.length) return result;
   const { decision } = result, reply = decision.reply;
+  if (context.smartAutonomy && decision.smartAutonomy?.transfer) return result;
   if (!reply || (decision.nextAction.kind !== "answer" && decision.nextAction.kind !== "ask") || reply.text.trimEnd().endsWith(SAV_CASE_TEAM_PART_MENTION)) return result;
   const text = `${reply.text.trimEnd()}\n\n${SAV_CASE_TEAM_PART_MENTION}`;
   if (text.length > 6000) return { outcome: "needs_review", contractRevision: result.contractRevision, unverified: result.unverified, signals: result.signals,
@@ -461,9 +463,17 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
     return needsReview();
   }
   const proposal = parsed.data, action = proposal.nextAction;
+  const autonomy = context.smartAutonomy === true && proposal.smartAutonomy?.revision === "sav-smart-autonomy.v2";
+  const transfer = autonomy ? proposal.smartAutonomy?.transfer : undefined;
+  if (proposal.smartAutonomy && !autonomy) reject("proposal_schema_invalid", "smartAutonomy", "autonomy_off");
+  if (transfer && action.kind !== "ask" && action.kind !== "answer") reject("proposal_schema_invalid", "smartAutonomy.transfer", "reply_required");
+  if (transfer && !proposal.reply?.text.includes(SMART_PARTIAL_TRANSFER_MENTION))
+    reject("proposal_schema_invalid", "reply.text", "smart_transfer_mention_missing");
+  if (action.kind === "answer" && !action.steps.length && (!autonomy || !proposal.smartAutonomy?.source))
+    reject("proposal_schema_invalid", "nextAction.steps", "too_small");
   // SAV-92 (Ugo 17/11): a repeat without new facts is not handed over before ONE re-ask, composed from the case's records and checked like any other
   // proposal. Anything that keeps it from being accepted leaves the hand-over to the rules below, exactly as on main.
-  if (action.kind === "handoff" && caseAskBeforeHandoffEnabled()) {
+  if (action.kind === "handoff" && !context.smartAutonomy && caseAskBeforeHandoffEnabled()) {
     const reask = caseReaskBeforeHandoff(proposal, context);
     const composedAsk = reask ? validate(reask, context, now, true) : null;
     if (composedAsk?.outcome === "accepted") return { ...composedAsk, signals: ordered(new Set<CaseDecisionSignal>([...composedAsk.signals, "handoff_reask_composed"]), caseDecisionSignalLabels) };
@@ -540,7 +550,9 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
 
   const sensitive = new Set<SavCaseSensitiveFamily>(context.sensitiveCategories);
   for (const family of [...families.values(), ...proposal.understanding.requests.map(row => row.family)]) if (isSensitiveCaseFamily(family)) sensitive.add(family);
-  if (sensitive.size && (action.kind === "ask" || action.kind === "answer" || action.kind === "confirm_resolution"))
+  const mixedReply = autonomy && context.smartSensitiveParts && transfer?.parts.some(part => part.reason === "sensitive") &&
+    context.requests.every(row => !isSensitiveCaseFamily(row.family) || row.status === "handed_off" && transfer.parts.some(part => part.reason === "sensitive" && part.requestIds.includes(row.id)));
+  if (sensitive.size && (action.kind === "confirm_resolution" || !mixedReply && (action.kind === "ask" || action.kind === "answer")))
     reject("sensitive_requires_human", "nextAction.kind", [...sensitive].sort().join(","));
 
   // Knowledge: known, same revision, valid now (existing SAV72 rule), not superseded, not contradicted.
@@ -673,10 +685,10 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
       requireLink(step.knowledge, action.requestIds, `${path}.knowledge`);
       if (pilot) requireInScope(step.knowledge, `${path}.knowledge`, action.requestIds);
       const attempts = context.trials.filter(trial => action.requestIds.includes(trial.requestId));
-      if (smart && (attempts.length >= 2 || (attempts.length > 0 && !alternative)))
+      if (!autonomy && smart && (attempts.length >= 2 || (attempts.length > 0 && !alternative)))
         reject("repeated_failed_procedure", `${path}.knowledge`, step.knowledge.knowledgeId);
       const failed = context.trials.filter(trial => trial.outcome === "failed" && action.requestIds.includes(trial.requestId) && trial.knowledge.knowledgeId === step.knowledge.knowledgeId);
-      if (!failed.length) return;
+      if (autonomy || !failed.length) return;
       const since = Math.max(...failed.map(trial => at(trial.resultAt ?? trial.askedAt)));
       let newer = 0;
       for (const factId of step.newFactIds) {
@@ -694,6 +706,12 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
   // not open here. Otherwise refused: nothing is sent, and the model can correct on its next turn.
   if (action.kind === "answer" || action.kind === "ask") {
     const covered = new Set(action.kind === "answer" ? action.requestIds : action.questions.map(question => question.requestId));
+    for (const part of transfer?.parts ?? []) for (const requestId of part.requestIds) {
+      const known = context.requests.find(row => row.id === requestId);
+      if (!known || (part.reason === "sensitive") !== isSensitiveCaseFamily(known.family) || covered.has(requestId))
+        reject("proposal_schema_invalid", "smartAutonomy.transfer", "request_mismatch");
+      else covered.add(requestId);
+    }
     for (const request of context.requests)
       if (request.status === "open" && status.get(request.id) !== "resolved" && !covered.has(request.id)) reject("proposal_request_uncovered", "nextAction", request.id);
   }
@@ -868,7 +886,7 @@ Il vous suffira ensuite de saisir ce code sur la page pour accéder à votre esp
     if (requestsCredential(reply.text)) reject("credential_request_pattern", "reply.text");
     if (context.usesTemporaryKnowledge && temporaryKnowledgePromise(reply.text)) reject("reply_temporary_promise", "reply.text");
     // SAV-97 (`SAV_V2_ACCESS_SKILL=on` only): the exclude-only kernel on OUR outgoing text; a hit is refused, so the case goes to the team, never to the customer.
-    if ((action.kind === "answer" || action.kind === "ask") && readAccessSkillMode(process.env) === "on") {
+    if (!autonomy && (action.kind === "answer" || action.kind === "ask") && readAccessSkillMode(process.env) === "on") {
       const kernel = accessSkillKernelHits(reply.text);
       if (kernel.length) reject("reply_sensitive_wording", "reply.text", kernel.join(","));
     }
@@ -898,7 +916,7 @@ Il vous suffira ensuite de saisir ce code sur la page pour accéder à votre esp
 
   // A cited card that contradicts any applicable card means the agent silently picked a side.
   const reportedPairs = new Set<string>();
-  for (const card of cited) for (const other of eligible) if (conflicts(card, other)) {
+  for (const card of cited) for (const other of autonomy ? cited : eligible) if (conflicts(card, other)) {
     const pair = [card.id, other.id].sort().join("|");
     if (!reportedPairs.has(pair)) { reportedPairs.add(pair); reject("knowledge_conflict", "knowledge", pair); }
   }

@@ -660,7 +660,7 @@ describe("SAV-6 purity", () => {
     const imports = (file: string) => [...readFileSync(path.join(dir, file), "utf8").matchAll(/from "([^"]+)"/g)].map(match => match[1]).sort();
     // `../message-context`: the shared, pure split of a mail into the customer's own words and what they quote (nothing behind it but the schema library).
     // SAV-97: the exclude-only kernel (pure phrases on OUR reply text) and the switch (pure env read), nothing else behind them but the sensitive word list.
-    expect(imports("decision-validator.ts")).toEqual(["../message-context", "../request-retrieval", "./access-skill/access-skill-kernel", "./access-skill/access-skill-mode", "./ask-before-handoff", "./decision-contract", "./investigation-access-scope", "./restored-access", "./temporary-knowledge-promise"]);
+    expect(imports("decision-validator.ts")).toEqual(["../message-context", "../request-retrieval", "./access-skill/access-skill-kernel", "./access-skill/access-skill-mode", "./ask-before-handoff", "./decision-contract", "./investigation-access-scope", "./restored-access", "./smart/smart-autonomy", "./temporary-knowledge-promise"]);
     expect(imports("temporary-knowledge-promise.ts")).toEqual([]);
     expect(imports("access-skill/access-skill-kernel.ts")).toEqual(["../sensitive-words"]);
     expect(imports("access-skill/access-skill-mode.ts")).toEqual([]);
@@ -673,10 +673,12 @@ describe("SAV-6 purity", () => {
     // Pilot ACCÈS scope (3/11): a pure datum check, nothing behind it but the schema library.
     expect(imports("investigation-access-scope.ts")).toEqual(["zod"]);
     // 26/11 `SAV_V2_SMART_NO_REPEAT`: a pure env read, nothing behind it but the case types.
-    expect(imports("decision-context.ts")).toEqual(["../request-retrieval", "./admission-policy", "./ask-before-handoff", "./case-types", "./decision-contract", "./smart-entry-switch"]);
+    expect(imports("decision-context.ts")).toEqual(["../request-retrieval", "./admission-policy", "./ask-before-handoff", "./case-types", "./decision-contract", "./smart-entry-switch", "./smart/smart-autonomy"]);
     expect(imports("smart-entry-switch.ts")).toEqual(["./case-types"]);
     // Pole A's admission rule is pure: no store, database or clock behind it.
-    expect(imports("admission-policy.ts")).toEqual(["./case-types"]);
+    expect(imports("admission-policy.ts")).toEqual(["./case-types", "./smart/smart-autonomy"]);
+    expect(imports("smart/smart-autonomy.ts")).toEqual(["../case-smart-team-tasks", "../case-types"]);
+    expect(imports("case-smart-team-tasks.ts")).toEqual(["./case-types", "node:crypto", "zod"]);
   });
 });
 

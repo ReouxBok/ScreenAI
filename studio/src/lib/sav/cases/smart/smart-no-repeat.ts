@@ -4,7 +4,7 @@ import type { SmartThreadMessage } from "./smart-agent";
 import type { SmartCheckCode, SmartDecision } from "./smart-contract";
 import type { SmartCheckResult, SmartSource } from "./smart-checks";
 import { smartMask } from "./smart-net";
-import { SAV_SMART_CORRECTION_INSTRUCTION, smartCorrectionPrompt, smartDecidePrompt, smartUnderstandPrompt, smartVerifyPrompt, type SmartPromptOptions } from "./smart-prompt";
+import { SAV_SMART_AUTONOMY_CORRECTION, SAV_SMART_CORRECTION_INSTRUCTION, smartCorrectionPrompt, smartDecidePrompt, smartUnderstandPrompt, smartVerifyPrompt, type SmartPromptOptions } from "./smart-prompt";
 
 /*
  * Incident 26/11 (a customer answered « oui, les agents que j'avais créés ! » and the agent sent back the same text and the SAME question): behind
@@ -168,8 +168,10 @@ export const smartNoRepeatPromptSha256 = () => createHash("sha256").update(smart
 export function smartTurnPrompts(noRepeat: boolean, options?: SmartPromptOptions) {
   if (!noRepeat) return { understand: smartUnderstandPrompt(options), decide: smartDecidePrompt(options), correct: smartCorrectionPrompt(options), verify: smartVerifyPrompt(options) };
   const verifyAdd = options?.commercialSplit === true ? VERIFY_ADD.replace(/^13\. /, "14. ") : VERIFY_ADD;
-  return { understand: `${smartUnderstandPrompt(options)}\n\n${UNDERSTAND_ADD}`, decide: `${smartDecidePrompt(options)}\n\n${DECIDE_ADD}`,
-    correct: `${smartDecidePrompt(options)}\n\n${DECIDE_ADD}\n\n${SAV_SMART_CORRECTION_INSTRUCTION}\n${CORRECT_ADD}`, verify: `${smartVerifyPrompt(options)}\n\n${verifyAdd}` };
+  const decideAdd = options?.autonomy ? "Une réponse a suivi la question : avance le diagnostic. Reformule seulement si une autre information est nécessaire." : DECIDE_ADD;
+  const correctAdd = options?.autonomy ? "repeated_reply : avance avec la réponse du client sans répéter la question ou la procédure déjà envoyée." : CORRECT_ADD;
+  return { understand: `${smartUnderstandPrompt(options)}\n\n${UNDERSTAND_ADD}`, decide: `${smartDecidePrompt(options)}\n\n${decideAdd}`,
+    correct: `${smartDecidePrompt(options)}\n\n${decideAdd}\n\n${options?.autonomy ? SAV_SMART_AUTONOMY_CORRECTION : SAV_SMART_CORRECTION_INSTRUCTION}\n${correctAdd}`, verify: `${smartVerifyPrompt(options)}\n\n${verifyAdd}` };
 }
 
 /** The labelled escalation and exceptions of a card's structured resolution (and of its procedure groups and steps), bounded. */

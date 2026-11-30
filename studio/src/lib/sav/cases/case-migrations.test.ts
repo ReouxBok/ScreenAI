@@ -16,6 +16,7 @@ const MCP = "0045_studio_mcp_tokens", TICKET_STAGE = "0053_sav_case_ticket_stage
 const V2 = [
   "0046_sav_cases", "0047_sav_case_admission", "0048_sav_case_relay_claim_timers", "0049_sav_case_calls",
   "0050_sav_case_effects", "0051_sav_case_reply_validations", "0052_sav_case_handoff_notice", TICKET_STAGE, "0054_sav_case_new_thread", "0055_sav_case_ticket_handback",
+  "0056_sav_case_smart_mixed_support",
 ];
 const LAST = V2.at(-1)!;
 const MCP_MIGRATION_COUNT = 40, FULL_MIGRATION_COUNT = MCP_MIGRATION_COUNT + V2.length;
@@ -104,7 +105,7 @@ describe("V2 case migrations after MCP 0045", () => {
     await withDb(async (client, root) => {
       const db = drizzle(client);
       await migrate(db, { migrationsFolder: await folderUpTo(root, TICKET_STAGE) });
-      expect(await applied(client)).toBe(FULL_MIGRATION_COUNT - 2);
+      expect(await applied(client)).toBe(MCP_MIGRATION_COUNT + V2.indexOf(TICKET_STAGE) + 1);
       const ids = {
         policy: "30000000-0000-4000-8000-000000000031", thread: "30000000-0000-4000-8000-000000000032",
         oldExecution: "30000000-0000-4000-8000-000000000033", newExecution: "30000000-0000-4000-8000-000000000034",

@@ -351,6 +351,13 @@
       "when": 1793379600000,
       "tag": "0055_sav_case_ticket_handback",
       "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1793383200000,
+      "tag": "0056_sav_case_smart_mixed_support",
+      "breakpoints": true
     }
   ]
 }

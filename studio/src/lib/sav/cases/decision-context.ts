@@ -1,4 +1,5 @@
 import { caseAskBeforeHandoffEnabled } from "./ask-before-handoff";
+import { smartSensitivePartsTaken } from "./smart/smart-autonomy";
 import { smartNoRepeatOn } from "./smart-entry-switch";
 import type { SavRetrievalCandidate } from "../request-retrieval";
 import {
@@ -26,6 +27,7 @@ export type CaseDecisionContextInput = {
   admission: CaseAdmissionStatus | null;
   /** Customer message texts keyed `type:id`, for resolution quote checks only. Absent = closure unverifiable. */
   customerTexts?: Readonly<Record<string, string>>;
+  smartAutonomy?: boolean;
 };
 
 export type CaseDecisionContextProblem =
@@ -76,6 +78,7 @@ export function buildCaseDecisionContext(input: CaseDecisionContextInput): CaseD
   if (humanSince && !handoffs.some(row => row.at === humanSince)) handoffs.push({ at: humanSince, order: null });
 
   const teamParts = caseTeamPartRequests({ admission: snapshot.admission, body: body.data });
+  const autonomy = input.smartAutonomy === true && snapshot.admission?.admission === SAV_SMART_ENTRY_ADMISSION;
   return { ok: true, context: {
     caseId: snapshot.caseId, caseVersion: snapshot.version, owner: snapshot.owner, admission: input.admission,
     locale: input.locale, audience: input.audience,
@@ -91,6 +94,7 @@ export function buildCaseDecisionContext(input: CaseDecisionContextInput): CaseD
     coverage: input.coverage ?? null,
     // SAV-92: only when part of the mail is the team's, so every other context keeps its exact shape.
     ...(teamParts.length ? { teamParts: teamParts.map(row => ({ id: row.id })) } : {}),
-    ...(smartNoRepeatOn(process.env) && snapshot.admission?.admission === SAV_SMART_ENTRY_ADMISSION ? { smartNoRepeat: true as const } : {}),
+    ...((autonomy || smartNoRepeatOn(process.env) && snapshot.admission?.admission === SAV_SMART_ENTRY_ADMISSION) ? { smartNoRepeat: true as const } : {}),
+    ...(autonomy ? { smartAutonomy: true as const, ...(smartSensitivePartsTaken(snapshot, events) ? { smartSensitiveParts: true as const } : {}) } : {}),
   } };
 }

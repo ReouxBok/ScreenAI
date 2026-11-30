@@ -3,6 +3,7 @@ import { and, eq, like } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEvents, savMessages } from "@/db/schema";
 import type { SavIntakeDecision } from "../intake/contract";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { decideCaseAdmission } from "./admission-policy";
 import { appendCaseEvent, readCaseByTicket, savCaseRecordingEnabled, transitionCaseOwner } from "./case-store";
 import { caseAwaitsV2Attribution, caseDedupeKey, type CaseAdmissionDecision, type CaseSnapshot } from "./case-types";
@@ -30,12 +31,14 @@ export function decideV2OwnerAttribution(input: {
   decision: Pick<SavIntakeDecision, "classification" | "requests">;
   case: Pick<CaseSnapshot, "owner" | "phase" | "body" | "sensitivity"> | null;
   admission: Pick<CaseAdmissionDecision, "target" | "reasons">;
+  smartAutonomy?: boolean;
 }): V2OwnerAttribution {
   if (!input.v2OwnerId) return { assign: false, reason: "no_v2_owner_configured" };
   if (input.currentOwnerId === undefined) return { assign: false, reason: "owner_unknown" };
   if (input.currentOwnerId === input.v2OwnerId) return { assign: false, reason: "already_v2_owner" };
   if (input.currentOwnerId !== null) return { assign: false, reason: "human_owner_present" };
-  if (caseSensitivityOf(input.decision) !== "none" || (input.case && input.case.sensitivity !== "none")) return { assign: false, reason: "sensitive" };
+  const mixed = input.smartAutonomy && input.admission.target === "agent" && input.admission.reasons.includes("admitted_smart_mixed");
+  if (!mixed && (caseSensitivityOf(input.decision) !== "none" || (input.case && input.case.sensitivity !== "none"))) return { assign: false, reason: "sensitive" };
   if (input.case?.owner === "agent") return { assign: false, reason: "case_not_pending" };
   if (input.case && !caseAwaitsV2Attribution(input.case)) return { assign: false, reason: "case_with_team" };
   return input.admission.target === "agent" ? { assign: true, ownerId: input.v2OwnerId } : { assign: false, reason: "not_admitted", admission: input.admission.reasons[0] };
@@ -57,7 +60,7 @@ export function v2OwnerAttributionPort(input: { messageId: string; deps?: CaseBo
     const current = await readCaseByTicket(ticketId);
     const { admission } = await relayAdmissionInput({ messageId: input.messageId, gmailMessageId: message.gmailMessageId, decision, confirmedTicket: true, deps });
     const fresh = decideCaseAdmission({ policy: admission.policy, qualification: admission.qualification, caseSensitivity: current?.sensitivity ?? "none" });
-    return decideV2OwnerAttribution({ v2OwnerId, currentOwnerId, decision, case: current, admission: fresh });
+    return decideV2OwnerAttribution({ v2OwnerId, currentOwnerId, decision, case: current, admission: fresh, smartAutonomy: smartAutonomyEnabled(deps.env ?? process.env) });
   };
 }
 
@@ -71,11 +74,14 @@ export function v2OwnerAtCreationPort(deps: CaseBoundaryDeps = {}) {
     if (!v2OwnerId) return { assign: false, reason: "no_v2_owner_configured" };
     if (!savCaseRecordingEnabled(deps.env)) return { assign: false, reason: "recording_off" };
     if (await relayPaused(requireDb())) return { assign: false, reason: "paused" };
-    if (caseSensitivityOf(decision) !== "none") return { assign: false, reason: "sensitive" };
+    const sensitivity = caseSensitivityOf(decision);
+    if (sensitivity !== "none" && !(smartAutonomyEnabled(deps.env ?? process.env) && decision.requests.some(row => row.kind === "support")))
+      return { assign: false, reason: "sensitive" };
     const [message] = await requireDb().select({ gmailMessageId: savMessages.gmailMessageId, direction: savMessages.direction }).from(savMessages).where(eq(savMessages.id, decision.messageId));
     if (!message?.gmailMessageId || message.direction !== "inbound") return { assign: false, reason: "source_missing" };
     const { admission } = await relayAdmissionInput({ messageId: decision.messageId, gmailMessageId: message.gmailMessageId, decision, confirmedTicket: true, deps });
-    const fresh = decideCaseAdmission({ policy: admission.policy, qualification: admission.qualification, caseSensitivity: "none" });
+    const fresh = decideCaseAdmission({ policy: admission.policy, qualification: admission.qualification, caseSensitivity: sensitivity });
+    if (sensitivity !== "none" && !fresh.reasons.includes("admitted_smart_mixed")) return { assign: false, reason: "sensitive" };
     return fresh.target === "agent" ? { assign: true, ownerId: v2OwnerId } : { assign: false, reason: "not_admitted", admission: fresh.reasons[0] };
   };
 }

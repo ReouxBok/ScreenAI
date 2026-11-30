@@ -15,7 +15,7 @@ import {
 } from "./case-store";
 import { encryptSavPayload } from "../crypto";
 import { caseAdmissionStatus, decideCaseAdmission, type CaseAdmissionInput } from "./admission-policy";
-import { SAV_CASE_ADMISSION_REASONS, caseDedupeKey, currentCaseFacts, type CaseAdmissionQualification, type CaseFact, type CaseSensitivity } from "./case-types";
+import { SAV_CASE_ADMISSION_REASONS, caseDedupeKey, currentCaseFacts, smartSupportProvenance, type CaseAdmissionQualification, type CaseFact, type CaseSensitivity } from "./case-types";
 
 let f: Awaited<ReturnType<typeof createSavTestDb>>, ticketSeq = 7_100_000;
 const ticket = () => String(++ticketSeq);
@@ -337,6 +337,16 @@ describe("admission policy (SAV-44), pure", () => {
   });
   it("covers every reason and keeps exclusions first", () => {
     const seen = new Set(table.flatMap(([, input, sensitivity]) => decide(input, sensitivity).reasons));
+    const mixed = { policy: null, qualification: q([
+      { requestId: "r1", family: "other", provenance: smartSupportProvenance(AT) },
+      { requestId: "r2", family: "finance", provenance: { kind: "team_part", reason: "sensitive", at: AT } },
+    ]) };
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "off");
+    expect(decide(mixed)).toMatchObject({ target: "team", sensitivity: "finance", reasons: ["sensitive_family", "mixed_sensitive"] });
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
+    const admittedMixed = decide(mixed);
+    expect(admittedMixed).toMatchObject({ target: "agent", sensitivity: "finance", reasons: ["admitted_smart_mixed"] });
+    for (const reason of admittedMixed.reasons) seen.add(reason);
     expect([...seen].sort()).toEqual([...SAV_CASE_ADMISSION_REASONS].sort());
     const all = decide({ policy: null, qualification: q([{ ...access, family: "unknown" }, { requestId: "r2", family: "cancellation", provenance: hint() }], { crmContext: "unknown" }) });
     expect(all).toMatchObject({ target: "team", sensitivity: "cancellation", reasons: ["sensitive_family", "mixed_sensitive", "policy_missing", "family_unknown", "context_incomplete"] });

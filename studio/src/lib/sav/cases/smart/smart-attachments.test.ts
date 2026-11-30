@@ -7,7 +7,7 @@ import {
   buildCaseCustomerAttachments, SAV_CASE_ATTACHMENT_LIMITS, SAV_CASE_ATTACHMENTS_INSTRUCTION, withCaseCustomerAttachments,
   type CaseAttachmentReason, type CaseCustomerAttachmentMedia, type CaseCustomerRawAttachment,
 } from "../investigation-customer-attachments";
-import type { CaseCustomerContext } from "../investigation-customer-context";
+import { buildCaseCustomerContext, type CaseCustomerContext } from "../investigation-customer-context";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
 import {
   grantSmartCaseAttachments, SAV_SMART_FILES_FACTS_NOTE, SAV_SMART_FILES_VERIFY_NOTE, smartAttachmentImagesOn, smartCaseAttachments,
@@ -33,8 +33,9 @@ const SNAPSHOT = { contractRevision: SAV_CASE_CONTRACT_REVISION, caseId: "case-i
   body: { ...emptyCaseBody(), openRequests: [{ id: "r1", family: "other", status: "open", openedAt: "2026-11-26T07:00:00Z" }] } } as unknown as CaseSnapshot;
 const MAIL: CaseEvent = { id: "e1", caseId: "case-img", kind: "inbound_confirmed", dedupeKey: "inbound:m1", caseVersion: 1, direction: "customer_inbound",
   occurredAt: "2026-11-26T07:00:00Z", sourceRef: { type: "email", id: "m1" }, detail: null, createdAt: "2026-11-26T07:00:00Z" };
-const baseContext = () => ({ latestMessage: { at: "2026-11-26T07:00:00Z", from: "customer", text: "Pouvez-vous résoudre cela ?", truncated: false, subject: "Problème", instructionLikeText: false },
-  thread: [] }) as unknown as CaseCustomerContext;
+const baseContext = () => buildCaseCustomerContext({ latestMessageId: MAIL.sourceRef.id, strictLatestMessage: true,
+  messages: [{ id: MAIL.sourceRef.id, gmailMessageId: MAIL.sourceRef.id, at: MAIL.occurredAt, direction: "inbound",
+    subject: "Problème", text: "Pouvez-vous résoudre cela ?", completeBody: true }], crm: { status: "missing", reason: "crm_not_recorded" } });
 
 const image = (hash: string): CaseCustomerAttachmentMedia => ({ mimeType: "image/png", bytes: Buffer.from(`fausse-image-${hash}`), hash, pages: null });
 const file = (filename: string, media: CaseCustomerRawAttachment["media"], reading: string | null = null): CaseCustomerRawAttachment => ({ message: "latest", filename, mimeType: "image/png", size: 4096,
@@ -47,7 +48,7 @@ const contextWith = (files: CaseCustomerRawAttachment[], grant: boolean | null =
   return grant === null ? built : grantSmartCaseAttachments(built, grant);
 };
 const requestOf = (customerContext: CaseCustomerContext | undefined): CaseInvestigationModelRequest => ({
-  purpose: "decision", caseId: "case-img", caseVersion: 2, inputKey: "in:m1", call: 1, subjectKey: "s", callKey: "s:call1", caseBudgetKey: "sav-case:case-img",
+  purpose: "decision", caseId: "case-img", caseVersion: 2, inputKey: "in:e1", call: 1, subjectKey: "s", callKey: "s:call1", caseBudgetKey: "sav-case:case-img",
   snapshot: SNAPSHOT, events: [MAIL], knowledge: [CARD], coverage: null, feedback: [], closure: [], ...(customerContext ? { customerContext } : {}),
 });
 const GOOD: SmartScript = { understand: { output: smartReading() }, decide: { output: smartGoodDecision() }, verify: { output: SMART_CONFORME } };
@@ -331,4 +332,23 @@ describe("smart images with the commercial split on too (both switches on)", () 
     expect(verify!.system).toBe(`${smartVerifyPrompt(on)}\n\n${SAV_SMART_FILES_VERIFY_NOTE}`);
     expect(smartPromptSha256()).toBe(SAV_SMART_PROMPT_SHA256);
   });
+});
+
+it("SAV-163 continues the investigation with the screenshot the customer sends back", async () => {
+  const env = { SAV_V2_ENTRY_SMART: "on", SAV_V2_SMART_AUTONOMY: "on" };
+  expect(smartCaseWantsAttachments(env, SNAPSHOT)).toBe(true);
+  const view = contextWith([file("capture.png", ok("received"), "Erreur fictive E-123")]);
+  const brain = brainOf({
+    understand: { output: smartReading() },
+    decide: payload => {
+      expect(payload).toHaveProperty("customerContext");
+      return { output: smartGoodDecision({ outcome: "ask", reply: "À quelle étape s'affiche l'erreur montrée ?", facts: [],
+        coverage: [{ needId: "n1", status: "asked" }] }) };
+    },
+    verify: { output: SMART_CONFORME },
+  });
+  const run = smartCaseDecisionProvider({ model: brain.model, env: () => env, now: () => new Date("2026-11-26T08:00:00Z"),
+    maxInputBytes: () => 100_000, attachmentFit: () => FIT });
+  expect(await run(requestOf(view))).toMatchObject({ result: { status: "ok", output: { nextAction: { kind: "ask" } } } });
+  expect(brain.media.filter(call => call.media?.length).map(call => call.kind)).toEqual(["understand", "decide"]);
 });
