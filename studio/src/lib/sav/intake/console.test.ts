@@ -238,6 +238,84 @@ it("night V1 A: Terminés is offered only when the server would accept it, and t
   expect((await db.db.select().from(savActions))[0]).toMatchObject({ status: "succeeded" });
   expect(fetch).not.toHaveBeenCalled(); expect(mutationsSent()).toHaveLength(0);
 });
+// Prod 30/11: a deployment changes the configuration between a Studio command and its read. The worker parks it in « waiting »
+// (never read again) and « Terminés » was refused for life. Behind SAV_INTAKE_CLOSE_CANCELS_STALE_COMMANDS. Synthetic data only.
+describe("Terminés ends a stale human command (SAV_INTAKE_CLOSE_CANCELS_STALE_COMMANDS)", () => {
+  const stale = async () => { const { intakeDossierView, intakeDossierActions } = await import("./dossier-view");
+    await projectIntakeThread(threadId); const detail = (await readIntakeConsoleDetail(threadId))!;
+    return intakeDossierActions(detail, intakeDossierView(detail), { email: "ugo@limova.ai", role: "admin" }); };
+  const event = async (id: string) => (await db.db.select().from(savIntakeHumanEvents).where(eq(savIntakeHumanEvents.id, id)))[0];
+  const supersededJournal = async () => (await db.db.select().from(savIntakeJournal).where(eq(savIntakeJournal.kind, "human_command_superseded")))
+    .map(row => decryptSavPayload<Record<string, unknown>>(row.payloadCiphertext));
+  it("a command parked by a version change: refused flag off (unchanged, no log), closed flag on with a final state and a trace", async () => {
+    const input = await prepareManualCompletion();
+    const saved = await recordIntakeHumanCommand(await command());
+    const other = { ...JSON.parse(environment.SAV_INTAKE_RUNTIME_CONFIG!), codeRevision: "b".repeat(40) };
+    const deployed = savIntakeRuntimeConfig({ ...environment, SAV_CODE_REVISION: "b".repeat(40), SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify(other) })!;
+    expect(deployed.configHash).not.toBe(options.runtime.configHash);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // Flag off: parked silently in « waiting », exactly as before.
+    expect(await consumeIntakeHumanEvent(saved.eventId, deployed, createSavIntakeHubspotReaders({ network: p.network }))).toEqual({ skipped: "not_claimed" });
+    expect((await event(saved.eventId)).state).toBe("waiting");
+    expect(warn.mock.calls.filter(call => call[0] === "sav_intake_human_command_waiting")).toHaveLength(0);
+    let actions = await stale();
+    expect(actions).toMatchObject({ closeHandledOutside: false, completionBlockers: ["human_command"] });
+    expect(await completeSavDossierManually({ ...input, requestKey: randomUUID() })).toMatchObject({ marked: 0, skipped: { unsettled_action: 1 } });
+    expect((await event(saved.eventId)).state).toBe("waiting");
+    // Flag on: the park is logged with its cause, the close is offered and ends the command in the same transaction.
+    vi.stubEnv("SAV_INTAKE_CLOSE_CANCELS_STALE_COMMANDS", "on");
+    await db.db.update(savIntakeHumanEvents).set({ state: "pending" }).where(eq(savIntakeHumanEvents.id, saved.eventId));
+    expect(await consumeIntakeHumanEvent(saved.eventId, deployed, createSavIntakeHubspotReaders({ network: p.network }))).toEqual({ skipped: "not_claimed" });
+    expect(warn).toHaveBeenCalledWith("sav_intake_human_command_waiting", expect.objectContaining({ eventId: saved.eventId, threadId, cause: "configuration_unbound", codeRevision: "b".repeat(40) }));
+    actions = await stale();
+    expect(actions).toMatchObject({ closeHandledOutside: true, completionBlockers: ["stale_command"] });
+    const requestKey = randomUUID();
+    expect(await completeSavDossierManually({ ...input, requestKey })).toMatchObject({ marked: 1 });
+    expect(await event(saved.eventId)).toMatchObject({ state: "superseded", leaseToken: null, leaseUntil: null });
+    expect(await supersededJournal()).toEqual([expect.objectContaining({ eventId: saved.eventId, previousState: "waiting", batchId: requestKey, reason: "closed_handled_outside" })]);
+    const [marker] = await db.db.select().from(auditLogs).where(eq(auditLogs.action, SAV_EXTERNAL_COMPLETION));
+    expect(marker.technicalMetadata).toMatchObject({ batchId: requestKey, disposition: "completed", supersededHumanCommands: 1 });
+    // The dossier now reads as completed, and the parked command is no longer open anywhere.
+    const [latest] = await db.db.select().from(savMessages).where(eq(savMessages.id, messageId));
+    expect(await getSavExternalCompletion(latest)).not.toBeNull();
+    expect((await stale()).completionBlockers).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled(); expect(mutationsSent()).toHaveLength(0);
+    expect(await db.db.select().from(savIntakeModelCalls)).toHaveLength(0);
+  });
+  it("a pending command never started: other dispositions still wait for it, Terminés ends it (flag on)", async () => {
+    vi.stubEnv("SAV_INTAKE_CLOSE_CANCELS_STALE_COMMANDS", "on");
+    const input = await prepareManualCompletion();
+    const saved = await recordIntakeHumanCommand(await command());
+    expect(await event(saved.eventId)).toMatchObject({ state: "pending", readAttempts: 0 });
+    // The batch entry point (and « Autres ») never ends a command: still refused.
+    expect(await markSavDossiersHandledExternally({ batchId: randomUUID(), receivedBefore: new Date().toISOString(), messages: [{ threadId, messageId }] }, "ugo@limova.ai"))
+      .toMatchObject({ marked: 0, skipped: { unsettled_action: 1 } });
+    expect((await event(saved.eventId)).state).toBe("pending");
+    expect(await completeSavDossierManually({ ...input, requestKey: randomUUID() })).toMatchObject({ marked: 1 });
+    expect((await event(saved.eventId)).state).toBe("superseded");
+    expect(await supersededJournal()).toEqual([expect.objectContaining({ eventId: saved.eventId, previousState: "pending", readAttempts: 0 })]);
+    // The worker never picks it up again.
+    expect(await consumeIntakeHumanEvent(saved.eventId, options.runtime, createSavIntakeHubspotReaders({ network: p.network }))).toEqual({ skipped: "not_claimed" });
+    expect((await event(saved.eventId)).state).toBe("superseded");
+    expect(fetch).not.toHaveBeenCalled(); expect(mutationsSent()).toHaveLength(0);
+  });
+  it("a command really being read (live lease) still refuses Terminés; once its lease expired the close ends it (flag on)", async () => {
+    vi.stubEnv("SAV_INTAKE_CLOSE_CANCELS_STALE_COMMANDS", "on");
+    const input = await prepareManualCompletion();
+    const saved = await recordIntakeHumanCommand(await command());
+    const lease = randomUUID();
+    await db.db.update(savIntakeHumanEvents).set({ state: "reading", leaseToken: lease, leaseUntil: new Date(Date.now() + 60000), readAttempts: 1 }).where(eq(savIntakeHumanEvents.id, saved.eventId));
+    expect(await stale()).toMatchObject({ closeHandledOutside: false, completionBlockers: ["human_command"] });
+    expect(await completeSavDossierManually({ ...input, requestKey: randomUUID() })).toMatchObject({ marked: 0, skipped: { unsettled_action: 1 } });
+    expect(await event(saved.eventId)).toMatchObject({ state: "reading", leaseToken: lease });
+    expect(await supersededJournal()).toEqual([]);
+    await db.db.update(savIntakeHumanEvents).set({ leaseUntil: new Date(Date.now() - 1000) }).where(eq(savIntakeHumanEvents.id, saved.eventId));
+    expect(await stale()).toMatchObject({ closeHandledOutside: true, completionBlockers: ["stale_command"] });
+    expect(await completeSavDossierManually({ ...input, requestKey: randomUUID() })).toMatchObject({ marked: 1 });
+    expect(await event(saved.eventId)).toMatchObject({ state: "superseded", leaseToken: null, leaseUntil: null });
+    expect(fetch).not.toHaveBeenCalled(); expect(mutationsSent()).toHaveLength(0);
+  });
+});
 // Night V1 cycle 1 (I-1, M-6, M-5 review): every server refusal is visible in the offer (same pure function), and the
 // missing intake_effect blocker is covered. Only source_changed stays a server-side version guard.
 it("night V1 cycle 1: each server refusal outside the blockers, and intake_effect, is not offered and named", async () => {

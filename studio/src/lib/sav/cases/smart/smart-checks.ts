@@ -68,6 +68,11 @@ export type SmartCheckInput = Readonly<{
    * written for one, or a sentence taking up its own words (same comparison as the injected instruction, no word list), refuses (`commercial_in_reply`).
    */
   commercial?: ReadonlyArray<Readonly<{ id: string; ask: string }>>;
+  /**
+   * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST=on` only, absent otherwise): naming a service, an app or an integration the customer and the cited cards did
+   * not name (« vous êtes sur Gmail, Outlook ou Yahoo ? ») is allowed: `third_party_named` is not emitted. `other_platform_recommended` is unchanged.
+   */
+  investigateFirst?: boolean;
 }>;
 /**
  * `factProblems` (SAV-122, bench v8: `fact_source_invalid` again at the second pass on expiree-01 / autreoutil-06): the fact-level codes WITH
@@ -446,7 +451,7 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
   const customer = fold(customerSeen);
   const citedCardText = [...cited.values()].map(source => cardText(source)).join("\n");
   if (smartOtherPlatformSentences(reply, customerSeen, citedCardText).length) codes.add("other_platform_recommended");
-  for (const sentence of sentencesOf(reply)) {
+  if (!input.investigateFirst) for (const sentence of sentencesOf(reply)) {
     for (const name of [...fold(sentence).matchAll(THIRD_PARTY)].map(match => match[1]!)) if (!customer.includes(name) && !citedText.includes(name)) codes.add("third_party_named");
   }
 

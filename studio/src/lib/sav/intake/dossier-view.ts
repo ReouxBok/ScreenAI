@@ -64,7 +64,8 @@ export function intakeDossierActions(data: IntakeConsoleDetail, view: Pick<Retur
     // Night V1 (A + cycle 1): offered only when the server would not refuse it: no pre-check refusal and no blocker
     // (same pure function and readers as applyExternalCompletion; `source_changed` is re-read only at action time).
     closeHandledOutside: Boolean((!data.handledExternally || data.projection.status === "human_review") && data.latestMessageId && owner
-      && !(data.completionBlockers ?? []).length && !data.completionPrecheck),
+      // A stale command (flag on only) is ended by this close itself, not a refusal.
+      && !(data.completionBlockers ?? []).filter(blocker => blocker !== "stale_command").length && !data.completionPrecheck),
     completionBlockers: data.completionBlockers ?? [],
     completionPrecheck: data.completionPrecheck ?? null,
     classifyInvalidSource: Boolean(!data.handledExternally && current?.sourceInvalid && current.messageId === data.latestMessageId && owner),

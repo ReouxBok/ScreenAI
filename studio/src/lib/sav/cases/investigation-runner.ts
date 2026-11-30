@@ -8,7 +8,7 @@ import { caseAdmissionStatus } from "./admission-policy";
 import { caseOpenBlockId, caseOpenBlockIds, caseRequestBlockId } from "./case-blocks";
 import { caseSmartSupportOpen, SAV_SMART_SUPPORT_STAMP } from "./smart-support-scope";
 import type { CaseDecisionBlockScopes, CaseDecisionRejection, CaseDecisionValidation } from "./decision-contract";
-import { caseDecisionRefusalKinds, classifyCaseDecisionRefusal, type CaseDecisionRefusal, type CaseDecisionRefusalKind } from "./decision-recovery";
+import { caseDecisionRefusalKinds, caseDecisionRefusalQualityOnly, classifyCaseDecisionRefusal, type CaseDecisionRefusal, type CaseDecisionRefusalKind } from "./decision-recovery";
 import { caseModelLoginHistory, validateCaseDecision } from "./decision-validator";
 import { caseClosureItems, caseClosurePlan, type CaseClosureCheck, type CaseClosureItem, type CaseClosurePlan } from "./investigation-closure";
 import { caseCallSignal, type CaseCallSignal, type CaseCallSignalConfig } from "./investigation-call-signal";
@@ -138,6 +138,8 @@ export type CaseInvestigationFlags = {
   learningExcluded: boolean;
   /** Corrections stopped because the same refusal came back twice in a row. */
   sameRefusalRepeated: boolean;
+  /** 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): the brain's draft stayed refused for a quality reason on a first contact; the fixed diagnostic question was decided instead. */
+  firstContactQuestion?: true;
 };
 
 export type CaseInvestigationRecord = {
@@ -275,6 +277,12 @@ export type CaseInvestigationPorts = {
    */
   smartSupport?(): boolean;
   smartAutonomy?(): boolean;
+  /**
+   * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`, read at each run): for a smart case under autonomy whose last proposal stays refused for quality reasons
+   * only, the fixed first-contact question (`smartFirstContactQuestion`), validated like any proposal; null (flag off, not a first contact, something it
+   * would drop): today's ending. Absent: today's ending.
+   */
+  smartFirstContactQuestion?(input: { snapshot: CaseSnapshot; events: readonly CaseEvent[]; customerContext?: CaseCustomerContext; refused: unknown }): unknown;
   /**
    * Scope-first knowledge (11/11): the block's scope sources the search did not return, read at their exact version (the knowledge base's
    * active version only; the runner keeps a card only if it is that exact version and valid now). Absent: only retrieved scope cards are sent.
@@ -780,12 +788,24 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     if (!current || current.snapshot.version !== caseVersion)
       return { status: "stale_requeue", caseId, caseVersion, currentVersion: current?.snapshot.version ?? null, modelCalls };
 
-    const decided = validation, refused = refusal();
+    let decided = validation, refused = refusal();
     // Our own read failed (a message text could not be read): a technical wait, retried on the stored proposal at no
     // call cost, never a team need. Nothing is recorded as a decision.
     if (refused?.kind === "technical") {
       await save(wait("technical_wait"));
       return { status: "technical_wait", caseId, caseVersion, modelCalls };
+    }
+    // 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): a first contact never ends with the team for a quality refusal: the fixed diagnostic question, if the
+    // validator accepts it. A safety refusal, or a question it refuses too, keeps today's ending.
+    let firstContactQuestion = false;
+    if (refused && smartCase && decisionContext.smartAutonomy && ports.smartFirstContactQuestion && caseDecisionRefusalQualityOnly(refused.codes)) {
+      const output = ports.smartFirstContactQuestion({ snapshot, events, ...(customerContext ? { customerContext } : {}), refused: proposal?.output });
+      const stored = output ? { output, proposedOn: caseVersion } : null;
+      const checked = stored ? validate(stored) : null;
+      if (stored && checked?.outcome === "accepted") {
+        proposal = stored; validation = decided = checked; refused = null; closure = null; firstContactQuestion = true;
+        await save(null);
+      }
     }
     // Last check before the decision becomes a proposal: the calls and the proposal stay in the progress, nothing is recorded.
     const ownerStop = await ticketOwnerStop(ports, current.snapshot);
@@ -803,7 +823,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
           codes: [...refused.codes] } : undefined);
     await ports.record({
       caseId, caseVersion, inputKey, leaseToken: lease.token, mode: "observe", validation: decided, refusal: refused, closure,
-      flags: { sensitiveFoundByModel, learningExcluded: sensitiveFoundByModel, sameRefusalRepeated }, attempts, modelCalls,
+      flags: { sensitiveFoundByModel, learningExcluded: sensitiveFoundByModel, sameRefusalRepeated, ...(firstContactQuestion ? { firstContactQuestion: true as const } : {}) }, attempts, modelCalls,
       revisions: await ports.revisions(), knowledge: knowledge.map(card => ({ knowledgeId: card.id, contentVersionId: card.contentVersionId })),
       knowledgeRevision: selection.revision, coverage: (scoped ? caseScopedRecordCoverage(scoped) : coverage)?.map(({ requestId, status, knowledge: refs, limitations }) => ({ requestId, status, knowledge: refs, limitations: [...limitations] })) ?? null, actionsPaused, callSignal,
       ...(temporaryIncidents ? { temporaryIncidents } : {}),

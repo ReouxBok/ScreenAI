@@ -18,6 +18,9 @@ const on = (env: Env, key: string) => env[key] === "on";
 export const savIntakeThreadAlwaysLinkEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_THREAD_ALWAYS_LINK");
 export const savIntakeZeroToValidateEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_ZERO_TO_VALIDATE");
 export const savIntakeSafeArchiveEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_SAFE_ARCHIVE");
+/** 30/11 (Ugo): with `SAV_INTAKE_ZERO_TO_VALIDATE=on`, an unknown sender gets the identification email again, and a mail whose support is only V1's
+ * default goes to the routing (Sacha/Nathan) when the model's routing class says so with high confidence. Off: SAV-164 exactly. */
+export const savIntakeIdentifyAndRouteEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_IDENTIFY_AND_ROUTE");
 /** Bumped on every wording change of the safe-archive guideline: it enters the launch hash with the switch on. */
 export const SAV_INTAKE_SAFE_ARCHIVE_REVISION = "sav-intake-safe-archive-2026-11-25.v1";
 
@@ -30,6 +33,8 @@ export type SavIntakeToValidatePolicy = {
   threadTicketLink?: true;
   threadAlwaysLink?: true;
   zeroToValidate?: true;
+  /** `SAV_INTAKE_IDENTIFY_AND_ROUTE=on` (zero only). */
+  identifyAndRoute?: true;
   /** Set after the bounded CRM retry sequence, never from the model. */
   crmRetriesExhausted?: true;
   liveRouting?: true;
@@ -55,6 +60,7 @@ export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: st
     ...(supportDefault ? { supportDefault: true as const } : {}), ...(threadTicketLink ? { threadTicketLink: true as const } : {}), ...(ticketDecide ? { ticketDecide: true as const } : {}),
     ...(threadAlwaysLink ? { threadAlwaysLink: true as const } : {}), ...(zeroToValidate ? { zeroToValidate: true as const } : {}),
     ...(zeroToValidate && env.SAV_INTAKE_ROUTING_MODE === "live" ? { liveRouting: true as const } : {}),
+    ...(savIntakeIdentifyAndRouteEnabled(env) ? { identifyAndRoute: true as const } : {}),
     ...(facts.deliveryReport ? { deliveryReport: true as const } : {}),
     ...(facts.sourceSubject ? { sourceSubject: facts.sourceSubject } : {}),
     threadTicketId: ticketId, ...(facts.threadV2Case ? { threadV2Case: true as const } : {}) };

@@ -1,4 +1,6 @@
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
+import { smartInvestigateFirstOn } from "./smart/smart-switch";
+import { smartFirstContactQuestion } from "./smart/smart-case-provider";
 import "server-only";
 import { readConfirmedV1Context } from "./admission-context-reader";
 import { savV2EntrySmartOn } from "./smart-entry-switch";
@@ -128,6 +130,8 @@ export function createCaseInvestigationV2Deps(input: CaseInvestigationV2Input): 
     // SAV-123 (N8): a smart case is decided without a pilot scope while the smart entry is on (read at each run).
     smartSupport: () => savV2EntrySmartOn(input.env()),
     smartAutonomy: () => smartAutonomyEnabled(input.env()),
+    // 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): off: null, today's ending.
+    smartFirstContactQuestion: question => smartInvestigateFirstOn(input.env()) ? smartFirstContactQuestion(question) : null,
     smartLiveSearch: { on: () => savV2SmartLiveSearchOn(input.env()), take: liveFound.take },
     // SAV-97: `SAV_V2_ACCESS_SKILL=on` requalifies a return with the Access skill, `shadow` compares it in the logs; `off`: exactly the legacy rule, or none.
     qualify: caseInvestigationReturnAwareQualify(v1Qualify, { readPolicyRecord, now, smartSupport: () => savV2EntrySmartOn(input.env()), smartRequalify: () => savV2SmartRequalifyOn(input.env()), ...((rules => rules ? { returnRules: rules } : {})(

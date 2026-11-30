@@ -9,6 +9,7 @@ import { SAV_ACK_TICKET_NOTE_VERSION, savAckTicketNote, type SavAckTicketOutcome
 import { savEvidenceContains } from "../evidence-text";
 import { savIntakeAccountConflict, savIntakeDeclaredAccount } from "./registration-declaration";
 import { intakeCrmTransientFailure } from "./read-recovery";
+import { SAV_INTAKE_ROUTING_ARCHIVED } from "./routing-rules";
 import { savIntakeDecideTicketChoice, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
 import {
   intakeMessageSchema, intakeContactSchema, intakeAssociationSchema, intakeTicketSchema, intakeHistorySchema,
@@ -32,6 +33,10 @@ export const savIntakeEvidenceContentHash = (value: unknown) => sha(canonical(va
 const unique = <T>(values: T[]) => [...new Set(values)];
 const observationTimeSchema = z.iso.datetime({ offset: true });
 const DAY = 86_400_000;
+/** 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE): the model's routing classes forwarded to a colleague, as V1's supervised outside kind (Sacha or Nathan, `routing-rules.ts`). */
+const ROUTED_KINDS = { lead_commercial: "commercial", candidature: "commercial", investisseur: "investor", partenariat: "partnership" } as const;
+/** Routing classes that never get the identification email (a colleague's mail, the archive, a sensitive subject, a mixed mail). */
+const NO_IDENTIFICATION_ROUTING: readonly string[] = ["lead_commercial", "candidature", "investisseur", "partenariat", "demarchage", "notification_auto", "phishing", "finance", "cancellation", "mixed"];
 
 /** Content binding, not a signature, dispatch authorization or idempotency store. */
 export function savIntakePlanFingerprint(plan: Pick<IntakePlan, "decision" | "noteText" | "newTicket" | "supervisedResource" | "candidateTicketIds" | "originalThreadId" | "originalRecipientEmails" | "referenceMode">): string {
@@ -156,6 +161,9 @@ export async function planSavIntake(
   const zero = toValidate?.zeroToValidate && !input.humanResolution && !policy.manualSupportOverride && !input.priorRequestReview
     && !message.operatorInformation && input.mode === "current";
   const alwaysLink = toValidate?.threadAlwaysLink && !input.humanResolution && input.mode === "current";
+  // 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE, zero only): identification email for an unknown sender, model routing over V1's default support.
+  const identifyAndRoute = Boolean(zero && toValidate?.identifyAndRoute);
+  let senderTicketTitle: string | undefined;
   const threadTicketId = toValidate?.threadTicketId ?? policy.acknowledgementTicket?.ticketId ?? null;
   const triageNote: string[] = [];
   function qualifySupport(reason: string) {
@@ -201,7 +209,7 @@ export async function planSavIntake(
       if (["crm_contact", "crm_ticket", "crm_event", "contact_association", "ticket_contact_association"].includes(evidence[i].source)) evidence.splice(i, 1);
     }
     noteText = unique(triageNote).join("\n");
-    newTicket = { contactId: null, title: "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte",
+    newTicket = { contactId: null, title: senderTicketTitle ?? "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte",
       requestIds: requests.map(r => r.id).sort(), pipeline: "support", stage: "new", source: "email", owner: "leave_unassigned" };
     return finalize({ kind: "sender_ticket", requestIds: requests.map(r => r.id), requiredPermissions: ["create_ticket", "associate_email", "append_ticket_note"],
       renderedNoteHash: sha(noteText), evidenceIds: [current] }, { kind: "processing", phase: "dispatch", view: null });
@@ -341,6 +349,7 @@ export async function planSavIntake(
     if (!parsedAnalysis?.success && (!zero || continuation)) return context("classification_incomplete");
     const analysis = parsedAnalysis?.success ? parsedAnalysis.data : messageAnalysisSchema.parse({ messageId: message.id, nature: "indeterminate", requests: [] });
     if (zero && (analysisUnavailable || !parsedAnalysis?.success)) triageNote.push("Message client à qualifier : analyse indisponible.");
+    if (identifyAndRoute && analysis.ticketSummary?.title.trim()) senderTicketTitle = analysis.ticketSummary.title.trim();
     const inherited = analysis.requests.filter(r => r.originMessageId !== undefined);
     if (inherited.length && (!continuation || !initial || inherited.some(r => r.originMessageId !== initial.id)
       || !analysis.registration || analysis.registration.sourceMessageId !== message.id
@@ -407,6 +416,17 @@ export async function planSavIntake(
     // A person who already chose the classification is not asked again.
     const supportThread = Boolean(threadTicketId || toValidate?.threadV2Case || policy.quotedMailboxReply
       || conversation.some(row => row.direction === "outbound" && row.id !== message.id));
+    // 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE): no typed support/finance/cancellation request and the model's routing class names a colleague with high
+    // confidence on a new contact: the routing wins over V1's default support (typed fields only). The plan becomes today's supervised outside plan.
+    const routedKind = identifyAndRoute && toValidate?.liveRouting && !continuation && analysis.routing?.confidence === "high"
+      ? ROUTED_KINDS[analysis.routing.class as keyof typeof ROUTED_KINDS] : undefined;
+    const routedByModel = Boolean(routedKind && policy.resources[routedKind] && conversation.length === 1 && !supportThread && !policy.quotedTeamReply
+      && requests.every(request => ["unknown", "other", "acknowledgement", "commercial", "partnership", "investor"].includes(request.kind)));
+    if (routedByModel && routedKind) {
+      requests = requests.length ? requests.map(request => ({ ...request, kind: routedKind })) : [{ id: "triage-route", kind: routedKind, evidenceIds: [current] }];
+      analysis.requests = requests.map(request => ({ ...(analysis.requests.find(a => a.id === request.id) ?? { currentMessageId: message.id }), id: request.id, kind: routedKind }));
+      classification = routedKind;
+    }
     if (classification === "acknowledgement" && (alwaysLink || zero) && toValidate?.threadV2Case) {
       if (!adapters.verifyAcknowledgementCase) return acknowledgementOnly();
       acknowledgementV2 = await bounded(signal => adapters.verifyAcknowledgementCase!(signal).catch(() => null), "contact_lookup_failed") ?? undefined;
@@ -425,12 +445,18 @@ export async function planSavIntake(
       }
       threadAckViaTicket = threadAck && Boolean(policy.acknowledgementTicket?.ticketId);
     }
+    // 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE): an archive class with high confidence and no typed support/finance/cancellation request (only V1's
+    // default would make it support) is offered to the existing safe archive; every check of `savIntakeSafeArchiveRefusal` still decides.
+    const archiveByModel = identifyAndRoute && analysis.routing?.confidence === "high" && SAV_INTAKE_ROUTING_ARCHIVED.includes(analysis.routing.class)
+      && requests.every(request => ["other", "unknown", "acknowledgement"].includes(request.kind));
+    const archiveRequests = archiveByModel ? requests.map(request => ({ ...request, kind: "other" as const })) : requests;
     if (zero && toValidate?.liveRouting && conversation.length === 1 && !supportThread && !policy.quotedTeamReply
-      && analysis.nature !== "request" && requests.every(request => request.kind === "other") && analysis.routing) {
-      const reason = toValidate.deliveryReport ? "history_incomplete" : requests.length ? "other_rule_not_applicable" : "classification_incomplete";
-      const facts = savIntakeSafeArchiveFacts({ plan: { decision: { requests, disposition: { kind: "collect_context", reasons: [reason] } },
+      && (archiveByModel || analysis.nature !== "request") && archiveRequests.every(request => request.kind === "other") && analysis.routing) {
+      const reason = toValidate.deliveryReport ? "history_incomplete" : archiveRequests.length ? "other_rule_not_applicable" : "classification_incomplete";
+      const facts = savIntakeSafeArchiveFacts({ plan: { decision: { requests: archiveRequests, disposition: { kind: "collect_context", reasons: [reason] } },
         senderContact: await lookupSender() }, message: { ...message, subject: toValidate.sourceSubject }, routing: analysis.routing, deliveryReport: toValidate.deliveryReport });
       if (facts && !savIntakeSafeArchiveRefusal({ model: analysis.routing, safeArchive: facts })) {
+        if (archiveByModel && archiveRequests.length) { requests = archiveRequests; classification = "other"; }
         const plan = context(reason);
         return { ...plan, progress: { kind: "processing", phase: "decision", view: null } };
       }
@@ -466,13 +492,14 @@ export async function planSavIntake(
       return true;
     };
     const attachmentCheck = checkAttachments();
-    if (attachmentCheck !== true) {
+    // A routed mail is forwarded whole (its attachments included): an unread file does not make it support.
+    if (attachmentCheck !== true && !routedByModel) {
       if (toValidate?.senderLookup && !requests.length && attachmentCheck === "history_incomplete") await lookupSender();
       if (!zero) return context(attachmentCheck || "classification_incomplete");
       qualifySupport("Pièce jointe non lue.");
     }
     if (!requests.length && analysis.nature === "newsletter" && policy.qualifiedOther?.family === "authenticated_newsletter" && !policy.manualSupportOverride) classification = "other";
-    else if (!requests.length || kinds.includes("unknown") || classification === "mixed") {
+    else if (!routedByModel && (!requests.length || kinds.includes("unknown") || classification === "mixed")) {
       // SAV-139 (SAV_INTAKE_SUPPORT_DEFAULT): a real customer mail goes to the support path instead of « Quelle demande ? ».
       if (zero) qualifySupport("Demande à qualifier.");
       else if (classification === "mixed" || !await defaultToSupport()) {
@@ -488,7 +515,7 @@ export async function planSavIntake(
     // SAV-128 (Ugo 23/11): an acknowledgement goes into the ticket of its Gmail thread when the runtime gives that fact (never for a verified automatic
     // reply, handled above). No thread ticket: today's plan, its reason recorded. Otherwise the contact is identified exactly as for a support follow-up.
     if (zero && classification === "acknowledgement") qualifySupport("Remerciement à qualifier.");
-    if (zero && (classification === "commercial" || classification === "partnership" || classification === "investor")) {
+    if (zero && !routedByModel && (classification === "commercial" || classification === "partnership" || classification === "investor")) {
       const routeClass = { commercial: "lead_commercial", partnership: "partenariat", investor: "investisseur" }[classification];
       if (supportThread || classification === "commercial" && policy.quotedTeamReply) qualifySupport("Demande commerciale dans un échange existant.");
       else if (!toValidate?.liveRouting || !analysis.routing || analysis.routing.class !== routeClass || analysis.routing.confidence === "low"
@@ -554,17 +581,20 @@ export async function planSavIntake(
     const identityEvidenceIds = [current];
     // SAV-46 R7: a current message that admits two distinct accounts is a conflict, whatever the
     // reader declared (one of them, an earlier declaration, or none): no lookup, no sender fallback.
-    const senderOnly = Boolean(zero || alwaysLink && !input.humanResolution);
+    // 30/11: an identification continuation reads the address the customer declared (as without zero), never the sender's again.
+    const senderOnly = !(identifyAndRoute && continuation) && Boolean(zero || alwaysLink && !input.humanResolution);
+    /** Identification path with SAV_INTAKE_IDENTIFY_AND_ROUTE: a refusal keeps zero's sender ticket instead of « À valider ». */
+    const identityRefusal = (reason: ContextReason) => identifyAndRoute ? senderTicket("Identification automatique impossible ; adresse de l’expéditeur à vérifier.") : context(reason);
     const accountConflict = savIntakeAccountConflict(message.currentText, { continuation: Boolean(continuation) });
-    if (accountConflict && !senderOnly) return context("contact_lookup_incomplete");
+    if (accountConflict && !senderOnly) return identityRefusal("contact_lookup_incomplete");
     if (accountConflict && zero) triageNote.push("Plusieurs comptes déclarés ; vérification sur l’adresse d’expédition.");
     if (!senderOnly && analysis.registration) {
       const declaration = analysis.registration;
       const source = declaration.sourceMessageId === message.id ? message : conversation.find(m => m.id === declaration.sourceMessageId);
       if (!source || source.direction !== "inbound" || !source.contentComplete || normalizeEmail(source.fromEmail) !== address
-        || !source.currentText.includes(declaration.quote) || !declaration.quote.toLowerCase().includes(declaration.address.toLowerCase())) return context("contact_lookup_incomplete");
+        || !source.currentText.includes(declaration.quote) || !declaration.quote.toLowerCase().includes(declaration.address.toLowerCase())) return identityRefusal("contact_lookup_incomplete");
       // SAV-46 R1: a quoted, written address is located, not proven to be the customer's own account.
-      if (!savIntakeDeclaredAccount(source.currentText, declaration.address, { continuation: Boolean(continuation) && source.id === message.id })) return context("contact_lookup_incomplete");
+      if (!savIntakeDeclaredAccount(source.currentText, declaration.address, { continuation: Boolean(continuation) && source.id === message.id })) return identityRefusal("contact_lookup_incomplete");
       address = normalizeEmail(declaration.address); addressOrigin = "customer_declared_registration";
       if (source.id !== message.id) identityEvidenceIds.push(addEvidence("registration-declaration", "customer_history", source.id, source, input.conversation.observedAt));
     }
@@ -587,17 +617,28 @@ export async function planSavIntake(
     const expectedHumanCandidates = input.humanResolution?.equivalentContactIds;
     if (expectedHumanCandidates?.some(id => !contacts.some(contact => contact.id === id))) return context("contact_ambiguous");
     if (!contacts.length) {
-      if (zero) return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
+      // 30/11: with SAV_INTAKE_IDENTIFY_AND_ROUTE a support request the model understood (typed support request or support routing class) goes
+      // back to the identification email (every guard below kept). An unavailable understanding (empty body, model down), a thanks, finance,
+      // cancellation, a mixed mail and a mail the routing names for a colleague or the archive keep the sender ticket.
+      const identifiable = identifyAndRoute && Boolean(parsedAnalysis?.success) && !analysisUnavailable && classification === "support"
+        && (analysis.requests.some(request => request.kind === "support") || analysis.routing?.class === "support")
+        && !NO_IDENTIFICATION_ROUTING.includes(analysis.routing?.class ?? "");
+      if (zero && !identifiable)
+        return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
       if (threadCommercial) return context("contact_lookup_incomplete", "request_scope_uncertain");
       // SAV-128: never an identification email in answer to a thank-you (the thread's ticket was identified before).
       if (acknowledgementTicketId) return acknowledgementOnly("contact_not_found");
-      if (input.previousIdentification?.messageId === message.id && normalizeEmail(input.previousIdentification.address) === address) return context("history_incomplete");
+      if (input.previousIdentification?.messageId === message.id && normalizeEmail(input.previousIdentification.address) === address) return identityRefusal("history_incomplete");
       // Night V1 (D): never an automatic identification email to an address that declares it cannot receive replies
       // (RFC 3834 spirit). Nothing is discarded: a person qualifies the message (notification or real request).
-      if (addressOrigin === "sender" && savIntakeNoReplyAddress(address)) return context("classification_incomplete");
+      if (addressOrigin === "sender" && savIntakeNoReplyAddress(address)) return identityRefusal("classification_incomplete");
+      // 30/11 (flag on): a reply to the identification email that declares no address is never answered with the same email again.
+      if (identifyAndRoute && continuation && addressOrigin === "sender") return identityRefusal("contact_lookup_incomplete");
       const resource = addressOrigin === "sender" ? policy.resources.identification : policy.resources.registrationNotFound;
-      if (!resource) return context("private_resource_unavailable");
+      if (!resource) return identityRefusal("private_resource_unavailable");
       savIntakePrivateResourceSchema.parse(resource);
+      // Zero's default support: an undetermined request is the support request the identification email is for (as SAV-139's support default).
+      if (zero) requests = requests.map(request => request.kind === "unknown" ? { ...request, kind: "support" as const } : request);
       return finalize({ kind: "request_identification", lookup: "complete_without_contact", reason: addressOrigin === "sender" ? "sender_contact_absent" : "declared_registration_address_absent",
         identificationAttemptId: input.identificationAttemptId, declaredAddressEvidenceIds: addressOrigin === "sender" ? [] : identityEvidenceIds.filter(id => evidence.some(e => e.id === id && ["current_message", "customer_history"].includes(e.source))),
         template: { ...resource, variant: addressOrigin === "sender" ? "initial_registration_request" : "registration_address_not_found", language: "fr", additionalFooter: false },

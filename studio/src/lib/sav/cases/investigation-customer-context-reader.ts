@@ -17,6 +17,7 @@ import {
   type CaseAttachmentDownload, type CaseStoredMail, type CaseStoredMailBody,
 } from "./investigation-customer-attachments-reader";
 import { grantSmartCaseAttachments, smartCaseWantsAttachments } from "./smart/smart-attachments";
+import { smartInvestigateFirstOn } from "./smart/smart-switch";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartCloseEnabled } from "./smart/smart-close";
 import { smartAdmission } from "./smart/smart-send-fence";
@@ -153,7 +154,8 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
         const earlier = ordered.slice(2).some(id => caseStoredAttachmentMetadata(bodies.get(id)).some(item => /^image\//i.test(item.mimeType)))
           || snapshot.body.facts.some(fact => fact.source.type === "attachment");
         const built = await readCaseCustomerAttachments(mails, { mode: mode === "off" ? "images" : mode,
-          owner: mail => attachmentOwner(mail as CaseStoredMail & { threadId: string }), ...(options.download ? { download: options.download } : {}) });
+          owner: mail => attachmentOwner(mail as CaseStoredMail & { threadId: string }), ...(options.download ? { download: options.download } : {}),
+          ...(smart && smartInvestigateFirstOn(env) ? { inline: true } : {}) });
         return granted(withCaseCustomerAttachments(context, built, earlier), true);
       } catch {
         return granted(withCaseCustomerAttachments(context, null), false);

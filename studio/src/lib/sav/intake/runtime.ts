@@ -19,7 +19,7 @@ import { intakeAutomationAdapters } from "./automated-message";
 import { SAV_INTAKE_NOISE_RESOURCE, savIntakeNoiseLogLine } from "./noise-filter";
 import { evaluateIntakeNoise } from "./noise-filter-runtime";
 import { decideIntakeRouting, intakeRoutingModelFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingLogLine } from "./routing-rules";
-import { savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import type { IntakeLease } from "./runtime-store";
 import { intakeCrmEvidenceFingerprint, recordIntakeCrmReads } from "./crm-evidence-fingerprint";
 import { intakeResumeHoldReason, intakeResumeProof, newIntakeResumeObservation, observeIntakeReads } from "./resume-progress";
@@ -275,7 +275,7 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     // live effect (`routing-store.ts`, after the projection) may forward or archive, and it re-reads every fact first.
     if (config.routing) routeIntakeAnalysis(payload, lease, config.routing, state, Boolean(quotedMailboxReply || quotedTeamReply),
       savIntakeSafeArchiveEnabled(env()) || zeroToValidate, zeroToValidate,
-      Boolean(quotedMailboxReply || toValidate?.threadV2Case || lease.input.conversation.data.some(message => message.direction === "outbound")));
+      Boolean(quotedMailboxReply || toValidate?.threadV2Case || lease.input.conversation.data.some(message => message.direction === "outbound")), savIntakeIdentifyAndRouteEnabled(env()));
     await saveSavIntakeResult(lease, config, payload, state);
     if (payload.routing) await (await import("./routing-store")).recordIntakeRoutingDecision(payload.routing).catch(() => undefined);
     // A provider outage is retried automatically at a durable due time, not left to wait.
@@ -351,7 +351,7 @@ export async function reconcileSavIntakeRuntime(options: { deadlineMs?: number }
 
 /** V1 routing (23/11): the decision of this analysed mail, stored on the run and logged (codes, class and team recipient only). Pure apart from the log
  * line; never throws (a failure only leaves the routing absent, i.e. today's path). */
-function routeIntakeAnalysis(payload: IntakeRuntimePayload, lease: Pick<IntakeLease, "run" | "input" | "threadTicketId" | "provenance">, mode: "shadow" | "live", state: "observed" | "waiting", quotedReply: boolean, safeArchiveOn = false, zeroToValidate = false, supportReply = false) {
+function routeIntakeAnalysis(payload: IntakeRuntimePayload, lease: Pick<IntakeLease, "run" | "input" | "threadTicketId" | "provenance">, mode: "shadow" | "live", state: "observed" | "waiting", quotedReply: boolean, safeArchiveOn = false, zeroToValidate = false, supportReply = false, identifyAndRoute = false) {
   try {
     const messageId = lease.run.messageId, input = lease.input;
     const model = intakeRoutingModelFromSemantics(payload.semantics, messageId);
@@ -359,6 +359,7 @@ function routeIntakeAnalysis(payload: IntakeRuntimePayload, lease: Pick<IntakeLe
     const safeArchive = safeArchiveOn ? savIntakeSafeArchiveFacts({ plan: payload.plan, message: { ...input.message, subject: lease.provenance.get(messageId)?.subject ?? null }, routing: model,
       deliveryReport: savIntakeDeliveryReport(payload.noise, messageId) }) : null;
     const decision = decideIntakeRouting({ messageId, analysisWaiting: state !== "observed", ...(safeArchive ? { safeArchive } : {}), ...(zeroToValidate ? { zeroToValidate: true } : {}),
+      ...(zeroToValidate && identifyAndRoute ? { identifyAndRoute: true } : {}),
       model, plan: intakeRoutingPlanFacts(payload.plan),
       thread: { conversationLength: input.conversation.status === "complete" ? input.conversation.data.length : Number.POSITIVE_INFINITY,
         ticketId: lease.threadTicketId ?? null, quotedReply, ...(zeroToValidate ? { supportReply } : {}),

@@ -71,3 +71,18 @@ export function readSmartShadowConfig(env: Env): SmartShadowConfig {
   }
   return { mode: "shadow", capMicroUsdPerDay, maxMailsPerDay, batch, since };
 }
+
+/*
+ * Ugo, 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST=on`, exactly; absent or any other value: off, every turn is today's). Read by the V2 provider with
+ * `SAV_V2_SMART_AUTONOMY=on` only, and by the customer-context reader (the attachments' inline marker). On:
+ *   1. naming a service or an app (Gmail, Outlook, OVH, an integration) is no refusal any more (`third_party_named` is not emitted);
+ *      recommending a competitor (`other_platform_recommended`) still is;
+ *   2. a draft still refused after its correction for a quality reason (sourcing, coverage, wording, repetition) becomes ONE safe diagnostic
+ *      question to the customer instead of a hand-over; a safety reason (link, secret, promise, account action, sensitive, other platform,
+ *      injected instruction) still hands over;
+ *   3. as long as the customer has not answered us once on the case, no hand-over unless sensitive, a person asked for or a very upset customer
+ *      (the model's typed fields); a technical failure waits and retries instead of handing over;
+ *   4. the model gets the inventory of the received files (type, size, inline, seen or not and why) and judges whether a screenshot is there.
+ */
+export const SAV_SMART_INVESTIGATE_FIRST_ENV = "SAV_V2_SMART_INVESTIGATE_FIRST";
+export const smartInvestigateFirstOn = (env: Env) => env[SAV_SMART_INVESTIGATE_FIRST_ENV] === "on";
