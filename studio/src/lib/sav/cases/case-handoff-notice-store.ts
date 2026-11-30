@@ -13,7 +13,7 @@
 // policy grants `notify_case_handoff`; `SAV_CASE_EFFECTS` (reply and note effects) is neither read nor needed.
 import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER, SMART_UNSENT_TRANSFER } from "./smart/smart-autonomy";
 import { readSmartTeamTask, SMART_TEAM_TASK_KEY_PREFIX } from "./case-smart-team-tasks";
-import { customerNoticeReplyState, smartTaskNoticeKeys } from "./case-customer-notice-store";
+import { caseHandoffNoticeRows, customerNoticeReplyState, smartTaskNoticeKeys } from "./case-customer-notice-store";
 import { handoffReplyTrigger } from "./case-terminal-reply";
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
@@ -151,6 +151,8 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
     return task ? [{ event, task }] : [];
   });
   const tasks = [];
+  /** 30/11: the customer-notice tasks admitted below, by row key (`task:<event>`), with the trigger whose customer reply they stand for. */
+  const customerNotices = new Map<string, string>();
   for (const { event, task } of teamTasks) {
     if (task.kind === "customer_notice") {
       const db = requireDb();
@@ -162,6 +164,7 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
         if (parent ? parent.state !== "refused" : !validations.length || validations.some(row => row.state === "proposed" || row.state === "approved")) continue;
       }
     }
+    if (task.kind === "customer_notice") customerNotices.set(`task:${event.id}`, task.inputKey);
     const reason = task.kind === "sensitive_request" ? "smart_sensitive_task" as const
       : task.kind === "customer_notice" ? "smart_customer_notice" as const : "smart_transferred_task" as const;
     tasks.push({ ok: true as const, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey: `task:${event.id}`, recordedAtVersion: event.caseVersion, reason,
@@ -191,6 +194,13 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
   const admissible = threadId ? all : all.filter(row => row.inputKey.startsWith("task:") || row === notTaken);
   if (!admissible.length) return { ok: false, code: "no_thread" };
   if (!threadId && !await ticketHandbackSchemaInstalled(requireDb())) return { ok: false, code: "no_thread", why: "schema_v11_missing" };
+  // 30/11: ONE Slack message per hand-off. With the regular notice on, the customer-notice task rides on the main notice of this pass as one line
+  // (`customerNotice`), unless that notice was already queued without it or the task already has its own. A task already folded is never queued again,
+  // whatever the switches.
+  const fold = admissible.some(row => customerNotices.has(row.inputKey))
+    ? await foldCustomerNotice(snapshot.caseId, admissible, trigger, customerNotices, regularConfig.mode === "on") : null;
+  const queue = fold ? admissible.filter(row => !fold.dropped.has(row.inputKey)) : admissible;
+  if (!queue.length) return { ok: false, code: "no_trigger", why: "customer_notice_folded" };
   const attachments = await readReceivedAttachments(snapshot.threadIds);
   const conversationId = config.analysisEmoji ? handoffConversationId(snapshot.body, attachments) : null;
   // The Smart trace already holds the note reason. Match the accepted proposal, including when its validation resumed later.
@@ -224,22 +234,46 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
     }
   }
   let first: EnqueueHandoffNoticeResult | null = null;
-  for (const one of admissible) {
+  for (const one of queue) {
     const stored = readCaseInvestigationProgress(events, one.inputKey);
     const durable = one.inputKey.startsWith("task:") || one.reason === SMART_PARTIAL_TRANSFER || one.reason === SMART_UNSENT_TRANSFER;
     const smart = stored.state === "found" && stored.record.decision?.validation.outcome === "accepted" && Boolean(stored.record.decision.validation.decision.smartAutonomy);
     const result = await admitHandoffNotice(one, snapshot, threadId, attachments, config.teamOwnerId, input.policy,
-      { modelReason: one === trigger ? modelReason : undefined, conversationId, ...(durable || smart && smartAutonomyEnabled(env) ? { smartAutonomy: true } : {}) });
+      { modelReason: one === trigger ? modelReason : undefined, conversationId, ...(durable || smart && smartAutonomyEnabled(env) ? { smartAutonomy: true } : {}),
+        ...(fold?.host === one && fold.customerNotice ? { customerNotice: fold.customerNotice } : {}) });
     first ??= result;
   }
   return first!;
 }
 
+type AdmittedNotice = Extract<HandoffNoticeTrigger, { ok: true }>;
+/**
+ * 30/11: which customer-notice task (at most one) rides on which notice of this pass, and the tasks not to queue on their own. The host is the decision's
+ * notice, else the first other notice; it must not exist yet (a notice already queued keeps its sealed text), nor may the task's own notice.
+ */
+async function foldCustomerNotice(caseId: string, rows: readonly AdmittedNotice[], trigger: HandoffNoticeTrigger, customerNotices: ReadonlyMap<string, string>, allowFold: boolean) {
+  const existing = await caseHandoffNoticeRows(requireDb(), caseId);
+  const keys = new Set(existing.map(row => row.key));
+  const folded = new Set(existing.flatMap(row => row.foldedTaskId ? [row.foldedTaskId] : []));
+  const taskId = (row: AdmittedNotice) => row.inputKey.slice("task:".length);
+  const queued = (row: AdmittedNotice) => (row.inputKey.startsWith("task:") ? smartTaskNoticeKeys(caseId, taskId(row)) : [handoffNoticeKey(caseId, row.inputKey)]).some(key => keys.has(key));
+  const dropped = new Set(rows.filter(row => customerNotices.has(row.inputKey) && folded.has(taskId(row))).map(row => row.inputKey));
+  const hosts = rows.filter(row => !customerNotices.has(row.inputKey));
+  const host = hosts.find(row => row === trigger) ?? hosts[0];
+  const task = allowFold && host && !queued(host) ? rows.find(row => customerNotices.has(row.inputKey) && !dropped.has(row.inputKey) && !queued(row)) : undefined;
+  const notice = task ? customerNotices.get(task.inputKey) : undefined;
+  if (!host || !task || notice === undefined) return { dropped, host: null, customerNotice: null };
+  dropped.add(task.inputKey);
+  return { dropped, host, customerNotice: { taskId: taskId(task), trigger: notice } };
+}
+
 async function admitHandoffNotice(trigger: Extract<HandoffNoticeTrigger, { ok: true }>, snapshot: NonNullable<Awaited<ReturnType<typeof readCase>>>, threadId: string | null,
-  attachments: Awaited<ReturnType<typeof readReceivedAttachments>>, teamOwnerId: string | null, policy: Readonly<{ id: string; hash: string }>, analysis: { modelReason?: HandoffNoticeFacts["modelReason"]; conversationId: string | null; smartAutonomy?: true }): Promise<EnqueueHandoffNoticeResult> {
+  attachments: Awaited<ReturnType<typeof readReceivedAttachments>>, teamOwnerId: string | null, policy: Readonly<{ id: string; hash: string }>,
+  analysis: { modelReason?: HandoffNoticeFacts["modelReason"]; conversationId: string | null; smartAutonomy?: true; customerNotice?: HandoffNoticeFacts["customerNotice"] }): Promise<EnqueueHandoffNoticeResult> {
   // SAV-99: a ticket the agent did not take already gets its one short note from its hand-over stage (`case-ticket-stage-store.ts`): no second note here.
-  const { modelReason, conversationId } = analysis;
-  const facts = { ...handoffNoticeFacts(trigger, snapshot.body, attachments), ...(modelReason ? { modelReason } : {}), ...(conversationId ? { conversationId } : {}) };
+  const { modelReason, conversationId, customerNotice } = analysis;
+  const facts = { ...handoffNoticeFacts(trigger, snapshot.body, attachments), ...(modelReason ? { modelReason } : {}), ...(conversationId ? { conversationId } : {}),
+    ...(customerNotice ? { customerNotice } : {}) };
   const note = trigger.reason === "agent_not_taken" || trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER ||
     trigger.reason === "smart_transferred_task" && snapshot.body.handoff?.smartTransfer?.sent ? undefined : handoffNoteOf(facts, new Date().toISOString());
   return requireDb().transaction(async (tx): Promise<EnqueueHandoffNoticeResult> => {
@@ -474,7 +508,13 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
       const [thread] = lease.row.threadId ? await requireDb().select({ customerEmail: savThreads.customerEmail }).from(savThreads).where(eq(savThreads.id, lease.row.threadId)) : [];
       // The CRM reading happens outside any transaction and BEFORE the plan: a failed reading holds the pass (read again later), it never plans an unverified link.
       const reading = await deps.crm({ ticketId: payload.facts.ticketId }, AbortSignal.any([options.signal, AbortSignal.timeout(20_000)]));
-      const render = renderHandoffNotice(payload.facts, judgeHandoffCrm(reading, { ticketId: payload.facts.ticketId, customerEmail: thread?.customerEmail ?? null }), config.portalId, Boolean(config.analysisEmoji), payload.key);
+      // 30/11: as the task's own notice did, a folded customer notice waits while the customer reply is in flight (it may still fail), and once that
+      // reply is confirmed the notice no longer asks the team to tell the customer.
+      const folded = payload.facts.customerNotice;
+      const replied = folded ? await customerNoticeReplyState(requireDb(), payload.facts.caseId, folded.trigger) : null;
+      if (replied && replied !== "confirmed") return fault("HOLD_CUSTOMER_NOTICE_IN_FLIGHT");
+      const facts = replied ? { ...payload.facts, customerNotice: undefined } : payload.facts;
+      const render = renderHandoffNotice(facts, judgeHandoffCrm(reading, { ticketId: payload.facts.ticketId, customerEmail: thread?.customerEmail ?? null }), config.portalId, Boolean(config.analysisEmoji), payload.key);
       return buildHandoffNoticeIntent({ render, caseId: payload.facts.caseId, ticketId: payload.facts.ticketId, channel: config.channel });
     },
     async preflight(lease, options, intent) {

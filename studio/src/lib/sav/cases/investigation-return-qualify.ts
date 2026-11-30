@@ -17,6 +17,7 @@ import type { CaseInvestigationStoreDeps } from "./investigation-store-ports";
 import { CaseQualificationUnavailableError, type CaseQualificationCauseCode } from "./qualification-diagnostic";
 import { threadlessExpectedReplySubject } from "./app-tickets-config";
 import { caseSmartSupportOpen } from "./smart-support-scope";
+import { caseSmartRequalifiable } from "./smart-requalify";
 
 /*
  * V2 customer return (contract A-B, 4/11), LOCAL and OFF: a mail V2 consumed on an open case BEFORE V1 has, by construction, no V1 decision.
@@ -38,6 +39,9 @@ export type CaseReturnQualifyDeps = Readonly<{
   returnRules?: CaseReturnRulePort;
   /** `SAV_V2_ENTRY_SMART=on`, read at each return (the factory's `savV2EntrySmartOn`). Absent or false: the return is qualified exactly as before. */
   smartSupport?(): boolean;
+  /** SAV-169: `SAV_V2_SMART_REQUALIFY=on` with the smart entry (`savV2SmartRequalifyOn`). A case admitted before the relaunch, never answered, whose open
+   * requests are all of the smart family and none sensitive, is requalified by the smart entry on this return. Absent or false: exactly as before. */
+  smartRequalify?(): boolean;
 }>;
 
 const sensitive = (family: string) => (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(family);
@@ -84,7 +88,7 @@ export function caseInvestigationReturnAwareQualify(v1Qualify: CaseInvestigation
     const messageId = event.detail?.messageId, relay = event.detail?.relay as { messageId?: unknown } | undefined;
     if (event.kind !== "inbound_confirmed" || event.caseVersion !== inputVersion || typeof messageId !== "string" || relay?.messageId !== messageId) throw refuse("relay_proof_invalid");
     const db = requireDb();
-    const smartOpen = caseSmartSupportOpen(snapshot);
+    const smartOpen = caseSmartSupportOpen(snapshot) || (deps.smartRequalify?.() === true && caseSmartRequalifiable(snapshot, events));
     const smart = deps.smartSupport?.() === true && smartOpen;
     const autonomyEnabled = smartAutonomyEnabled(process.env);
     const autonomy = smart && autonomyEnabled;
