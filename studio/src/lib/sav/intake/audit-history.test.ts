@@ -401,11 +401,11 @@ it("added right, flag off: refused exactly as before", async () => {
     expect(kept.policyId).toBe(options.config.policyId);
     expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
 });
-it.each(["right_removed", "date_changed", "max_dossiers_changed"] as const)("flag on: %s is still refused", async change => {
+it.each(["right_removed", "date_changed", "max_dossiers_lowered"] as const)("flag on: %s is still refused", async change => {
     environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
     const row = await cutBeforeEmail();
     const next = await authorityWith(policy => change === "right_removed" ? { ...withRouting(policy), mutations: [...policy.mutations.filter(m => m !== "send_identity_template"), "route_intake_mail"] }
-        : change === "date_changed" ? { ...withRouting(policy), expiresAt: new Date(Date.now() + 1800000).toISOString() } : { ...withRouting(policy), maxDossiers: 11 });
+        : change === "date_changed" ? { ...withRouting(policy), expiresAt: new Date(Date.now() + 1800000).toISOString() } : { ...withRouting(policy), maxDossiers: policy.maxDossiers - 1 });
     await expect(previewIntakeExecutionContinuity(options.config.policyId, next, [row.id])).rejects.toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
     expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
 });
@@ -440,4 +440,19 @@ it("added right: turning the flag off after continuity stops the execution (no s
     await f.db.update(savIntakeExecutions).set({ leaseUntil: null }).where(eq(savIntakeExecutions.id, row.id));
     expect(await executeIntakePass(row.id, next)).toMatchObject({ state: "confirmed" });
     expect(posts("/emails")).toBe(1); expect(posts("/tickets")).toBe(1);
+});
+
+// Ugo 30/11: raising the daily ceiling (100 → 300) is a widening like an added right: in-flight work continues, flag on only.
+it.each([["with an added right", true], ["alone", false]] as const)("flag on: a higher maxDossiers %s keeps continuity and finishes once", async (_label, addRight) => {
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
+    const row = await cutBeforeEmail(), next = await authorityWith(policy => ({ ...(addRight ? withRouting(policy) : policy), maxDossiers: policy.maxDossiers + 290 }));
+    const preview = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    await approveIntakeExecutionContinuity(options.config.policyId, preview.hash, next, [row.id]);
+    expect(await executeIntakePass(row.id, next)).toMatchObject({ state: "confirmed" });
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(1);
+});
+it("flag off: a higher maxDossiers is refused exactly as before", async () => {
+    const row = await cutBeforeEmail(), next = await authorityWith(policy => ({ ...policy, maxDossiers: policy.maxDossiers + 290 }));
+    await expect(previewIntakeExecutionContinuity(options.config.policyId, next, [row.id])).rejects.toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
 });

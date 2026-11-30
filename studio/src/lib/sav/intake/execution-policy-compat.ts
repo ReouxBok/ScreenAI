@@ -14,14 +14,15 @@ type Reader = Pick<ExecutionTx, "select">;
  * off, a new policy must equal the old one except `codeRevision`, as before. */
 export const continuityAddedRightsEnabled = (env: Env) => env.SAV_INTAKE_CONTINUITY_ADDED_RIGHTS === "on";
 
-/** `same`: only `codeRevision` differs (the historical rule). `added`: also a strict superset of the mutations, accepted only when
- * `allowAdded`. Anything else (a right removed, a date, the mailbox, resources, budget, maxDossiers, admission) is `null`. */
+/** `same`: only `codeRevision` differs (the historical rule). `added`: also a strict superset of the mutations and/or a higher daily
+ * `maxDossiers` (Ugo 30/11: 100 → 300), accepted only when `allowAdded`. Anything else (a right removed, a lower maxDossiers, a date,
+ * the mailbox, resources, budget, admission) is `null`. */
 export function policyContinuity(previous: ExecutionPolicy, next: ExecutionPolicy, allowAdded: boolean): "same" | "added" | null {
-  const facts = (p: ExecutionPolicy) => { const { codeRevision, mutations, ...rest } = executionPolicySchema.parse(p); void codeRevision; void mutations; return intakeRuntimeHash(rest); };
-  if (facts(previous) !== facts(next)) return null;
+  const facts = (p: ExecutionPolicy) => { const { codeRevision, mutations, maxDossiers, ...rest } = executionPolicySchema.parse(p); void codeRevision; void mutations; void maxDossiers; return intakeRuntimeHash(rest); };
+  if (facts(previous) !== facts(next) || next.maxDossiers < previous.maxDossiers) return null;
   const granted = new Set(next.mutations);
   if (previous.mutations.some(m => !granted.has(m))) return null;
-  if (granted.size === previous.mutations.length) return "same";
+  if (granted.size === previous.mutations.length && next.maxDossiers === previous.maxDossiers) return "same";
   return allowAdded ? "added" : null;
 }
 

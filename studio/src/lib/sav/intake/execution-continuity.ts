@@ -31,7 +31,7 @@ const grantFields = { actorId: z.uuid(), sourcePolicyId: z.uuid(), sourcePolicyH
   bindings: z.array(bindingSchema).min(1).max(100) };
 // v1: identical policies except codeRevision (unchanged). v2 (SAV_INTAKE_CONTINUITY_ADDED_RIGHTS=on): the target also ADDS the listed rights.
 const grantSchema = z.discriminatedUnion("revision", [z.object({ revision: z.literal("sav-intake-continuity.v1"), ...grantFields }).strict(),
-  z.object({ revision: z.literal("sav-intake-continuity.v2"), ...grantFields, addedMutations: z.array(savIntakeMutationSchema).min(1) }).strict()]);
+  z.object({ revision: z.literal("sav-intake-continuity.v2"), ...grantFields, addedMutations: z.array(savIntakeMutationSchema) }).strict()]);
 type Grant = z.infer<typeof grantSchema>;
 const active = (s: typeof staffUsers.$inferSelect | undefined) => Boolean(s?.active && ["admin", "owner"].includes(s.role) && canAccessSav(s.email, s.role));
 const receipt = (e: typeof savIntakeEffects.$inferSelect) => e.state === "confirmed"

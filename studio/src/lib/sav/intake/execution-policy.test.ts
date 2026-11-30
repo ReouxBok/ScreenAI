@@ -44,3 +44,10 @@ it.each(legacyHashes.map((hash, index) => ({ count: index + 1, hash })))("keeps 
   expect(JSON.stringify(parsed)).toBe(JSON.stringify(policy));
   expect(intakeRuntimeHash(parsed)).toBe(hash);
 });
+
+it("accepts a daily ceiling up to 1000 dossiers (Ugo 30/11: 300 per day) and refuses 0 or more than 1000", () => {
+  expect(executionPolicySchema.parse({ ...legacyPolicy, maxDossiers: 300 }).maxDossiers).toBe(300);
+  expect(executionPolicySchema.parse({ ...legacyPolicy, maxDossiers: 1000 }).maxDossiers).toBe(1000);
+  expect(() => executionPolicySchema.parse({ ...legacyPolicy, maxDossiers: 1001 })).toThrow();
+  expect(() => executionPolicySchema.parse({ ...legacyPolicy, maxDossiers: 0 })).toThrow();
+});
