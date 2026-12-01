@@ -12,7 +12,7 @@ import { intakeRuntimeHash, savIntakeRuntimeConfig } from "./runtime-contract";
 import { enqueueSavIntakeMessage, pendingSavIntakeRuns, readSavIntakeCurrent } from "./runtime-store";
 import { analyseSavIntakeRuntime } from "./runtime";
 import { createIntakeRoutingGmail, intakeRoutingAuditStore, readIntakeRoutingFacts } from "./routing-store";
-import { INTAKE_ROUTING_MAX_ORIGINAL_BYTES, routeIntakeMessage } from "./routing-effect";
+import { INTAKE_ROUTING_MAX_ORIGINAL_BYTES, intakeRoutingRfcMessageId, routeIntakeMessage } from "./routing-effect";
 import { decideIntakeRouting } from "./routing-rules";
 import { projectIntakeThread } from "./console-store";
 import type { GmailRequest } from "./execution-adapters";
@@ -175,4 +175,18 @@ it("SAV-164 projects an oversized forward as not applied with its reason", async
   const [projection] = await f.db.select().from(savIntakeConsole).where(eq(savIntakeConsole.threadId, threadId));
   expect(projection).toMatchObject({ messageId: m.id, view: "to_validate", status: "routing_not_applied",
     reason: expect.stringContaining("Le message d’origine est trop volumineux") });
+});
+
+it("30/11 a confirmed forward ends in its own « Transféré » state (Terminés), never in « Autres »", async () => {
+  const { m, environment } = await observedPartnership();
+  const rfc = intakeRoutingRfcMessageId(m.id);
+  const send = vi.fn(async () => ({ id: "abc999", threadId: "abc999" }));
+  const gmail: GmailRequest = async () => { throw Error("UNEXPECTED_GMAIL_CALL"); };
+  const deps = { env: () => environment, authority: async () => undefined, readFacts: readIntakeRoutingFacts, store: intakeRoutingAuditStore,
+    gmail: { ...createIntakeRoutingGmail(gmail), send, readOriginal: async () => Buffer.from("Mail synthétique"), sentMessageId: async () => rfc, findSent: async () => null } };
+  expect(await routeIntakeMessage(m.id, deps)).toMatchObject({ final: "confirmed" });
+  expect(send).toHaveBeenCalledOnce();
+  expect(await projectIntakeThread(threadId)).toBe(true);
+  const [projection] = await f.db.select().from(savIntakeConsole).where(eq(savIntakeConsole.threadId, threadId));
+  expect(projection).toMatchObject({ view: "completed", status: "routed_forwarded", reason: expect.stringContaining("Transféré automatiquement à nathan@limova.ai") });
 });

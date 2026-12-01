@@ -3,6 +3,8 @@
 export const savCompletionBlockerLabels = {
   human_action: "Une action humaine historique (ticket, réponse, transfert ou occupation) est partie sans résultat vérifié.",
   human_command: "Une commande humaine Studio est encore en attente ou en lecture.",
+  // SAV_INTAKE_CLOSE_CANCELS_STALE_COMMANDS on only: never read by a worker again; « Terminés » ends it, other dispositions still wait.
+  stale_command: "Une commande humaine Studio n’est plus lue (version changée, bail expiré ou jamais commencée) : le passage en Terminés la clôt avec trace.",
   intake_effect: "Un effet du moteur sur ce fil (peut-être sur un message précédent) reste à rapprocher.",
   active_worker: "Un traitement automatique détient encore ce dossier.",
   // Night V1 cycle 1 (M-5): the blocker read failed; fail closed (not offered), the page stays readable.

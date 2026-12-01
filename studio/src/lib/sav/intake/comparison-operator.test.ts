@@ -6,7 +6,7 @@ vi.mock("./comparison-campaign", async original => ({ ...await original<typeof i
   readSavIntakeComparisonEvidence: m.evidence, appendSavIntakeComparisonAttestation: m.attest }));
 import { attestIntakeComparison, comparisonSentinelsReady, readIntakeComparisonEvidence, readIntakeComparisonPanel, runIntakeComparisonOperator } from "./comparison-operator";
 const ids = Array.from({ length: 60 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`);
-const config = { campaignId: "synthetic-60", messageIds: ids, maxNanoUsd: 20e9, until: "2026-12-01T00:00:00.000Z" };
+const config = { campaignId: "synthetic-60", messageIds: ids, maxNanoUsd: 20e9, until: "2099-12-31T00:00:00.000Z" };
 const environment = { SAV_INTAKE_COMPARISON_JSON: JSON.stringify(config), SAV_INTAKE_PIPELINE: "current" };
 const claim = (i: number) => `30000000-0000-4000-8000-${String(i).padStart(12, "0")}`, receipt = (i: number) => String(i % 10).repeat(64);
 type Attested = { claimId: string; receiptSha256: string; oracleSha256: string; outcome: "matches_oracle" | "differs_from_oracle"; at: string } | "invalid" | null;

@@ -69,6 +69,8 @@ export type SavIntakeRoutingFacts = Readonly<{
   /** The analysis ended waiting (technical wait or missing proofs): no routing on an unfinished analysis. */
   analysisWaiting?: boolean;
   zeroToValidate?: boolean;
+  /** `SAV_INTAKE_IDENTIFY_AND_ROUTE=on` (30/11): V1 types a candidature it routes as its supervised commercial plan (both go to Sacha). */
+  identifyAndRoute?: boolean;
   model: SavIntakeRoutingAnalysis | null;
   /** V1's accepted plan for this very mail (decision classification, request kinds, disposition and progress kinds). Null: no plan. */
   plan: Readonly<{ classification: string; requestKinds: readonly string[]; disposition: string; progress: string }> | null;
@@ -124,7 +126,7 @@ export function decideIntakeRouting(facts: SavIntakeRoutingFacts): SavIntakeRout
   if (!model) return keep("model_routing_missing");
   if (NEVER_ROUTED.includes(model.class)) return keep(`class_${model.class}`);
   // Review #347: the routing class must agree with V1's own plan; a disagreement stays human and is recorded to be measured.
-  if (safeArchive === undefined && !intakeRoutingAgrees(model.class, plan)) return keep("routing_disagreement");
+  if (safeArchive === undefined && !intakeRoutingAgrees(model.class, plan, Boolean(facts.zeroToValidate && facts.identifyAndRoute))) return keep("routing_disagreement");
   const teamForward = facts.zeroToValidate && plan.disposition === "no_ticket" && plan.progress === "supervised_action"
     && OUTSIDE_KINDS.includes(plan.classification) && Boolean(SAV_INTAKE_ROUTING_RECIPIENTS[model.class]);
   if (model.confidence !== "high" && !(teamForward && model.confidence === "medium")) return keep(`confidence_${model.confidence}`);
@@ -150,7 +152,7 @@ const OUTSIDE_KINDS: readonly string[] = ["commercial", "partnership", "investor
  *   archive (demarchage, notification_auto): V1 other or acknowledgement, no_ticket, no commercial/partnership/investor request.
  *   lead_commercial ← commercial (or other with no partnership/investor request); partenariat ← partnership; investisseur ← investor; candidature ← other.
  */
-export function intakeRoutingAgrees(cls: SavIntakeRoutingClass, plan: NonNullable<SavIntakeRoutingFacts["plan"]>) {
+export function intakeRoutingAgrees(cls: SavIntakeRoutingClass, plan: NonNullable<SavIntakeRoutingFacts["plan"]>, identifyAndRoute = false) {
   if (plan.disposition !== "no_ticket") return false;
   const kinds = plan.requestKinds, outside = kinds.filter(kind => OUTSIDE_KINDS.includes(kind));
   switch (cls) {
@@ -159,7 +161,8 @@ export function intakeRoutingAgrees(cls: SavIntakeRoutingClass, plan: NonNullabl
       || plan.classification === "other" && !kinds.includes("partnership") && !kinds.includes("investor");
     case "partenariat": return plan.classification === "partnership";
     case "investisseur": return plan.classification === "investor";
-    case "candidature": return plan.classification === "other" && !outside.length;
+    case "candidature": return plan.classification === "other" && !outside.length
+      || identifyAndRoute && plan.classification === "commercial" && plan.progress === "supervised_action" && kinds.every(kind => kind === "commercial");
     default: return false;
   }
 }

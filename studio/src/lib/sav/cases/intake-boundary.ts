@@ -18,6 +18,8 @@ import { decideCaseAdmission } from "./admission-policy";
 import { customerMailOrder } from "./customer-return";
 import { savV2OwnerHandoverEnabled } from "./owner-handover-config";
 import { isSmartSupportProvenance, savV2EntrySmartOn } from "./smart-entry-switch";
+import { savV2SmartRequalifyOn, smartRequalifyHints } from "./smart-requalify";
+import { rememberSmartRefusal, smartRefusalRemembered } from "./smart-refusal-memo";
 import { listCaseEvents, openCaseEvent, readCaseByTicket, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
 import {
   SAV_CASE_SENSITIVE_FAMILIES, SAV_CASE_SUBJECT_LENGTH, caseDedupeKey, caseRequestId, caseRequestSubjectSchema,
@@ -105,7 +107,14 @@ async function ownerReadProof(input: { ticketId: string; messageId: string; admi
   if (!deps.readCreatedTicketOwner || !ownerId || await relayPaused(requireDb())) return "pending";
   const current = await readCaseByTicket(ticketId);
   if (current && !caseAwaitsV2Attribution(current)) return "pending";
-  if (decideCaseAdmission({ policy: input.admission.policy, qualification: input.admission.qualification, caseSensitivity: current?.sensitivity ?? "none" }).target !== "agent") return "pending";
+  const decided = decideCaseAdmission({ policy: input.admission.policy, qualification: input.admission.qualification, caseSensitivity: current?.sensitivity ?? "none" });
+  if (decided.target !== "agent") {
+    // SAV-169: a waiting case refused again on the same mail is remembered, so the catch-up does not read that mail at every pass.
+    const env = deps.env ?? process.env;
+    if (current && savV2SmartRequalifyOn(env) && !input.manual)
+      await rememberSmartRefusal({ messageId: input.messageId, caseId: current.caseId, caseVersion: current.version }, env, decided.reasons[0] ?? "refused");
+    return "pending";
+  }
   let reading: string | null | undefined;
   try { reading = await deps.readCreatedTicketOwner(ticketId); }
   catch (error) { if (deps.ownerHandover) throw error; return "pending"; }
@@ -287,7 +296,9 @@ export function relayQualification(hints: CaseAdmissionQualification, proven: Ca
   const covered = new Set(proven.requests.map(request => request.requestId));
   const kept = hints.requests.filter(hint => !covered.has(hint.requestId) || (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(hint.family)
     && !(smartAutonomyEnabled(process.env) && proven.requests.some(row => row.requestId === hint.requestId && row.family === hint.family && smartQualifiedSensitivePart(row))));
-  return { ...proven, requests: [...proven.requests, ...kept], teamSignals: [...hints.teamSignals, ...proven.teamSignals] };
+  // SAV-169 (`SAV_V2_SMART_REQUALIFY=on`): a smart reading keeps no hint of a request the relay never opened (an acknowledgement), sensitive hints excepted.
+  const left = savV2SmartRequalifyOn(process.env) ? smartRequalifyHints(kept, proven, ids) : kept;
+  return { ...proven, requests: [...proven.requests, ...left], teamSignals: [...hints.teamSignals, ...proven.teamSignals] };
 }
 
 /** The acknowledgement read from V1's own records: the latest analysis of this message is
@@ -623,6 +634,12 @@ export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoun
         return relay?.kind === "intake_effects_confirmed" ? [relay.messageId] : [];
       }).at(-1);
       if (!messageId) continue;
+      // SAV-169: the same mail, refused at this very revision, is not read again (no smart entry, no log, no CRM read) until something it depends on changes.
+      const env = deps.env ?? process.env;
+      if (savV2SmartRequalifyOn(env) && await smartRefusalRemembered({ messageId, caseId: current.caseId, caseVersion: current.version }, env)) {
+        outcome.skipped.smart_refusal_remembered = (outcome.skipped.smart_refusal_remembered ?? 0) + 1;
+        continue;
+      }
       try {
         const result = await recordCaseAfterConfirmedIntake(messageId, deps);
         if ("owner" in result && result.owner === "agent") outcome.recovered++;

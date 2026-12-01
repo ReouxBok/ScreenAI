@@ -10,7 +10,7 @@ import { savCases, savCaseEffectExecutions, savCaseReplyValidations, savIntakeEf
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { createIntakeExecutorAdapters, type GmailRequest } from "../intake/execution-adapters";
-import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/execution-policy";
+import { approveIntakeExecutionPolicy, revokeIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/execution-policy";
 import { savIntakeSourceSnapshot } from "../intake/runtime-store";
 import { ingestInboundMessage } from "../service";
 import type { AdmissionPolicyRecord } from "./admission-runtime";
@@ -553,5 +553,62 @@ describe("Ugo 23/11: the first mail of a ticket puts it « En attente de contact
     ]);
     expect(await stageRows(start.caseId)).toEqual([]);
     expect(await statusJournal(start.executionId)).toEqual([{ state: "skipped", reason: "stages_disabled" }]);
+  });
+});
+
+describe("Ugo 30/11: a first mail queued before a delivery that only adds rights (SAV_INTAKE_CONTINUITY_ADDED_RIGHTS)", () => {
+  const NEXT_REVISION = "d".repeat(40);
+  /** The delivery: a new policy for the new code revision, made current in the environment. */
+  async function deliver(policy: ExecutionPolicy) {
+    vi.stubEnv("SAV_CODE_REVISION", policy.codeRevision);
+    const next = await approveIntakeExecutionPolicy(policy);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", next.id);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", next.policyHash);
+    executionPolicy = policy;
+    return next;
+  }
+  const parent = async (id: string) => (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, id)))[0]!;
+  const adopted = async (id: string) => (await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.executionId, id))).filter(row => row.kind === "authority_adopted");
+
+  it("flag on: the queued first mail is adopted by the new policy (route_intake_mail added) and leaves exactly once", async () => {
+    vi.stubEnv("SAV_INTAKE_CONTINUITY_ADDED_RIGHTS", "on");
+    const s = fixture(), start = await approveAndQueue(s), old = grant.id;
+    const next = await deliver({ ...executionPolicy, codeRevision: NEXT_REVISION, mutations: [...executionPolicy.mutations, "route_intake_mail"] });
+    expect((await s.run(start.executionId)).supervised).toMatchObject([{ state: "confirmed" }]);
+    expect(s.counts).toMatchObject({ gmailPosts: 1, crmPosts: 1 });
+    expect(await parent(start.executionId)).toMatchObject({ policyId: next.id, policyHash: next.policyHash });
+    expect(await adopted(start.executionId)).toHaveLength(1);
+    expect(old).not.toBe(next.id);
+    await makeReadsDue(start.executionId);
+    await s.run(start.executionId);
+    expect(s.counts).toMatchObject({ gmailPosts: 1, crmPosts: 1 });
+  });
+
+  it("flag off: identical to before, the first mail queued under the old policy stays idle (nothing sent, nothing rebound)", async () => {
+    const s = fixture(), start = await approveAndQueue(s), old = grant;
+    await deliver({ ...executionPolicy, codeRevision: NEXT_REVISION, mutations: [...executionPolicy.mutations, "route_intake_mail"] });
+    await s.run(start.executionId);
+    expect(await effects(start.executionId)).toEqual([]);
+    expect(s.counts).toMatchObject({ gmailPosts: 0, crmPosts: 0 });
+    expect(await parent(start.executionId)).toMatchObject({ policyId: old.id, policyHash: old.policyHash });
+    expect(await adopted(start.executionId)).toEqual([]);
+  });
+
+  it.each(["right_removed", "date_changed", "source_revoked"] as const)("flag on: %s is never adopted, nothing is sent", async change => {
+    vi.stubEnv("SAV_INTAKE_CONTINUITY_ADDED_RIGHTS", "on");
+    if (change === "right_removed") {
+      grant = await approveIntakeExecutionPolicy({ ...executionPolicy, mutations: [...executionPolicy.mutations, "route_intake_mail"] });
+      vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", grant.id);
+      vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", grant.policyHash);
+    }
+    const s = fixture(), start = await approveAndQueue(s), old = grant;
+    const base = { ...executionPolicy, codeRevision: NEXT_REVISION, mutations: [...executionPolicy.mutations, "route_intake_mail" as const] };
+    if (change === "right_removed") await deliver({ ...executionPolicy, codeRevision: NEXT_REVISION });
+    if (change === "date_changed") await deliver({ ...base, expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() });
+    if (change === "source_revoked") { await deliver(base); await revokeIntakeExecutionPolicy(old.id, "Synthetic business revocation of the old policy"); }
+    await s.run(start.executionId);
+    expect(await effects(start.executionId)).toEqual([]);
+    expect(s.counts).toMatchObject({ gmailPosts: 0, crmPosts: 0 });
+    expect((await parent(start.executionId)).policyId).toBe(old.id);
   });
 });

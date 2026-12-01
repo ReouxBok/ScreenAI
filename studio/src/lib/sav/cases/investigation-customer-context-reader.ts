@@ -4,7 +4,7 @@ import { z } from "zod";
 import { requireDb } from "@/db";
 import { savIntakeExecutions, savMailboxes, savMessages, savThreads } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
-import { SAV_GMAIL_BODY_TEXT_SOURCE_HEADER, SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER } from "../policy";
+import { SAV_GMAIL_BODY_TEXT_SOURCE_HEADER, SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER, SAV_INBOUND_TEXT_MAX_CHARS } from "../policy";
 import type { SavMessageBody } from "../service";
 import type { CaseEvent, CaseSnapshot } from "./case-types";
 import {
@@ -17,6 +17,7 @@ import {
   type CaseAttachmentDownload, type CaseStoredMail, type CaseStoredMailBody,
 } from "./investigation-customer-attachments-reader";
 import { grantSmartCaseAttachments, smartCaseWantsAttachments } from "./smart/smart-attachments";
+import { smartInvestigateFirstOn } from "./smart/smart-switch";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartCloseEnabled } from "./smart/smart-close";
 import { smartAdmission } from "./smart/smart-send-fence";
@@ -47,6 +48,23 @@ function decryptBody(ciphertext: string): StoredBody | null {
   try { const body = decryptSavPayload<StoredBody>(ciphertext); return body && typeof body === "object" ? body : null; } catch { return null; }
 }
 const textOf = (body: CaseStoredMailBody | null) => typeof body?.text === "string" ? body.text : null;
+
+/** Closure alone (`SAV_V2_SMART_CLOSE`, autonomy off) keeps SAV-161's rule: a single verified text/plain body, never cut. */
+const verifiedPlainBody = (body: StoredBody | null) => body?.headers?.[SAV_GMAIL_BODY_TEXT_SOURCE_HEADER] === "verified_plain"
+  && body.headers[SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER] === "false";
+const WHOLE_BODY_SOURCES: ReadonlySet<string> = new Set(["verified_plain", "mime_plain", "mime_html"]);
+/**
+ * 30/11 (autonomy on): any whole MIME text counts as read in full (plain, multipart or HTML-only, as Gmail, Outlook and iPhone send them) when the
+ * ingestion did not cut it. A snippet, a missing body or a cut text never does. A mail stored before these headers existed (30/11) has neither: its
+ * stored text counts when it is shorter than the ingestion bound (a longer one may have been cut). The length and attribution guards stay downstream.
+ */
+function wholeStoredBody(body: StoredBody | null): boolean {
+  const text = textOf(body);
+  if (!text?.trim()) return false;
+  const source = body?.headers?.[SAV_GMAIL_BODY_TEXT_SOURCE_HEADER], truncated = body?.headers?.[SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER];
+  if (source === undefined && truncated === undefined) return text.length < SAV_INBOUND_TEXT_MAX_CHARS;
+  return source !== undefined && WHOLE_BODY_SOURCES.has(source) && truncated === "false";
+}
 
 /** The stored mailbox and Gmail thread of a mail: what V1's download path re-validates each reference against. */
 async function attachmentOwner(mail: CaseStoredMail & { threadId: string }) {
@@ -110,13 +128,13 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       const bodies = new Map(rows.map(row => [row.id, decryptBody(row.body)]));
       const messages: CaseCustomerRawMessage[] = rows.map(row => {
         const body = bodies.get(row.id) ?? null;
-        const completeBody = body?.headers?.[SAV_GMAIL_BODY_TEXT_SOURCE_HEADER] === "verified_plain"
-          && body.headers[SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER] === "false";
+        const completeBody = fullLatestMessage ? wholeStoredBody(body) : verifiedPlainBody(body);
         return { id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(body), completeBody, ...(strictLatestMessage ? { gmailMessageId: row.gmailMessageId } : {}) };
       });
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
-      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage, fullLatestMessage });
+      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage, fullLatestMessage,
+        ...(fullLatestMessage && env.SAV_V2_SMART_READ_QUOTED_HISTORY === "on" ? { readQuotedHistory: true } : {}) });
       // SAV-92 review P2-2 (Ugo 14/11): the whole attachments feature (file view, evidence, its instruction with the "screenshot or link" rule) rides on
       // SAV_V2_ATTACHMENT_MEDIA. Off (the default, any unknown value): the context and the prompt stay exactly the v4 ones.
       const mode = caseAttachmentMediaMode(env);
@@ -137,7 +155,8 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
         const earlier = ordered.slice(2).some(id => caseStoredAttachmentMetadata(bodies.get(id)).some(item => /^image\//i.test(item.mimeType)))
           || snapshot.body.facts.some(fact => fact.source.type === "attachment");
         const built = await readCaseCustomerAttachments(mails, { mode: mode === "off" ? "images" : mode,
-          owner: mail => attachmentOwner(mail as CaseStoredMail & { threadId: string }), ...(options.download ? { download: options.download } : {}) });
+          owner: mail => attachmentOwner(mail as CaseStoredMail & { threadId: string }), ...(options.download ? { download: options.download } : {}),
+          ...(smart && smartInvestigateFirstOn(env) ? { inline: true } : {}) });
         return granted(withCaseCustomerAttachments(context, built, earlier), true);
       } catch {
         return granted(withCaseCustomerAttachments(context, null), false);

@@ -1,4 +1,4 @@
-import { readSavExternalCompletion } from "../external-completion";
+import { readSavExternalCompletion, savIntakeCloseCancelsStaleCommandsEnabled } from "../external-completion";
 import "server-only";
 import { intakeInputWithAttachments, prepareIntakeAttachments, finishIntakeAttachmentRead } from "./attachments";
 import { randomUUID } from "node:crypto";
@@ -168,9 +168,15 @@ export async function consumeIntakeHumanEvent(id: string, config: IntakeRuntimeC
     const [parent] = await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, event.parentRunId));
     const [thread] = await tx.select().from(savThreads).where(eq(savThreads.id, event.threadId)).for("update");
     const [message] = await tx.select().from(savMessages).where(eq(savMessages.id, event.messageId));
-    if (!parent?.isCurrent || thread?.aiPaused || !message || await readSavExternalCompletion(message, tx) || !await intakeRunConfigurationBound(parent, config, tx, event.id)
-      || parent.sourceHash !== event.sourceHash || !intakeSourceMatches(await savIntakeSourceSnapshot(tx, message, now), event.sourceHash)) {
+    // Same checks in the same order as before; the named cause only feeds the log below.
+    const waitingCause = !parent?.isCurrent ? "parent_not_current" : thread?.aiPaused ? "thread_paused" : !message ? "message_missing"
+      : await readSavExternalCompletion(message, tx) ? "external_completion" : !await intakeRunConfigurationBound(parent, config, tx, event.id) ? "configuration_unbound"
+        : parent.sourceHash !== event.sourceHash || !intakeSourceMatches(await savIntakeSourceSnapshot(tx, message, now), event.sourceHash) ? "source_changed" : null;
+    if (waitingCause) {
       await tx.update(savIntakeHumanEvents).set({state:"waiting",leaseToken:null,leaseUntil:null}).where(eq(savIntakeHumanEvents.id,id));
+      // Was silent: a command parked here is never read again (e.g. a deployment changed the configuration).
+      if (savIntakeCloseCancelsStaleCommandsEnabled()) console.warn("sav_intake_human_command_waiting", { eventId: id, threadId: event.threadId, kind: event.kind,
+        cause: waitingCause, eventBaseConfigHash: event.baseConfigHash.slice(0, 12), currentConfigHash: config.configHash.slice(0, 12), codeRevision: config.codeRevision });
       return null;
     }
     const [updated] = await tx.update(savIntakeHumanEvents).set({ state: "reading", leaseToken: token,

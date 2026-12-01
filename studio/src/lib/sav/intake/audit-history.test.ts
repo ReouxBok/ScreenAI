@@ -366,3 +366,122 @@ it.each(["create", "reopen"] as const)("AUDIT-5 CRM read volume of one nominal %
     console.info(`AUDIT-5 ${op}`, JSON.stringify({ planningReads: planning, effects: (await getExecutionEffects(row.id)).length, executionReads: reads.length, writes: writes.length, gmailReads: exec.filter(c => c.path.startsWith("gmail/")).length,
         byPath: Object.entries(reads.reduce((m: Record<string, number>, c) => { const k = `${c.method} ${c.path.replace(/\d+/g, "N")}`; m[k] = (m[k] ?? 0) + 1; return m; }, {})) }));
 });
+
+// Ugo 30/11: a delivery that only ADDS rights (route_intake_mail) keeps what is already in flight, behind SAV_INTAKE_CONTINUITY_ADDED_RIGHTS.
+async function authorityWith(change: (policy: ExecutionPolicy) => ExecutionPolicy, pins: (cfg: Record<string, unknown>) => Record<string, unknown> = cfg => cfg) {
+    const cfg = JSON.parse(environment.SAV_INTAKE_RUNTIME_CONFIG!), rev = "b".repeat(40);
+    environment = { ...environment, SAV_CODE_REVISION: rev, SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ ...pins(cfg), codeRevision: rev }) };
+    const runtime = savIntakeRuntimeConfig(environment)!, policy = change({ ...options.policy, codeRevision: rev });
+    const grant = await approveIntakeExecutionPolicy(policy);
+    environment = { ...environment, SAV_INTAKE_EXECUTION_POLICY_ID: grant.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: grant.policyHash };
+    return { ...options, runtime, policy, config: intakeExecutionConfig(environment)! } as ExecutionOptions;
+}
+const withRouting = (policy: ExecutionPolicy): ExecutionPolicy => ({ ...policy, mutations: [...policy.mutations, "route_intake_mail"] });
+async function cutBeforeEmail() {
+    const { row } = await observedWith("same");
+    await executeIntakePass(row.id, options, { beforeMarker: async e => { if (e.kind === "email_create") throw Error("SYNTHETIC_DEPLOY_CUT"); } });
+    return row;
+}
+it("added right, flag on: continuity is accepted (grant v2) and the execution finishes once under the new policy", async () => {
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
+    const row = await cutBeforeEmail(), next = await authorityWith(withRouting);
+    const preview = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    await approveIntakeExecutionContinuity(options.config.policyId, preview.hash, next, [row.id]);
+    const [moved] = await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id));
+    expect(moved.policyId).toBe(next.config.policyId);
+    expect(await executeIntakePass(row.id, next)).toMatchObject({ state: "confirmed" });
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(1);
+    expect(await executeIntakePass(row.id, next)).not.toMatchObject({ state: "running" });
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(1);
+});
+it("added right, flag off: refused exactly as before", async () => {
+    const row = await cutBeforeEmail(), next = await authorityWith(withRouting);
+    await expect(previewIntakeExecutionContinuity(options.config.policyId, next, [row.id])).rejects.toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
+    const [kept] = await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id));
+    expect(kept.policyId).toBe(options.config.policyId);
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
+});
+it.each(["right_removed", "date_changed", "max_dossiers_lowered"] as const)("flag on: %s is still refused", async change => {
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
+    const row = await cutBeforeEmail();
+    const next = await authorityWith(policy => change === "right_removed" ? { ...withRouting(policy), mutations: [...policy.mutations.filter(m => m !== "send_identity_template"), "route_intake_mail"] }
+        : change === "date_changed" ? { ...withRouting(policy), expiresAt: new Date(Date.now() + 1800000).toISOString() } : { ...withRouting(policy), maxDossiers: policy.maxDossiers - 1 });
+    await expect(previewIntakeExecutionContinuity(options.config.policyId, next, [row.id])).rejects.toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
+});
+it("same rights: the grant is byte-identical with the flag on or off (v1)", async () => {
+    const row = await cutBeforeEmail(), next = await authorityWith(policy => policy);
+    const off = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
+    const on = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    expect(on.hash).toBe(off.hash);
+});
+it("added right, flag on: an uncertain email is only verified after continuity, never sent again", async () => {
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
+    const { row } = await observedWith("same");
+    await executeIntakePass(row.id, options, { afterAck: async effect => { if (effect.kind === "email_create") throw Error("SYNTHETIC_ACK_CUT"); } });
+    const email = (await getExecutionEffects(row.id)).find(e => e.kind === "email_create")!;
+    expect(email.state).not.toBe("confirmed"); expect(posts("/emails")).toBe(1);
+    const next = await authorityWith(withRouting), preview = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    await approveIntakeExecutionContinuity(options.config.policyId, preview.hash, next, [row.id]);
+    await f.db.update(savIntakeEffects).set({ nextReconcileAt: new Date(Date.now() - 1000) }).where(eq(savIntakeEffects.id, email.id));
+    expect(await executeIntakePass(row.id, next)).toMatchObject({ state: "confirmed" });
+    expect(posts("/emails")).toBe(1); expect(posts("/tickets")).toBe(1);
+});
+it("added right: turning the flag off after continuity stops the execution (no send) until it is turned back on", async () => {
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
+    const row = await cutBeforeEmail(), next = await authorityWith(withRouting);
+    const preview = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    await approveIntakeExecutionContinuity(options.config.policyId, preview.hash, next, [row.id]);
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: undefined };
+    expect(await executeIntakePass(row.id, next)).not.toMatchObject({ state: "confirmed" });
+    expect(posts("/emails")).toBe(0);
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
+    await f.db.update(savIntakeExecutions).set({ leaseUntil: null }).where(eq(savIntakeExecutions.id, row.id));
+    expect(await executeIntakePass(row.id, next)).toMatchObject({ state: "confirmed" });
+    expect(posts("/emails")).toBe(1); expect(posts("/tickets")).toBe(1);
+});
+
+// Ugo 30/11: raising the daily ceiling (100 → 300) is a widening like an added right: in-flight work continues, flag on only.
+it.each([["with an added right", true], ["alone", false]] as const)("flag on: a higher maxDossiers %s keeps continuity and finishes once", async (_label, addRight) => {
+    environment = { ...environment, SAV_INTAKE_CONTINUITY_ADDED_RIGHTS: "on" };
+    const row = await cutBeforeEmail(), next = await authorityWith(policy => ({ ...(addRight ? withRouting(policy) : policy), maxDossiers: policy.maxDossiers + 290 }));
+    const preview = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    await approveIntakeExecutionContinuity(options.config.policyId, preview.hash, next, [row.id]);
+    expect(await executeIntakePass(row.id, next)).toMatchObject({ state: "confirmed" });
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(1);
+});
+it("flag off: a higher maxDossiers is refused exactly as before", async () => {
+    const row = await cutBeforeEmail(), next = await authorityWith(policy => ({ ...policy, maxDossiers: policy.maxDossiers + 290 }));
+    await expect(previewIntakeExecutionContinuity(options.config.policyId, next, [row.id])).rejects.toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
+});
+
+// Ugo 30/11: raising the daily V1 call ceiling (maxCalls 500 -> 1500) must not strand in-flight executions. Only maxCalls may differ.
+async function operationalStart(maxCalls: number) {
+    const cfg = JSON.parse(environment.SAV_INTAKE_RUNTIME_CONFIG!);
+    environment = { ...environment, SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ ...cfg, budgetProfile: "operational_utc_v1", maxRollingNanoUsd: 200000000000, maxCalls }) };
+    const runtime = savIntakeRuntimeConfig(environment)!, policy: ExecutionPolicy = { ...options.policy, budgetProfile: "operational_utc_v1" };
+    const grant = await approveIntakeExecutionPolicy(policy);
+    environment = { ...environment, SAV_INTAKE_EXECUTION_POLICY_ID: grant.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: grant.policyHash };
+    options = { ...options, runtime, policy, config: intakeExecutionConfig(environment)! };
+}
+it("operational: a higher maxCalls (500 -> 1500) keeps continuity and the execution finishes once", async () => {
+    await operationalStart(500);
+    const row = await cutBeforeEmail();
+    const next = await authorityWith(policy => policy, cfg => ({ ...cfg, maxCalls: 1500 }));
+    expect(next.runtime.maxCalls).toBe(1500); expect(next.runtime.configHash).not.toBe(options.runtime.configHash);
+    const preview = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    await approveIntakeExecutionContinuity(options.config.policyId, preview.hash, next, [row.id]);
+    expect(await executeIntakePass(row.id, next)).toMatchObject({ state: "confirmed" });
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(1);
+    expect(await kinds(row.id)).toContain("email_associate:confirmed");
+});
+it.each([["maxNanoUsd", { maxNanoUsd: 2000000000 }], ["maxCalls and maxNanoUsd", { maxCalls: 1500, maxNanoUsd: 2000000000 }], ["maxRollingNanoUsd", { maxRollingNanoUsd: 100000000000 }]] as const)(
+    "operational: a change of %s is still refused", async (_label, change) => {
+    await operationalStart(500);
+    const row = await cutBeforeEmail();
+    const next = await authorityWith(policy => policy, cfg => ({ ...cfg, ...change }));
+    await expect(previewIntakeExecutionContinuity(options.config.policyId, next, [row.id])).rejects.toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
+});
