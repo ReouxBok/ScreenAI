@@ -58,6 +58,8 @@ export type SmartTurnInput = Readonly<{
   unansweredEarlier?: readonly string[];
   /** The case reader already split this body. A verified body also proves MIME completeness and attribution. */
   bodySource?: "prepared" | "verified_prepared";
+  /** Latest reply before a recognized attribution, for server proof checks only. */
+  currentReply?: string;
   /** The case memory before this mail (stored by the caller); absent: an empty memory seeded with the thread's customer messages. */
   memory?: SmartCaseMemory;
 }>;
@@ -260,6 +262,8 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
     subject: smartMask(input.subject), mail: smartMask(ports.autonomy && !input.bodySource ? caseCustomerOwnText(input.body) : input.body),
     thread: input.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(row => ({ from: row.from, at: row.at, text: smartMask(row.text).slice(0, SAV_SMART_THREAD_MESSAGE_CHARS) })),
   };
+  const currentReply = input.currentReply === undefined ? undefined : smartMask(input.currentReply);
+  const hasCurrentQuote = (quote: string) => customer.mail.includes(quote) && (currentReply?.includes(quote) ?? true);
   const customerText = [customer.subject, customer.mail, ...customer.thread.map(row => row.text)].join("\n");
   const latestCustomerText = `${customer.subject}\n${customer.mail}`;
   // Smart images: the files of this turn (absent: every call below is exactly the previous one) and why a call had to go without them.
@@ -382,21 +386,22 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     delete legacy.sensitiveFamily;
     return legacy;
   }) };
+  const reported = reading.sensible;
+  const reportedFamily = reported?.famille === "resiliation" ? "cancellation"
+    : reported?.famille === "abonnement" ? "subscription"
+      : reported?.famille === "facturation" || reported?.famille === "remboursement" ? "finance" : reported?.famille;
   const sensible = reading.sensible;
   if (autonomy && !sensible) return end("failed", ["understand:sensible_missing"]);
   const families = [...new Set([...(sensible && sensible.famille !== "aucune" ? [sensible.famille] : []), ...reading.sensitiveFamilies])];
   const trustedSensitive = autonomy ? ports.caseRequests?.filter(row => row.status === "handed_off" && reading!.needs.some(need =>
     need.sensitiveFamily === row.family && need.requestIds?.includes(row.id))) ?? [] : [];
-  const reportedFamily = sensible?.famille === "resiliation" ? "cancellation"
-    : sensible?.famille === "abonnement" ? "subscription"
-      : sensible?.famille === "facturation" || sensible?.famille === "remboursement" ? "finance" : sensible?.famille;
   const sensitiveNeeds = reading.needs.filter(need => need.sensitiveFamily);
   const unlinked = sensitiveNeeds.filter(need => need.requestIds?.length === 0);
   // A new part of a return has no qualification yet. Use the model's typed reading and a verbatim
   // quote of a verified mail to hand it to the team without changing the existing request families.
   const discovered = autonomy && input.bodySource === "verified_prepared" && reading.sensitive === "yes"
     && unlinked.length === 1 && unlinked[0]?.sensitiveFamily === reportedFamily
-    && sensible?.preuve && customer.mail.includes(sensible.preuve)
+    && sensible?.preuve && hasCurrentQuote(sensible.preuve)
     && reading.needs.some(need => !need.sensitiveFamily && ports.caseRequests?.some(row =>
       row.status === "open" && need.requestIds?.includes(row.id)))
     ? unlinked[0] : null;
@@ -427,7 +432,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const courtesy = !reading.needs.length && (!autonomy || Boolean(customer.mail.trim()));
   if (ports.smartClose && courtesy && closure) {
     if (closure.kind === "wait") return end("wait", [...hints, "understand:no_need"]);
-    if (customer.mail.includes(closure.quote)) return end("close", [...hints, "understand:no_need"]);
+    if (hasCurrentQuote(closure.quote)) return end("close", [...hints, "understand:no_need"]);
   }
   const searchNeeds = reading.needs.filter(need => !commercialIds.has(need.id) && !(autonomy && need.sensitiveFamily));
 

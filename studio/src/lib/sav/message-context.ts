@@ -29,10 +29,25 @@ function outlookHistoryStarts(lines: string[], index: number) {
     && /^\s*(?:To|À|A|Subject|Objet)\s*:/im.test(following);
 }
 
+const messageLines = (raw: string) => String(raw || "").replace(/\0/g, "").replace(/\r\n?/g, "\n")
+  .slice(0, SAV_MESSAGE_SPLIT_MAX_CHARS).split("\n");
+
+/** Text before the first reply attribution, or undefined when no attribution is recognized. */
+export function savMessageTextBeforeReplyAttribution(raw: string): string | undefined {
+  const lines = messageLines(raw);
+  const first = lines.findIndex((line, index) => {
+    if (quoteHeader.test(line) || /^\s*_{16,}\s*$/.test(line)) return true;
+    if (!/^\s*(?:From|De)\s*:\s*\S/i.test(line)) return false;
+    // Outlook can put the sent date on the same line, or omit the recipient and subject fields.
+    return /\s(?:Sent|Envoyé)\s*:/i.test(line) || outlookHistoryStarts(lines, index) ||
+      /^\s*(?:Sent|Envoyé)\s*:/i.test(lines.slice(index + 1, index + 9).find(next => next.trim()) ?? "");
+  });
+  return first === -1 ? undefined : lines.slice(0, first).join("\n").trim();
+}
+
 /** Derivation only. The complete email remains untouched in encrypted storage. */
 export function splitSavMessageText(raw: string, options: { preserveInterleaved?: boolean } = {}) {
-  const text = String(raw || "").replace(/\0/g, "").replace(/\r\n?/g, "\n").slice(0, SAV_MESSAGE_SPLIT_MAX_CHARS);
-  const lines = text.split("\n");
+  const lines = messageLines(raw);
   const parts: Part[] = [];
   const current: string[] = [], quoted: string[] = [], signature: string[] = [];
   const currentLines: Array<{ text: string; line: number }> = [];

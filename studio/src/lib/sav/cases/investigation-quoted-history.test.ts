@@ -2,7 +2,7 @@
  * prefixed with « > ») made the latest mail « unreadable » for the smart agent. `readQuotedHistory` gives it whole, history labelled. Fictional data. */
 import { describe, expect, it } from "vitest";
 import {
-  buildCaseCustomerContext, caseCustomerCompleteGmailId, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContextInput,
+  buildCaseCustomerContext, caseCustomerCompleteGmailId, caseCustomerCurrentReply, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContextInput,
 } from "./investigation-customer-context";
 
 const outlookReply = [
@@ -29,6 +29,7 @@ describe("SAV_V2_SMART_READ_QUOTED_HISTORY: an Outlook reply is read whole", () 
     const context = build();
     expect(context.latestMessage?.truncated).toBe(true);
     expect(caseCustomerCompleteGmailId(context.latestMessage)).toBeUndefined();
+    expect(caseCustomerCurrentReply(context.latestMessage)).toBeUndefined();
     expect(context.latestMessage?.text).not.toContain("espace principal");
   });
 
@@ -50,6 +51,28 @@ describe("SAV_V2_SMART_READ_QUOTED_HISTORY: an Outlook reply is read whole", () 
     const quoted = "Toujours bloqué sur la vidéo.\n\nLe 30 nov. 2026, Support a écrit :\n> Pouvez-vous nous envoyer le lien ?";
     expect(build({ readQuotedHistory: true }, quoted)).toEqual(build({}, quoted));
     expect(build({ readQuotedHistory: true }, quoted).latestMessage?.text).not.toContain(SAV_CASE_QUOTED_HISTORY_LABEL);
+  });
+
+  it.each([
+    "De : Support <support@exemple.invalid>\r\n\r\nEnvoyé : lundi 30 novembre 2026",
+    "From: Support <support@exemple.invalid> Sent: Monday, November 30, 2026",
+    "Le 30 nov. 2026, Support a écrit :",
+    "On Nov 30, 2026, Support wrote:",
+    "________________",
+  ])("on: keeps only the text before %s for the proof checks", attribution => {
+    const reply = "C'est bon merci";
+    const history = "Je souhaite résilier mon abonnement.";
+    const context = build({ readQuotedHistory: true }, `${reply}\r\n\r\n${attribution}\r\n${history}`);
+    expect(caseCustomerCurrentReply(context.latestMessage)).toBe(reply);
+    expect(context.latestMessage?.text).toContain(history);
+    expect(context.latestMessage).not.toHaveProperty("currentReply");
+  });
+
+  it("on: keeps the existing body when no reply attribution is recognized", () => {
+    const body = "De : mon espace de travail\nMerci, c'est réglé.";
+    const context = build({ readQuotedHistory: true }, body);
+    expect(caseCustomerCurrentReply(context.latestMessage)).toBeUndefined();
+    expect(context).toEqual(build({}, body));
   });
 
   it("on: still unreadable when the stored body is not whole, or the history is beyond the bound", () => {
