@@ -2,6 +2,15 @@
 # Build a clean Chrome extension zip ready for CWS upload.
 # Usage: bash scripts/build-extension.sh
 #
+# DEL-2348: the « Limova » product (the Limova app's agent driving Chrome) ships only in
+# test builds, never published:
+#   LIMOVA_PRODUCT=on bash scripts/build-extension.sh    product on, Limova production
+#   LIMOVA_ENV=staging bash scripts/build-extension.sh   product on, Limova staging
+#   LIMOVA_ENV=local bash scripts/build-extension.sh     product on, api localhost:3033,
+#                                                        site localhost:3010
+# Their zips go to dist/local-DO-NOT-PUBLISH/. The default build is the store package:
+# Charly only, its manifest unchanged.
+#
 # Layout: the zip mirrors the repo — manifest.json at root,
 # runtime code in src/, images in assets/.
 
@@ -12,7 +21,20 @@ ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="$ROOT_DIR/build"
 DIST_DIR="$ROOT_DIR/dist"
 VERSION="$(node -p "JSON.parse(require('fs').readFileSync('$ROOT_DIR/manifest.json','utf8')).version")"
+LIMOVA_ENV="${LIMOVA_ENV:-production}"
+LIMOVA_PRODUCT="${LIMOVA_PRODUCT:-off}"
+case "$LIMOVA_ENV" in
+  production) ;;
+  staging|local) LIMOVA_PRODUCT=on ;;
+  *) echo "ERROR: LIMOVA_ENV must be production, staging or local"; exit 1 ;;
+esac
+case "$LIMOVA_PRODUCT" in on|off) ;; *) echo "ERROR: LIMOVA_PRODUCT must be on or off"; exit 1 ;; esac
 ZIP_NAME="limova-ai-extension-${VERSION}.zip"
+# A build with the Limova product is never a store package: its artefacts live apart.
+if [ "$LIMOVA_PRODUCT" = "on" ]; then
+  DIST_DIR="$DIST_DIR/local-DO-NOT-PUBLISH"
+  ZIP_NAME="limova-ai-extension-${VERSION}-limova-${LIMOVA_ENV}-DO-NOT-PUBLISH.zip"
+fi
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"
 
 echo "==> Cleaning previous build..."
@@ -55,6 +77,35 @@ for d in "${DIRS[@]}"; do
   fi
 done
 
+CONFIG="$BUILD_DIR/src/team/build-config.js"
+SIDEBAR="$BUILD_DIR/src/sidebar/sidebar.html"
+if [ "$LIMOVA_PRODUCT" = "on" ]; then
+  echo "==> Limova product switched on, environment ${LIMOVA_ENV} (never publish this build)"
+  sed -i.bak \
+    -e "s/limovaProduct: false/limovaProduct: true/" \
+    -e "s/defaultEnvironment: 'production'/defaultEnvironment: '${LIMOVA_ENV}'/" \
+    "$CONFIG"
+  if [ "$LIMOVA_ENV" = "local" ]; then sed -i.bak "s/allowLocal: false/allowLocal: true/" "$CONFIG"; fi
+  rm -f "$CONFIG.bak"
+  if ! grep -q "limovaProduct: true" "$CONFIG" || ! grep -q "defaultEnvironment: '${LIMOVA_ENV}'" "$CONFIG"; then
+    echo "ERROR: could not switch the Limova product on in $CONFIG"
+    exit 1
+  fi
+  if [ "$LIMOVA_ENV" = "local" ]; then
+    node "$ROOT_DIR/scripts/limova-manifest.mjs" "$BUILD_DIR/manifest.json" --local
+  else
+    node "$ROOT_DIR/scripts/limova-manifest.mjs" "$BUILD_DIR/manifest.json"
+  fi
+else
+  # Without the product, Charly's side panel never loads its menu entry.
+  sed -i.bak '/<script src="..\/team\/limova-entry.js"><\/script>/d' "$SIDEBAR"
+  rm -f "$SIDEBAR.bak"
+  if grep -q 'limova-entry.js' "$SIDEBAR"; then
+    echo "ERROR: could not leave the Limova menu entry out of $SIDEBAR"
+    exit 1
+  fi
+fi
+
 echo "==> Bundling the private training-video uploader..."
 "$ROOT_DIR/node_modules/.bin/esbuild" \
   "$ROOT_DIR/src/sidebar/training-recording-upload.entry.js" \
@@ -66,7 +117,13 @@ echo "==> Bundling the private training-video uploader..."
   --log-level=warning
 
 echo "==> Validating packaged resources..."
-node "$ROOT_DIR/scripts/validate-package.mjs" "$BUILD_DIR"
+if [ "$LIMOVA_ENV" = "local" ]; then
+  node "$ROOT_DIR/scripts/validate-package.mjs" "$BUILD_DIR" --local
+elif [ "$LIMOVA_PRODUCT" = "on" ]; then
+  node "$ROOT_DIR/scripts/validate-package.mjs" "$BUILD_DIR" --test-build
+else
+  node "$ROOT_DIR/scripts/validate-package.mjs" "$BUILD_DIR"
+fi
 
 echo "==> Creating zip..."
 cd "$BUILD_DIR"
@@ -91,7 +148,11 @@ else
   sha256sum "$ZIP_NAME" > "$ZIP_NAME.sha256"
 fi
 
-echo "==> Build complete: dist/$ZIP_NAME ($(du -h "$ZIP_PATH" | cut -f1))"
-echo "    Checksum: dist/$ZIP_NAME.sha256"
+echo "==> Build complete: ${ZIP_PATH#"$ROOT_DIR"/} ($(du -h "$ZIP_PATH" | cut -f1))"
+echo "    Checksum: ${ZIP_PATH#"$ROOT_DIR"/}.sha256"
 echo "    Load unpacked from: $BUILD_DIR"
-echo "    Upload zip to: https://chrome.google.com/webstore/devconsole"
+if [ "$LIMOVA_PRODUCT" = "on" ]; then
+  echo "    TEST BUILD: load it unpacked only, never upload it to the Chrome Web Store."
+else
+  echo "    Upload zip to: https://chrome.google.com/webstore/devconsole"
+fi

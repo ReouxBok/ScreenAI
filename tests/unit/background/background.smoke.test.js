@@ -156,6 +156,14 @@ describe('background.js — onMessage router', () => {
       .toEqual({ error: 'Unauthorized message source' });
   });
 
+  it('never takes a « Limova » device message from a web page (DEL-2348)', async () => {
+    const web = { id: chromeMock.runtime.id, url: 'https://subscribe.free.fr/login', frameId: 0, tab: { id: 43, url: 'https://subscribe.free.fr/login' } };
+    const rejected = { error: 'Unauthorized message source' };
+    for (const type of ['TEAM_GET_STATE', 'TEAM_STOP_ALL', 'TEAM_APPROVAL_DECIDE', 'TEAM_LOGIN_SUBMITTED']) {
+      expect(await dispatch({ type, id: 'x', decision: 'approve' }, web)).toEqual(rejected);
+    }
+  });
+
   it('GET_SETTINGS returns hasApiKey: true (keys are server-side)', async () => {
     const result = await dispatch({ type: 'GET_SETTINGS' });
     expect(result).toEqual({ hasApiKey: true, autonomyMode: 'balanced' });

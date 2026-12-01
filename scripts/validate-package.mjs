@@ -1,7 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  LIMOVA_CONNECT, LIMOVA_MINIMUM_CHROME, LIMOVA_PERMISSIONS, LIMOVA_SITES, LOCAL_CONNECT, LOCAL_SITE, PAIR_CALLBACK
+} from './limova-manifest-shape.mjs';
 
 const target = path.resolve(process.argv[2] || process.cwd());
+// DEL-2348: a build that reaches the person's machine (`--local`) or ships the « Limova »
+// product (`--test-build` or `--local`) is valid only when the caller says so explicitly,
+// so a package is never approved for the store because of its own build-config.js.
+const explicitLocal = process.argv.includes('--local');
+const explicitTestBuild = explicitLocal || process.argv.includes('--test-build');
 const manifestPath = path.join(target, 'manifest.json');
 const failures = [];
 
@@ -30,13 +38,28 @@ try {
   process.exit(1);
 }
 
+// DEL-2348: a build ships the « Limova » product only when build-config.js says so (the
+// build script rewrites it in build/ only), and only then does its manifest grow.
+const buildConfig = fs.readFileSync(path.join(target, 'src/team/build-config.js'), 'utf8');
+const localBuild = /allowLocal:\s*true/.test(buildConfig);
+const limovaBuild = /limovaProduct:\s*true/.test(buildConfig);
+if (localBuild && !explicitLocal) failures.push('A local build (allowLocal: true) is valid only with --local: it must never be published');
+if (limovaBuild && !explicitTestBuild) {
+  failures.push('A build with the Limova product is valid only with --test-build or --local: it must never be published');
+}
+
 if (manifest.manifest_version !== 3) failures.push('manifest_version must be 3');
 if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(manifest.version || '')) failures.push('version is invalid');
 if (Number.parseInt(manifest.minimum_chrome_version, 10) < 114) {
   failures.push('minimum_chrome_version must cover the Side Panel API (114+)');
 }
+if (limovaBuild && manifest.minimum_chrome_version !== LIMOVA_MINIMUM_CHROME) {
+  failures.push(`A build with the Limova product needs Chrome ${LIMOVA_MINIMUM_CHROME}`);
+}
 
-const expectedPermissions = ['activeTab', 'sidePanel', 'storage', 'scripting', 'webNavigation'];
+// DEL-2348: a build with the « Limova » product adds its own permissions (`downloads`
+// included); the published manifest keeps Charly's, so it shows no new warning.
+const expectedPermissions = ['activeTab', 'sidePanel', 'storage', 'scripting', 'webNavigation', ...(limovaBuild ? LIMOVA_PERMISSIONS : [])];
 const actualPermissions = [...(manifest.permissions || [])].sort();
 if (JSON.stringify(actualPermissions) !== JSON.stringify([...expectedPermissions].sort())) {
   failures.push(`permissions must stay least-privilege: ${expectedPermissions.join(', ')}`);
@@ -63,9 +86,51 @@ if (!extensionCsp.includes('connect-src') || !extensionCsp.includes('https://ver
 }
 if (/unsafe-(?:eval|inline)/.test(extensionCsp)) failures.push('CSP must not allow unsafe-eval or unsafe-inline');
 if (!extensionCsp.includes('https://api.openai.com')) failures.push('CSP must allow GPT Live WebRTC negotiation');
+// DEL-2348: the Limova api (and, in a local build, the local api) is reachable only from a
+// build with the product; the pairing callback page only from the Limova site.
+const storeConnect = [
+  'https://api.openai.com',
+  'https://limova-proxy-479c7fb78ccf.herokuapp.com',
+  'https://studio.limova.ai',
+  'https://vercel.com',
+  'https://pihloilpc5svuzjv.private.blob.vercel-storage.com',
+  'https://generativelanguage.googleapis.com',
+  'wss://generativelanguage.googleapis.com'
+];
+const connectDirectives = extensionCsp.split(';')
+  .map(directive => directive.trim().split(/\s+/))
+  .filter(([name]) => name.toLowerCase() === 'connect-src');
+const connectSrc = connectDirectives[0]?.slice(1).sort() || [];
+const expectedConnect = [
+  ...storeConnect,
+  ...(limovaBuild ? LIMOVA_CONNECT : []),
+  ...(localBuild ? LOCAL_CONNECT : [])
+].sort();
+if (connectDirectives.length !== 1 || JSON.stringify(connectSrc) !== JSON.stringify(expectedConnect)) {
+  failures.push(limovaBuild
+    ? 'CSP must allow exactly the Limova api and the Store connections'
+    : 'A build without the Limova product must not reach the Limova api and must use the exact Store connections');
+}
+if (!localBuild) {
+  const LOCAL_MENTION_PATTERN = /(?:https?|wss?):\/\/(?:localhost|[^/:"\s]+\.localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\])/i;
+  const localMention = LOCAL_MENTION_PATTERN.exec(JSON.stringify(manifest));
+  if (localMention) failures.push(`A published build must never reference a local host (${localMention[0]})`);
+}
+const expectedAccessible = JSON.stringify(limovaBuild
+  ? [{ resources: [PAIR_CALLBACK], matches: [...LIMOVA_SITES, ...(localBuild ? [LOCAL_SITE] : [])] }]
+  : []);
+if (JSON.stringify(manifest.web_accessible_resources || []) !== expectedAccessible) {
+  failures.push(limovaBuild
+    ? 'web_accessible_resources must expose only src/team/pair-callback.html to the Limova site'
+    : 'A build without the Limova product exposes no web-accessible resource');
+}
 const sidebarHtml = fs.readFileSync(path.join(target, 'src/sidebar/sidebar.html'), 'utf8');
 for (const script of ['voice.js', 'voice-openai.js', 'voice-thread.js']) {
   if (!sidebarHtml.includes(`src="${script}"`)) failures.push(`GPT Live release must load ${script}`);
+}
+// DEL-2348: a build without the « Limova » product never loads its menu entry.
+if (!limovaBuild && sidebarHtml.includes('limova-entry.js')) {
+  failures.push('A build without the Limova product must not load src/team/limova-entry.js');
 }
 
 

@@ -1,6 +1,6 @@
 {
   "name": "limova-ai-extension",
-  "version": "2.2.66",
+  "version": "2.2.67",
   "private": true,
   "description": "Limova AI — Charly, onboarding assistant Chrome extension (MV3)",
   "type": "module",
@@ -9,7 +9,7 @@
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
     "test:proxy": "vitest run tests/proxy",
-    "test:e2e": "npm run build && playwright test",
+    "test:e2e": "npm run build && playwright test && LIMOVA_PRODUCT=on npm run build && playwright test && npm run build",
     "test:all": "npm run test && npm run test:e2e",
     "coverage": "vitest run --coverage",
     "build": "bash scripts/build-extension.sh",
