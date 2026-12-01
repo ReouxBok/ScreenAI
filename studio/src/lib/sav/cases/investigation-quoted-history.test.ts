@@ -1,0 +1,64 @@
+/** 30/11 (Ugo: « faut absolument corriger les emails illisibles »): an Outlook reply (history after « De : / Envoyé : / À : / Objet : », lines not
+ * prefixed with « > ») made the latest mail « unreadable » for the smart agent. `readQuotedHistory` gives it whole, history labelled. Fictional data. */
+import { describe, expect, it } from "vitest";
+import {
+  buildCaseCustomerContext, caseCustomerCompleteGmailId, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContextInput,
+} from "./investigation-customer-context";
+
+const outlookReply = [
+  "Voici le lien de la conversation qui ne génère pas la vidéo : https://exemple.invalid/conversation/1",
+  "",
+  "Prénom Fictif",
+  "________________________________",
+  "De : L'équipe Support <support@exemple.invalid>",
+  "Envoyé : lundi 30 novembre 2026 14:41",
+  "À : Prénom Fictif <client@exemple.invalid>",
+  "Objet : Re: Outil de génération vidéo",
+  "",
+  "Bonjour, pouvez-vous nous envoyer le lien de la conversation ?",
+  "Ma réponse écrite dans l'historique : c'est sur l'espace principal.",
+].join("\n");
+const build = (patch: Partial<CaseCustomerContextInput> = {}, text = outlookReply) => buildCaseCustomerContext({
+  latestMessageId: "m-latest", crm: { status: "missing", reason: "crm_unavailable" },
+  messages: [{ id: "m-latest", direction: "inbound", at: "2026-11-30T14:08:00.000Z", subject: "RE: Outil de génération vidéo", text, completeBody: true, gmailMessageId: "g-latest" }],
+  strictLatestMessage: true, fullLatestMessage: true, ...patch,
+});
+
+describe("SAV_V2_SMART_READ_QUOTED_HISTORY: an Outlook reply is read whole", () => {
+  it("off: today's unreadable mail (truncated, not proven complete)", () => {
+    const context = build();
+    expect(context.latestMessage?.truncated).toBe(true);
+    expect(caseCustomerCompleteGmailId(context.latestMessage)).toBeUndefined();
+    expect(context.latestMessage?.text).not.toContain("espace principal");
+  });
+
+  it("on: complete, with the customer's own part, the label and every history line", () => {
+    const context = build({ readQuotedHistory: true });
+    expect(context.latestMessage?.truncated).toBe(false);
+    expect(caseCustomerCompleteGmailId(context.latestMessage)).toBe("g-latest");
+    const text = context.latestMessage!.text;
+    expect(text.indexOf("Voici le lien")).toBeLessThan(text.indexOf(SAV_CASE_QUOTED_HISTORY_LABEL));
+    expect(text.indexOf(SAV_CASE_QUOTED_HISTORY_LABEL)).toBeLessThan(text.indexOf("Ma réponse écrite dans l'historique : c'est sur l'espace principal."));
+    expect(text).toContain("pouvez-vous nous envoyer le lien");
+  });
+
+  it("on without smart autonomy (no fullLatestMessage): today's reading", () => {
+    expect(build({ readQuotedHistory: true, fullLatestMessage: false })).toEqual(build({ fullLatestMessage: false }));
+  });
+
+  it("on: a mail without unmarked history is read exactly as today", () => {
+    const quoted = "Toujours bloqué sur la vidéo.\n\nLe 30 nov. 2026, Support a écrit :\n> Pouvez-vous nous envoyer le lien ?";
+    expect(build({ readQuotedHistory: true }, quoted)).toEqual(build({}, quoted));
+    expect(build({ readQuotedHistory: true }, quoted).latestMessage?.text).not.toContain(SAV_CASE_QUOTED_HISTORY_LABEL);
+  });
+
+  it("on: still unreadable when the stored body is not whole, or the history is beyond the bound", () => {
+    const partial = buildCaseCustomerContext({ latestMessageId: "m-latest", crm: { status: "missing", reason: "crm_unavailable" }, strictLatestMessage: true, fullLatestMessage: true,
+      readQuotedHistory: true, messages: [{ id: "m-latest", direction: "inbound", at: "2026-11-30T14:08:00.000Z", subject: "RE", text: outlookReply, completeBody: false, gmailMessageId: "g-latest" }] });
+    expect(partial.latestMessage?.truncated).toBe(true);
+    const long = `${outlookReply}\n${"Ligne d'historique fictive.\n".repeat(Math.ceil(SAV_CASE_QUOTED_HISTORY_MAX_CHARS / 20))}`;
+    const context = build({ readQuotedHistory: true }, long);
+    expect(context.latestMessage?.truncated).toBe(true);
+    expect(caseCustomerCompleteGmailId(context.latestMessage)).toBeUndefined();
+  });
+});

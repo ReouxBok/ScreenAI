@@ -21,6 +21,23 @@ export const savIntakeSafeArchiveEnabled = (env: Env = process.env) => on(env, "
 /** 30/11 (Ugo): with `SAV_INTAKE_ZERO_TO_VALIDATE=on`, an unknown sender gets the identification email again, and a mail whose support is only V1's
  * default goes to the routing (Sacha/Nathan) when the model's routing class says so with high confidence. Off: SAV-164 exactly. */
 export const savIntakeIdentifyAndRouteEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_IDENTIFY_AND_ROUTE");
+/** 30/11 (Ugo: « l'agent de tri doit être beaucoup plus strict sur les réponses automatiques »), zero only: an automatic reply the model reads as such
+ * with high confidence (`notification_auto`, or `acknowledgement` with an automatic-reply marker of the stored headers or subject), with no request and
+ * no written request marker, ends as an acknowledgement without a ticket instead of « Demande à qualifier ». Off: today's path exactly. */
+export const savIntakeAutoReplyStrictEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_AUTO_REPLY_STRICT");
+const AUTO_REPLY_SUBJECT = /^\s*(?:r[ée]ponse automatique|automatic reply|auto(?:matic)?[- ]?reply|autoreply|out of (?:the )?office|absente? du bureau|absence|abwesenheit|abwesend|respuesta autom[aá]tica|risposta automatica)\b/iu;
+/** An automatic-reply marker from stored Gmail facts only (never the body): an RFC 3834 `Auto-Submitted` other than `no`, an `X-Autoreply` or
+ * `X-Autorespond` header, or a subject that opens with an automatic-reply prefix. */
+export function savIntakeAutoReplyMarker(headers: unknown, subject?: string | null) {
+  const value = (name: string) => {
+    if (!headers || typeof headers !== "object" || Array.isArray(headers)) return "";
+    const raw = (headers as Record<string, unknown>)[name];
+    return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  };
+  const submitted = /^([a-z-]+)/.exec(value("auto-submitted"))?.[1];
+  return Boolean(submitted && submitted !== "no") || Boolean(value("x-autoreply")) || Boolean(value("x-autorespond"))
+    || AUTO_REPLY_SUBJECT.test(subject ?? "");
+}
 /** Bumped on every wording change of the safe-archive guideline: it enters the launch hash with the switch on. */
 export const SAV_INTAKE_SAFE_ARCHIVE_REVISION = "sav-intake-safe-archive-2026-11-25.v1";
 
@@ -46,8 +63,12 @@ export type SavIntakeToValidatePolicy = {
   threadV2Case?: true;
   /** SAV_INTAKE_TICKET_DECIDE (phase 3). */
   ticketDecide?: true;
+  /** `SAV_INTAKE_AUTO_REPLY_STRICT=on` (zero only). */
+  autoReplyStrict?: true;
+  /** `savIntakeAutoReplyMarker` on the stored headers and subject of this mail (absent: none). */
+  autoReplyMarker?: true;
 };
-export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: string | null; threadV2Case?: boolean; deliveryReport?: boolean; sourceSubject?: string } = {}): SavIntakeToValidatePolicy | undefined {
+export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: string | null; threadV2Case?: boolean; deliveryReport?: boolean; sourceSubject?: string; autoReplyMarker?: boolean } = {}): SavIntakeToValidatePolicy | undefined {
   const safeArchive = savIntakeSafeArchiveEnabled(env), supportDefault = on(env, "SAV_INTAKE_SUPPORT_DEFAULT");
   const threadAlwaysLink = savIntakeThreadAlwaysLinkEnabled(env), zeroToValidate = savIntakeZeroToValidateEnabled(env);
   const threadAck = on(env, "SAV_INTAKE_THREAD_ACK"), threadTicketLink = !threadAlwaysLink && on(env, "SAV_INTAKE_THREAD_TICKET_LINK");
@@ -61,6 +82,7 @@ export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: st
     ...(threadAlwaysLink ? { threadAlwaysLink: true as const } : {}), ...(zeroToValidate ? { zeroToValidate: true as const } : {}),
     ...(zeroToValidate && env.SAV_INTAKE_ROUTING_MODE === "live" ? { liveRouting: true as const } : {}),
     ...(savIntakeIdentifyAndRouteEnabled(env) ? { identifyAndRoute: true as const } : {}),
+    ...(savIntakeAutoReplyStrictEnabled(env) ? { autoReplyStrict: true as const, ...(facts.autoReplyMarker ? { autoReplyMarker: true as const } : {}) } : {}),
     ...(facts.deliveryReport ? { deliveryReport: true as const } : {}),
     ...(facts.sourceSubject ? { sourceSubject: facts.sourceSubject } : {}),
     threadTicketId: ticketId, ...(facts.threadV2Case ? { threadV2Case: true as const } : {}) };

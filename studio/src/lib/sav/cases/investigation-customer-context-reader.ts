@@ -133,7 +133,8 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       });
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
-      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage, fullLatestMessage });
+      const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage, fullLatestMessage,
+        ...(fullLatestMessage && env.SAV_V2_SMART_READ_QUOTED_HISTORY === "on" ? { readQuotedHistory: true } : {}) });
       // SAV-92 review P2-2 (Ugo 14/11): the whole attachments feature (file view, evidence, its instruction with the "screenshot or link" rule) rides on
       // SAV_V2_ATTACHMENT_MEDIA. Off (the default, any unknown value): the context and the prompt stay exactly the v4 ones.
       const mode = caseAttachmentMediaMode(env);

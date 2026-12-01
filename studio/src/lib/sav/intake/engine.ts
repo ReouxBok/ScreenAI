@@ -498,6 +498,18 @@ export async function planSavIntake(
       if (!zero) return context(attachmentCheck || "classification_incomplete");
       qualifySupport("Pièce jointe non lue.");
     }
+    // 30/11 (SAV_INTAKE_AUTO_REPLY_STRICT, zero only): an automatic reply (out-of-office, auto-acknowledgement) is not « Demande à qualifier ». Typed
+    // fields only: the routing class with high confidence (`notification_auto`, or `acknowledgement` with a header/subject marker), no request of
+    // another kind, a non-request nature, every attachment read and no written request marker. The mail ends as an acknowledgement without a ticket
+    // (today's SAV-73 path); anything else keeps today's path.
+    const routingClass = analysis.routing?.confidence === "high" ? analysis.routing.class : undefined;
+    if (zero && toValidate?.autoReplyStrict && !continuation && !routedByModel && attachmentCheck === true && analysis.nature !== "request"
+      && (routingClass === "notification_auto" || routingClass === "acknowledgement" && toValidate.autoReplyMarker === true)
+      && requests.every(request => ["other", "unknown", "acknowledgement"].includes(request.kind)) && !savIntakeActiveRequestSignal(message.currentText)) {
+      requests = requests.length ? requests.map(request => ({ ...request, kind: "acknowledgement" as const })) : [{ id: "auto-reply", kind: "acknowledgement" as const, evidenceIds: [current] }];
+      classification = "acknowledgement";
+      return acknowledgementOnly();
+    }
     if (!requests.length && analysis.nature === "newsletter" && policy.qualifiedOther?.family === "authenticated_newsletter" && !policy.manualSupportOverride) classification = "other";
     else if (!routedByModel && (!requests.length || kinds.includes("unknown") || classification === "mixed")) {
       // SAV-139 (SAV_INTAKE_SUPPORT_DEFAULT): a real customer mail goes to the support path instead of « Quelle demande ? ».
