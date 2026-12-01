@@ -91,6 +91,9 @@ export function createHandoffSlackAdapters(deps: HandoffSlackDeps): HandoffSlack
 
     async verify(intent: EffectIntent, ack: EffectAck | null, dispatchedAt: Date, signal: AbortSignal) {
       if (intent.kind !== "handoff_notify" || typeof intent.channel !== "string" || typeof intent.marker !== "string") return fault("SAV_HANDOFF_SLACK_INTENT_INVALID");
+      // 01/12: Slack's own `ok: true` answer, with its timestamp on the intended channel, is the proof of the post: it is confirmed without a history read
+      // (that read failed on every notice in production, so no notice and no HubSpot note was ever confirmed). Only a post without that answer is searched.
+      if (typeof ack?.ts === "string" && stamp(ack.ts) && ack.channel === intent.channel) return { confirmed: true, attributed: true, ack: { id: ack.ts, ts: ack.ts, channel: intent.channel } };
       const identity = await json(await call(deps, "auth.test", { http: "GET" }, signal));
       if (!identity || identity.ok !== true || typeof identity.user_id !== "string") return fault("SAV_HANDOFF_SLACK_VERIFY_UNAVAILABLE");
       const known = typeof ack?.ts === "string" && stamp(ack.ts) ? ack.ts : null;
