@@ -69,6 +69,11 @@ export function readHandoffNoticeConfig(env: Readonly<Record<string, string | un
   return { ...(analysisEmoji ? { analysisEmoji } : {}), mode: "on", channel: env.SAV_HANDOFF_SLACK_CHANNEL_ID!, teamOwnerId: owner ? owner : null, portalId: portal ? portal : null };
 }
 
+/** Ugo (30/11): `SAV_HANDOFF_SLACK_WORKED_ONLY=on` keeps #sav-ia for cases the agent worked (one message per case). Unset or anything else: unchanged. */
+export function handoffSlackWorkedOnly(env: Readonly<Record<string, string | undefined>>): boolean {
+  return env.SAV_HANDOFF_SLACK_WORKED_ONLY === "on";
+}
+
 const SLACK_USER = /^[UW][A-Z0-9]{6,12}$/;
 let warnedAboutHandoffSlackMentions = false;
 /**
