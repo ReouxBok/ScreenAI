@@ -353,11 +353,21 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
   const caseIds = new WeakMap<ExecutionLease, string>();
   /** `SAV_HANDOFF_SLACK_WORKED_ONLY=on`: why this pass leaves Slack out (the HubSpot note still goes). Absent: the Slack message is planned as before. */
   const slackSkipped = new WeakMap<ExecutionLease, string>();
+  /** Set while the pass writes this notice's Slack post (not its note): the « one Slack per case » rule applies to the post only, never to the note (Ugo 01/12). */
+  const writingSlack = new WeakSet<ExecutionLease>();
 
   /**
    * Ugo (30/11): #sav-ia only carries cases the agent really worked. Under `SAV_HANDOFF_SLACK_WORKED_ONLY=on`, no Slack message for a sensitive request refused at
    * entry (`smart_sensitive_task`), for a « Avis de transfert à vérifier » (`smart_customer_notice`), nor for a case without one dispatched model call (a knowledge embedding is not one).
    */
+  /** Ugo (30/11): one Slack message per case. Another notice of the case already posted (or posting): this one's Slack is left out, its note still goes. */
+  async function caseAlreadyPosted(payload: HandoffNoticePayload): Promise<string | null> {
+    const [other] = await requireDb().select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(and(
+      eq(savIntakeEffects.kind, "handoff_notify"), like(savIntakeEffects.businessKey, `${HANDOFF_NOTICE_KEY_PREFIX}${payload.facts.caseId.toLowerCase()}:%`),
+      ne(savIntakeEffects.businessKey, payload.key), inArray(savIntakeEffects.state, ["dispatched", "acked", "uncertain", "confirmed"]))).limit(1);
+    return other ? "case_already_notified" : null;
+  }
+
   async function slackSkipWhy(payload: HandoffNoticePayload): Promise<string | null> {
     if (payload.facts.reason === "smart_sensitive_task" || payload.facts.reason === "smart_customer_notice") return "sensitive_or_customer_notice";
     const [call] = await requireDb().select({ key: savCaseCalls.callKey }).from(savCaseCalls)
@@ -387,7 +397,7 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
     const locked = await lockCaseForWrite(tx, caseId);
     if (!task && locked.body.handoff?.humanSince) return fault("CANCELLED_TAKEN_BY_PERSON");
     // Ugo (30/11): one Slack message per case. Under the case lock, so two notices of one case a few seconds apart never both reach Slack: the later one ends here.
-    if (handoffSlackWorkedOnly(deps.env()) && !slackSkipped.has(lease)) {
+    if (handoffSlackWorkedOnly(deps.env()) && !slackSkipped.has(lease) && writingSlack.has(lease)) {
       const [own] = await tx.select({ state: savIntakeEffects.state }).from(savIntakeEffects).where(eq(savIntakeEffects.businessKey, payload.key)).limit(1);
       const [other] = own?.state === "confirmed" ? [] : await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(and(
         eq(savIntakeEffects.kind, "handoff_notify"), like(savIntakeEffects.businessKey, `${HANDOFF_NOTICE_KEY_PREFIX}${caseId.toLowerCase()}:%`),
@@ -476,19 +486,23 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
    * After the confirmed post: the HubSpot note, on the existing case note effect. A planned row is returned as stored (never rebuilt); a new note is planned only
    * when the policy grants `append_case_note`. Create first, then associate from the CONFIRMED creation's object id, as for every case note.
    */
-  async function nextNoteIntent(lease: ExecutionLease, effects: readonly Effect[], options: Parameters<PassDriver["nextIntent"]>[2]): Promise<EffectIntent | null> {
+  async function nextNoteIntent(lease: ExecutionLease, effects: readonly Effect[], options: Parameters<PassDriver["nextIntent"]>[2], ready: (effect: Effect) => boolean): Promise<EffectIntent | null> {
     const payload = payloads.get(lease)!, note = payload.note;
     if (!note) return null;
     const caseId = payload.facts.caseId;
     const created = effects.find(effect => effect.businessKey === caseNoteKey(caseId, note.interactionId));
     const associated = effects.find(effect => effect.businessKey === caseNoteAssociationKey(caseId, note.interactionId));
-    if (created && created.state !== "confirmed") return effectIntent(created);
+    if (created && created.state !== "confirmed") return ready(created) ? effectIntent(created) : null;
     if (!created) {
+      // 01/12: a second notice of the same case carries the same note key; the note another notice already wrote (or is writing) is not written twice, and
+      // it never holds this notice's Slack post.
+      const [taken] = await requireDb().select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(eq(savIntakeEffects.businessKey, caseNoteKey(caseId, note.interactionId))).limit(1);
+      if (taken) return null;
       const { policy } = await readIntakeExecutionAuthority(options.config);
       if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return null;
       return buildCaseNoteIntent({ caseId, interactionId: note.interactionId, ticketId: payload.facts.ticketId, sourceMessageId: caseId, text: note.text, at: note.at }) as unknown as EffectIntent;
     }
-    if (associated) return associated.state === "confirmed" ? null : effectIntent(associated);
+    if (associated) return associated.state !== "confirmed" && ready(associated) ? effectIntent(associated) : null;
     const objectId = ackOf(created)?.id;
     if (!objectId) return fault("NOTE_ACK_MISSING");
     return buildCaseNoteAssociateIntent({ caseId, interactionId: note.interactionId, created: effectIntent(created) as unknown as CaseNoteCreateIntent, createEffectId: created.id, objectId }) as unknown as EffectIntent;
@@ -518,17 +532,35 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
     async nextIntent(lease, effects, options) {
       const payload = payloads.get(lease)!;
       const existing = effects.find(effect => effect.businessKey === payload.key);
-      // A ledger row that exists is what was planned: its stored intent is returned, never a rebuilt one.
-      if (existing && existing.state !== "confirmed") return effectIntent(existing);
-      if (existing) return nextNoteIntent(lease, effects, options);
       // Ugo (25/11, firm): nothing planned yet for an entry-refusal notice: it ends here for good, before the CRM reading (see `fence`).
-      if (entryRefusalNotice(payload.key, payload.facts.reason)) return fault("CANCELLED_ENTRY_REFUSAL");
+      if (!effects.length && entryRefusalNotice(payload.key, payload.facts.reason)) return fault("CANCELLED_ENTRY_REFUSAL");
       const config = readHandoffNoticeConfig(deps.env(), payload.facts.inputKey.startsWith("task:") ||
         payload.facts.reason === SMART_PARTIAL_TRANSFER || payload.facts.reason === SMART_UNSENT_TRANSFER);
+      // The notice's own switch holds what is not planned yet (the Slack post and the note alike), as before.
+      if (!existing && config.mode !== "on") return fault("HOLD_NOTICE_OFF");
+      // Ugo (01/12): the HubSpot note and the Slack post are independent; neither waits for the other's confirmation. Order: a note step not sent yet, then
+      // the Slack post (sent, or verified), then the note's verifications. A step whose read is scheduled later is returned last (the pass ends on its schedule);
+      // a step that used its five reads (`givenUp`) holds nothing.
+      const later: Effect[] = [];
+      const ready = (effect: Effect) => {
+        if (givenUp(effect)) return false;
+        if (notDue(effect)) { later.push(effect); return false; }
+        return true;
+      };
+      writingSlack.delete(lease);
+      const note = await nextNoteIntent(lease, effects, options, ready);
+      const noteRow = note ? effects.find(effect => effect.businessKey === note.key) : undefined;
+      if (note && (!noteRow || noteRow.state === "planned")) return note;
+      // A ledger row that exists is what was planned: its stored intent is returned, never a rebuilt one.
+      const slack = existing ? (existing.state !== "confirmed" && ready(existing) ? effectIntent(existing) : null) : await nextSlackIntent();
+      if (slack) { writingSlack.add(lease); return slack; }
+      return note ?? (later[0] ? effectIntent(later[0]) : null);
+
+      async function nextSlackIntent(): Promise<EffectIntent | null> {
       if (config.mode !== "on") return fault("HOLD_NOTICE_OFF");
       if (handoffSlackWorkedOnly(deps.env())) {
-        const why = await slackSkipWhy(payload);
-        if (why) { slackSkipped.set(lease, why); return nextNoteIntent(lease, effects, options); }
+        const why = await slackSkipWhy(payload) ?? await caseAlreadyPosted(payload);
+        if (why) { slackSkipped.set(lease, why); return null; }
         slackSkipped.delete(lease);
       }
       // SAV-99: a notice without thread (a ticket without mail the agent did not take) has no customer address to verify the contact with.
@@ -543,6 +575,7 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
       const facts = replied ? { ...payload.facts, customerNotice: undefined } : payload.facts;
       const render = renderHandoffNotice(facts, judgeHandoffCrm(reading, { ticketId: payload.facts.ticketId, customerEmail: thread?.customerEmail ?? null }), config.portalId, Boolean(config.analysisEmoji), payload.key);
       return buildHandoffNoticeIntent({ render, caseId: payload.facts.caseId, ticketId: payload.facts.ticketId, channel: config.channel });
+      }
     },
     async preflight(lease, options, intent) {
       if (!intent) return;
@@ -580,15 +613,16 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
         const notice = effects.find(effect => effect.businessKey === payload.key);
         const skipped = notice ? undefined : slackSkipped.get(lease);
         const [fresh] = notice ? await tx.select().from(savIntakeEffects).where(eq(savIntakeEffects.id, notice.id)).for("share") : [];
-        if (!skipped && (!fresh || fresh.state !== "confirmed")) return fault("RECEIPT_MISSING");
+        if (!skipped && (!fresh || (fresh.state !== "confirmed" && !givenUp(fresh)))) return fault("RECEIPT_MISSING");
         const note = payload.note, noteRows = note ? effects.filter(effect => effect.businessKey === caseNoteKey(payload.facts.caseId, note.interactionId)
           || effect.businessKey === caseNoteAssociationKey(payload.facts.caseId, note.interactionId)) : [];
-        // A planned note is never left half done: both steps confirmed, or the execution stays open (verified, never written again).
-        if (noteRows.some(effect => effect.state !== "confirmed") || noteRows.length === 1) return fault("NOTE_RECEIPT_MISSING");
-        await tx.update(savCaseEffectExecutions).set({ state: "confirmed", leaseToken: null, leaseUntil: null, reason: null, updatedAt: new Date() })
+        // A planned note is never left half done: both steps confirmed (or given up after five reads), or the execution stays open (verified, never written again).
+        if (noteRows.some(effect => effect.state !== "confirmed" && !givenUp(effect)) || (noteRows.length === 1 && noteRows[0]!.state === "confirmed")) return fault("NOTE_RECEIPT_MISSING");
+        const partial = (fresh && fresh.state !== "confirmed") || noteRows.some(effect => effect.state !== "confirmed");
+        await tx.update(savCaseEffectExecutions).set({ state: "confirmed", leaseToken: null, leaseUntil: null, reason: partial ? "SAV_HANDOFF_NOTICE_STEP_GIVEN_UP" : null, updatedAt: new Date() })
           .where(and(eq(savCaseEffectExecutions.id, lease.row.id), eq(savCaseEffectExecutions.leaseToken, lease.token)));
-        await executionJournal(tx, lease.row.id, "execution_confirmed", { ...(fresh ? { noticeEffectId: fresh.id } : { slack: "skipped", why: skipped }),
-          note: !note ? "none" : noteRows.length ? "confirmed" : "not_granted", ...(noteRows.length ? { noteEffectIds: noteRows.map(effect => effect.id) } : {}) });
+        await executionJournal(tx, lease.row.id, "execution_confirmed", { ...(fresh ? { noticeEffectId: fresh.id, ...(fresh.state === "confirmed" ? {} : { slack: "given_up" }) } : { slack: "skipped", why: skipped }),
+          note: !note ? "none" : !noteRows.length ? "not_granted" : noteRows.every(effect => effect.state === "confirmed") ? "confirmed" : "given_up", ...(noteRows.length ? { noteEffectIds: noteRows.map(effect => effect.id) } : {}) });
         return fresh ?? null;
       });
       if (!receipt) return;
@@ -637,6 +671,10 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
 
 const OPEN = ["pending", "running", "waiting", "uncertain"] as const;
 const ENGAGED = ["dispatched", "acked", "uncertain"] as const;
+const engagedState = (effect: Effect) => (ENGAGED as readonly string[]).includes(effect.state);
+/** A sent step that used its five read-only verifications: nothing resets it, a person looks; it no longer holds the other step of the notice. */
+const givenUp = (effect: Effect) => engagedState(effect) && effect.reconcileAttempts >= 5;
+const notDue = (effect: Effect) => engagedState(effect) && Boolean(effect.nextReconcileAt && effect.nextReconcileAt > new Date());
 
 /**
  * Open notices a pass may take now, oldest first: the lease is free, and either nothing is engaged yet (a plan, a marker and a send are due) or an engaged effect is due for

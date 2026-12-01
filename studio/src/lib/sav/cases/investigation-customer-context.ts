@@ -1,4 +1,4 @@
-import { SAV_MESSAGE_SPLIT_MAX_CHARS, splitSavMessageText } from "../message-context";
+import { savMessageTextBeforeReplyAttribution, SAV_MESSAGE_SPLIT_MAX_CHARS, splitSavMessageText } from "../message-context";
 import { containsPromptInjection } from "../policy";
 import type { CaseCustomerAttachments, CaseCustomerEvidence } from "./investigation-customer-attachments";
 
@@ -212,9 +212,14 @@ function crmView(crm: Extract<CaseCustomerRawCrm, { status: "read" }>): NonNulla
 
 // Internal provenance follows the actual views, never the serialized model payload.
 const completeGmailIds = new WeakMap<CaseCustomerMessageView, string>();
+const currentReplies = new WeakMap<CaseCustomerMessageView, string>();
 
 export function caseCustomerCompleteGmailId(view: CaseCustomerMessageView | null | undefined): string | undefined {
   return view && !view.truncated ? completeGmailIds.get(view) : undefined;
+}
+
+export function caseCustomerCurrentReply(view: CaseCustomerMessageView | null | undefined): string | undefined {
+  return view && !view.truncated ? currentReplies.get(view) : undefined;
 }
 
 /** Bound of a latest mail read with its quoted history (`readQuotedHistory`): beyond it the mail stays unreadable, as today. */
@@ -246,10 +251,14 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
     const body = input.fullLatestMessage && strict?.complete ? { text: own, truncated: false } : cut(own, L.latestMessageChars);
     if (body.text || input.fullLatestMessage && strict?.complete) latestMessage = { at: iso(row.at)!, from: "customer", subject: cut(maskCaseCustomerText(row.subject).replace(/\s+/g, " "), L.subjectChars).text,
       text: body.text,
-      // Closure needs a trusted whole body and unambiguous attribution. Older rows have no evidence of which text Gmail supplied.
+      // Closure needs a trusted whole body. Older rows have no evidence of which text Gmail supplied.
       truncated: body.truncated || strict?.complete === false,
       instructionLikeText: containsPromptInjection(own) || containsPromptInjection(row.subject) };
     if (latestMessage && strict?.complete && row.gmailMessageId) completeGmailIds.set(latestMessage, row.gmailMessageId);
+    if (latestMessage && strict?.complete && input.fullLatestMessage && input.readQuotedHistory) {
+      const currentReply = savMessageTextBeforeReplyAttribution(raw);
+      if (currentReply !== undefined) currentReplies.set(latestMessage, maskCaseCustomerText(currentReply));
+    }
   }
   if (!latestMessage) missing.add("latest_message_unavailable");
   // Only what came before the latest customer mail: a later mail belongs to a later input, never to this decision.

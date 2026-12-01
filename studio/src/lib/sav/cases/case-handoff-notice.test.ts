@@ -268,6 +268,18 @@ describe("Slack adapter: one write, definitive refusal only when Slack says so, 
     await expect(a.verify(intent, null, new Date(), signal())).rejects.toThrow("SAV_HANDOFF_SLACK_VERIFY_UNAVAILABLE");
   });
 
+  it("a post Slack acknowledged (ok, timestamp, same channel) is confirmed from that answer, without any read, even when the history is unreadable", async () => {
+    const slack = fakeSlack(), intent = intentOf(), a = adapters(slack);
+    const ack = await a.dispatch(intent, signal());
+    slack.state.historyBroken = true;
+    const before = slack.state.calls.length;
+    expect(await a.verify(intent, ack, new Date(), signal())).toEqual({ confirmed: true, attributed: true, ack: { id: ack.ts, ts: ack.ts, channel: CHANNEL } });
+    expect(slack.state.calls).toHaveLength(before);
+    // An answer for another channel, or without a valid timestamp, proves nothing: the history is read (and here fails, so it is read again later).
+    await expect(a.verify(intent, { ...ack, channel: "C0OTHER0001" }, new Date(), signal())).rejects.toThrow("SAV_HANDOFF_SLACK_VERIFY_UNAVAILABLE");
+    await expect(a.verify(intent, { id: "x", ts: "not-a-ts", channel: CHANNEL }, new Date(), signal())).rejects.toThrow("SAV_HANDOFF_SLACK_VERIFY_UNAVAILABLE");
+  });
+
   it("two posts with the same marker (a human error) are confirmed once with the earliest timestamp and the count", async () => {
     const slack = fakeSlack(), intent = intentOf(), a = adapters(slack);
     await a.dispatch(intent, signal()); await a.dispatch(intent, signal());

@@ -383,9 +383,12 @@ describe("holds: nothing leaves, nothing is lost", () => {
     environment = { ...environment, SAV_INTAKE_EXECUTION_POLICY_ID: narrow.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: narrow.policyHash };
     const result = await pass();
     environment = wide;
-    expect(result).toMatchObject({ processed: [{ executionId: made.execution!.id, state: "waiting", reason: "SAV_HANDOFF_NOTICE_MUTATION_NOT_GRANTED" }] });
-    expect(await effectsOf(made.execution!.id)).toHaveLength(0);
-    expect(slack.state.calls).toHaveLength(0);
+    // Ugo (01/12): the note does not depend on the Slack grant: it is attempted first; the Slack post is neither planned nor sent.
+    expect(result).toMatchObject({ processed: [{ executionId: made.execution!.id }] });
+    expect((await effectsOf(made.execution!.id)).filter(effect => effect.kind === "handoff_notify")).toHaveLength(0);
+    expect(slack.state.calls.filter(call => call.url.pathname.startsWith("/api/"))).toHaveLength(0);
+    // The note's read is scheduled; at that pass the Slack post goes first, whatever the note's outcome.
+    await letReconcile();
     await pass();
     expect(posts()).toHaveLength(1);
   });
@@ -765,7 +768,7 @@ describe("SAV-92 (Ugo 14/11): the HubSpot handoff note, on the existing case not
       await background.finish();
       expect(result).toMatchObject({ processed: [{ executionId: execution.id, state: "confirmed" }] });
       expect(messageOf().includes("*Conversation Limova :*")).toBe(staleTrace);
-      expect(network.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/chat.postMessage", "/api/auth.test", "/api/conversations.history"]);
+      expect(network.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/chat.postMessage"]);
       expect(fetch).not.toHaveBeenCalled();
       expect(scheduleAfterResponse).not.toHaveBeenCalled();
     });
@@ -844,12 +847,31 @@ describe("SAV-92 (Ugo 14/11): the HubSpot handoff note, on the existing case not
     });
   });
 
+  it("Ugo (01/12): a Slack post that is lost and never found does not hold the HubSpot note: the note is created and associated", async () => {
+    const hub: Hub = { calls: [], failCreate: false };
+    const made = await handedOver("gm-note-slack-lost");
+    await granting(async () => {
+      slack.state.mode = "lose_before";
+      await pass({ hubspot: fakeHub(hub) as never });
+      expect(hub.calls.filter(call => call.op === "dispatch" && call.kind === "note_create")).toHaveLength(1);
+      expect(hub.calls.filter(call => call.op === "dispatch" && call.kind === "note_associate")).toHaveLength(1);
+      expect((await noteEffects(made.execution!.id)).map(effect => effect.state)).toEqual(["confirmed", "confirmed"]);
+      expect(slack.state.messages).toHaveLength(0);
+      // Slack is only verified from then on (never posted again); the note is never written again.
+      slack.state.mode = "ok";
+      for (let read = 0; read < 7; read++) { await letReconcile(); await pass({ hubspot: fakeHub(hub) as never }); }
+      expect(posts()).toHaveLength(1);
+      expect(hub.calls.filter(call => call.op === "dispatch")).toHaveLength(2);
+    });
+  });
+
   it("an uncertain HubSpot answer is only verified, never written again; then the association follows", async () => {
     const hub: Hub = { calls: [], failCreate: true };
     const made = await handedOver("gm-note-uncertain");
     await granting(async () => {
       await pass({ hubspot: fakeHub(hub) as never });
-      expect(posts()).toHaveLength(1);
+      // Ugo (01/12): the note goes first; its uncertain answer ends this pass, and the Slack post follows on the next one without waiting for the note.
+      expect(posts()).toHaveLength(0);
       expect(hub.calls.filter(call => call.op === "dispatch" && call.kind === "note_create")).toHaveLength(1);
       expect((await noteEffects(made.execution!.id)).map(effect => effect.state)).toEqual(["uncertain"]);
       expect((await noticeRows()).find(row => row.id === made.execution!.id)?.state).not.toBe("confirmed");

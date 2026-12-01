@@ -718,6 +718,44 @@ describe("SAV-161 J+2 on a smart case", () => {
 
 const AUTONOMY_ENV = { ...CLOSURE_ENV, SAV_V2_SMART_AUTONOMY: "on", SAV_V2_HANDOFF_STAGE: "on", SAV_V2_HANDOFF_STAGE_SINCE: "2026-01-01T00:00:00Z",
   SAV_HANDOFF_SLACK_BOT_TOKEN: "xoxb-fixture0000", SAV_HANDOFF_SLACK_CHANNEL_ID: "C00000000" };
+
+describe("SAV_V2_SMART_READ_QUOTED_HISTORY: proofs on a customer return", () => {
+  const resolved = "C'est bon merci";
+  const blocked = "Le tableau ne se synchronise toujours pas.";
+  const cancel = "Je souhaite résilier mon abonnement.";
+  const outlook = "De : Support <support@example.invalid>\nEnvoyé : lundi 30 novembre 2026\nÀ : Client <client@example.invalid>\nObjet : Tableau";
+
+  it.each([
+    { scenario: "old confirmation", head: blocked, history: THANKS, quote: THANKS, closure: null, calls: ["understand", "decide", "verify"] },
+    { scenario: "old cancellation stays with the team", head: resolved, history: cancel, quote: resolved, sensitive: cancel, closure: null, handoff: "sensitive_request", calls: ["understand"] },
+    { scenario: "current confirmation", head: resolved, history: blocked, quote: resolved, closure: "soft_close", calls: ["understand", "verify"] },
+    { scenario: "current cancellation", head: cancel, history: resolved, quote: resolved, sensitive: cancel, closure: null, handoff: "sensitive_request", calls: ["understand"] },
+    { scenario: "no attribution", head: resolved, history: cancel, quote: resolved, sensitive: cancel, withoutAttribution: true, closure: null, handoff: "sensitive_request", calls: ["understand"] },
+    { scenario: "flag off", head: resolved, history: blocked, quote: resolved, flag: "off", closure: null, handoff: "evidence_inaccessible", calls: [] },
+  ])("uses the current reply for proof ($scenario)", async ({ head, history, quote, sensitive, withoutAttribution, flag, closure, handoff, calls }) => {
+    const mail = await smartMail({ verifiedBody: true });
+    await confirmPriorSupportReply(mail, false);
+    const text = withoutAttribution ? `${head}\n\n${history}` : `${head}\n\n${outlook}\n\n${history}`;
+    await ingestGmailReturn(mail, text);
+    const script = courtesyScript(quote);
+    script.understand = payload => {
+      const { customer } = payload as { customer: { mail: string } };
+      expect(customer.mail).toContain(head);
+      expect(customer.mail).toContain(history);
+      return { output: smartReading({ needs: [], closure: { kind: "close", quote }, ...(sensitive ? {
+        needs: [{ id: "n1", ask: sensitive, requestIds: [], sensitiveFamily: "cancellation" }],
+        sensitive: "yes", sensitiveFamilies: ["cancellation"], sensible: { famille: "resiliation", preuve: sensitive },
+      } : {}) }) };
+    };
+    const env = { ...AUTONOMY_ENV, SAV_V2_SMART_READ_QUOTED_HISTORY: flag ?? "on" };
+    const { deps, counts } = wiring({ env, text, script });
+    expect(await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) }))
+      .toMatchObject({ status: "recorded", outcome: "accepted", closure });
+    expect(counts.brain).toEqual(calls);
+    if (handoff) expect((await readCase(mail.caseId))?.body.handoff?.reason).toBe(handoff);
+  });
+});
+
 const DIAGNOSTIC_NEED = { id: "n1", ask: "Comprendre le blocage", alreadyDone: [], theme: null, search: null };
 const DIAGNOSTIC = "Pouvez-vous préciser le message d'erreur exact ?";
 const diagnostic = () => smartGoodDecision({ outcome: "ask", reply: DIAGNOSTIC, facts: [], coverage: [{ needId: "n1", status: "asked" }] });

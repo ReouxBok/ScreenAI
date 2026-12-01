@@ -243,10 +243,12 @@ describe("C: no Slack notice for a case refused at entry (Ugo 25/11, firm)", () 
 
 describe("E: SAV_HANDOFF_SLACK_WORKED_ONLY (Ugo 30/11): #sav-ia only for cases the agent worked, one message per case", () => {
   /** A second notice on the same case (as the two « Demande sensible » 2 s apart on 30/11): the first one's payload under another key. */
-  async function secondNotice(caseId: string) {
+  async function secondNotice(caseId: string, ownNote = false) {
     const [first] = await noticeRows(caseId);
-    const payload = decryptSavPayload<{ key: string } & Record<string, unknown>>(first!.payloadCiphertext), key = `${payload.key}-second`;
-    await f.db.insert(savCaseEffectExecutions).values({ caseId, replyKey: key, threadId: first!.threadId, policyId, policyHash, payloadCiphertext: encryptSavPayload({ ...payload, key }) });
+    const payload = decryptSavPayload<{ key: string; note?: { interactionId: string } } & Record<string, unknown>>(first!.payloadCiphertext), key = `${payload.key}-second`;
+    // ownNote: a second hand-over of the case with its own HubSpot note (another interaction), not a copy of the first one's.
+    const note = ownNote && payload.note ? { ...payload.note, interactionId: randomUUID() } : payload.note;
+    await f.db.insert(savCaseEffectExecutions).values({ caseId, replyKey: key, threadId: first!.threadId, policyId, policyHash, payloadCiphertext: encryptSavPayload({ ...payload, key, note }) });
   }
   async function worked(gmail: string, dispatched: boolean) {
     const made = await relayed(gmail, "access");
@@ -275,7 +277,7 @@ describe("E: SAV_HANDOFF_SLACK_WORKED_ONLY (Ugo 30/11): #sav-ia only for cases t
     expect(posts()).toEqual([]);
   });
 
-  it("on: a worked case with two notices queued (the 19:04 double) posts ONE message; the second ends refused before any Slack call", async () => {
+  it("on: a worked case with two notices queued (the 19:04 double) posts ONE message; the second leaves Slack out and ends confirmed, the same note is not written twice", async () => {
     activate();
     environment.SAV_HANDOFF_SLACK_WORKED_ONLY = "on";
     const made = await worked("gm-worked-only-double", true);
@@ -284,8 +286,21 @@ describe("E: SAV_HANDOFF_SLACK_WORKED_ONLY (Ugo 30/11): #sav-ia only for cases t
     expect(passed).toMatchObject({ skipped: null });
     expect(posts()).toHaveLength(1);
     const rows = await noticeRows(made.caseId);
-    expect(rows.map(row => row.state).sort()).toEqual(["confirmed", "refused"]);
-    expect(rows.find(row => row.state === "refused")).toMatchObject({ reason: "SAV_HANDOFF_NOTICE_CANCELLED_CASE_ALREADY_NOTIFIED" });
+    expect(rows.map(row => row.state).sort()).toEqual(["confirmed", "confirmed"]);
+    expect(notePosts()).toHaveLength(1);
+  });
+
+  it("Ugo (01/12): on, a second hand-over of a case already posted, with its own note: ONE Slack message, BOTH HubSpot notes", async () => {
+    activate();
+    environment.SAV_HANDOFF_SLACK_WORKED_ONLY = "on";
+    const made = await worked("gm-worked-only-own-note", true);
+    expect(await noticePass()).toMatchObject({ skipped: null, processed: [{ state: "confirmed" }] });
+    expect(posts()).toHaveLength(1);
+    const notesBefore = notePosts().length;
+    await secondNotice(made.caseId, true);
+    expect(await noticePass()).toMatchObject({ skipped: null, processed: [{ state: "confirmed" }] });
+    expect(posts()).toHaveLength(1);
+    expect(notePosts().length).toBe(notesBefore * 2);
   });
 
   it("COUNTER-TEST off (unset): unchanged, the case without a model call and the double are each posted", async () => {

@@ -2,7 +2,7 @@ import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../requ
 import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
 import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart-close";
-import { caseCustomerCompleteGmailId, type CaseCustomerContext } from "../investigation-customer-context";
+import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, type CaseCustomerContext } from "../investigation-customer-context";
 import { smartMask } from "./smart-net";
 import { caseReplyEditableBody } from "../case-reply-outbound";
 import { smartAutonomyEnabled, smartSensitivePartsTaken } from "./smart-autonomy";
@@ -111,9 +111,11 @@ export function smartFirstContactQuestion(input: Readonly<{ snapshot: CaseSnapsh
 export function smartTurnInputFromCase(request: CaseInvestigationModelRequest, options: Readonly<{ answeredByLaterMail?: boolean; autonomy?: boolean }> = {}): SmartTurnInput | null {
   const latest = request.customerContext?.latestMessage;
   if (!latest?.text.trim() && !options.autonomy) return null;
+  const currentReply = options.autonomy ? caseCustomerCurrentReply(latest) : undefined;
   const thread: SmartThreadMessage[] = (request.customerContext?.thread ?? []).map(row => ({ from: row.from, at: row.at, text: row.text }));
   return { subject: latest?.subject ?? "", body: latest?.text ?? "", thread,
     ...(options.autonomy && latest ? { bodySource: caseCustomerCompleteGmailId(latest) ? "verified_prepared" : "prepared" } : {}),
+    ...(currentReply !== undefined ? { currentReply } : {}),
     memory: smartMemoryFromCase(request.snapshot, request.events, options) };
 }
 
