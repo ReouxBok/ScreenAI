@@ -353,11 +353,21 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
   const caseIds = new WeakMap<ExecutionLease, string>();
   /** `SAV_HANDOFF_SLACK_WORKED_ONLY=on`: why this pass leaves Slack out (the HubSpot note still goes). Absent: the Slack message is planned as before. */
   const slackSkipped = new WeakMap<ExecutionLease, string>();
+  /** Set while the pass writes this notice's Slack post (not its note): the « one Slack per case » rule applies to the post only, never to the note (Ugo 01/12). */
+  const writingSlack = new WeakSet<ExecutionLease>();
 
   /**
    * Ugo (30/11): #sav-ia only carries cases the agent really worked. Under `SAV_HANDOFF_SLACK_WORKED_ONLY=on`, no Slack message for a sensitive request refused at
    * entry (`smart_sensitive_task`), for a « Avis de transfert à vérifier » (`smart_customer_notice`), nor for a case without one dispatched model call (a knowledge embedding is not one).
    */
+  /** Ugo (30/11): one Slack message per case. Another notice of the case already posted (or posting): this one's Slack is left out, its note still goes. */
+  async function caseAlreadyPosted(payload: HandoffNoticePayload): Promise<string | null> {
+    const [other] = await requireDb().select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(and(
+      eq(savIntakeEffects.kind, "handoff_notify"), like(savIntakeEffects.businessKey, `${HANDOFF_NOTICE_KEY_PREFIX}${payload.facts.caseId.toLowerCase()}:%`),
+      ne(savIntakeEffects.businessKey, payload.key), inArray(savIntakeEffects.state, ["dispatched", "acked", "uncertain", "confirmed"]))).limit(1);
+    return other ? "case_already_notified" : null;
+  }
+
   async function slackSkipWhy(payload: HandoffNoticePayload): Promise<string | null> {
     if (payload.facts.reason === "smart_sensitive_task" || payload.facts.reason === "smart_customer_notice") return "sensitive_or_customer_notice";
     const [call] = await requireDb().select({ key: savCaseCalls.callKey }).from(savCaseCalls)
@@ -387,7 +397,7 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
     const locked = await lockCaseForWrite(tx, caseId);
     if (!task && locked.body.handoff?.humanSince) return fault("CANCELLED_TAKEN_BY_PERSON");
     // Ugo (30/11): one Slack message per case. Under the case lock, so two notices of one case a few seconds apart never both reach Slack: the later one ends here.
-    if (handoffSlackWorkedOnly(deps.env()) && !slackSkipped.has(lease)) {
+    if (handoffSlackWorkedOnly(deps.env()) && !slackSkipped.has(lease) && writingSlack.has(lease)) {
       const [own] = await tx.select({ state: savIntakeEffects.state }).from(savIntakeEffects).where(eq(savIntakeEffects.businessKey, payload.key)).limit(1);
       const [other] = own?.state === "confirmed" ? [] : await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(and(
         eq(savIntakeEffects.kind, "handoff_notify"), like(savIntakeEffects.businessKey, `${HANDOFF_NOTICE_KEY_PREFIX}${caseId.toLowerCase()}:%`),
@@ -537,17 +547,19 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
         if (notDue(effect)) { later.push(effect); return false; }
         return true;
       };
+      writingSlack.delete(lease);
       const note = await nextNoteIntent(lease, effects, options, ready);
       const noteRow = note ? effects.find(effect => effect.businessKey === note.key) : undefined;
       if (note && (!noteRow || noteRow.state === "planned")) return note;
       // A ledger row that exists is what was planned: its stored intent is returned, never a rebuilt one.
       const slack = existing ? (existing.state !== "confirmed" && ready(existing) ? effectIntent(existing) : null) : await nextSlackIntent();
-      return slack ?? note ?? (later[0] ? effectIntent(later[0]) : null);
+      if (slack) { writingSlack.add(lease); return slack; }
+      return note ?? (later[0] ? effectIntent(later[0]) : null);
 
       async function nextSlackIntent(): Promise<EffectIntent | null> {
       if (config.mode !== "on") return fault("HOLD_NOTICE_OFF");
       if (handoffSlackWorkedOnly(deps.env())) {
-        const why = await slackSkipWhy(payload);
+        const why = await slackSkipWhy(payload) ?? await caseAlreadyPosted(payload);
         if (why) { slackSkipped.set(lease, why); return null; }
         slackSkipped.delete(lease);
       }
