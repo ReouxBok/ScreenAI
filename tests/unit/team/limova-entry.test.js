@@ -276,6 +276,15 @@ describe('« Connecter Limova à Chrome » in Charly’s menu (DEL-2348)', () =>
     expect(label()).toBe('Connect Limova to Chrome');
   });
 
+  it('keeps the online status and autonomy translated after changing languages', async () => {
+    products = [LIMOVA(CONNECTED({ autonomy: 'full_access' }))];
+    await load();
+
+    await globalThis.setLang('en');
+
+    expect(status().textContent).toBe(`${globalThis.t('limovaStatusOnline')} · ${globalThis.t('limovaLevel_full_access')}`);
+  });
+
   it('every new key exists in French, English and Spanish', async () => {
     for (const lang of ['fr', 'en', 'es']) {
       await globalThis.setLang(lang);

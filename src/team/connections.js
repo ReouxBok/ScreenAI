@@ -45,7 +45,7 @@ export function createConnectionStore({ storage = globalThis.chrome?.storage?.lo
   async function readAll() {
     const data = await storage.get(CONNECTIONS_STORAGE_KEY).catch(() => ({}));
     const raw = data?.[CONNECTIONS_STORAGE_KEY];
-    const out = {};
+    const out = Object.create(null);
     if (raw && typeof raw === 'object' && raw.connections && typeof raw.connections === 'object') {
       for (const [productId, entry] of Object.entries(raw.connections)) {
         const clean = sanitizeConnection(productId, entry);
@@ -87,9 +87,10 @@ export function createConnectionStore({ storage = globalThis.chrome?.storage?.lo
       await writeAll(all);
       return next;
     }),
-    forget: productId => serial(async () => {
+    forget: (productId, expectedToken) => serial(async () => {
       const all = await readAll();
-      if (!all[productId]) return false;
+      const current = all[productId];
+      if (!current || (expectedToken !== undefined && current.device_token !== expectedToken)) return false;
       delete all[productId];
       await writeAll(all);
       return true;
@@ -118,7 +119,7 @@ export async function revokeConnection(store, productId, { fetchImpl = globalThi
   if (!connection) return { forgotten: false, revoked: false, status: null };
   // Forget first: the 1-minute reconnect alarm must not find the connection while the
   // DELETE is in flight.
-  await store.forget(productId);
+  const forgotten = await store.forget(productId, connection.device_token);
   let status = null;
   try {
     const response = await fetchImpl(deviceRoute(connection, '/devices/me'), {
@@ -134,7 +135,7 @@ export async function revokeConnection(store, productId, { fetchImpl = globalThi
   }
   // 401 means the token was already revoked, which is the outcome we want.
   const revoked = status !== null && ((status >= 200 && status < 300) || status === 401 || status === 404);
-  return { forgotten: true, revoked, status };
+  return { forgotten, revoked, status };
 }
 
 /**
@@ -152,8 +153,7 @@ export async function fetchDeviceOwner(store, connection, { fetchImpl = globalTh
       cache: 'no-store'
     });
     if (response.status === 401) {
-      await store.forget(connection.product);
-      return { revoked: true };
+      return await store.forget(connection.product, connection.device_token) ? { revoked: true } : null;
     }
     if (!response.ok) return null;
     const body = await response.json();

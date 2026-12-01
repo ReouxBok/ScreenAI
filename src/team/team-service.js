@@ -179,17 +179,23 @@ export function createTeamService({
     refreshIndicator();
   }
 
-  async function forget(productId) {
-    teardown(productId);
-    await store.forget(productId).catch(() => {});
-    persistHold(productId, null);
+  function finishRevocation(link) {
+    if (links.get(link.productId) !== link) return;
+    teardown(link.productId);
+    persistHold(link.productId, null);
     scheduleBroadcast();
+  }
+
+  async function forget(link) {
+    if (links.get(link.productId) !== link) return;
+    const forgotten = await store.forget(link.productId, link.connection.device_token).catch(() => false);
+    if (forgotten) finishRevocation(link);
   }
 
   async function refreshOwner(link) {
     const owner = await fetchDeviceOwner(store, link.connection, { fetchImpl });
     if (owner?.revoked) {
-      await forget(link.productId);
+      finishRevocation(link);
       return;
     }
     if (owner && links.get(link.productId) === link) {
@@ -234,7 +240,7 @@ export function createTeamService({
         }
         scheduleBroadcast();
       },
-      onRevoked: () => { forget(product.id); },
+      onRevoked: () => { void forget(link); },
       onHold: hold => {
         // Held (another Chrome took over, or the api turned devices off): the tabs the
         // person handed over go back to them, as on « Déconnecter ».

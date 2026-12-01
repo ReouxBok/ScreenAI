@@ -95,6 +95,18 @@ describe('validate-package.mjs', () => {
     expect(run.output).toContain('permissions must stay least-privilege');
   });
 
+  it.each(['https://*.new.limova.ai', 'https:', 'https://api.new.limova.ai:443'])(
+    'refuses a Store connect-src containing %s',
+    source => {
+      editManifest(manifest => {
+        manifest.content_security_policy.extension_pages = manifest.content_security_policy.extension_pages
+          .replace('connect-src ', `connect-src ${source} `);
+      });
+
+      expect(validate().status).toBe(1);
+    }
+  );
+
   it('refuses a store manifest that asks for the debugger', () => {
     editManifest(next => { next.permissions = [...next.permissions, 'debugger']; });
     const run = validate();

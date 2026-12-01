@@ -74,6 +74,19 @@ describe('frame tree', () => {
     ]);
   });
 
+  it('honors a blocked probe after a frame navigates away from the listed URL', () => {
+    const frames = [
+      { frameId: 0, parentFrameId: -1, url: `${TOP}/`, documentId: 'doc-top' },
+      { frameId: 2, parentFrameId: 0, url: `${TOP}/embedded`, documentId: 'doc-old' }
+    ];
+    const list = tree(frames, [
+      [0, probe([], TOP, [holder(0)])],
+      [2, { ok: true, path: [0], blocked: true, documentId: 'doc-new' }]
+    ]);
+
+    expect(list).toMatchObject([{ readable: false, reason: 'blocked_site', documentId: 'doc-new' }]);
+  });
+
   it(`reads at most ${MAX_READ_FRAMES} frames and ${MAX_FRAME_DEPTH} levels`, () => {
     const frames = [{ frameId: 0, parentFrameId: -1, url: `${TOP}/`, documentId: 'doc-top' }];
     const probes = [[0, probe([], TOP, Array.from({ length: 22 }, (_, index) => holder(index)))]];

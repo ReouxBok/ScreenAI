@@ -88,11 +88,28 @@ if (/unsafe-(?:eval|inline)/.test(extensionCsp)) failures.push('CSP must not all
 if (!extensionCsp.includes('https://api.openai.com')) failures.push('CSP must allow GPT Live WebRTC negotiation');
 // DEL-2348: the Limova api (and, in a local build, the local api) is reachable only from a
 // build with the product; the pairing callback page only from the Limova site.
-const connectSrc = /(?:^|;)\s*connect-src ([^;]*)/.exec(extensionCsp)?.[1]?.trim().split(/\s+/) || [];
-const limovaConnect = connectSrc.filter(origin => [...LIMOVA_CONNECT, ...LOCAL_CONNECT].includes(origin)).sort();
-const expectedConnect = [...(limovaBuild ? LIMOVA_CONNECT : []), ...(localBuild ? LOCAL_CONNECT : [])].sort();
-if (JSON.stringify(limovaConnect) !== JSON.stringify(expectedConnect)) {
-  failures.push(limovaBuild ? `CSP must allow exactly the Limova api: ${expectedConnect.join(' ')}` : 'A build without the Limova product must not reach the Limova api');
+const storeConnect = [
+  'https://api.openai.com',
+  'https://limova-proxy-479c7fb78ccf.herokuapp.com',
+  'https://studio.limova.ai',
+  'https://vercel.com',
+  'https://pihloilpc5svuzjv.private.blob.vercel-storage.com',
+  'https://generativelanguage.googleapis.com',
+  'wss://generativelanguage.googleapis.com'
+];
+const connectDirectives = extensionCsp.split(';')
+  .map(directive => directive.trim().split(/\s+/))
+  .filter(([name]) => name.toLowerCase() === 'connect-src');
+const connectSrc = connectDirectives[0]?.slice(1).sort() || [];
+const expectedConnect = [
+  ...storeConnect,
+  ...(limovaBuild ? LIMOVA_CONNECT : []),
+  ...(localBuild ? LOCAL_CONNECT : [])
+].sort();
+if (connectDirectives.length !== 1 || JSON.stringify(connectSrc) !== JSON.stringify(expectedConnect)) {
+  failures.push(limovaBuild
+    ? 'CSP must allow exactly the Limova api and the Store connections'
+    : 'A build without the Limova product must not reach the Limova api and must use the exact Store connections');
 }
 if (!localBuild) {
   const LOCAL_MENTION_PATTERN = /(?:https?|wss?):\/\/(?:localhost|[^/:"\s]+\.localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\])/i;

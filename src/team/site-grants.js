@@ -65,8 +65,12 @@ export function createSiteGrants({ session = globalThis.chrome?.storage?.session
 
   function isLive(grant, turn) {
     const at = now();
-    if (!grant || at - grant.at >= GRANT_MAX_MS) return false;
+    if (!Number.isFinite(grant?.at) || !Number.isFinite(grant?.last) || at - grant.at >= GRANT_MAX_MS) return false;
     return turn !== NO_TURN || at - grant.last < GRANT_IDLE_MS;
+  }
+
+  function ownGrant(sites, site) {
+    return sites && Object.hasOwn(sites, site) ? sites[site] : undefined;
   }
 
   // A call of another task ends the grants of the previous one.
@@ -95,7 +99,7 @@ export function createSiteGrants({ session = globalThis.chrome?.storage?.session
       const turn = turnOf(turnId);
       if (!entry || entry.turn !== turn) return false;
       const site = siteOf(domain);
-      const grant = entry.sites?.[site];
+      const grant = ownGrant(entry.sites, site);
       if (!isLive(grant, turn)) {
         if (grant) {
           delete entry.sites[site];
@@ -116,7 +120,7 @@ export function createSiteGrants({ session = globalThis.chrome?.storage?.session
       const turn = turnOf(turnId);
       if (!all[productId] || all[productId].turn !== turn) all[productId] = { turn, sites: {} };
       const at = now();
-      all[productId].sites[site] = { at, last: at };
+      all[productId].sites = { ...all[productId].sites, [site]: { at, last: at } };
       persist();
       return site;
     },
@@ -127,7 +131,7 @@ export function createSiteGrants({ session = globalThis.chrome?.storage?.session
       const entry = all[productId];
       const turn = turnOf(turnId);
       const site = siteOf(domain);
-      return entry && entry.turn === turn && isLive(entry.sites?.[site], turn) ? site : null;
+      return entry && entry.turn === turn && isLive(ownGrant(entry.sites, site), turn) ? site : null;
     },
 
     /** « Tout arrêter », a lower level, the connection going away. */

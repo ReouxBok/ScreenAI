@@ -108,8 +108,14 @@ export function presentAgentAction(options) {
     const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
     const typing = action === 'fill';
     const layer = ensureLayer();
+    layer.settle?.(skip('superseded'));
+    layer.settle = null;
     layer.timers.forEach(id => clearTimeout(id));
     layer.timers.clear();
+    layer.motion?.cancel?.();
+    layer.motion = null;
+    layer.pointer.classList.remove('pressed');
+    layer.ring.classList.remove('typing');
     // preparePageCapture hides the layer for a screenshot; the next action shows it again.
     layer.host.style.visibility = 'visible';
     layer.ring.style.setProperty('--c', color);
@@ -145,6 +151,7 @@ export function presentAgentAction(options) {
     return new Promise(resolve => {
       layer.settle = resolve;
       const finish = () => {
+        layer.settle = null;
         layer.pointer.classList.remove('pressed');
         layer.later(() => {
           layer.ring.style.opacity = '0';

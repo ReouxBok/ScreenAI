@@ -202,6 +202,15 @@ describe('« Autoriser pour ce site pendant cette tâche » in the controller', 
     const restarted = createSiteGrants({ session, now: () => 1_000_000 });
     expect(await restarted.covers('limova', { turnId: 'turn-1', kind: 'action', domain: 'www.doctolib.fr', reason: null })).toBe(true);
   });
+
+  it.each(['constructor', '__proto__'])('does not cover the ungranted hostname %s', async domain => {
+    const { grants } = setup();
+    const turnId = 'turn-1';
+    await grants.grant('limova', { turnId, domain: 'www.doctolib.fr' });
+
+    expect(await grants.covers('limova', { turnId, kind: 'action', domain, reason: null })).toBe(false);
+    expect(await grants.activeSite('limova', { turnId, domain })).toBeNull();
+  });
 });
 
 describe('« Autoriser pour ce site » in the approval manager', () => {

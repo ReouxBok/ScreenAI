@@ -131,6 +131,18 @@ describe('connections registry', () => {
     expect(revoked).toEqual({ revoked: true });
     expect(await store.get('limova')).toBeNull();
   });
+
+  it('keeps a replacement token when the old owner lookup later returns 401', async () => {
+    await store.save(CONNECTION);
+    const newToken = 'lmd_replacement_test_token';
+    const fetchImpl = async () => {
+      await store.save({ ...CONNECTION, device_token: newToken });
+      return { status: 401, ok: false };
+    };
+
+    expect(await fetchDeviceOwner(store, CONNECTION, { fetchImpl })).toBeNull();
+    expect((await store.get('limova')).device_token).toBe(newToken);
+  });
 });
 
 describe('pairing (PKCE)', () => {

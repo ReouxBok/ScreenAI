@@ -342,6 +342,15 @@ describe('agent cursor in the page', () => {
     expect(result.typing_ms).toBe(typingMs);
   });
 
+  it('settles an unfinished cursor presentation when the next one starts', async () => {
+    const previous = presentAgentAction(options({ elementId: elementIds.Ville, action: 'fill', typingMs: 2000 }));
+    await vi.advanceTimersByTimeAsync(1000);
+    const next = presentAgentAction(options());
+
+    expect(await settle(previous)).toEqual({ ok: true, presented: false, reason: 'superseded' });
+    expect(await settle(next)).toMatchObject({ ok: true, presented: true });
+  });
+
   it('never on a password field', () => {
     expect(elementIds['Mot de passe']).toBeTruthy();
     const result = presentAgentAction(options({ elementId: elementIds['Mot de passe'], action: 'fill', typingMs: 300 }));

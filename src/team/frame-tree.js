@@ -141,7 +141,8 @@ export function buildFrameTree({ frames = [], probes = new Map(), classify = () 
         in_viewport: Boolean(box && box.right > box.left && box.bottom > box.top)
       };
       const verdict = classify(frame.url || '');
-      const blocked = verdict.code === 'blocked_site' || (origin !== 'null' && classify(`${origin}/`).code === 'blocked_site');
+      const blocked = probe?.blocked === true || verdict.code === 'blocked_site' ||
+        (origin !== 'null' && classify(`${origin}/`).code === 'blocked_site');
       if (blocked) entry.reason = 'blocked_site';
       else if (path.length > MAX_FRAME_DEPTH) entry.reason = 'too_deep';
       else if (!probe || !entry.documentId) entry.reason = 'page_unavailable';
