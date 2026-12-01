@@ -368,9 +368,9 @@ it.each(["create", "reopen"] as const)("AUDIT-5 CRM read volume of one nominal %
 });
 
 // Ugo 30/11: a delivery that only ADDS rights (route_intake_mail) keeps what is already in flight, behind SAV_INTAKE_CONTINUITY_ADDED_RIGHTS.
-async function authorityWith(change: (policy: ExecutionPolicy) => ExecutionPolicy) {
+async function authorityWith(change: (policy: ExecutionPolicy) => ExecutionPolicy, pins: (cfg: Record<string, unknown>) => Record<string, unknown> = cfg => cfg) {
     const cfg = JSON.parse(environment.SAV_INTAKE_RUNTIME_CONFIG!), rev = "b".repeat(40);
-    environment = { ...environment, SAV_CODE_REVISION: rev, SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ ...cfg, codeRevision: rev }) };
+    environment = { ...environment, SAV_CODE_REVISION: rev, SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ ...pins(cfg), codeRevision: rev }) };
     const runtime = savIntakeRuntimeConfig(environment)!, policy = change({ ...options.policy, codeRevision: rev });
     const grant = await approveIntakeExecutionPolicy(policy);
     environment = { ...environment, SAV_INTAKE_EXECUTION_POLICY_ID: grant.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: grant.policyHash };
@@ -453,6 +453,35 @@ it.each([["with an added right", true], ["alone", false]] as const)("flag on: a 
 });
 it("flag off: a higher maxDossiers is refused exactly as before", async () => {
     const row = await cutBeforeEmail(), next = await authorityWith(policy => ({ ...policy, maxDossiers: policy.maxDossiers + 290 }));
+    await expect(previewIntakeExecutionContinuity(options.config.policyId, next, [row.id])).rejects.toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
+});
+
+// Ugo 30/11: raising the daily V1 call ceiling (maxCalls 500 -> 1500) must not strand in-flight executions. Only maxCalls may differ.
+async function operationalStart(maxCalls: number) {
+    const cfg = JSON.parse(environment.SAV_INTAKE_RUNTIME_CONFIG!);
+    environment = { ...environment, SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ ...cfg, budgetProfile: "operational_utc_v1", maxRollingNanoUsd: 200000000000, maxCalls }) };
+    const runtime = savIntakeRuntimeConfig(environment)!, policy: ExecutionPolicy = { ...options.policy, budgetProfile: "operational_utc_v1" };
+    const grant = await approveIntakeExecutionPolicy(policy);
+    environment = { ...environment, SAV_INTAKE_EXECUTION_POLICY_ID: grant.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: grant.policyHash };
+    options = { ...options, runtime, policy, config: intakeExecutionConfig(environment)! };
+}
+it("operational: a higher maxCalls (500 -> 1500) keeps continuity and the execution finishes once", async () => {
+    await operationalStart(500);
+    const row = await cutBeforeEmail();
+    const next = await authorityWith(policy => policy, cfg => ({ ...cfg, maxCalls: 1500 }));
+    expect(next.runtime.maxCalls).toBe(1500); expect(next.runtime.configHash).not.toBe(options.runtime.configHash);
+    const preview = await previewIntakeExecutionContinuity(options.config.policyId, next, [row.id]);
+    await approveIntakeExecutionContinuity(options.config.policyId, preview.hash, next, [row.id]);
+    expect(await executeIntakePass(row.id, next)).toMatchObject({ state: "confirmed" });
+    expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(1);
+    expect(await kinds(row.id)).toContain("email_associate:confirmed");
+});
+it.each([["maxNanoUsd", { maxNanoUsd: 2000000000 }], ["maxCalls and maxNanoUsd", { maxCalls: 1500, maxNanoUsd: 2000000000 }], ["maxRollingNanoUsd", { maxRollingNanoUsd: 100000000000 }]] as const)(
+    "operational: a change of %s is still refused", async (_label, change) => {
+    await operationalStart(500);
+    const row = await cutBeforeEmail();
+    const next = await authorityWith(policy => policy, cfg => ({ ...cfg, ...change }));
     await expect(previewIntakeExecutionContinuity(options.config.policyId, next, [row.id])).rejects.toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
     expect(posts("/tickets")).toBe(1); expect(posts("/emails")).toBe(0);
 });
