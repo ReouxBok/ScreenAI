@@ -11,6 +11,7 @@ import { intakeRuntimeHash, intakeRuntimeConfigurationHash, savIntakeRuntimePins
 import { executionAdministrator, executionPolicySchema, intakeExecutionConfig } from "./execution-policy";
 import { addedMutations, continuityAddedRightsEnabled, policyContinuity } from "./execution-policy-compat";
 import { savIntakeMutationSchema } from "./contract";
+import { SAV_INTAKE_BUDGET_BOUNDS, SAV_INTAKE_OPERATIONAL_PROFILE } from "./budget-profile";
 import { intakeRunConfigurationBound } from "./human-binding";
 import { admissionLock, executionMessageHash, executionJournal, assertNoLegacyConflict } from "./execution-store";
 import { savIntakeSourceSnapshot, intakeSourceMatches } from "./runtime-store";
@@ -43,8 +44,12 @@ const receipt = (e: typeof savIntakeEffects.$inferSelect) => e.state === "confir
 function sourceRuntime(runtime: IntakeRuntimeConfig, codeRevision: string, oldHash: string, env: ReturnType<ExecutionOptions["env"]>) {
   const { mode, policy, configHash, model, pipeline, pdfReading, ...rest } = runtime; void mode; void policy; void configHash; void model; void pipeline; void pdfReading;
   const pins = savIntakeRuntimePins.parse({ ...rest, codeRevision });
-  const matches = [undefined, "sav-intake-semantic-2026-10-23.v5", "sav-intake-semantic-2026-10-24.v6", "sav-intake-semantic-2026-10-25.v8"].some(prompts => intakeRuntimeConfigurationHash(pins, env, prompts) === oldHash);
-  if (!matches) return fault();
+  const prompts = [undefined, "sav-intake-semantic-2026-10-23.v5", "sav-intake-semantic-2026-10-24.v6", "sav-intake-semantic-2026-10-25.v8"];
+  const matches = (maxCalls: number) => prompts.some(revision => intakeRuntimeConfigurationHash({ ...pins, maxCalls }, env, revision) === oldHash);
+  // Ugo 30/11: a daily call ceiling changed between deployments (500 -> 1500) keeps in-flight work. Only maxCalls may differ,
+  // within the profile's current bound; every other pin must be identical. Tried only when the exact hash does not match.
+  const bound = pins.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE ? SAV_INTAKE_BUDGET_BOUNDS.operational.maxCalls : SAV_INTAKE_BUDGET_BOUNDS.qualification.maxCalls;
+  if (!matches(pins.maxCalls) && !Array.from({ length: bound }, (_, i) => i + 1).some(n => n !== pins.maxCalls && matches(n))) return fault();
   return { ...runtime, codeRevision, configHash: oldHash };
 }
 
@@ -93,12 +98,15 @@ async function manifest(db: Db, sourcePolicyId: string, options: ExecutionOption
     inArray(savIntakeExecutions.state, ["pending", "waiting", "running", "uncertain"]))).orderBy(savIntakeExecutions.id).limit(101);
   if (!executions.length || executions.length > 100 || selected && executions.length !== selected.length) return fault();
   const bindings: Grant["bindings"] = [];
+  // One source runtime per old hash: executions share it, so the maxCalls search runs once per manifest (route maxDuration 30 s).
+  const runtimes = new Map<string, IntakeRuntimeConfig>();
   for (const e of executions) {
     if (options.signal.aborted || e.policyHash !== source.policyHash || e.leaseUntil && e.leaseUntil > new Date()) return fault();
     const payload = decryptSavPayload<ExecutionPayload>(e.payloadCiphertext);
     // This release supports a direct transition, never a chain of old grants.
     if (payload.authorityContinuityId) return fault();
-    const runtime = sourceRuntime(options.runtime, previous.codeRevision, payload.runtimeConfigHash, options.env());
+    const runtime = runtimes.get(payload.runtimeConfigHash) ?? sourceRuntime(options.runtime, previous.codeRevision, payload.runtimeConfigHash, options.env());
+    runtimes.set(payload.runtimeConfigHash, runtime);
     const run = await localBinding(db, e, payload, runtime);
     if (!await intakeRunConfigurationBound(run, runtime, db)) return fault();
     const effects = await db.select().from(savIntakeEffects).where(eq(savIntakeEffects.executionId, e.id)).orderBy(savIntakeEffects.id);

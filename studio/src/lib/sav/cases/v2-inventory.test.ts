@@ -77,6 +77,13 @@ it("calculates delay from confirmed reply, never ack; note requires association"
   expect((await run()).rows[0]).toMatchObject({ state: "reply_sent", replyDelaySeconds: 123.456, hubspot: { note: "queued", status: "queued" } });
   await effect(c, "note_associate", "confirmed", at, parent); expect((await run()).rows[0]!.hubspot.note).toBe("confirmed");
 });
+it("names an admission handoff by its closed admission reason instead of other_internal_reason", async () => {
+  for (const reason of ["policy_missing", "qualification_unproven", "no_request"]) {
+    await f.client.exec("TRUNCATE sav.cases, sav.sync_state CASCADE");
+    await fixture({ owner: "human", phase: "human_owned", handoff: reason });
+    expect((await run()).rows[0]).toMatchObject({ state: "handed_to_team", handoffReason: reason });
+  }
+});
 it("exposes closed fields and sanitized handoff codes without customer content", async () => {
   const c = await fixture({ owner: "human", phase: "human_owned", handoff: "private@example.invalid" }); const page = await run();
   expect(page.rows[0]).toMatchObject({ ...c, state: "handed_to_team", handoffReason: "other_internal_reason", validatorRefusals: 0, cost: { confirmedMicroUsd: null, reservedMicroUsd: null, reason: "no_recorded_call" } });

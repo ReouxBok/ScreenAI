@@ -19,7 +19,7 @@ import { intakeAutomationAdapters } from "./automated-message";
 import { SAV_INTAKE_NOISE_RESOURCE, savIntakeNoiseLogLine } from "./noise-filter";
 import { evaluateIntakeNoise } from "./noise-filter-runtime";
 import { decideIntakeRouting, intakeRoutingModelFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingLogLine } from "./routing-rules";
-import { savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import type { IntakeLease } from "./runtime-store";
 import { intakeCrmEvidenceFingerprint, recordIntakeCrmReads } from "./crm-evidence-fingerprint";
 import { intakeResumeHoldReason, intakeResumeProof, newIntakeResumeObservation, observeIntakeReads } from "./resume-progress";
@@ -235,6 +235,7 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     const crmRetriesExhausted = zeroToValidate && await intakeCrmTransientRetries(lease.run.messageId) >= SAV_INTAKE_CRM_RETRY_DELAYS.length;
     const toValidateFacts = toValidateSwitches && savIntakeToValidatePolicy(env(), { threadTicketId: lease.threadTicketId,
       ...(zeroToValidate ? { deliveryReport: savIntakeDeliveryReport(payload.noise, lease.run.messageId), sourceSubject: lease.provenance.get(lease.run.messageId)?.subject ?? undefined } : {}),
+      ...(toValidateSwitches.autoReplyStrict ? { autoReplyMarker: savIntakeAutoReplyMarker(lease.body.headers, lease.provenance.get(lease.run.messageId)?.subject) } : {}),
       threadV2Case: (toValidateSwitches.threadAck || toValidateSwitches.threadAlwaysLink || toValidateSwitches.zeroToValidate) ? await (await import("./ack-ticket-store")).intakeThreadV2CaseFact({ threadId: lease.input.message.threadId, threadTicketId: lease.threadTicketId }) : false });
     const toValidate = crmRetriesExhausted ? { ...toValidateFacts, crmRetriesExhausted: true as const } : toValidateFacts;
     const verifyAcknowledgementCase = toValidate?.threadV2Case && (toValidate.threadAlwaysLink || zeroToValidate)

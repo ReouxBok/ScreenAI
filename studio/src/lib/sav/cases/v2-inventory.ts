@@ -6,7 +6,7 @@ import { requireDb } from "@/db";
 import { savCases, savMessages } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { caseComponentOutcomes } from "./case-component-outcomes";
-import { SAV_CASE_ADMISSION_TEAM_REASONS } from "./case-types";
+import { SAV_CASE_ADMISSION_REASONS } from "./case-types";
 
 export const v2InventoryStates = ["processing", "awaiting_customer", "reply_sent", "handed_to_team", "failed", "paused"] as const;
 export const v2InventoryInput = z.object({
@@ -20,7 +20,9 @@ type Input = z.infer<typeof v2InventoryInput>;
 const timestamp = z.string().max(64).refine(value => Number.isFinite(Date.parse(value)));
 const cursorSchema = z.object({ v: z.literal(3), filters: z.string(), after: z.object({ createdAt: timestamp, id: z.uuid() }), snapshotAt: timestamp, attendus: z.number().int().nonnegative() }).strict();
 const invalid = (): never => { throw Error("SAV_V2_INVENTORY_CURSOR_INVALID"); };
-const handoffCodes = new Set<string>([...SAV_CASE_ADMISSION_TEAM_REASONS, "explicit_human_request", "sensitive_request", "knowledge_missing", "knowledge_conflict",
+// 30/11 (Ugo: « 14 dossiers sans motif »): every admission reason is a closed code, so a case the admission gave to the team (no smart provenance,
+// `policy_missing`, `qualification_unproven`, `no_request`...) shows why instead of `other_internal_reason`. Display only: no decision reads this set.
+const handoffCodes = new Set<string>([...SAV_CASE_ADMISSION_REASONS.filter(reason => reason !== "admitted" && reason !== "admitted_smart_mixed"), "explicit_human_request", "sensitive_request", "knowledge_missing", "knowledge_conflict",
   "evidence_inaccessible", "diagnosis_out_of_tools", "repeated_failure", "out_of_scope", "decision_refused", "validator_refusals", "awaiting_v2_attribution",
   // Ugo (25/11): technical dead ends handed to the team by the store (`SAV_CASE_TECHNICAL_HANDOFF_WAITS`).
   "technical_exhausted", "context_invalid", "knowledge_request_invalid"]);

@@ -11,7 +11,7 @@ vi.mock("../hubspot-transport", async importOriginal => {
   return virtualSavHubspotTransportModule(await importOriginal<typeof import("../hubspot-transport")>());
 });
 vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }));
-import { savCaseEffectExecutions, savCases, savMailboxes, savThreads, staffUsers } from "@/db/schema";
+import { savCaseCalls, savCaseEffectExecutions, savCases, savIntakeEffectJournal, savMailboxes, savThreads, staffUsers } from "@/db/schema";
 import { readSavAgentPause } from "../intake/agent-pause";
 import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/execution-policy";
 import type { GmailRequest } from "../intake/execution-adapters";
@@ -19,7 +19,7 @@ import type { ExecutionOptions } from "../intake/execution-types";
 import type { SavRetrievalBackend } from "../request-retrieval";
 import type { CaseAdmissionInput } from "./admission-policy";
 import { enqueueHandoffNotice, enqueueHandoffNotices, runHandoffNoticePass } from "./case-handoff-notice-store";
-import { encryptSavPayload } from "../crypto";
+import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { HANDOFF_NOTICE_CONTRACT, HANDOFF_NOTICE_KEY_PREFIX, handoffNoticeFacts, type HandoffCrmReading, type HandoffReason } from "./case-handoff-notice";
 import { enqueueHandoffStage, enqueueHandoffStages } from "./case-handoff-stage";
 import { listCaseEvents, openCaseEvent, readCase } from "./case-store";
@@ -238,6 +238,64 @@ describe("C: no Slack notice for a case refused at entry (Ugo 25/11, firm)", () 
     expect(await noticeRows(made.caseId)).toEqual([]);
     environment.SAV_V2_HANDOFF_STAGE_SINCE = undefined;
     expect(await enqueueHandoffNotice({ caseId: made.caseId, policy: policyRef(), env: () => environment })).toMatchObject({ ok: true, created: true });
+  });
+});
+
+describe("E: SAV_HANDOFF_SLACK_WORKED_ONLY (Ugo 30/11): #sav-ia only for cases the agent worked, one message per case", () => {
+  /** A second notice on the same case (as the two « Demande sensible » 2 s apart on 30/11): the first one's payload under another key. */
+  async function secondNotice(caseId: string) {
+    const [first] = await noticeRows(caseId);
+    const payload = decryptSavPayload<{ key: string } & Record<string, unknown>>(first!.payloadCiphertext), key = `${payload.key}-second`;
+    await f.db.insert(savCaseEffectExecutions).values({ caseId, replyKey: key, threadId: first!.threadId, policyId, policyHash, payloadCiphertext: encryptSavPayload({ ...payload, key }) });
+  }
+  async function worked(gmail: string, dispatched: boolean) {
+    const made = await relayed(gmail, "access");
+    expect(await smartHandoff(made.caseId, "diagnosis_out_of_tools")).toMatchObject({ status: "recorded", outcome: "accepted" });
+    // The runner's model double does not go through the call ledger: the production ledger row is written here. A dispatched embedding alone is not « worked ».
+    const subjectKey = `subject-${made.caseId}`;
+    const call = (purpose: string) => ({ callKey: `${subjectKey}:call-${randomUUID()}`, subjectKey, caseId: made.caseId, caseVersion: 1, purpose, state: "dispatched",
+      token: randomUUID(), holder: "sav-v2-investigation", dispatchedAt: new Date() });
+    await f.db.insert(savCaseCalls).values(dispatched ? [call("knowledge_embedding"), call("case_investigation")] : [call("knowledge_embedding")]);
+    expect(await enqueueHandoffNotice({ caseId: made.caseId, policy: policyRef(), env: () => environment })).toMatchObject({ ok: true, created: true });
+    return made;
+  }
+  const notePosts = () => p.calls.filter(call => call.method === "POST" && call.path.includes("/notes"));
+
+  it("on: a case without one dispatched model call gets no Slack message, its HubSpot note still goes and its notice ends confirmed", async () => {
+    activate();
+    environment.SAV_HANDOFF_SLACK_WORKED_ONLY = "on";
+    const made = await worked("gm-worked-only-nocall", false);
+    expect(await noticePass()).toMatchObject({ skipped: null, processed: [{ state: "confirmed" }] });
+    expect(posts()).toEqual([]);
+    expect(notePosts().length).toBeGreaterThan(0);
+    const [row] = await noticeRows(made.caseId);
+    const journal = await f.db.select().from(savIntakeEffectJournal).where(and(eq(savIntakeEffectJournal.executionId, row!.id), eq(savIntakeEffectJournal.kind, "execution_confirmed")));
+    expect(journal).toHaveLength(1);
+    expect(await noticePass()).toEqual({ skipped: "nothing_due" });
+    expect(posts()).toEqual([]);
+  });
+
+  it("on: a worked case with two notices queued (the 19:04 double) posts ONE message; the second ends refused before any Slack call", async () => {
+    activate();
+    environment.SAV_HANDOFF_SLACK_WORKED_ONLY = "on";
+    const made = await worked("gm-worked-only-double", true);
+    await secondNotice(made.caseId);
+    const passed = await noticePass();
+    expect(passed).toMatchObject({ skipped: null });
+    expect(posts()).toHaveLength(1);
+    const rows = await noticeRows(made.caseId);
+    expect(rows.map(row => row.state).sort()).toEqual(["confirmed", "refused"]);
+    expect(rows.find(row => row.state === "refused")).toMatchObject({ reason: "SAV_HANDOFF_NOTICE_CANCELLED_CASE_ALREADY_NOTIFIED" });
+  });
+
+  it("COUNTER-TEST off (unset): unchanged, the case without a model call and the double are each posted", async () => {
+    activate();
+    const nocall = await worked("gm-worked-only-off-nocall", false);
+    const double = await worked("gm-worked-only-off-double", true);
+    await secondNotice(double.caseId);
+    await noticePass();
+    expect(posts()).toHaveLength(3);
+    expect((await noticeRows(nocall.caseId)).map(row => row.state)).toEqual(["confirmed"]);
   });
 });
 

@@ -138,7 +138,13 @@ export async function runSavReconcilePass(options: SavReconcilePassOptions) {
     if (process.env.SAV_V2_J2 !== "on" || process.env.SAV_CASE_RECORDING !== "on" || process.env.SAV_V2_ENTRY !== "on") return { skipped: "j2_off" };
     if (Date.now() + 20_000 > derivedDeadline) return { skipped: "deadline" };
     const { reconcileCaseJ2 } = await import("@/lib/sav/cases/v2-j2-binding");
-    return reconcileCaseJ2({ env: process.env, deadlineMs: derivedDeadline });
+    const result = await reconcileCaseJ2({ env: process.env, deadlineMs: derivedDeadline });
+    // 30/11: SAV_V2_J2_TRACE=on logs why J2 did nothing (skip or refusal codes); any other value logs nothing.
+    if (process.env.SAV_V2_J2_TRACE === "on") {
+      const trace = (await import("@/lib/sav/cases/j2-trace")).j2TraceLine(process.env, result);
+      if (trace) console.info("sav_v2_j2_trace", trace);
+    }
+    return result;
   });
   // SAV-97 production self-test of the Access skill on the FICTIONAL corpus (Ugo 18/11): only when SAV_V2_ACCESS_SKILL_SELFTEST=run, independent of the
   // skill's own switch; a small batch per pass, its own capped ledger, no case, ticket, mail, HubSpot or Gmail. Off: absent from the payload, nothing loaded.
