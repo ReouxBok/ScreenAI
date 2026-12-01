@@ -106,7 +106,7 @@ function parseWebUrl(value) {
     return null;
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-  if (!url.hostname) return null;
+  if (!url.hostname || url.username || url.password) return null;
   return url;
 }
 
@@ -116,11 +116,10 @@ export function safeUrl(value) {
   return url ? `${url.origin}${url.pathname}` : null;
 }
 
-// « example.com » for https://www.example.com/a, or null.
+// Approval and site-grant scope use the exact hostname, or null for unsupported URLs.
 export function domainOf(value) {
   const url = parseWebUrl(value);
-  if (!url) return null;
-  return url.hostname.toLowerCase().replace(/^www\./, '');
+  return url?.hostname ?? null;
 }
 
 // The own hosts of every product this build ships; a local build adds localhost, where

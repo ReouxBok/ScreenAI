@@ -33,7 +33,8 @@ describe('products: fixed origins and blocked sites', () => {
   it('reports URLs as origin + pathname only', () => {
     expect(safeUrl('https://example.com/a/b?token=1#frag')).toBe('https://example.com/a/b');
     expect(safeUrl('javascript:alert(1)')).toBeNull();
-    expect(domainOf('https://www.example.com/x')).toBe('example.com');
+    expect(domainOf('https://www.example.com/x')).toBe('www.example.com');
+    expect(domainOf('https://example.com/x')).toBe('example.com');
     expect(safeFavicon('data:image/png;base64,AA')).toBeNull();
     expect(safeFavicon('chrome://favicon/x')).toBeNull();
     expect(safeFavicon('https://example.com/favicon.ico?v=2')).toBe('https://example.com/favicon.ico');
@@ -47,6 +48,8 @@ describe('products: fixed origins and blocked sites', () => {
       expect(isBlockedHost(host)).toBe(false);
     }
     expect(classifyUrl('ftp://example.com', { fromAgent: true }).code).toBe('invalid_args');
+    expect(classifyUrl('https://user@example.com', { fromAgent: true }).code).toBe('invalid_args');
+    expect(classifyUrl('https://:password@example.com').code).toBe('page_unavailable');
     expect(classifyUrl('chrome://extensions').code).toBe('page_unavailable');
     expect(classifyUrl('https://chromewebstore.google.com/detail/x').code).toBe('page_unavailable');
   });
