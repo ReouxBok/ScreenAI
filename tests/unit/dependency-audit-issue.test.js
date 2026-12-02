@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -20,7 +20,7 @@ function fakeGh(openIssues) {
 describe('SAV-184: one GitHub issue for the advisories to fix within 7 days', () => {
   it('creates the issue with a due date 7 days later when none is open', () => {
     const { calls, run } = fakeGh([]);
-    expect(syncIssue(tracked, { now: new Date('2026-12-02T10:00:00Z'), run })).toEqual({ action: 'created', number: null });
+    expect(syncIssue(tracked, { now: new Date('2026-12-02T10:00:00Z'), run })).toEqual({ action: 'created', number: null, closedDuplicates: [] });
     const create = calls.find(call => call.args[1] === 'create');
     expect(create.args).toEqual(['issue', 'create', '--title', issueTitle, '--body-file', '-']);
     expect(create.input).toContain('À traiter avant le 2026-12-09');
@@ -34,18 +34,51 @@ describe('SAV-184: one GitHub issue for the advisories to fix within 7 days', ()
       { number: 9, title: issueTitle, createdAt: '2026-11-30T08:00:00Z' },
       { number: 3, title: `${issueTitle} (copie)`, createdAt: '2026-11-01T08:00:00Z' },
     ]);
-    expect(syncIssue(tracked, { now: new Date('2026-12-05T00:00:00Z'), run })).toEqual({ action: 'updated', number: 9 });
+    expect(syncIssue(tracked, { now: new Date('2026-12-05T00:00:00Z'), run })).toEqual({ action: 'updated', number: 9, closedDuplicates: [12] });
     const edit = calls.find(call => call.args[1] === 'edit');
     expect(edit.args.slice(0, 3)).toEqual(['issue', 'edit', '9']);
     expect(edit.input).toContain('À traiter avant le 2026-12-07');
     expect(calls.some(call => call.args[1] === 'create')).toBe(false);
+    const closes = calls.filter(call => call.args[1] === 'close');
+    expect(closes.map(call => call.args[2])).toEqual(['12']);
+    expect(closes[0].args).toContain('Doublon de #9, qui reste l\'issue unique : fermeture automatique.');
+  });
+  it('closes duplicates too when nothing is left, keeping the oldest as the closed reference', () => {
+    const { calls, run } = fakeGh([
+      { number: 12, title: issueTitle, createdAt: '2026-12-01T08:00:00Z' },
+      { number: 9, title: issueTitle, createdAt: '2026-11-30T08:00:00Z' },
+    ]);
+    expect(syncIssue(clean, { run })).toEqual({ action: 'closed', number: 9, closedDuplicates: [12] });
+    expect(calls.filter(call => call.args[1] === 'close').map(call => call.args[2])).toEqual(['12', '9']);
+  });
+  it('mixed audit (one scope blocking, one tracked, one clean): the issue lists both', () => {
+    const mixed = [
+      { scope: '.', blocking: [], tracked: [] },
+      { scope: 'proxy', blocking: [], tracked: [ws] },
+      { scope: 'studio', blocking: [{ ...ws, url: 'https://github.com/advisories/GHSA-crit', severity: 'critical', packages: ['tar'] }], tracked: [] },
+    ];
+    const { calls, run } = fakeGh([]);
+    expect(syncIssue(mixed, { now: new Date('2026-12-02T10:00:00Z'), run }).action).toBe('created');
+    const body = calls.find(call => call.args[1] === 'create').input;
+    expect(body).toContain('### proxy');
+    expect(body).toContain('high (production, à traiter) ws');
+    expect(body).toContain('### studio');
+    expect(body).toContain('critical (production, bloquant) tar');
+  });
+  it('the CI issue step also runs after a red audit on main (not cancelled, implicit success() lifted)', () => {
+    const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+    const step = workflow.slice(workflow.indexOf('- name: One GitHub issue for the advisories to fix within 7 days'));
+    const condition = step.split('\n').find(line => line.trim().startsWith('if:'));
+    expect(condition).toContain("!cancelled()");
+    expect(condition).toContain("steps.audit.outcome == 'failure'");
+    expect(condition).toContain("github.ref == 'refs/heads/main'");
   });
   it('closes the open issue once nothing is left, and does nothing when none is open', () => {
     const open = fakeGh([{ number: 9, title: issueTitle, createdAt: '2026-11-30T08:00:00Z' }]);
-    expect(syncIssue(clean, { run: open.run })).toEqual({ action: 'closed', number: 9 });
+    expect(syncIssue(clean, { run: open.run })).toEqual({ action: 'closed', number: 9, closedDuplicates: [] });
     expect(open.calls.find(call => call.args[1] === 'close').args.slice(0, 3)).toEqual(['issue', 'close', '9']);
     const none = fakeGh([]);
-    expect(syncIssue(clean, { run: none.run })).toEqual({ action: 'none', number: null });
+    expect(syncIssue(clean, { run: none.run })).toEqual({ action: 'none', number: null, closedDuplicates: [] });
     expect(none.calls).toHaveLength(1);
   });
   it('marks a blocking advisory as blocking in the body', () => {

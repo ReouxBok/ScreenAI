@@ -86,7 +86,13 @@ export function evaluateAudit(report, lock, remediatedLocations = new Set(), now
   return { counts, remediated: [...remediated], excepted: [...excepted], rejected: [...rejected], ok: rejected.size === 0 };
 }
 
-/** Every advisory npm reports directly on a package, once per url, with the packages it reaches. */
+const severityRank = Object.freeze({ info: 0, low: 1, moderate: 2, high: 3, critical: 4 });
+const higher = (a, b) => (severityRank[b] > severityRank[a] ? b : a);
+
+/**
+ * Every advisory npm reports directly on a package, once per url, with the packages it reaches.
+ * The severity kept is the highest of all its entries, whatever the order npm lists them in.
+ */
 export function listAdvisories(report) {
   const advisories = new Map();
   for (const [name, node] of Object.entries(report.vulnerabilities)) {
@@ -95,6 +101,7 @@ export function listAdvisories(report) {
       const known = advisories.get(via.url) ?? {
         url: via.url, severity: via.severity, title: typeof via.title === 'string' ? via.title : '', range: via.range ?? '', packages: [],
       };
+      known.severity = higher(known.severity, via.severity);
       if (!known.packages.includes(name)) known.packages.push(name);
       advisories.set(via.url, known);
     }
@@ -112,16 +119,21 @@ export function decideAudit(productionReport, fullReport, lock, remediatedLocati
   const full = evaluateAudit(fullReport, lock, remediatedLocations, now);
   const productionUrls = new Set(production.rejected);
   const flagged = new Set([...production.rejected, ...full.rejected]);
+  // The blocking decision reads every production entry first; deduplication below only shapes the display.
+  const productionCritical = new Set(listAdvisories(productionReport)
+    .filter(advisory => productionUrls.has(advisory.url) && advisory.severity === 'critical')
+    .map(advisory => advisory.url));
   const merged = new Map();
   for (const advisory of [...listAdvisories(productionReport), ...listAdvisories(fullReport)]) {
     if (!flagged.has(advisory.url)) continue;
     const known = merged.get(advisory.url);
     if (known) {
+      known.severity = higher(known.severity, advisory.severity);
       for (const name of advisory.packages) if (!known.packages.includes(name)) known.packages.push(name);
     } else merged.set(advisory.url, { ...advisory, packages: [...advisory.packages], production: productionUrls.has(advisory.url) });
   }
   const advisories = [...merged.values()];
-  const blocking = advisories.filter(advisory => advisory.production && advisory.severity === 'critical');
+  const blocking = advisories.filter(advisory => productionCritical.has(advisory.url));
   const tracked = advisories.filter(advisory => !blocking.includes(advisory));
   return {
     counts: { production: production.counts, all: full.counts },

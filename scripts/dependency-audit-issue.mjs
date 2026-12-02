@@ -61,18 +61,21 @@ export function syncIssue(decisions, { runUrl = '', now = new Date(), run = gh }
   const open = JSON.parse(run(['issue', 'list', '--state', 'open', '--limit', '100', '--search', `"${issueTitle}" in:title`, '--json', 'number,title,createdAt']))
     .filter((issue) => issue.title === issueTitle)
     .sort((a, b) => a.number - b.number);
-  const [current] = open;
+  const [current, ...duplicates] = open;
+  for (const duplicate of duplicates) {
+    run(['issue', 'close', String(duplicate.number), '--comment', `Doublon de #${current.number}, qui reste l'issue unique : fermeture automatique.`]);
+  }
   if (!hasFindings(decisions)) {
     if (current) run(['issue', 'close', String(current.number), '--comment', 'Plus aucune faille élevée ou critique dans le dernier audit : fermeture automatique.']);
-    return { action: current ? 'closed' : 'none', number: current?.number ?? null };
+    return { action: current ? 'closed' : 'none', number: current?.number ?? null, closedDuplicates: duplicates.map(issue => issue.number) };
   }
   const body = issueBody(decisions, dueDate(current?.createdAt ?? now), runUrl);
   if (current) {
     run(['issue', 'edit', String(current.number), '--body-file', '-'], body);
-    return { action: 'updated', number: current.number };
+    return { action: 'updated', number: current.number, closedDuplicates: duplicates.map(issue => issue.number) };
   }
   run(['issue', 'create', '--title', issueTitle, '--body-file', '-'], body);
-  return { action: 'created', number: null };
+  return { action: 'created', number: null, closedDuplicates: [] };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

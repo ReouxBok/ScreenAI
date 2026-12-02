@@ -159,6 +159,35 @@ describe('SAV-184: only a critical advisory in production dependencies blocks', 
     broken.metadata.vulnerabilities.high = 0;
     expect(() => decideAudit(report([]), broken, lock)).toThrow('count mismatch');
   });
+  describe('one advisory url on several packages (review: verdict must not depend on npm order)', () => {
+    const url = 'https://github.com/advisories/GHSA-shared';
+    function shared(first, second) {
+      const counts = { info: 0, low: 0, moderate: 0, high: 0, critical: 0 };
+      const vulnerabilities = {};
+      for (const [name, severity] of [first, second]) {
+        vulnerabilities[name] = { name, severity, nodes: [`node_modules/${name}`], via: [advisory(url, severity, name)] };
+        counts[severity]++;
+      }
+      return { auditReportVersion: 2, vulnerabilities, metadata: { vulnerabilities: counts } };
+    }
+    it.each([
+      ['high then critical', ['pkg-a', 'high'], ['pkg-b', 'critical']],
+      ['critical then high', ['pkg-a', 'critical'], ['pkg-b', 'high']],
+    ])('blocks when a production entry is critical (%s)', (_, first, second) => {
+      const both = shared(first, second);
+      const decision = decideAudit(both, both, lock);
+      expect(decision.ok).toBe(false);
+      expect(decision.blocking).toEqual([expect.objectContaining({ url, severity: 'critical', production: true, packages: ['pkg-a', 'pkg-b'] })]);
+      expect(decision.tracked).toEqual([]);
+    });
+    it('does not block when only the dev entry is critical, and shows the highest severity', () => {
+      const production = shared(['pkg-a', 'high'], ['pkg-c', 'high']);
+      const full = shared(['pkg-a', 'high'], ['pkg-b', 'critical']);
+      const decision = decideAudit(production, full, lock);
+      expect(decision).toMatchObject({ ok: true, blocking: [] });
+      expect(decision.tracked).toEqual([expect.objectContaining({ url, severity: 'critical', production: true })]);
+    });
+  });
   it('summarises blocking and tracked advisories for the job summary', () => {
     const blocked = summaryMarkdown('studio', decideAudit(report([critical]), report([critical, high]), lock));
     expect(blocked).toContain('**Bloquant** : 1 faille(s) critique(s)');
