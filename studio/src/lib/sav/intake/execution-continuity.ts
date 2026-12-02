@@ -41,8 +41,10 @@ const receipt = (e: typeof savIntakeEffects.$inferSelect) => e.state === "confir
 /** Explicit compatibility set: no historical credentials, rules or budget are
  * substituted. Only an unchanged runtime, built with a reviewed v5/v6/v8 prompt,
  * can supply an execution-only witness for the old observation. */
-function sourceRuntime(runtime: IntakeRuntimeConfig, codeRevision: string, oldHash: string, env: ReturnType<ExecutionOptions["env"]>) {
-  const { mode, policy, configHash, model, pipeline, pdfReading, ...rest } = runtime; void mode; void policy; void configHash; void model; void pipeline; void pdfReading;
+export function continuitySourceRuntime(runtime: IntakeRuntimeConfig, codeRevision: string, oldHash: string, env: ReturnType<ExecutionOptions["env"]>) {
+  // 02/12: noiseFilter and routing (23/11) are runtime fields outside the strict pins, like pdfReading; left in, the parse threw and every continuity was refused.
+  const { mode, policy, configHash, model, pipeline, pdfReading, noiseFilter, routing, ...rest } = runtime;
+  void mode; void policy; void configHash; void model; void pipeline; void pdfReading; void noiseFilter; void routing;
   const pins = savIntakeRuntimePins.parse({ ...rest, codeRevision });
   const prompts = [undefined, "sav-intake-semantic-2026-10-23.v5", "sav-intake-semantic-2026-10-24.v6", "sav-intake-semantic-2026-10-25.v8"];
   const matches = (maxCalls: number) => prompts.some(revision => intakeRuntimeConfigurationHash({ ...pins, maxCalls }, env, revision) === oldHash);
@@ -105,7 +107,7 @@ async function manifest(db: Db, sourcePolicyId: string, options: ExecutionOption
     const payload = decryptSavPayload<ExecutionPayload>(e.payloadCiphertext);
     // This release supports a direct transition, never a chain of old grants.
     if (payload.authorityContinuityId) return fault();
-    const runtime = runtimes.get(payload.runtimeConfigHash) ?? sourceRuntime(options.runtime, previous.codeRevision, payload.runtimeConfigHash, options.env());
+    const runtime = runtimes.get(payload.runtimeConfigHash) ?? continuitySourceRuntime(options.runtime, previous.codeRevision, payload.runtimeConfigHash, options.env());
     runtimes.set(payload.runtimeConfigHash, runtime);
     const run = await localBinding(db, e, payload, runtime);
     if (!await intakeRunConfigurationBound(run, runtime, db)) return fault();
