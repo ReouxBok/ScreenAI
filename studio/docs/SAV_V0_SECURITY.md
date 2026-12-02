@@ -129,3 +129,9 @@ Après la proposition d'une exception documentée limitée à braces, Ugo répon
 - 368/368 tests Studio après correctifs sous Node 24 ; 303/303 tests racine ; 2/2 tests du harness proxy.
 - Schéma Drizzle sans écart supplémentaire ; replay déterministe 12/12.
 - Lint complet Studio réussi. Les preuves build/E2E finales sont consignées dans le suivi de PR ; des tests unitaires ne remplacent pas les tests navigateur ni les services réels.
+
+## Règle d'audit depuis le 2 décembre 2026 (SAV-184)
+
+- L'audit est un job CI à part (`dependency-audit`) : il ne saute plus les tests, le typecheck, le lint ni le build de `verify-core`.
+- Il ne bloque (via le contrôle requis `verify`) que pour une faille **critique** atteignable depuis les dépendances de **production** (`npm audit --omit=dev`). Un audit en échec ou un rapport invalide échoue toujours.
+- Toute autre faille high ou critical (production ou dev) est listée dans le résumé du job et, sur main, dans une issue GitHub unique « Audit des dépendances : failles à traiter sous 7 jours » (`scripts/dependency-audit-issue.mjs`), fermée automatiquement quand il n'en reste plus.

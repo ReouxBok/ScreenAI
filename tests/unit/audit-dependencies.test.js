@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateAudit, picomatchException } from '../../scripts/audit-dependencies.mjs';
+import { decideAudit, evaluateAudit, picomatchException, summaryMarkdown } from '../../scripts/audit-dependencies.mjs';
 
 import { bracesAdvisory } from '../../scripts/verify-braces-remediation.mjs';
 const verified = new Set(['node_modules/braces']);
@@ -108,5 +108,62 @@ describe('temporary picomatch exception (GHSA-fc5q-39xc-vjpf, no patched release
     const { report, lock } = pico();
     report.vulnerabilities.tinyglobby.via = [{ dependency: 'tinyglobby', severity: 'high', url: picomatchException.url, range: '<=4.0.7' }];
     expect(evaluateAudit(report, lock, new Set(), inWindow).ok).toBe(false);
+  });
+});
+
+describe('SAV-184: only a critical advisory in production dependencies blocks', () => {
+  const lock = { packages: {} };
+  const advisory = (url, severity, dependency) => ({ dependency, severity, url, range: '<9.0.0', title: `${dependency} advisory` });
+  function report(entries) {
+    const vulnerabilities = {};
+    const counts = { info: 0, low: 0, moderate: 0, high: 0, critical: 0 };
+    for (const [name, severity, url] of entries) {
+      vulnerabilities[name] = { name, severity, nodes: [`node_modules/${name}`], via: [advisory(url, severity, name)] };
+      counts[severity]++;
+    }
+    return { auditReportVersion: 2, vulnerabilities, metadata: { vulnerabilities: counts } };
+  }
+  const critical = ['tar', 'critical', 'https://github.com/advisories/GHSA-crit'];
+  const high = ['ws', 'high', 'https://github.com/advisories/GHSA-high'];
+  const moderate = ['ip-address', 'moderate', 'https://github.com/advisories/GHSA-mod'];
+
+  it('blocks a critical advisory reachable from production dependencies', () => {
+    const decision = decideAudit(report([critical]), report([critical]), lock);
+    expect(decision.ok).toBe(false);
+    expect(decision.blocking).toEqual([expect.objectContaining({ url: critical[2], severity: 'critical', production: true, packages: ['tar'] })]);
+    expect(decision.tracked).toEqual([]);
+  });
+  it('does not block a high advisory in production, but lists it to fix within 7 days', () => {
+    const decision = decideAudit(report([high]), report([high]), lock);
+    expect(decision).toMatchObject({ ok: true, blocking: [] });
+    expect(decision.tracked).toEqual([expect.objectContaining({ url: high[2], severity: 'high', production: true, title: 'ws advisory' })]);
+  });
+  it('does not block a critical advisory that only reaches dev dependencies, but lists it', () => {
+    const decision = decideAudit(report([]), report([critical]), lock);
+    expect(decision).toMatchObject({ ok: true, blocking: [] });
+    expect(decision.tracked).toEqual([expect.objectContaining({ url: critical[2], production: false })]);
+  });
+  it('ignores moderate advisories', () => {
+    const decision = decideAudit(report([moderate]), report([moderate]), lock);
+    expect(decision).toMatchObject({ ok: true, blocking: [], tracked: [] });
+  });
+  it('lists the expired picomatch exception instead of blocking on it', () => {
+    const pico = report([['picomatch', 'high', picomatchException.url]]);
+    const decision = decideAudit(pico, pico, { packages: { 'node_modules/picomatch': { version: '4.0.5' } } }, new Set(), new Date('2026-12-02T00:00:00Z'));
+    expect(decision).toMatchObject({ ok: true, blocking: [], excepted: [] });
+    expect(decision.tracked.map(item => item.url)).toEqual([picomatchException.url]);
+  });
+  it('still fails closed on a failed or malformed audit, production or full', () => {
+    expect(() => decideAudit({ error: { code: 'NETWORK' } }, report([high]), lock)).toThrow('Invalid or failed');
+    const broken = report([high]);
+    broken.metadata.vulnerabilities.high = 0;
+    expect(() => decideAudit(report([]), broken, lock)).toThrow('count mismatch');
+  });
+  it('summarises blocking and tracked advisories for the job summary', () => {
+    const blocked = summaryMarkdown('studio', decideAudit(report([critical]), report([critical, high]), lock));
+    expect(blocked).toContain('**Bloquant** : 1 faille(s) critique(s)');
+    expect(blocked).toContain('À traiter sous 7 jours (non bloquant) : 1.');
+    expect(blocked).toContain(high[2]);
+    expect(summaryMarkdown('.', decideAudit(report([]), report([]), lock))).toContain('ce contrôle ne bloque pas');
   });
 });
