@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { executionProvider } from "../../../../test/sav-intake-execution-provider";
-import { createIntakeExecutorAdapters, sameEmailHeaders } from "./execution-adapters";
+import { createIntakeExecutorAdapters, emailTextDiff, sameEmailHeaders } from "./execution-adapters";
 import type { EffectAck, EffectIntent } from "./execution-types";
 
 /** 02/12: HubSpot normalizes a CRM email after our POST (headers rewritten, text line endings, timestamp in ms). With
@@ -13,8 +13,9 @@ const properties = () => ({ hs_timestamp: at.toISOString(), hs_email_direction: 
     hs_email_text: `${body}\n\n[Studio intake email: ${marker}]`, hs_email_headers: headers });
 const create = (extra: Partial<EffectIntent> = {}): EffectIntent => ({ kind: "email_create", permission: "associate_email", key: "email:synthetic-source",
     sourceMessageId: "synthetic-source", marker, ticketId: "201", properties: properties(), ...extra });
-const associate = (objectId: string): EffectIntent => ({ kind: "email_associate", permission: "associate_email", key: "email-association:synthetic-source:201",
-    ticketId: "201", objectId, sourceMessageId: "synthetic-source", expectedProperties: properties() });
+/** `receipt`: the verified provenance of the creation (verificationIntent adds it when the creation's ACK came from our POST). */
+const associate = (objectId: string, receipt = true): EffectIntent => ({ kind: "email_associate", permission: "associate_email", key: "email-association:synthetic-source:201",
+    ticketId: "201", objectId, sourceMessageId: "synthetic-source", expectedProperties: properties(), ...(receipt ? { createdEmailReceipt: { effectId: "synthetic-effect", objectId } } : {}) });
 const signal = () => AbortSignal.timeout(1000);
 const rejected = { confirmed: false, attributed: false };
 const ON = { SAV_INTAKE_EMAIL_VERIFY_RECEIPT: "on" };
@@ -41,7 +42,7 @@ const rewrittenHeaders = JSON.stringify({ to: [{ email: "Team@Example.invalid", 
 const normalizations: Record<string, (row: { properties: Record<string, string | null> }) => void> = {
     "headers rewritten": row => { row.properties.hs_email_headers = rewrittenHeaders; },
     "text with CRLF and trailing spaces": row => { row.properties.hs_email_text = `${body.replace("\n", "  \r\n")}\r\n\r\n[Studio intake email: ${marker}]  \r\n`; },
-    "text rewritten but our marker kept": row => { row.properties.hs_email_text = `<div>Synthetic connection failure.</div>[Studio intake email: ${marker}]`; },
+    "text with non-breaking spaces and tab": row => { row.properties.hs_email_text = `Synthetic\u00a0connection failure.\t\nSecond synthetic line.\n\n[Studio intake email: ${marker}]`; },
     "timestamp in ms": row => { row.properties.hs_timestamp = String(at.getTime()); },
     "subject padded": row => { row.properties.hs_email_subject = " Synthetic subject "; },
     "all at once": row => {
@@ -83,6 +84,11 @@ const realMismatches: Record<string, (row: { properties: Record<string, string |
     "unreadable headers": row => { row.properties.hs_email_headers = "not json"; },
     "missing headers": row => { row.properties.hs_email_headers = null; },
     "text changed and marker gone": row => { row.properties.hs_email_text = "Another synthetic text."; },
+    // Astra P1: our marker alone proves nothing about the body.
+    "deleted sentence, marker kept": row => { row.properties.hs_email_text = `Synthetic connection failure.\n\n[Studio intake email: ${marker}]`; },
+    "text rewritten, marker kept": row => { row.properties.hs_email_text = `<div>Synthetic connection failure.</div>[Studio intake email: ${marker}]`; },
+    "changed word": row => { row.properties.hs_email_text = `${body.replace("Second", "Third")}\n\n[Studio intake email: ${marker}]`; },
+    "added bcc": row => { row.properties.hs_email_headers = JSON.stringify({ ...JSON.parse(headers), bcc: [{ email: "hidden@example.invalid" }] }); },
     "other marker": row => { row.properties.hs_email_text = `${body}\n\n[Studio intake email: ${"d".repeat(64)}]`; },
     instant: row => { row.properties.hs_timestamp = String(at.getTime() + 1000); },
     "missing timestamp": row => { delete row.properties.hs_timestamp; },
@@ -134,11 +140,22 @@ it("email_associate on our created email: flag off refused (today), flag on conf
     }
 });
 
+it("email_associate without the creation's receipt provenance stays strict with the flag on (creation confirmed after a lost receipt)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => { });
+    const f = await created(ON);
+    f.row.properties.hs_email_headers = rewrittenHeaders;
+    const link = associate(f.ack.id!, false);
+    expect(await f.adapter.verify(link, await f.adapter.dispatch(link, signal()), at, signal())).toMatchObject(rejected);
+    // Control: the same association with the provenance is confirmed.
+    const proven = associate(f.ack.id!);
+    expect(await f.adapter.verify(proven, { id: f.ack.id }, at, signal())).toMatchObject({ confirmed: true });
+});
+
 it("email_associate keeps the strict rule for an email we did not create, and still requires the ticket association", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => { });
     const f = fixture(ON);
     f.provider.objects.emails["950"] = { id: "950", properties: { ...properties(), hs_email_text: body, hs_email_headers: rewrittenHeaders } };
-    const foreign: EffectIntent = { ...associate("950"), expectedProperties: { ...properties(), hs_email_text: body } };
+    const foreign: EffectIntent = { ...associate("950", false), expectedProperties: { ...properties(), hs_email_text: body } };
     expect(await f.adapter.verify(foreign, await f.adapter.dispatch(foreign, signal()), at, signal())).toMatchObject(rejected);
     const ours = await created(ON);
     ours.row.properties.hs_email_headers = rewrittenHeaders;
@@ -152,19 +169,32 @@ it("the mismatch log names the differing properties only, never a value", async 
     normalizations["all at once"](off.row);
     await off.adapter.verify(off.intent, off.ack, at, signal());
     expect(warn).toHaveBeenLastCalledWith("sav_intake_effect_verify_mismatch",
-        { kind: "email_create", fields: ["hs_timestamp", "hs_email_text", "hs_email_headers"], rule: "strict", confirmed: false });
+        { kind: "email_create", fields: ["hs_timestamp", "hs_email_text", "hs_email_headers"], rule: "strict", confirmed: false, textDiff: "whitespace_only" });
     const on = await created(ON);
     on.row.properties.hs_email_subject = "Another synthetic subject";
     await on.adapter.verify(on.intent, on.ack, at, signal());
     expect(warn).toHaveBeenLastCalledWith("sav_intake_effect_verify_mismatch", { kind: "email_create", fields: ["hs_email_subject"], rule: "receipt", confirmed: false });
+    const cut = await created(ON);
+    realMismatches["deleted sentence, marker kept"](cut.row);
+    await cut.adapter.verify(cut.intent, cut.ack, at, signal());
+    expect(warn).toHaveBeenLastCalledWith("sav_intake_effect_verify_mismatch",
+        { kind: "email_create", fields: ["hs_email_text"], rule: "receipt", confirmed: false, textDiff: "length_delta:-23;prefix_match:30;marker_kept" });
     const logged = JSON.stringify(warn.mock.calls);
     for (const value of ["example.invalid", "Synthetic subject", "Another synthetic", "connection failure", marker, String(at.getTime())]) expect(logged).not.toContain(value);
 });
 
-it("compares headers by meaning: case, order and added keys ignored; a missing cc is an empty cc; bcc ignored", () => {
+it("compares headers by meaning: case, order and added keys ignored; a missing cc or bcc is an empty one; a different bcc is refused", () => {
     expect(sameEmailHeaders(rewrittenHeaders, headers)).toBe(true);
-    expect(sameEmailHeaders(JSON.stringify({ from: { email: "customer@example.invalid" }, to: [{ email: "team@example.invalid" }, { email: "support@example.invalid" }], bcc: [{ email: "x@example.invalid" }] }), headers)).toBe(true);
+    expect(sameEmailHeaders(JSON.stringify({ from: { email: "customer@example.invalid" }, to: [{ email: "team@example.invalid" }, { email: "support@example.invalid" }] }), headers)).toBe(true);
+    expect(sameEmailHeaders(JSON.stringify({ from: { email: "customer@example.invalid" }, to: [{ email: "team@example.invalid" }, { email: "support@example.invalid" }], bcc: [{ email: "x@example.invalid" }] }), headers)).toBe(false);
     expect(sameEmailHeaders(JSON.stringify({ from: { email: "customer@example.invalid" }, to: [{ email: "support@example.invalid" }, { email: "team@example.invalid" }], cc: [{ email: "copy@example.invalid" }] }), headers)).toBe(false);
     expect(sameEmailHeaders(JSON.stringify({ from: "customer@example.invalid", to: [] }), headers)).toBe(false);
     expect(sameEmailHeaders("", headers)).toBe(false);
+});
+
+it("classifies a text difference coarsely, without content", () => {
+    const ours = `${body}\n\n[Studio intake email: ${marker}]`;
+    expect(emailTextDiff(null, ours)).toBe("missing");
+    expect(emailTextDiff(ours.replace(/\n/g, "\r\n") + "  ", ours)).toBe("whitespace_only");
+    expect(emailTextDiff("<p>Synthetic</p>", ours)).toMatch(/^length_delta:-\d+;prefix_match:0;marker_lost;html$/);
 });

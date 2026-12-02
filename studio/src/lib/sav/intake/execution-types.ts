@@ -59,6 +59,10 @@ export type EffectIntent = {
      * which keep the historical two-step form (create, then a separate PUT). Carried to the association step, which then only re-reads it. */
     ticketAssociation?: "at_create";
     confirmedNoteCreate?: { effectId: string; objectId: string };
+    /** 02/12 (SAV_INTAKE_EMAIL_VERIFY_RECEIPT=on only): the confirmed email_create whose object id is the provider receipt of OUR POST (see
+     * `createdEmailReceiptOf`). Never stored: added to an email association's intent only for its read-only verification (`verificationIntent`).
+     * Only an association carrying it may use the receipt rule; without it the association stays strict. */
+    createdEmailReceipt?: { effectId: string; objectId: string };
     text?: string;
     marker?: string;
     mailbox?: string;

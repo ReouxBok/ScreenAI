@@ -63,27 +63,41 @@ const createdEmailMarker = (expected: Record<string, string>, marker?: string) =
     return found && (marker === undefined || found === marker) ? found : null;
 };
 const emailInstant = (value: string | null | undefined) => typeof value === "string" && /^\d{1,15}$/.test(value) ? Number(value) : Date.parse(value ?? "");
+/** Formatting only: line endings, runs of whitespace (non-breaking spaces included) and leading/trailing spaces. Every word must stay. */
 const emailText = (value: string) => value.replace(/\r\n?/g, "\n").replace(/\s+/g, " ").trim();
+/** 02/12 (Astra): a coarse category of how a stored text differs from ours, for the always-on log. Lengths and flags only, never content. */
+export function emailTextDiff(observed: string | null | undefined, expected: string) {
+    if (typeof observed !== "string") return "missing";
+    const a = emailText(observed), b = emailText(expected);
+    if (a === b) return "whitespace_only";
+    let prefix = 0;
+    while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+    const marker = b.match(/\[Studio intake email: [a-f0-9]{64}\]$/)?.[0];
+    return [`length_delta:${a.length - b.length}`, `prefix_match:${prefix}`, ...(marker ? [a.includes(marker) ? "marker_kept" : "marker_lost"] : []),
+        ...(/<[a-z][^>]*>|&[a-z]+;|&#\d+;/i.test(observed) ? ["html"] : [])].join(";");
+}
 const headerAddress = z.object({ email: z.string() }).passthrough();
-const emailHeaders = z.object({ from: headerAddress, to: z.array(headerAddress), cc: z.array(headerAddress).optional() }).passthrough();
+const emailHeaders = z.object({ from: headerAddress, to: z.array(headerAddress), cc: z.array(headerAddress).optional(), bcc: z.array(headerAddress).optional() }).passthrough();
 const addressSet = (rows: { email: string }[] | undefined) => [...new Set((rows ?? []).map(row => row.email.trim().toLowerCase()))].sort().join("\n");
 /** Mirrors V2's `crmHeadersMatch` (cases/threadless-transport.ts, not importable here: it imports this module and is bound to one recipient): the
- * headers HubSpot stores are compared by meaning. from, to and cc addresses lower-cased, to/cc order-insensitive, any other key HubSpot adds ignored. */
+ * headers HubSpot stores are compared by meaning. from, to, cc and bcc addresses lower-cased, to/cc/bcc order-insensitive (an absent cc or bcc is an
+ * empty one), any other key HubSpot adds ignored. */
 export function sameEmailHeaders(observed: string | null | undefined, expected: string) {
     const parse = (value: string) => { try { return emailHeaders.safeParse(JSON.parse(value)); } catch { return null; } };
     const a = observed ? parse(observed) : null, b = parse(expected);
     if (!a?.success || !b?.success) return false;
     return a.data.from.email.trim().toLowerCase() === b.data.from.email.trim().toLowerCase()
-        && addressSet(a.data.to) === addressSet(b.data.to) && addressSet(a.data.cc) === addressSet(b.data.cc);
+        && addressSet(a.data.to) === addressSet(b.data.to) && addressSet(a.data.cc) === addressSet(b.data.cc) && addressSet(a.data.bcc) === addressSet(b.data.bcc);
 }
-/** The receipt rule (flag on, our own receipt only): same direction, same trimmed subject, same instant (ISO or ms), headers equal by meaning, text
- * equal after normalizing line endings and whitespace OR still carrying our exact marker. Any other expected property stays strict. */
-function sameReceiptEmailProperties(actual: Record<string, string | null>, expected: Record<string, string>, marker: string) {
+/** The receipt rule (flag on, our own receipt only): same direction, same trimmed subject, same instant (ISO or ms), headers equal by meaning, the
+ * same text once formatting is normalized (line endings, whitespace): a missing or changed word is refused, our marker alone proves nothing about the
+ * body (Astra P1). Any other expected property stays strict. */
+function sameReceiptEmailProperties(actual: Record<string, string | null>, expected: Record<string, string>) {
     return Object.entries(expected).every(([k, v]) => {
         const observed = actual[k];
         if (k === "hs_timestamp") return Number.isFinite(Date.parse(v)) && emailInstant(observed) === Date.parse(v);
         if (k === "hs_email_subject") return typeof observed === "string" && observed.trim() === v.trim();
-        if (k === "hs_email_text") return typeof observed === "string" && (emailText(observed) === emailText(v) || observed.includes(`[Studio intake email: ${marker}]`));
+        if (k === "hs_email_text") return typeof observed === "string" && emailText(observed) === emailText(v);
         if (k === "hs_email_headers") return sameEmailHeaders(observed, v);
         return observed === v;
     });
@@ -244,9 +258,10 @@ export function createIntakeExecutorAdapters(options: {
     function emailPropertiesMatch(kind: string, row: ReturnType<typeof object>, expected: Record<string, string>, receiptMarker: string | null) {
         const strict = strictMismatches(row.properties, expected);
         const receipt = receiptMarker !== null && savIntakeEmailVerifyReceiptEnabled(env());
-        const ok = receipt ? !row.archived && sameReceiptEmailProperties(row.properties, expected, receiptMarker) : strict.length === 0;
+        const ok = receipt ? !row.archived && sameReceiptEmailProperties(row.properties, expected) : strict.length === 0;
         if (strict.length || !ok)
-            console.warn("sav_intake_effect_verify_mismatch", { kind, fields: [...strict, ...(receipt && row.archived ? ["archived"] : [])], rule: receipt ? "receipt" : "strict", confirmed: ok });
+            console.warn("sav_intake_effect_verify_mismatch", { kind, fields: [...strict, ...(receipt && row.archived ? ["archived"] : [])], rule: receipt ? "receipt" : "strict", confirmed: ok,
+                ...(strict.includes("hs_email_text") ? { textDiff: emailTextDiff(row.properties.hs_email_text, expected.hs_email_text ?? "") } : {}) });
         return ok;
     }
     const adapters: ExecutorAdapters = {
@@ -402,8 +417,9 @@ export function createIntakeExecutorAdapters(options: {
                 // The executor binds historical normalization to the confirmed
                 // create effect, never to arbitrary association properties.
                 const confirmedCreate = Boolean(intent.confirmedNoteCreate?.effectId && intent.confirmedNoteCreate.objectId === intent.objectId);
-                // 02/12: the object id is the receipt of the confirmed creation; it is OUR creation only when its expected text carries our marker.
-                const receiptMarker = type === "emails" && ack?.operatorCandidate !== true ? createdEmailMarker(intent.expectedProperties ?? {}) : null;
+                // 02/12 (Astra P2): the receipt rule only when the association carries the verified provenance of its creation (our POST's receipt).
+                const receiptMarker = type === "emails" && ack?.operatorCandidate !== true && intent.createdEmailReceipt?.objectId === intent.objectId
+                    ? createdEmailMarker(intent.expectedProperties ?? {}) : null;
                 const ok = row.id === intent.objectId && (type !== "notes" || !ack?.id || ack.id === intent.objectId) && (type === "notes"
                     ? sameNoteProperties(row.properties, intent.expectedProperties ?? {}, confirmedCreate, normalizedCaseNote(intent))
                     : emailPropertiesMatch(intent.kind, row, intent.expectedProperties ?? {}, receiptMarker)) && await association(type, id(intent.objectId), "tickets", id(intent.ticketId), signal);

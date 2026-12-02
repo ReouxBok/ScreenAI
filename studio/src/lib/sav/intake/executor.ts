@@ -15,13 +15,13 @@ import { assertSavOutboundRecipientAllowed } from "../policy";
 import { intakeExecutionConfig, readIntakeExecutionAuthority } from "./execution-policy";
 import { assertSavAgentActionsAllowed, readSavAgentPause, savAgentPauseCode, SAV_AGENT_PAUSE_CODES } from "./agent-pause";
 import { savIntakeRuntimeConfig, intakeRuntimeHash, type IntakeRuntimeConfig } from "./runtime-contract";
-import { createIntakeExecutorAdapters, renderIntakeNote } from "./execution-adapters";
+import { createIntakeExecutorAdapters, renderIntakeNote, savIntakeEmailVerifyReceiptEnabled } from "./execution-adapters";
 import { intakeTicketDescription, intakeUnreadAttachmentNotice } from "./ticket-description";
 import { savEffectiveReceivedAt } from "../message-order";
 import { assertOriginalExecutionCrm, assertExecutionCrmUnchanged, IntakeCrmDeltaError, publicIntakeCrmDelta } from "./execution-context";
 import { publicCrmRecheck } from "./execution-diagnostic";
 import { crmRecheckDecision } from "./crm-recheck";
-import { crmRecheckDueSql, admitIntakeExecution, claimExecutionOrBlock, claimEffectRecovery, withEffectRecoveryLease, releaseEffectRecovery, activeExecutionEffects, adoptCurrentExecutionVersion, rejectUndispatchedSenderFallback, assertExecutionLocal, saveExecutionPayload, expandExecutionScope, getExecutionEffects, ensureExecutionEffect, markEffectDispatched, refreshCreationHistory, withdrawUndispatchedEffect, withdrawCreationOwner, recordEffectAck, confirmExecutionEffect, deferExecutionEffect, endExecutionPass, identityEpisodeEffect, finishExecution, executionJournal, releaseRecoveredExecutionScope, occupationSchemaInstalled, type ExecutionLease, type ExecutionTx } from "./execution-store";
+import { crmRecheckDueSql, admitIntakeExecution, claimExecutionOrBlock, claimEffectRecovery, withEffectRecoveryLease, releaseEffectRecovery, activeExecutionEffects, adoptCurrentExecutionVersion, rejectUndispatchedSenderFallback, assertExecutionLocal, saveExecutionPayload, expandExecutionScope, getExecutionEffects, ensureExecutionEffect, markEffectDispatched, refreshCreationHistory, withdrawUndispatchedEffect, withdrawCreationOwner, recordEffectAck, verificationIntent, confirmExecutionEffect, deferExecutionEffect, endExecutionPass, identityEpisodeEffect, finishExecution, executionJournal, releaseRecoveredExecutionScope, occupationSchemaInstalled, type ExecutionLease, type ExecutionTx } from "./execution-store";
 import type { Effect, EffectIntent, EffectAck, ExecutorAdapters, ExecutionOptions, ExecutionPayload, EffectKind } from "./execution-types";
 const fault = (code: string): never => { throw Error(`SAV_INTAKE_EXECUTION_${code}`); };
 const retrySenderIntent = Symbol("retrySenderIntent");
@@ -489,7 +489,7 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
                 const observed = current;
                 current = undefined;
                 let outcome: VerificationOutcome;
-                try { outcome = { proof: await options.adapters.verify(effectIntent(observed), ack(observed), observed.dispatchedAt!, AbortSignal.timeout(15000)) }; }
+                try { outcome = { proof: await options.adapters.verify(await verificationIntent(observed, savIntakeEmailVerifyReceiptEnabled(options.env())), ack(observed), observed.dispatchedAt!, AbortSignal.timeout(15000)) }; }
                 catch { outcome = { error: "SAV_INTAKE_EXECUTION_RECONCILIATION_UNAVAILABLE" }; }
                 const settled = await driver.applyVerification(lease, observed, outcome);
                 if (settled === "stale")
@@ -506,7 +506,7 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
                 await driver.live(lease, options);
                 continue;
             }
-            const proof = await options.adapters.verify(effectIntent(current), ack(current), current.dispatchedAt!, AbortSignal.timeout(15000));
+            const proof = await options.adapters.verify(await verificationIntent(current, savIntakeEmailVerifyReceiptEnabled(options.env())), ack(current), current.dispatchedAt!, AbortSignal.timeout(15000));
             if (!proof.confirmed || !proof.attributed) {
                 await deferExecutionEffect(current, "SAV_INTAKE_EXECUTION_RECONCILIATION_REQUIRED");
                 await driver.end(lease, "uncertain", "SAV_INTAKE_EXECUTION_RECONCILIATION_REQUIRED");
@@ -564,7 +564,7 @@ export async function reconcileIntakeEffectsReadOnly(executionId: string, adapte
             let proof: Awaited<ReturnType<ExecutorAdapters["verify"]>> | undefined;
             let reason = "SAV_INTAKE_EXECUTION_RECONCILIATION_REQUIRED";
             try {
-                proof = await adapters.verify(effectIntent(effect), ack(effect), effect.dispatchedAt!, AbortSignal.timeout(Math.max(1, Math.min(15000, deadlineMs - Date.now()))));
+                proof = await adapters.verify(await verificationIntent(effect, savIntakeEmailVerifyReceiptEnabled(process.env)), ack(effect), effect.dispatchedAt!, AbortSignal.timeout(Math.max(1, Math.min(15000, deadlineMs - Date.now()))));
             } catch { reason = "SAV_INTAKE_EXECUTION_RECONCILIATION_UNAVAILABLE"; }
             // The provider read may outlive its lease or another owner may win.
             // Such a stale read cannot confirm, defer, or consume a retry.

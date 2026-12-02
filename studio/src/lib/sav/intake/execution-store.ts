@@ -381,6 +381,31 @@ export async function activeExecutionEffects(id: string, tx: Pick<ReturnType<typ
     return forUpdate ? effects.for("update") : effects;
 }
 export async function getExecutionEffects(id: string) { return activeExecutionEffects(id); }
+/** 02/12 (Astra P2): the provenance an email association may use for the receipt rule (SAV_INTAKE_EMAIL_VERIFY_RECEIPT). Proven only when the
+ * confirmed email_create was OUR POST (no pre-existing object id, our 64-hex marker appended to its text) AND its confirmed id is the very ACK our
+ * dispatch recorded (journal `ack`, written only by recordEffectAck after the provider answered). A creation confirmed after a lost receipt (marker
+ * search) or from an operator candidate has no such journal entry: null, so its association stays strict. Read only. */
+export async function createdEmailReceiptOf(creation: Effect, tx: ExecutionTx | ReturnType<typeof requireDb> = requireDb()) {
+    if (creation.kind !== "email_create" || creation.state !== "confirmed" || !creation.ackCiphertext) return null;
+    const intent = decryptSavPayload<EffectIntent>(creation.intentCiphertext), confirmedId = decryptSavPayload<EffectAck>(creation.ackCiphertext).id;
+    if (intent.kind !== "email_create" || intent.objectId || !intent.marker || !/^[a-f0-9]{64}$/.test(intent.marker) || !confirmedId || !/^\d{1,30}$/.test(confirmedId)
+        || !intent.properties?.hs_email_text?.endsWith(`\n\n[Studio intake email: ${intent.marker}]`)) return null;
+    const journal = await tx.select().from(savIntakeEffectJournal).where(and(eq(savIntakeEffectJournal.effectId, creation.id), eq(savIntakeEffectJournal.kind, "ack")));
+    const receipts = journal.map(row => decryptSavPayload<{ ack?: EffectAck }>(row.payloadCiphertext).ack);
+    return receipts.some(ack => ack?.id === confirmedId && ack.operatorCandidate !== true) ? { effectId: creation.id, objectId: confirmedId } : null;
+}
+/** 02/12: the intent handed to the read-only verification. Flag off, or any kind but email_associate: the stored intent, no extra read (unchanged).
+ * Flag on: an email association also carries the receipt provenance of its unique confirmed creation in the same execution, when proven. The stored
+ * intent (and its hash) never changes, so associations planned before the flag are covered as well. */
+export async function verificationIntent(effect: Effect, receiptRule: boolean, tx: ExecutionTx | ReturnType<typeof requireDb> = requireDb()): Promise<EffectIntent> {
+    const intent = decryptSavPayload<EffectIntent>(effect.intentCiphertext);
+    if (!receiptRule || effect.kind !== "email_associate" || intent.kind !== "email_associate" || !intent.objectId) return intent;
+    const creations = (await tx.select().from(savIntakeEffects).where(and(eq(savIntakeEffects.executionId, effect.executionId), eq(savIntakeEffects.kind, "email_create"),
+        eq(savIntakeEffects.state, "confirmed")))).filter(row => decryptSavPayload<EffectIntent>(row.intentCiphertext).sourceMessageId === intent.sourceMessageId);
+    if (creations.length !== 1) return intent;
+    const receipt = await createdEmailReceiptOf(creations[0], tx);
+    return receipt?.objectId === intent.objectId ? { ...intent, createdEmailReceipt: receipt } : intent;
+}
 const ticketEffectKinds = ["ticket_create", "note_create", "note_associate", "email_create", "email_associate", "stage_new"];
 function neverDispatchedTicketEffect(effect: Effect) {
     return ticketEffectKinds.includes(effect.kind) && effect.state === "planned" && !effect.dispatchedAt && !effect.dispatchToken

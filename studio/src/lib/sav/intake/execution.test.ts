@@ -310,6 +310,7 @@ it("02/12 recovery: an email stuck at 5 verifications after HubSpot rewrote its 
     // Production state: five verifications already spent. The worker and the read-only recovery leave it alone, flag on or off.
     await f.db.update(savIntakeEffects).set({ reconcileAttempts: 5, nextReconcileAt: null }).where(eq(savIntakeEffects.id, stuck.id));
     environment.SAV_INTAKE_EMAIL_VERIFY_RECEIPT = "on";
+    vi.stubEnv("SAV_INTAKE_EMAIL_VERIFY_RECEIPT", "on");
     expect(await pendingIntakeEffectRecoveries()).toHaveLength(0);
     await reconcileIntakeExecutor({ env: () => environment, adapters: options.adapters });
     expect((await getExecutionEffects(row.id)).find(e => e.id === stuck.id)).toMatchObject({ state: "uncertain", reconcileAttempts: 5 });
@@ -324,6 +325,30 @@ it("02/12 recovery: an email stuck at 5 verifications after HubSpot rewrote its 
     expect((await getExecutionEffects(row.id)).every(e => e.state === "confirmed")).toBe(true);
     expect(p.calls.filter(c => c.method === "POST" && c.path === "/crm/v3/objects/emails")).toHaveLength(1);
     expect(p.calls.filter(c => c.method === "PUT" && c.path.includes("/objects/emails/"))).toHaveLength(1);
+});
+it("02/12 (Astra P2): a creation confirmed strictly after a lost receipt gives its association no tolerance, flag on", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => { });
+    environment.SAV_INTAKE_EMAIL_VERIFY_RECEIPT = "on";
+    vi.stubEnv("SAV_INTAKE_EMAIL_VERIFY_RECEIPT", "on");
+    const row = await admission(), dispatch = options.adapters.dispatch;
+    // The POST succeeds but its receipt is lost: the creation is found and confirmed by the marker search, strictly.
+    options.adapters.dispatch = async (intent, signal) => {
+        const ack = await dispatch(intent, signal);
+        if (intent.kind === "email_create") throw Error("LOST_ACK");
+        return ack;
+    };
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "uncertain" });
+    options.adapters.dispatch = dispatch;
+    await f.db.update(savIntakeEffects).set({ nextReconcileAt: null }).where(eq(savIntakeEffects.executionId, row.id));
+    await reconcileIntakeEffectsReadOnly(row.id, options.adapters);
+    const creation = (await getExecutionEffects(row.id)).find(e => e.kind === "email_create")!;
+    expect(creation.state).toBe("confirmed");
+    // HubSpot then rewrites the stored headers: the association is checked strictly and stays unproven.
+    const emailId = decryptSavPayload<EffectAck>(creation.ackCiphertext!).id!;
+    p.objects.emails[emailId].properties.hs_email_headers = JSON.stringify({ to: [{ email: "SUPPORT@example.invalid" }], from: { email: "Customer@Example.invalid" } });
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "uncertain" });
+    expect((await getExecutionEffects(row.id)).find(e => e.kind === "email_associate")?.state).not.toBe("confirmed");
+    expect(p.calls.filter(c => c.method === "POST" && c.path === "/crm/v3/objects/emails")).toHaveLength(1);
 });
 it("02/12 recovery, flag off: reconcile_effect keeps refusing the rewritten email (today's behaviour)", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => { });
