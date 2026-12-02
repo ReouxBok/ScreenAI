@@ -50,6 +50,44 @@ const normalizedCaseNote = (intent: EffectIntent) => intent.ticketAssociation ==
     || hiddenMarkerNoteKey(intent.key) || /^note-association:[^:]+:(?:reply|closed|handoff)-summary\./.test(intent.key);
 const ownerHistorySchema = z.object({ propertiesWithHistory: z.object({ hubspot_owner_id: z.array(z.object({ value: z.string().nullable().optional(), timestamp: z.string() }).passthrough()).min(1) }).passthrough() }).passthrough();
 const sameProperties = (actual: Record<string, string | null>, expected: Record<string, string>) => Object.entries(expected).every(([k, v]) => k === "hs_timestamp" ? Date.parse(actual[k] ?? "") === Date.parse(v) : actual[k] === v);
+/** 02/12: names (never values) of the expected properties the strict rule above refuses, for the always-on mismatch log. */
+const strictMismatches = (actual: Record<string, string | null>, expected: Record<string, string>) =>
+    Object.entries(expected).filter(([k, v]) => !sameProperties(actual, { [k]: v })).map(([k]) => k);
+/** 02/12: `SAV_INTAKE_EMAIL_VERIFY_RECEIPT=on` lets a V1 CRM email proven by OUR OWN creation receipt (the id HubSpot returned to our POST, whose
+ * text carries our marker) be confirmed despite HubSpot's normalization of the stored properties. Off (default): the strict rule, unchanged. */
+export const savIntakeEmailVerifyReceiptEnabled = (env: Record<string, string | undefined>) => env.SAV_INTAKE_EMAIL_VERIFY_RECEIPT === "on";
+const EMAIL_MARKER_SUFFIX = /\n\n\[Studio intake email: ([a-f0-9]{64})\]$/;
+/** The marker our own POST appended to the email text (executor: `${text}\n\n[Studio intake email: <marker>]`); null for an email we did not create. */
+const createdEmailMarker = (expected: Record<string, string>, marker?: string) => {
+    const found = expected.hs_email_text?.match(EMAIL_MARKER_SUFFIX)?.[1];
+    return found && (marker === undefined || found === marker) ? found : null;
+};
+const emailInstant = (value: string | null | undefined) => typeof value === "string" && /^\d{1,15}$/.test(value) ? Number(value) : Date.parse(value ?? "");
+const emailText = (value: string) => value.replace(/\r\n?/g, "\n").replace(/\s+/g, " ").trim();
+const headerAddress = z.object({ email: z.string() }).passthrough();
+const emailHeaders = z.object({ from: headerAddress, to: z.array(headerAddress), cc: z.array(headerAddress).optional() }).passthrough();
+const addressSet = (rows: { email: string }[] | undefined) => [...new Set((rows ?? []).map(row => row.email.trim().toLowerCase()))].sort().join("\n");
+/** Mirrors V2's `crmHeadersMatch` (cases/threadless-transport.ts, not importable here: it imports this module and is bound to one recipient): the
+ * headers HubSpot stores are compared by meaning. from, to and cc addresses lower-cased, to/cc order-insensitive, any other key HubSpot adds ignored. */
+export function sameEmailHeaders(observed: string | null | undefined, expected: string) {
+    const parse = (value: string) => { try { return emailHeaders.safeParse(JSON.parse(value)); } catch { return null; } };
+    const a = observed ? parse(observed) : null, b = parse(expected);
+    if (!a?.success || !b?.success) return false;
+    return a.data.from.email.trim().toLowerCase() === b.data.from.email.trim().toLowerCase()
+        && addressSet(a.data.to) === addressSet(b.data.to) && addressSet(a.data.cc) === addressSet(b.data.cc);
+}
+/** The receipt rule (flag on, our own receipt only): same direction, same trimmed subject, same instant (ISO or ms), headers equal by meaning, text
+ * equal after normalizing line endings and whitespace OR still carrying our exact marker. Any other expected property stays strict. */
+function sameReceiptEmailProperties(actual: Record<string, string | null>, expected: Record<string, string>, marker: string) {
+    return Object.entries(expected).every(([k, v]) => {
+        const observed = actual[k];
+        if (k === "hs_timestamp") return Number.isFinite(Date.parse(v)) && emailInstant(observed) === Date.parse(v);
+        if (k === "hs_email_subject") return typeof observed === "string" && observed.trim() === v.trim();
+        if (k === "hs_email_text") return typeof observed === "string" && (emailText(observed) === emailText(v) || observed.includes(`[Studio intake email: ${marker}]`));
+        if (k === "hs_email_headers") return sameEmailHeaders(observed, v);
+        return observed === v;
+    });
+}
 // HubSpot removes this exact historical comment and may append one LF. Do
 // not strip arbitrary HTML or infer ownership from matching business text.
 // 18/11 (SAV-93): `normalized` (a V2 case note anchored by its creation ACK) compares the text a person reads, not the bytes HubSpot stored.
@@ -200,6 +238,16 @@ export function createIntakeExecutorAdapters(options: {
             matches.push({ id: parsed.gmailMessageId, threadId: parsed.gmailThreadId, ...(intent.kind === "reply_send" ? { sentAt: new Date(sentAt).toISOString() } : {}) });
         }
         return matches.length === 1 ? matches[0] : null;
+    }
+    /** A V1 CRM email's stored properties against the expected ones. `receiptMarker` is set only for an email proven by our own creation receipt; the
+     * receipt rule applies to it only with the flag on. Every refusal (and every strict refusal the receipt rule accepts) logs the property NAMES only. */
+    function emailPropertiesMatch(kind: string, row: ReturnType<typeof object>, expected: Record<string, string>, receiptMarker: string | null) {
+        const strict = strictMismatches(row.properties, expected);
+        const receipt = receiptMarker !== null && savIntakeEmailVerifyReceiptEnabled(env());
+        const ok = receipt ? !row.archived && sameReceiptEmailProperties(row.properties, expected, receiptMarker) : strict.length === 0;
+        if (strict.length || !ok)
+            console.warn("sav_intake_effect_verify_mismatch", { kind, fields: [...strict, ...(receipt && row.archived ? ["archived"] : [])], rule: receipt ? "receipt" : "strict", confirmed: ok });
+        return ok;
     }
     const adapters: ExecutorAdapters = {
         async verifySenderFallback(ticketId, marker, receivedAt, signal) {
@@ -354,12 +402,16 @@ export function createIntakeExecutorAdapters(options: {
                 // The executor binds historical normalization to the confirmed
                 // create effect, never to arbitrary association properties.
                 const confirmedCreate = Boolean(intent.confirmedNoteCreate?.effectId && intent.confirmedNoteCreate.objectId === intent.objectId);
+                // 02/12: the object id is the receipt of the confirmed creation; it is OUR creation only when its expected text carries our marker.
+                const receiptMarker = type === "emails" && ack?.operatorCandidate !== true ? createdEmailMarker(intent.expectedProperties ?? {}) : null;
                 const ok = row.id === intent.objectId && (type !== "notes" || !ack?.id || ack.id === intent.objectId) && (type === "notes"
                     ? sameNoteProperties(row.properties, intent.expectedProperties ?? {}, confirmedCreate, normalizedCaseNote(intent))
-                    : sameProperties(row.properties, intent.expectedProperties ?? {})) && await association(type, id(intent.objectId), "tickets", id(intent.ticketId), signal);
+                    : emailPropertiesMatch(intent.kind, row, intent.expectedProperties ?? {}, receiptMarker)) && await association(type, id(intent.objectId), "tickets", id(intent.ticketId), signal);
                 const p = row.properties, text = type === "notes" ? p.hs_note_body : JSON.stringify({
                     from: p.hs_email_from_email, to: p.hs_email_to_email, direction: p.hs_email_direction, subject: p.hs_email_subject, body: p.hs_email_text
                 });
+                // A timestamp HubSpot returns in ms is read as such only under the receipt rule (off: unchanged).
+                const observedAt = receiptMarker !== null && savIntakeEmailVerifyReceiptEnabled(env()) ? emailInstant(p.hs_timestamp) : p.hs_timestamp;
                 if (!p.hs_timestamp || !text)
                     return {
                         confirmed: false, attributed: false
@@ -368,7 +420,7 @@ export function createIntakeExecutorAdapters(options: {
                     confirmed: ok, attributed: ok, ack: {
                         id: intent.objectId
                     }, observedHistory: {
-                        id: `${type}:${row.id}`, kind: type === "notes" ? "note" : "email", at: new Date(p.hs_timestamp).toISOString(), text
+                        id: `${type}:${row.id}`, kind: type === "notes" ? "note" : "email", at: new Date(observedAt ?? "").toISOString(), text
                     }
                 };
             }
@@ -419,9 +471,11 @@ export function createIntakeExecutorAdapters(options: {
             // The owner a creation carried is proven apart (review F3): today's owner may be a person who took the ticket since.
             const createdOwner = type === "tickets" ? intent.properties?.hubspot_owner_id ?? null : null;
             const expected = createdOwner ? Object.fromEntries(Object.entries(intent.properties ?? {}).filter(([key]) => key !== "hubspot_owner_id")) : intent.properties ?? {};
+            // 02/12: only the id HubSpot returned to OUR POST (a provider receipt, no pre-existing object id, our marker in the text) may use the receipt rule.
+            const receiptMarker = type === "emails" && ack?.id === candidate && ack.operatorCandidate !== true && !intent.objectId ? createdEmailMarker(expected, intent.marker) : null;
             let ok = row.id === candidate && validNoteIntent && (type === "notes"
                 ? sameNoteProperties(row.properties, intent.properties ?? {}, Boolean(ack?.id === candidate && ack.operatorCandidate !== true), normalizedCaseNote(intent))
-                : sameProperties(row.properties, expected));
+                : type === "emails" ? emailPropertiesMatch(intent.kind, row, expected, receiptMarker) : sameProperties(row.properties, expected));
             if (!ack && !intent.objectId && (!intent.marker || !Object.values(row.properties).some(v => v?.includes(intent.marker!))))
                 ok = false;
             // 18/11 (SAV-93): a note created on its ticket is proven WITH that association (read back), never as a note alone.
