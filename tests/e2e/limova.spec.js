@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { test, expect, LIMOVA_PRODUCT_IN_BUILD } from './fixtures.js';
+import { test, expect, LIMOVA_PAIRING_IN_BUILD, LIMOVA_PRODUCT_IN_BUILD } from './fixtures.js';
 import { AGENT_CURSOR_TIMING } from '../../src/team/agent-cursor.js';
 import { VERIFY_MAX_MS } from '../../src/team/browser-engine.js';
 
@@ -242,7 +242,7 @@ async function enginePage(context, extensionId) {
 }
 
 test.describe('« Limova » left out of the shipped build', () => {
-  test.skip(LIMOVA_PRODUCT_IN_BUILD, 'This build ships the « Limova » product.');
+  test.skip(LIMOVA_PRODUCT_IN_BUILD || LIMOVA_PAIRING_IN_BUILD, 'This build ships a Limova connection.');
 
   test('Charly’s side panel neither loads nor shows the Limova menu entry, and the manifest is Charly’s', async ({ context, extensionId, serviceWorker }) => {
     const panel = await context.newPage();

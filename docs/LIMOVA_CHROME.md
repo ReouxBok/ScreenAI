@@ -9,11 +9,14 @@ Le produit n’existe que dans les versions de test, jamais publiées :
 | Commande | Produit | Environnement |
 | --- | --- | --- |
 | `bash scripts/build-extension.sh` | non (version du Store) | — |
+| `LIMOVA_PRODUCT=pairing bash scripts/build-extension.sh` | association seule | `new.limova.ai`, `api.new.limova.ai` |
 | `LIMOVA_PRODUCT=on bash scripts/build-extension.sh` | oui | production (tests de bout en bout) |
 | `LIMOVA_ENV=staging bash scripts/build-extension.sh` | oui | `staging.new.limova.ai`, `api.staging.new.limova.ai` |
 | `LIMOVA_ENV=local bash scripts/build-extension.sh` | oui | site `localhost:3010`, api `localhost:3033` |
 
-Une version de test réécrit `src/team/build-config.js` dans `build/` seulement, étend le manifeste (`scripts/limova-manifest.mjs` : `tabGroups`, `alarms`, `downloads`, `debugger`, Chrome 116, API Limova dans `connect-src`, page de retour d’appairage accessible depuis le site Limova) et range son archive dans `dist/local-DO-NOT-PUBLISH/`. La version du Store garde le manifeste de Charly et son panneau ne charge pas `limova-entry.js`. `scripts/validate-package.mjs` vérifie les deux formes et refuse une version de test sans `--test-build` ou `--local`.
+Le candidat d’association affiche « Connecter Limova à Chrome » dans le panneau, avant et après la connexion à Charly. Il conserve les permissions de Charly et ajoute le retour PKCE et les appels HTTPS d’appairage à Limova. Chrome peut être associé dans les réglages Limova. Le candidat ne charge aucun moteur de contrôle et n’ouvre aucune connexion WebSocket pour Limova. Son archive reste dans `dist/local-DO-NOT-PUBLISH/` et s’installe uniquement via « Charger l’extension non empaquetée ».
+
+Une version de test avec le moteur réécrit `src/team/build-config.js` dans `build/` seulement, étend le manifeste (`scripts/limova-manifest.mjs` : `tabGroups`, `alarms`, `downloads`, `debugger`, Chrome 116, API Limova dans `connect-src`, page de retour d’appairage accessible depuis le site Limova) et range son archive dans `dist/local-DO-NOT-PUBLISH/`. La version du Store garde le manifeste de Charly et son panneau ne charge pas `limova-entry.js`. `scripts/validate-package.mjs` vérifie les deux formes et refuse une version de test sans `--test-build` ou `--local`.
 
 ## Fichiers (`src/team/`)
 

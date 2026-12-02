@@ -10,14 +10,17 @@ const extensionPath = process.env.EXTENSION_PATH
 
 // DEL-2348: whether the build under test ships the « Limova » product (LIMOVA_PRODUCT=on).
 // The e2e script runs the suite on the shipped build (off), then on a build with it.
-export const LIMOVA_PRODUCT_IN_BUILD = /limovaProduct:\s*true/.test(
-  fs.readFileSync(path.join(extensionPath, 'src/team/build-config.js'), 'utf8')
-);
+const buildConfig = fs.readFileSync(path.join(extensionPath, 'src/team/build-config.js'), 'utf8');
+export const LIMOVA_PRODUCT_IN_BUILD = /limovaProduct:\s*true/.test(buildConfig);
+export const LIMOVA_PAIRING_IN_BUILD = /pairingOnly:\s*true/.test(buildConfig);
 
 // DEL-2348: test runs must never reach the Limova api: a paired test connection would open
 // a real socket with a fake token. Playwright cannot route a service worker's WebSocket,
 // so the api hosts do not resolve; pages still get them through `context.route`.
 export const NO_LIMOVA_API = '--host-resolver-rules=MAP api.new.limova.ai ~NOTFOUND, MAP api.staging.new.limova.ai ~NOTFOUND';
+const offlineLimovaHosts = LIMOVA_PAIRING_IN_BUILD
+  ? `${NO_LIMOVA_API}, MAP new.limova.ai ~NOTFOUND, MAP staging.new.limova.ai ~NOTFOUND`
+  : NO_LIMOVA_API;
 
 // Test runs must never reach the production usage analytics.
 async function blockUsageAnalytics(context) {
@@ -46,7 +49,7 @@ export const test = base.extend({
         '--enable-unsafe-extension-debugging',
         '--use-fake-device-for-media-stream',
         '--no-sandbox',
-        NO_LIMOVA_API
+        offlineLimovaHosts
       ]
     });
     await blockUsageAnalytics(context);
@@ -76,7 +79,7 @@ export const test = base.extend({
         '--use-fake-device-for-media-stream',
         '--use-fake-ui-for-media-stream',
         '--no-sandbox',
-        NO_LIMOVA_API
+        offlineLimovaHosts
       ]
     });
     await blockUsageAnalytics(context);

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  LIMOVA_CONNECT, LIMOVA_MINIMUM_CHROME, LIMOVA_PERMISSIONS, LIMOVA_SITES, LOCAL_CONNECT, LOCAL_SITE, PAIR_CALLBACK
+  CORE_PAIRING_API, CORE_PAIRING_SITE, LIMOVA_CONNECT, LIMOVA_MINIMUM_CHROME, LIMOVA_PERMISSIONS, LIMOVA_SITES, LOCAL_CONNECT, LOCAL_SITE, PAIR_CALLBACK
 } from './limova-manifest-shape.mjs';
 
 const target = path.resolve(process.argv[2] || process.cwd());
@@ -9,6 +9,7 @@ const target = path.resolve(process.argv[2] || process.cwd());
 // product (`--test-build` or `--local`) is valid only when the caller says so explicitly,
 // so a package is never approved for the store because of its own build-config.js.
 const explicitLocal = process.argv.includes('--local');
+const explicitPairing = process.argv.includes('--pairing-only');
 const explicitTestBuild = explicitLocal || process.argv.includes('--test-build');
 const manifestPath = path.join(target, 'manifest.json');
 const failures = [];
@@ -43,6 +44,13 @@ try {
 const buildConfig = fs.readFileSync(path.join(target, 'src/team/build-config.js'), 'utf8');
 const localBuild = /allowLocal:\s*true/.test(buildConfig);
 const limovaBuild = /limovaProduct:\s*true/.test(buildConfig);
+const pairingBuild = /pairingOnly:\s*true/.test(buildConfig);
+if (pairingBuild !== explicitPairing) {
+  failures.push('The pairing-only candidate must be explicitly validated with --pairing-only');
+}
+if (pairingBuild && (limovaBuild || localBuild || explicitTestBuild || !/defaultEnvironment:\s*'production'/.test(buildConfig))) {
+  failures.push('The pairing-only build must use Core production without the browser engine');
+}
 if (localBuild && !explicitLocal) failures.push('A local build (allowLocal: true) is valid only with --local: it must never be published');
 if (limovaBuild && !explicitTestBuild) {
   failures.push('A build with the Limova product is valid only with --test-build or --local: it must never be published');
@@ -103,11 +111,11 @@ const connectDirectives = extensionCsp.split(';')
 const connectSrc = connectDirectives[0]?.slice(1).sort() || [];
 const expectedConnect = [
   ...storeConnect,
-  ...(limovaBuild ? LIMOVA_CONNECT : []),
+  ...(pairingBuild ? [CORE_PAIRING_API] : limovaBuild ? LIMOVA_CONNECT : []),
   ...(localBuild ? LOCAL_CONNECT : [])
 ].sort();
 if (connectDirectives.length !== 1 || JSON.stringify(connectSrc) !== JSON.stringify(expectedConnect)) {
-  failures.push(limovaBuild
+  failures.push(limovaBuild || pairingBuild
     ? 'CSP must allow exactly the Limova api and the Store connections'
     : 'A build without the Limova product must not reach the Limova api and must use the exact Store connections');
 }
@@ -116,11 +124,12 @@ if (!localBuild) {
   const localMention = LOCAL_MENTION_PATTERN.exec(JSON.stringify(manifest));
   if (localMention) failures.push(`A published build must never reference a local host (${localMention[0]})`);
 }
-const expectedAccessible = JSON.stringify(limovaBuild
-  ? [{ resources: [PAIR_CALLBACK], matches: [...LIMOVA_SITES, ...(localBuild ? [LOCAL_SITE] : [])] }]
+const pairingSites = pairingBuild ? [CORE_PAIRING_SITE] : [...LIMOVA_SITES, ...(localBuild ? [LOCAL_SITE] : [])];
+const expectedAccessible = JSON.stringify(limovaBuild || pairingBuild
+  ? [{ resources: [PAIR_CALLBACK], matches: pairingSites }]
   : []);
 if (JSON.stringify(manifest.web_accessible_resources || []) !== expectedAccessible) {
-  failures.push(limovaBuild
+  failures.push(limovaBuild || pairingBuild
     ? 'web_accessible_resources must expose only src/team/pair-callback.html to the Limova site'
     : 'A build without the Limova product exposes no web-accessible resource');
 }
@@ -131,6 +140,21 @@ for (const script of ['voice.js', 'voice-openai.js', 'voice-thread.js']) {
 // DEL-2348: a build without the « Limova » product never loads its menu entry.
 if (!limovaBuild && sidebarHtml.includes('limova-entry.js')) {
   failures.push('A build without the Limova product must not load src/team/limova-entry.js');
+}
+if (sidebarHtml.includes('pairing-entry.js') !== pairingBuild) {
+  failures.push('The direct Core pairing entry must be loaded only in the pairing-only build');
+}
+if (pairingBuild) {
+  const expectedFiles = [
+    'build-config.js', 'connections.js', 'pair-callback.html', 'pair-callback.js',
+    'pairing-entry.js', 'pairing.js', 'product-api.js', 'products.js', 'team-pages.css', 'team-service.js'
+  ];
+  if (JSON.stringify(fs.readdirSync(path.join(target, 'src/team')).sort()) !== JSON.stringify(expectedFiles)) {
+    failures.push('The pairing-only package must omit the browser engine and its controls');
+  }
+  if (/id="limova(?:Banner|ConnectBtn|ReconnectBtn|MenuDivider)"/.test(sidebarHtml)) {
+    failures.push('The pairing-only panel must omit browser controls and the test menu');
+  }
 }
 
 

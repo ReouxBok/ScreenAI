@@ -20,7 +20,7 @@
 
 import { DeviceSocket } from './device-socket.js';
 import { createConnectionStore, fetchDeviceOwner, revokeConnection } from './connections.js';
-import { createPairing } from './pairing.js';
+import { createPairing, pairingFailure } from './pairing.js';
 import { createBrowserEngine } from './browser-engine.js';
 import { createTeamController } from './team-controller.js';
 import { getEnvironment, getProduct, isProductInBuild, listProducts } from './products.js';
@@ -28,6 +28,8 @@ import { socketUrl } from './product-api.js';
 import { DEVELOPER_TOGGLE_KEY, TEAM_BUILD } from './build-config.js';
 import { APPROVAL_PAGE, APPROVALS_CAPABILITY, createApprovalManager } from './approvals.js';
 import { createSiteGrants } from './site-grants.js';
+
+export { APPROVAL_PAGE };
 
 export const RECONNECT_ALARM = 'limova-team-reconnect';
 const HOLDS_SESSION_KEY = 'limova_socket_holds_v1';
@@ -42,22 +44,6 @@ const TEAM_MESSAGE_TYPES = Object.freeze([
 
 export function isTeamMessage(type) {
   return TEAM_MESSAGE_TYPES.includes(type);
-}
-
-const PAIRING_ERRORS = {
-  invalid_callback: 'Le lien de connexion est incomplet. Relance la connexion depuis le panneau Charly.',
-  no_pending_pairing: 'Aucune connexion n’est en cours dans ce navigateur, ou elle a expiré. Relance-la depuis le panneau Charly.',
-  state_mismatch: 'Ce lien de connexion ne correspond pas à la demande de ce navigateur. Relance la connexion depuis le panneau Charly.',
-  network: 'Impossible de joindre {product}. Vérifie ta connexion puis réessaie.',
-  disabled: 'La connexion de Chrome n’est pas encore ouverte pour ton espace {product}.',
-  rejected: '{product} a refusé ce code : il a peut-être expiré. Relance la connexion depuis le panneau Charly.',
-  invalid_response: 'Réponse inattendue de {product}. Réessaie dans un instant.'
-};
-
-// The message names the product being connected.
-function pairingMessage(code, productLabel) {
-  const text = PAIRING_ERRORS[code] || PAIRING_ERRORS.invalid_response;
-  return text.replace('{product}', productLabel || 'Limova');
 }
 
 export function createTeamService({
@@ -331,14 +317,14 @@ export function createTeamService({
       case 'TEAM_PAIR_CALLBACK': {
         // Only our own callback page may finish a pairing.
         if (typeof sender.url !== 'string' || !sender.url.startsWith(extensionPage('src/team/pair-callback.html'))) {
-          return { ok: false, error: 'invalid_callback', message: pairingMessage('invalid_callback') };
+          return pairingFailure('invalid_callback');
         }
         // The callback page names the product being connected and its group.
         const pending = getProduct((await pairing.readPending().catch(() => null))?.product);
         const pendingProduct = pending?.label || 'Limova';
         // A pairing left over from a build that shipped another product never connects here.
         if (pending && !isProductInBuild(pending, build)) {
-          return { ok: false, error: 'invalid_callback', message: pairingMessage('invalid_callback'), product: pendingProduct };
+          return { ...pairingFailure('invalid_callback', pendingProduct), product: pendingProduct };
         }
         try {
           const connection = await pairing.complete({ code: request.code, state: request.state });
@@ -348,8 +334,7 @@ export function createTeamService({
           const paired = getProduct(connection.product);
           return { ok: true, product: paired?.label || '', product_id: paired?.id || '', group: paired?.groupTitle || '' };
         } catch (error) {
-          const code = PAIRING_ERRORS[error?.code] ? error.code : 'invalid_response';
-          return { ok: false, error: code, message: pairingMessage(code, pendingProduct), product: pendingProduct };
+          return { ...pairingFailure(error?.code, pendingProduct), product: pendingProduct };
         }
       }
 

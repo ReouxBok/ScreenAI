@@ -42,9 +42,12 @@
   chrome.runtime.sendMessage({ type: 'TEAM_PAIR_CALLBACK', code, state }).then(response => {
     showProduct(response?.product || 'Limova');
     if (response?.ok) {
-      // The autonomy is the selector of the Limova app's chat.
-      show(true, `${response.product || 'Limova'} est connecté à ce navigateur`,
-        `Limova peut maintenant agir dans le groupe d’onglets « ${response.group || 'Limova'} », selon l’autonomie choisie dans l’app Limova. Cet onglet va se fermer.`);
+      if (response.pairingOnly) {
+        show(true, 'Chrome est associé à Limova', 'Ce navigateur est associé à ton espace Limova. Cet onglet va se fermer.');
+      } else {
+        show(true, `${response.product || 'Limova'} est connecté à ce navigateur`,
+          `Limova peut maintenant agir dans le groupe d’onglets « ${response.group || 'Limova'} », selon l’autonomie choisie dans l’app Limova. Cet onglet va se fermer.`);
+      }
       setTimeout(closeTab, 6000);
     } else {
       show(false, 'La connexion n’a pas abouti', response?.message || 'Relance la connexion depuis le panneau Charly.');

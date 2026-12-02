@@ -4,6 +4,7 @@
 #
 # DEL-2348: the « Limova » product (the Limova app's agent driving Chrome) ships only in
 # test builds, never published:
+#   LIMOVA_PRODUCT=pairing bash scripts/build-extension.sh  Core production pairing only
 #   LIMOVA_PRODUCT=on bash scripts/build-extension.sh    product on, Limova production
 #   LIMOVA_ENV=staging bash scripts/build-extension.sh   product on, Limova staging
 #   LIMOVA_ENV=local bash scripts/build-extension.sh     product on, api localhost:3033,
@@ -23,17 +24,23 @@ DIST_DIR="$ROOT_DIR/dist"
 VERSION="$(node -p "JSON.parse(require('fs').readFileSync('$ROOT_DIR/manifest.json','utf8')).version")"
 LIMOVA_ENV="${LIMOVA_ENV:-production}"
 LIMOVA_PRODUCT="${LIMOVA_PRODUCT:-off}"
+if [ "$LIMOVA_PRODUCT" = "pairing" ] && [ "$LIMOVA_ENV" != "production" ]; then
+  echo "ERROR: the pairing-only build uses Core production"; exit 1
+fi
 case "$LIMOVA_ENV" in
   production) ;;
   staging|local) LIMOVA_PRODUCT=on ;;
   *) echo "ERROR: LIMOVA_ENV must be production, staging or local"; exit 1 ;;
 esac
-case "$LIMOVA_PRODUCT" in on|off) ;; *) echo "ERROR: LIMOVA_PRODUCT must be on or off"; exit 1 ;; esac
+case "$LIMOVA_PRODUCT" in on|off|pairing) ;; *) echo "ERROR: LIMOVA_PRODUCT must be on, off or pairing"; exit 1 ;; esac
 ZIP_NAME="limova-ai-extension-${VERSION}.zip"
 # A build with the Limova product is never a store package: its artefacts live apart.
 if [ "$LIMOVA_PRODUCT" = "on" ]; then
   DIST_DIR="$DIST_DIR/local-DO-NOT-PUBLISH"
   ZIP_NAME="limova-ai-extension-${VERSION}-limova-${LIMOVA_ENV}-DO-NOT-PUBLISH.zip"
+elif [ "$LIMOVA_PRODUCT" = "pairing" ]; then
+  DIST_DIR="$DIST_DIR/local-DO-NOT-PUBLISH"
+  ZIP_NAME="limova-ai-extension-${VERSION}-limova-pairing-DO-NOT-PUBLISH.zip"
 fi
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"
 
@@ -96,6 +103,25 @@ if [ "$LIMOVA_PRODUCT" = "on" ]; then
   else
     node "$ROOT_DIR/scripts/limova-manifest.mjs" "$BUILD_DIR/manifest.json"
   fi
+elif [ "$LIMOVA_PRODUCT" = "pairing" ]; then
+  echo "==> Limova Core pairing only (never publish this build)"
+  sed -i.bak "s/pairingOnly: false/pairingOnly: true/" "$CONFIG"
+  sed -i.bak \
+    -e '/id="limovaConnectBtn"/,/id="limovaMenuDivider"/d' \
+    -e '/<!-- DEL-2348: while/,/^    <\/div>/d' \
+    -e 's/limova-entry.js/pairing-entry.js/' \
+    "$SIDEBAR"
+  rm -f "$CONFIG.bak" "$SIDEBAR.bak"
+  # Keep the existing worker entrypoint but omit the capable browser runtime entirely.
+  team="$BUILD_DIR/src/team"
+  mv "$team/pairing-service.js" "$team/team-service.js"
+  for file in "$team"/*; do
+    case "${file##*/}" in
+      build-config.js|connections.js|pair-callback.html|pair-callback.js|pairing-entry.js|pairing.js|product-api.js|products.js|team-pages.css|team-service.js) ;;
+      *) rm -f "$file" ;;
+    esac
+  done
+  node "$ROOT_DIR/scripts/limova-manifest.mjs" "$BUILD_DIR/manifest.json" --pairing-only
 else
   # Without the product, Charly's side panel never loads its menu entry.
   sed -i.bak '/<script src="..\/team\/limova-entry.js"><\/script>/d' "$SIDEBAR"
@@ -104,6 +130,10 @@ else
     echo "ERROR: could not leave the Limova menu entry out of $SIDEBAR"
     exit 1
   fi
+fi
+
+if [ "$LIMOVA_PRODUCT" != "pairing" ]; then
+  rm -f "$BUILD_DIR/src/team/pairing-entry.js" "$BUILD_DIR/src/team/pairing-service.js"
 fi
 
 echo "==> Bundling the private training-video uploader..."
@@ -117,7 +147,9 @@ echo "==> Bundling the private training-video uploader..."
   --log-level=warning
 
 echo "==> Validating packaged resources..."
-if [ "$LIMOVA_ENV" = "local" ]; then
+if [ "$LIMOVA_PRODUCT" = "pairing" ]; then
+  node "$ROOT_DIR/scripts/validate-package.mjs" "$BUILD_DIR" --pairing-only
+elif [ "$LIMOVA_ENV" = "local" ]; then
   node "$ROOT_DIR/scripts/validate-package.mjs" "$BUILD_DIR" --local
 elif [ "$LIMOVA_PRODUCT" = "on" ]; then
   node "$ROOT_DIR/scripts/validate-package.mjs" "$BUILD_DIR" --test-build
@@ -151,7 +183,7 @@ fi
 echo "==> Build complete: ${ZIP_PATH#"$ROOT_DIR"/} ($(du -h "$ZIP_PATH" | cut -f1))"
 echo "    Checksum: ${ZIP_PATH#"$ROOT_DIR"/}.sha256"
 echo "    Load unpacked from: $BUILD_DIR"
-if [ "$LIMOVA_PRODUCT" = "on" ]; then
+if [ "$LIMOVA_PRODUCT" != "off" ]; then
   echo "    TEST BUILD: load it unpacked only, never upload it to the Chrome Web Store."
 else
   echo "    Upload zip to: https://chrome.google.com/webstore/devconsole"

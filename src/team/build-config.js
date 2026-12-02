@@ -4,6 +4,7 @@
 // see nothing new. The build script (scripts/build-extension.sh) rewrites this file in
 // build/ only, never in the source:
 // - `LIMOVA_PRODUCT=on` switches `limovaProduct` on (the end-to-end tests);
+// - `LIMOVA_PRODUCT=pairing` enables the Core association without the browser engine;
 // - `LIMOVA_ENV=staging` does too, and its « Limova » connection talks to the Limova
 //   staging site and api;
 // - `LIMOVA_ENV=local` makes a LOCAL build: the « Limova » connection talks to the
@@ -20,7 +21,8 @@
 export const TEAM_BUILD = Object.freeze({
   defaultEnvironment: 'production',
   allowLocal: false,
-  limovaProduct: false
+  limovaProduct: false,
+  pairingOnly: false
 });
 
 export const DEVELOPER_TOGGLE_KEY = 'limova_team_developer_v1';
