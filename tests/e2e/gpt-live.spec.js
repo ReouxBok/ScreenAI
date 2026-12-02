@@ -44,8 +44,12 @@ async function setup(context, extensionId, { deferMicrophone = false } = {}) {
   }, deferMicrophone);
   await web.bringToFront();
   await panel.evaluate(() => { void toggleVoice(); });
-  if (deferMicrophone) await panel.waitForFunction(() => typeof window.__releaseMicrophone === 'function');
-  else await panel.waitForFunction(() => voiceSession?.ready && !voiceSession.starting);
+  // The target web page must stay active. Poll from the test process because
+  // Chromium can suspend animation-frame callbacks in the background panel.
+  const ready = deferMicrophone
+    ? () => panel.evaluate(() => typeof window.__releaseMicrophone === 'function')
+    : () => panel.evaluate(() => Boolean(voiceSession?.ready && !voiceSession.starting));
+  await expect.poll(ready, { timeout: 30_000 }).toBe(true);
   return { panel, web };
 }
 
