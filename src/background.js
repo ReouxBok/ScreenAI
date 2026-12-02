@@ -10,8 +10,7 @@ import { actionCategories, actionPolicyText, applyRestrictionChanges, policyDeci
 import { buildSystemPrompt } from './prompts/system-prompt.js';
 import { searchKB } from './knowledge-base/kb-search.js';
 import { createOnboardingPlan, advanceStep } from './prompts/onboarding-plan.js';
-import { createTeamService, isTeamMessage } from './team/team-service.js';
-import { APPROVAL_PAGE } from './team/approvals.js';
+import { APPROVAL_PAGE, createTeamService, isTeamMessage } from './team/team-service.js';
 
 // ============================================================================
 // Config
@@ -851,7 +850,7 @@ async function handleTabActivated(tabId) {
   if (tabId === sessionState.lockedTabId) return;
   if (tabId === voicePermissionTabId) return;
   // DEL-2348: the device's approval window is the extension's own, not a « wrong » tab.
-  if (tab?.url?.startsWith(chrome.runtime.getURL(APPROVAL_PAGE))) return;
+  if (APPROVAL_PAGE && tab?.url?.startsWith(chrome.runtime.getURL(APPROVAL_PAGE))) return;
   if (await followActivatedTab(tabId)) return;
   // After letting its tab go to an agent, Charly has no tab: nothing is « wrong ».
   if (!sessionState.lockedTabId) return;

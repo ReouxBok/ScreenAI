@@ -21,6 +21,21 @@
 import { DEFAULT_AUTONOMY, getEnvironment, getProduct } from './products.js';
 import { apiUrl, NETWORK_TIMEOUT_MS, pairRequestBody, readPairAnswer } from './product-api.js';
 
+const PAIRING_ERRORS = {
+  invalid_callback: 'Le lien de connexion est incomplet. Relance la connexion depuis le panneau Charly.',
+  no_pending_pairing: 'Aucune connexion n’est en cours dans ce navigateur, ou elle a expiré. Relance-la depuis le panneau Charly.',
+  state_mismatch: 'Ce lien de connexion ne correspond pas à la demande de ce navigateur. Relance la connexion depuis le panneau Charly.',
+  network: 'Impossible de joindre {product}. Vérifie ta connexion puis réessaie.',
+  disabled: 'La connexion de Chrome n’est pas encore ouverte pour ton espace {product}.',
+  rejected: '{product} a refusé ce code : il a peut-être expiré. Relance la connexion depuis le panneau Charly.',
+  invalid_response: 'Réponse inattendue de {product}. Réessaie dans un instant.'
+};
+
+export function pairingFailure(code, productLabel = 'Limova') {
+  const error = Object.hasOwn(PAIRING_ERRORS, code) ? code : 'invalid_response';
+  return { ok: false, error, message: PAIRING_ERRORS[error].replace('{product}', productLabel) };
+}
+
 export const PAIRING_SESSION_KEY = 'limova_pairing_v1';
 // A pairing the person did not finish within this long is dropped.
 const PAIRING_MAX_AGE_MS = 15 * 60_000;
