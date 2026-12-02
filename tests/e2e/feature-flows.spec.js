@@ -1071,7 +1071,16 @@ test.describe('Packaged extension — complete user flows', () => {
       }
     });
     // Compatibility regression for already-installed Gemini clients.
-    await sidebar.evaluate(() => { window.LimovaVoiceSession = Object.getPrototypeOf(window.LimovaVoiceSession); });
+    await sidebar.evaluate(() => {
+      const Session = Object.getPrototypeOf(window.LimovaVoiceSession);
+      window.LimovaVoiceSession = Session;
+      window.__visualCaptureSources = [];
+      const diagnostic = Session.prototype.diagnostic;
+      Session.prototype.diagnostic = function (code, data) {
+        if (code === 'VOICE_VISUAL_CONTEXT_PUSHED') window.__visualCaptureSources.push(data.source);
+        return diagnostic.call(this, code, data);
+      };
+    });
     await grantAIConsent(sidebar);
 
     await sidebar.locator('#voiceBtn').click();
@@ -1105,10 +1114,14 @@ test.describe('Packaged extension — complete user flows', () => {
     expect(liveTokenPayload.pageContext).not.toContain('NEVER_TRANSMIT_THIS_SECRET');
     expect(liveTokenPayload.pageContext).not.toContain('private_token');
 
+    // Make the manual image distinct from the optional capture at session start.
+    await limova.evaluate(() => { document.body.style.backgroundColor = 'rgb(225, 235, 250)'; });
     await analyzePageManually(sidebar);
-    await expect.poll(() => socketMessages.some(message =>
-      message.realtimeInput?.video?.mimeType === 'image/jpeg'
-    )).toBe(true);
+    // The startup image can reach the socket while the manual capture is pending.
+    await expect.poll(() => sidebar.evaluate(() => window.__visualCaptureSources)).toContain('manual_inspection');
+    const sentVisualCount = await sidebar.evaluate(() => window.__visualCaptureSources.length);
+    await expect.poll(() => socketMessages.filter(message => message.realtimeInput?.video)).toHaveLength(sentVisualCount);
+    expect(socketMessages.some(message => message.realtimeInput?.video?.mimeType === 'image/jpeg')).toBe(true);
     expect(calls.gemini).toHaveLength(0);
     await expect(sidebar.locator('.screenshot-bubble')).toHaveCount(0);
     const visualFramesAfterManualInspection = socketMessages.filter(message => message.realtimeInput?.video).length;
