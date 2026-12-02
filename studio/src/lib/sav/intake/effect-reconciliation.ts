@@ -9,8 +9,8 @@ import { decryptSavPayload } from "../crypto";
 import { hasUnsettledSavHumanAction, readSavExternalCompletion } from "../external-completion";
 import { savEffectiveReceivedAt } from "@/lib/sav/message-order";
 import { executionAdministrator } from "./execution-policy";
-import { activeExecutionEffects, admissionLock, claimEffectRecovery, confirmExecutionEffect, handOffSupersededExecution, releaseEffectRecovery, withEffectRecoveryLease, type ExecutionTx } from "./execution-store";
-import { createIntakeExecutorAdapters } from "./execution-adapters";
+import { activeExecutionEffects, admissionLock, claimEffectRecovery, verificationIntent, confirmExecutionEffect, handOffSupersededExecution, releaseEffectRecovery, withEffectRecoveryLease, type ExecutionTx } from "./execution-store";
+import { createIntakeExecutorAdapters, savIntakeEmailVerifyReceiptEnabled } from "./execution-adapters";
 import { readSavAgentPause, savAgentPauseCode } from "./agent-pause";
 import { intakeRuntimeHash } from "./runtime-contract";
 import { intakeVersionStillCurrent, lockedIntakeConsoleEpoch, type IntakeVersionPrecondition } from "./version-precondition";
@@ -172,7 +172,9 @@ export async function reconcileIntakeUncertainEffect(raw: unknown, expected?: In
   if (!lease) return refuse("BUSY");
   try {
     const { effect, intent, ack, expectedId } = planned;
-    const proof = await adapters.verify(intent, ack, effect.dispatchedAt!, AbortSignal.timeout(15000));
+    // 02/12: with SAV_INTAKE_EMAIL_VERIFY_RECEIPT=on, an email association is verified with its creation's receipt provenance when proven (else strict).
+    const verified = savIntakeEmailVerifyReceiptEnabled(process.env) ? await verificationIntent(effect, true) : intent;
+    const proof = await adapters.verify(verified, ack, effect.dispatchedAt!, AbortSignal.timeout(15000));
     if (!proof.confirmed || !proof.attributed || proof.ack?.id !== expectedId) return refuse("NOT_PROVEN");
     const leased = expected && { ...expected, epoch: leaseEpoch ?? Number.NaN };
     const persisted = await withEffectRecoveryLease(lease, async tx => {

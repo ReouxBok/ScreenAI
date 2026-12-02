@@ -42,6 +42,7 @@ import { createIntakeExecutorAdapters } from "./execution-adapters";
 import { analyseSavIntakeRuntime } from "./runtime";
 import { admitIntakeExecution, getExecutionEffects, occupationSchemaInstalled, releaseNeverDispatchedIntakeScopes, assertNoLegacyConflict, claimExecution, endExecutionPass, occupyKeys, finishVerifiedIdentityRecovery } from "./execution-store";
 import { executeIntakePass, readIntakeExecutionProgress, reconcileIntakeEffectsReadOnly, reconcileIntakeExecutor, reconcileIntakeEffectCandidate, scanIntakeExecutionCandidates, pendingIntakeEffectRecoveries } from "./executor";
+import { reconcileIntakeUncertainEffect } from "./effect-reconciliation";
 import { guardLegacyIntakeOccupation, withLegacyOccupationAction, markLegacyIntakeDispatch, releaseLegacyIntakeIfConfirmed } from "./legacy-occupation";
 import type { ExecutionOptions, EffectIntent, EffectAck } from "./execution-types";
 let f: Awaited<ReturnType<typeof createSavTestDb>>, p: ReturnType<typeof executionProvider>, options: ExecutionOptions, environment: Record<string, string | undefined>, messageId: string, threadId: string, mailboxId: string, runId: string, adminId: string;
@@ -292,6 +293,76 @@ it("lost create ACK reconciles read-only and never repeats POST", async () => {
         state: "confirmed"
     });
     expect(p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets"))).toHaveLength(1);
+});
+it("02/12 recovery: an email stuck at 5 verifications after HubSpot rewrote its headers is confirmed by reconcile_effect under SAV_INTAKE_EMAIL_VERIFY_RECEIPT, then the execution continues without a second email", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => { });
+    const row = await admission(), dispatch = options.adapters.dispatch;
+    // HubSpot answers 201, then stores the headers in its own form (key order, address case, added keys).
+    options.adapters.dispatch = async (intent, signal) => {
+        const ack = await dispatch(intent, signal);
+        if (intent.kind === "email_create" && ack.id) p.objects.emails[ack.id].properties.hs_email_headers = JSON.stringify({
+            to: [{ email: "SUPPORT@example.invalid", raw: "Support <support@example.invalid>" }], from: { email: "Customer@Example.invalid", firstName: "Synthetic" }, sender: {} });
+        return ack;
+    };
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "uncertain" });
+    const stuck = (await getExecutionEffects(row.id)).find(e => e.kind === "email_create")!;
+    expect(stuck.state).toBe("uncertain");
+    // Production state: five verifications already spent. The worker and the read-only recovery leave it alone, flag on or off.
+    await f.db.update(savIntakeEffects).set({ reconcileAttempts: 5, nextReconcileAt: null }).where(eq(savIntakeEffects.id, stuck.id));
+    environment.SAV_INTAKE_EMAIL_VERIFY_RECEIPT = "on";
+    vi.stubEnv("SAV_INTAKE_EMAIL_VERIFY_RECEIPT", "on");
+    expect(await pendingIntakeEffectRecoveries()).toHaveLength(0);
+    await reconcileIntakeExecutor({ env: () => environment, adapters: options.adapters });
+    expect((await getExecutionEffects(row.id)).find(e => e.id === stuck.id)).toMatchObject({ state: "uncertain", reconcileAttempts: 5 });
+    expect((await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id)))[0].state).toBe("uncertain");
+    // reconcile_effect: read-only proof from the stored receipt with the receipt rule; no dispatch, attempts preserved.
+    const writes = () => p.calls.filter(c => c.method !== "GET" && !c.path.endsWith("/search")).length, before = writes();
+    expect(await reconcileIntakeUncertainEffect({ threadId, messageId }, undefined, { verify: options.adapters.verify })).toMatchObject({ reconciled: true, kind: "email_create" });
+    expect(writes()).toBe(before);
+    expect((await getExecutionEffects(row.id)).find(e => e.id === stuck.id)).toMatchObject({ state: "confirmed", reconcileAttempts: 5 });
+    // The worker resumes: the association is written and verified with the same rule, and the execution completes.
+    expect(await reconcileIntakeExecutor({ env: () => environment, adapters: options.adapters })).toMatchObject({ state: "confirmed" });
+    expect((await getExecutionEffects(row.id)).every(e => e.state === "confirmed")).toBe(true);
+    expect(p.calls.filter(c => c.method === "POST" && c.path === "/crm/v3/objects/emails")).toHaveLength(1);
+    expect(p.calls.filter(c => c.method === "PUT" && c.path.includes("/objects/emails/"))).toHaveLength(1);
+});
+it("02/12 (Astra P2): a creation confirmed strictly after a lost receipt gives its association no tolerance, flag on", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => { });
+    environment.SAV_INTAKE_EMAIL_VERIFY_RECEIPT = "on";
+    vi.stubEnv("SAV_INTAKE_EMAIL_VERIFY_RECEIPT", "on");
+    const row = await admission(), dispatch = options.adapters.dispatch;
+    // The POST succeeds but its receipt is lost: the creation is found and confirmed by the marker search, strictly.
+    options.adapters.dispatch = async (intent, signal) => {
+        const ack = await dispatch(intent, signal);
+        if (intent.kind === "email_create") throw Error("LOST_ACK");
+        return ack;
+    };
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "uncertain" });
+    options.adapters.dispatch = dispatch;
+    await f.db.update(savIntakeEffects).set({ nextReconcileAt: null }).where(eq(savIntakeEffects.executionId, row.id));
+    await reconcileIntakeEffectsReadOnly(row.id, options.adapters);
+    const creation = (await getExecutionEffects(row.id)).find(e => e.kind === "email_create")!;
+    expect(creation.state).toBe("confirmed");
+    // HubSpot then rewrites the stored headers: the association is checked strictly and stays unproven.
+    const emailId = decryptSavPayload<EffectAck>(creation.ackCiphertext!).id!;
+    p.objects.emails[emailId].properties.hs_email_headers = JSON.stringify({ to: [{ email: "SUPPORT@example.invalid" }], from: { email: "Customer@Example.invalid" } });
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "uncertain" });
+    expect((await getExecutionEffects(row.id)).find(e => e.kind === "email_associate")?.state).not.toBe("confirmed");
+    expect(p.calls.filter(c => c.method === "POST" && c.path === "/crm/v3/objects/emails")).toHaveLength(1);
+});
+it("02/12 recovery, flag off: reconcile_effect keeps refusing the rewritten email (today's behaviour)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => { });
+    const row = await admission(), dispatch = options.adapters.dispatch;
+    options.adapters.dispatch = async (intent, signal) => {
+        const ack = await dispatch(intent, signal);
+        if (intent.kind === "email_create" && ack.id) p.objects.emails[ack.id].properties.hs_email_headers = JSON.stringify({ to: [{ email: "SUPPORT@example.invalid" }], from: { email: "Customer@Example.invalid" } });
+        return ack;
+    };
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "uncertain" });
+    const stuck = (await getExecutionEffects(row.id)).find(e => e.kind === "email_create")!;
+    await f.db.update(savIntakeEffects).set({ reconcileAttempts: 5, nextReconcileAt: null }).where(eq(savIntakeEffects.id, stuck.id));
+    await expect(reconcileIntakeUncertainEffect({ threadId, messageId }, undefined, { verify: options.adapters.verify })).rejects.toThrow("SAV_INTAKE_EFFECT_RECONCILIATION_NOT_PROVEN");
+    expect((await getExecutionEffects(row.id)).find(e => e.id === stuck.id)).toMatchObject({ state: "uncertain", reconcileAttempts: 5 });
 });
 it("crash after marker before POST stays uncertain with zero-match RO, no blind POST", async () => {
     const row = await admission();
