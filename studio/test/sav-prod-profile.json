@@ -1,0 +1,101 @@
+{
+  "readAt": "2026-12-02T22:00:00+01:00",
+  "servedRevision": "ec4afaaf6775f722cf5e6f4022640ef17c77a1c7",
+  "source": "get_sav_flags (lecture seule). Valeurs non sensibles uniquement. Mettre à jour à chaque release.",
+  "flags": {
+    "SAV_INTAKE_SAFE_ARCHIVE": "on",
+    "SAV_INTAKE_THREAD_ACK": "on",
+    "SAV_INTAKE_SUPPORT_DEFAULT": "on",
+    "SAV_INTAKE_THREAD_TICKET_LINK": "off",
+    "SAV_INTAKE_TICKET_DECIDE": "on",
+    "SAV_INTAKE_CITATION_REPAIR": "off",
+    "SAV_INTAKE_BOUNDED_CONVERSATION": "off",
+    "SAV_INTAKE_BODYLESS_HISTORY": "off",
+    "SAV_INTAKE_ROUTING_MODE": "live",
+    "SAV_ACK_CLOSE": "off",
+    "SAV_INTAKE_ORIGINAL_REQUEST_TICKET": "on",
+    "SAV_INTAKE_NOISE_FILTER": "off",
+    "SAV_INTAKE_TICKET_SAFETY_NET": {
+      "unknown": [
+        "off",
+        "observe",
+        "execute"
+      ]
+    },
+    "SAV_INTAKE_PDF_READING": "off",
+    "SAV_INTAKE_PIPELINE": {
+      "unknown": [
+        "current",
+        "simple"
+      ]
+    },
+    "SAV_INTAKE_EXECUTION_MODE": {
+      "unknown": [
+        "execute",
+        "off"
+      ]
+    },
+    "SAV_INTAKE_EVENT_DISPATCH": "on",
+    "SAV_INTAKE_GMAIL_MARK_READ": "on",
+    "SAV_INTAKE_THREAD_ALWAYS_LINK": "on",
+    "SAV_INTAKE_ZERO_TO_VALIDATE": "on",
+    "SAV_INTAKE_EMAIL_VERIFY_RECEIPT": "on",
+    "SAV_CASE_RECORDING": "on",
+    "SAV_V2_ENTRY": "on",
+    "SAV_V2_INVESTIGATION": "observe",
+    "SAV_CASE_EFFECTS": "supervised",
+    "SAV_V2_AUTO_REPLY": "access",
+    "SAV_V2_TICKET_STAGES": "on",
+    "SAV_V2_HANDOFF_STAGE": "on",
+    "SAV_V2_HANDOFF_PRIORITY": "high",
+    "SAV_V2_J2": "on",
+    "SAV_V2_J2_AUTO": "on",
+    "SAV_V2_J2_BATCH": {
+      "unknown": [
+        "1",
+        "25",
+        "200",
+        "unset"
+      ]
+    },
+    "SAV_V2_J2_CONTEXTUAL": "on",
+    "SAV_V2_ASK_BEFORE_HANDOFF": "on",
+    "SAV_V2_CLOSING_HANDOFF_REPLY": "on",
+    "SAV_V2_REPLY_NOTE": "on",
+    "SAV_V2_NEW_THREAD": "on",
+    "SAV_V2_NEW_THREAD_AUTO": "on",
+    "SAV_V2_OWNER_HANDOVER": "on",
+    "SAV_APP_TICKETS_MODE": "shadow",
+    "SAV_V2_WAKE_WORKFLOWS": "on",
+    "SAV_V2_ATTACHMENT_MEDIA": "off",
+    "SAV_V2_SMART_VALIDATOR": {
+      "unknown": [
+        "true",
+        "false"
+      ]
+    },
+    "SAV_V2_ACCESS_SKILL": "on",
+    "SAV_V2_ENTRY_SMART": "on",
+    "SAV_V2_SMART_SUPPORT_MODE": "auto",
+    "SAV_V2_SMART_ACADEMY": "on",
+    "SAV_V2_SMART_LIVE_SEARCH": "on",
+    "SAV_RETRIEVAL_CARD_SIZE_FIX": "on",
+    "SAV_V2_SMART_NO_REPEAT": "on",
+    "SAV_V2_SMART_ATTACHMENT_IMAGES": "on",
+    "SAV_V2_SMART_COMMERCIAL_SPLIT": "on",
+    "SAV_V2_SMART_COMMERCIAL_FORWARD": "on",
+    "SAV_V2_SMART_MAX_EXCHANGES": "5",
+    "SAV_V2_SMART_CLOSE": "on",
+    "SAV_V2_SMART_AUTONOMY": "on",
+    "SAV_V2_SMART_SEARCH_PRECISION": "on",
+    "SAV_KNOWLEDGE_RELATED": "on",
+    "SAV_V2_SMART_DIAGNOSIS_SKILL": "off",
+    "SAV_HANDOFF_NOTICE": "on",
+    "SAV_HANDOFF_ANALYSIS_SIGNAL": "off"
+  },
+  "outOfCatalogue": {
+    "_note": "Réglages lus par le code mais absents de get_sav_flags. Une valeur connue est notée avec sa source ; une valeur inconnue est jouée dans chaque valeur possible.",
+    "_source_SAV_INTAKE_IDENTIFY_AND_ROUTE": "Actif en production : la console intake (lecture seule) montre des demandes d'identification envoyées (statut identity_sent), la plus récente le 2026-12-01 à 21:16 UTC. Relevé par l'orchestrateur le 2026-12-02.",
+    "SAV_INTAKE_IDENTIFY_AND_ROUTE": "on"
+  }
+}
