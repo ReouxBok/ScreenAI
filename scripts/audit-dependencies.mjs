@@ -89,6 +89,18 @@ export function evaluateAudit(report, lock, remediatedLocations = new Set(), now
 const severityRank = Object.freeze({ info: 0, low: 1, moderate: 2, high: 3, critical: 4 });
 const higher = (a, b) => (severityRank[b] > severityRank[a] ? b : a);
 
+function* advisoryEntries(report) {
+  for (const [name, node] of Object.entries(report.vulnerabilities)) {
+    for (const via of node.via) if (typeof via !== 'string') yield { url: via.url, name, severity: via.severity };
+  }
+}
+
+/** Each severity with the scope it was reported in, e.g. "high en production, critical en dev". */
+export function severityLabel(advisory) {
+  const scoped = advisory.severityByScope ?? { [advisory.production ? 'production' : 'dev']: advisory.severity };
+  return ['production', 'dev'].filter(scope => scoped[scope]).map(scope => `${scoped[scope]} en ${scope}`).join(', ');
+}
+
 /**
  * Every advisory npm reports directly on a package, once per url, with the packages it reaches.
  * The severity kept is the highest of all its entries, whatever the order npm lists them in.
@@ -132,7 +144,21 @@ export function decideAudit(productionReport, fullReport, lock, remediatedLocati
       for (const name of advisory.packages) if (!known.packages.includes(name)) known.packages.push(name);
     } else merged.set(advisory.url, { ...advisory, packages: [...advisory.packages], production: productionUrls.has(advisory.url) });
   }
-  const advisories = [...merged.values()];
+  const severityByScope = (url) => {
+    const scoped = {};
+    const productionPackages = new Set();
+    for (const entry of advisoryEntries(productionReport)) {
+      if (entry.url !== url) continue;
+      productionPackages.add(entry.name);
+      scoped.production = scoped.production ? higher(scoped.production, entry.severity) : entry.severity;
+    }
+    for (const entry of advisoryEntries(fullReport)) {
+      if (entry.url !== url || productionPackages.has(entry.name)) continue;
+      scoped.dev = scoped.dev ? higher(scoped.dev, entry.severity) : entry.severity;
+    }
+    return scoped;
+  };
+  const advisories = [...merged.values()].map(advisory => ({ ...advisory, severityByScope: severityByScope(advisory.url) }));
   const blocking = advisories.filter(advisory => productionCritical.has(advisory.url));
   const tracked = advisories.filter(advisory => !blocking.includes(advisory));
   return {
@@ -146,7 +172,7 @@ export function decideAudit(productionReport, fullReport, lock, remediatedLocati
 }
 
 const annotation = (text) => String(text).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
-const describeAdvisory = (advisory) => `${advisory.severity} ${advisory.production ? 'production' : 'dev'} ${advisory.packages.join(', ')}: ${advisory.title || advisory.url} (${advisory.url})`;
+const describeAdvisory = (advisory) => `${severityLabel(advisory)} — ${advisory.packages.join(', ')}: ${advisory.title || advisory.url} (${advisory.url})`;
 
 export function summaryMarkdown(scope, decision) {
   const lines = [`### Audit des dépendances : ${scope}`, ''];

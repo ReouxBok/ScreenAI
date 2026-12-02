@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { severityLabel } from './audit-dependencies.mjs';
+
 /**
  * SAV-184: keeps exactly one open GitHub issue listing the non-blocking dependency advisories
  * (high or critical, production or dev) to fix within 7 days. Runs on pushes to main only.
@@ -32,16 +34,21 @@ export function issueBody(decisions, due, runUrl = '') {
   const lines = [
     'Issue ouverte et tenue à jour automatiquement par la CI (job `dependency-audit`, SAV-184).',
     '',
-    `**À traiter avant le ${due}.** Seule une faille critique dans les dépendances de production bloque la CI ; les failles ci-dessous ne bloquent pas.`,
-    '',
   ];
+  if (decisions.some(decision => decision.tracked.length > 0)) {
+    lines.push(`**Avis « à traiter » : avant le ${due}.** Ils ne bloquent pas la CI.`);
+  }
+  if (decisions.some(decision => decision.blocking.length > 0)) {
+    lines.push('**Avis « bloquant » : faille critique dans les dépendances de production.** Ils bloquent la CI jusqu\'à leur correction.');
+  }
+  lines.push('');
   for (const decision of decisions) {
     const advisories = [...decision.blocking, ...decision.tracked];
     if (advisories.length === 0) continue;
     lines.push(`### ${decision.scope === '.' ? 'racine' : decision.scope}`);
     for (const advisory of advisories) {
       const kind = decision.blocking.includes(advisory) ? 'bloquant' : 'à traiter';
-      lines.push(`- [ ] ${advisory.severity} (${advisory.production ? 'production' : 'dev'}, ${kind}) ${advisory.packages.join(', ')} : ${advisory.title || 'sans titre'} — ${advisory.url}`);
+      lines.push(`- [ ] ${kind} — ${severityLabel(advisory)} — ${advisory.packages.join(', ')} : ${advisory.title || 'sans titre'} — ${advisory.url}`);
     }
     lines.push('');
   }

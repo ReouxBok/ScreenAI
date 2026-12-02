@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decideAudit, evaluateAudit, picomatchException, summaryMarkdown } from '../../scripts/audit-dependencies.mjs';
+import { decideAudit, evaluateAudit, picomatchException, severityLabel, summaryMarkdown } from '../../scripts/audit-dependencies.mjs';
 
 import { bracesAdvisory } from '../../scripts/verify-braces-remediation.mjs';
 const verified = new Set(['node_modules/braces']);
@@ -185,7 +185,15 @@ describe('SAV-184: only a critical advisory in production dependencies blocks', 
       const full = shared(['pkg-a', 'high'], ['pkg-b', 'critical']);
       const decision = decideAudit(production, full, lock);
       expect(decision).toMatchObject({ ok: true, blocking: [] });
-      expect(decision.tracked).toEqual([expect.objectContaining({ url, severity: 'critical', production: true })]);
+      expect(decision.tracked).toEqual([expect.objectContaining({ url, severity: 'critical', production: true, severityByScope: { production: 'high', dev: 'critical' } })]);
+      expect(severityLabel(decision.tracked[0])).toBe('high en production, critical en dev');
+      const summary = summaryMarkdown('studio', decision);
+      expect(summary).toContain('high en production, critical en dev — pkg-a, pkg-c, pkg-b');
+      expect(summary).not.toContain('critical en production');
+    });
+    it('labels a critical production entry as production even when listed second', () => {
+      const both = shared(['pkg-a', 'high'], ['pkg-b', 'critical']);
+      expect(severityLabel(decideAudit(both, both, lock).blocking[0])).toBe('critical en production');
     });
   });
   it('summarises blocking and tracked advisories for the job summary', () => {
