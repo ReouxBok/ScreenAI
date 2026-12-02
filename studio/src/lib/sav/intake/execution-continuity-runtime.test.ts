@@ -1,0 +1,43 @@
+import { randomUUID } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { intakeRuntimeConfigurationHash, intakeRuntimeHash, savIntakeRuntimeConfig, savIntakeRuntimePins } from "./runtime-contract";
+import { continuitySourceRuntime } from "./execution-continuity";
+
+/** Continuity rebuilds the previous runtime with the old code revision. Synthetic fixtures only. */
+const OLD = "b".repeat(40), NEW = "a".repeat(40);
+function env(extra: Record<string, string> = {}) {
+  const policy = { relationRevision: "synthetic-no-associations", admittedRelations: [], resources: {} };
+  return { SAV_INTAKE_RUNTIME_MODE: "observe", SAV_CODE_REVISION: NEW, SAV_AI_MODEL: "gemini-3.6-flash", SAV_GEMINI_API_KEY: "fake-model", HUBSPOT_ACCESS_TOKEN: "fake-crm",
+    SAV_ENCRYPTION_KEY_V1: "synthetic-intake-runtime-encryption-key", SAV_INTAKE_RUNTIME_POLICY: JSON.stringify(policy), SAV_INTAKE_RUNTIME_RESOURCES: "[]",
+    SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ mailboxId: randomUUID(), receivedAfter: new Date(Date.now() - 3600_000).toISOString(), createdAfter: new Date(Date.now() - 3600_000).toISOString(),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(), codeRevision: NEW, policyHash: intakeRuntimeHash(policy), resourcesHash: intakeRuntimeHash([]), maxNanoUsd: 3_000_000_000, maxCalls: 30 }),
+    ...extra };
+}
+function oldHashOf(environment: Record<string, string>) {
+  const runtime = savIntakeRuntimeConfig(environment)!;
+  const pins = savIntakeRuntimePins.parse({ mailboxId: runtime.mailboxId, createdAfter: runtime.createdAfter, receivedAfter: runtime.receivedAfter, expiresAt: runtime.expiresAt,
+    codeRevision: OLD, resourcesHash: runtime.resourcesHash, policyHash: runtime.policyHash, maxNanoUsd: runtime.maxNanoUsd, maxCalls: runtime.maxCalls });
+  return { runtime, oldHash: intakeRuntimeConfigurationHash(pins, environment) };
+}
+
+describe("continuitySourceRuntime", () => {
+  it("rebuilds the previous runtime when V1 routing is live", () => {
+    const environment = env({ SAV_INTAKE_ROUTING_MODE: "live" });
+    const { runtime, oldHash } = oldHashOf(environment);
+    expect(runtime.routing).toBe("live");
+    const source = continuitySourceRuntime(runtime, OLD, oldHash, environment);
+    expect(source.codeRevision).toBe(OLD);
+    expect(source.configHash).toBe(oldHash);
+    expect(source.routing).toBe("live");
+  });
+  it("rebuilds the previous runtime when routing is off", () => {
+    const environment = env();
+    const { runtime, oldHash } = oldHashOf(environment);
+    expect(continuitySourceRuntime(runtime, OLD, oldHash, environment).configHash).toBe(oldHash);
+  });
+  it("still refuses a runtime whose configuration changed", () => {
+    const environment = env({ SAV_INTAKE_ROUTING_MODE: "live" });
+    const { runtime } = oldHashOf(environment);
+    expect(() => continuitySourceRuntime(runtime, OLD, "c".repeat(64), environment)).toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
+  });
+});
