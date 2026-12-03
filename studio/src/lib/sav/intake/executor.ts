@@ -723,7 +723,6 @@ export async function reconcileIntakeExecutor(overrides: {
     let first: Awaited<ReturnType<typeof executeIntakePass>> | undefined, stop: IntakeExecutionBatchStop = "empty", claimed = 0;
     for (;;) {
         if (seen.length >= B.maxExecutions) { stop = "bound"; break; }
-        if (seen.length && Date.now() + B.executionMs > windowEnd) { stop = "deadline"; break; }
         const executionId = await nextIntakeExecution(config.policyId, runtime.mailboxId, seen);
         if (!executionId) break;
         let pass = options;
