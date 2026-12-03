@@ -40,6 +40,7 @@ const customer = "customer@example.invalid", subject = "Synthetic connection fai
 const ticketPosts = () => p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets")).length;
 const later = (ms: number) => new Date(Date.now() + ms);
 const ledger = () => f.db.select().from(savIntakeModelCalls);
+const runJournal = async (id: string) => (await f.db.select({ kind: savIntakeJournal.kind }).from(savIntakeJournal).where(eq(savIntakeJournal.runId, id))).map(r => r.kind);
 
 /** Synthetic Gemini behind the real transport, ledger reservation and settlement.
  * Every other request goes to the in-memory HubSpot provider (reads only here). */
@@ -249,7 +250,8 @@ it("wake bound is separate from business retries and never blocks the cron fallb
   expect((await readSavIntakeWake(id))?.technicalMetadata.state).toBe("abandoned");
   expect((await run(id)).attempts).toBe(0);
   expect((await pendingSavIntakeRuns(runtime)).map(r => r.id)).toContain(id); // cron still owns it
-  // A run already analysed once is never re-analysed by a wake: retries stay with cron.
+  // SAV-188 (Ugo 03/12, Q1): a run analysed once whose retry is due (none scheduled) is woken once more; the second
+  // attempt is the last one of the version, as before; a third is never woken.
   await setup();
   // A settled but unusable model answer: the attempt is consumed and accounted for.
   const failing: typeof fetch = async (url, init) => String(url).startsWith("https://generativelanguage.googleapis.com/")
@@ -258,11 +260,45 @@ it("wake bound is separate from business retries and never blocks the cron fallb
   const second = (await enqueueSavIntakeMessage(messageId, runtime))!;
   const failed = await analyseSavIntakeWake(second, deps({ network: failing }));
   expect(failed.state).toBe("waiting");
-  expect((await run(second)).attempts).toBe(1);
+  expect(await run(second)).toMatchObject({ attempts: 1, leaseUntil: null });
+  expect(await savIntakeWakeStage(second)).toBe("analysis");
+  expect((await pendingSavIntakeRuns(runtime)).map(r => r.id)).toContain(second);
+  state.start.mockClear();
+  expect(await dispatchPendingSavIntakeWakes({ env: environment, start: state.start })).toEqual({ dispatched: 1 });
+  expect(state.start).toHaveBeenCalledWith(second);
+  const again = await analyseSavIntakeWake(second, deps({ network: failing }));
+  expect(again.state).toBe("waiting");
+  expect((await run(second)).attempts).toBe(2);
   expect(await savIntakeWakeStage(second)).toBeNull();
   expect(await analyseSavIntakeWake(second, deps())).toMatchObject({ state: "skipped", reason: "no_durable_work" });
   expect(modelHits).toBe(0);
-  expect((await pendingSavIntakeRuns(runtime)).map(r => r.id)).toContain(second);
+  state.start.mockClear();
+  expect(await dispatchPendingSavIntakeWakes({ env: environment, start: state.start, now: later(300_000) })).toEqual({ dispatched: 0 });
+  // Two attempts: the version's bound, unchanged; neither a wake nor the cron starts a third.
+  expect((await pendingSavIntakeRuns(runtime, later(300_000))).map(r => r.id)).not.toContain(second);
+});
+
+it("SAV-188 Q1: a run in a scheduled provider retry chain is never woken, even past its due time; the cron keeps its pace", async () => {
+  const unavailable: typeof fetch = async (url, init) => String(url).startsWith("https://generativelanguage.googleapis.com/") ? new Response("busy", { status: 503 }) : p.network(url, init);
+  const invalid: typeof fetch = async (url, init) => String(url).startsWith("https://generativelanguage.googleapis.com/")
+    ? Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "{invalid-json" }] } }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, thoughtsTokenCount: 0, totalTokenCount: 150 } })
+    : p.network(url, init);
+  const id = (await enqueueSavIntakeMessage(messageId, runtime))!;
+  await analyseSavIntakeWake(id, deps({ network: invalid }));
+  expect(await run(id)).toMatchObject({ attempts: 1, leaseUntil: null });
+  // Second attempt during a provider outage: the attempt is given back and a retry is scheduled (unchanged policy).
+  await analyseSavIntakeWake(id, deps({ network: unavailable }));
+  const scheduled = await run(id);
+  expect(scheduled.attempts).toBe(1);
+  expect(scheduled.leaseUntil?.getTime()).toBeGreaterThan(Date.now());
+  expect(await runJournal(id)).toContain("retry_scheduled");
+  for (const at of [later(0), later(scheduled.leaseUntil!.getTime() - Date.now() + 60_000)]) {
+    state.start.mockClear();
+    expect(await dispatchPendingSavIntakeWakes({ env: environment, start: state.start, now: at })).toEqual({ dispatched: 0 });
+    expect(await requestSavIntakeWake(id, { env: environment, start: state.start, now: at })).toMatchObject({ dispatched: false, reason: "no_durable_work" });
+  }
+  // The cron still owns it once due, exactly as before.
+  expect((await pendingSavIntakeRuns(runtime, later(scheduled.leaseUntil!.getTime() - Date.now() + 60_000))).map(r => r.id)).toContain(id);
 });
 
 it("operational_utc_v1: distinct messages processed concurrently keep budget and admission accounting", async () => {

@@ -655,12 +655,21 @@ export async function scanIntakeExecutionCandidates(options: ExecutionOptions) {
     }
     return candidates.length;
 }
+/** SAV-188 (Ugo 03/12, option 1): a cron pass runs several executions in a row through the same executeIntakePass (claim, lease,
+ * pause and authority re-checked by each one, unchanged). The first execution starts exactly as before (same start rule, same
+ * 55 s deadline). A later one starts only while its whole 55 s allowance ends before the batch window, which leaves `reserveMs`
+ * of the pass to the steps that follow (measured 02/12: 40-50 s) and never lasts more than `windowMs`. `maxVerifications`
+ * read-only verifications of uncertain actions (Q3). No setting: rollback by revert (Q2). */
+export const SAV_INTAKE_EXECUTION_BATCH = Object.freeze({ maxExecutions: 5, maxVerifications: 2, executionMs: 55_000, reserveMs: 90_000, windowMs: 150_000 });
+export type IntakeExecutionBatchStop = "empty" | "bound" | "deadline" | "paused";
 export async function reconcileIntakeExecutor(overrides: {
     env?: () => Record<string, string | undefined>;
     adapters?: ExecutorAdapters;
     deadlineMs?: number;
 } = {}) {
-    const environment = overrides.env ?? (() => process.env), env = environment(), deadlineMs = Math.min(overrides.deadlineMs ?? Infinity, Date.now() + 55000);
+    const B = SAV_INTAKE_EXECUTION_BATCH, startedAt = Date.now();
+    const environment = overrides.env ?? (() => process.env), env = environment(), deadlineMs = Math.min(overrides.deadlineMs ?? Infinity, startedAt + B.executionMs);
+    const windowEnd = Math.min((overrides.deadlineMs ?? Infinity) - B.reserveMs, startedAt + B.windowMs);
     if (env.SAV_INTAKE_EXECUTION_MODE !== "execute" && env.SAV_INTAKE_EXECUTION_RECOVERY !== "read_only")
         return {
             skipped: "off"
@@ -673,7 +682,7 @@ export async function reconcileIntakeExecutor(overrides: {
         env: environment
     });
     const recoveries = await pendingIntakeEffectRecoveries();
-    for (const row of recoveries.slice(0, 1))
+    for (const row of recoveries.slice(0, B.maxVerifications))
         await reconcileIntakeEffectsReadOnly(row.id, adapters, deadlineMs);
     let config: ReturnType<typeof intakeExecutionConfig>;
     try {
@@ -702,12 +711,31 @@ export async function reconcileIntakeExecutor(overrides: {
         config, runtime, policy, adapters, signal, env: environment
     };
     await scanIntakeExecutionCandidates(options);
-    const handledIds = await listSavExternalCompletionMessageIds(requireDb(), false, runtime.mailboxId);
+    const seen: string[] = [];
+    let first: Awaited<ReturnType<typeof executeIntakePass>> | undefined, stop: IntakeExecutionBatchStop = "empty";
+    for (;;) {
+        if (seen.length >= B.maxExecutions) { stop = "bound"; break; }
+        if (seen.length && Date.now() + B.executionMs > windowEnd) { stop = "deadline"; break; }
+        const executionId = await nextIntakeExecution(config.policyId, runtime.mailboxId, seen);
+        if (!executionId) break;
+        seen.push(executionId);
+        // Each later execution starts like a pass of its own: authority read again, its own 55 s signal.
+        const result = await executeIntakePass(executionId, seen.length === 1 ? options
+            : { ...options, policy: (await readIntakeExecutionAuthority(config)).policy, signal: AbortSignal.timeout(B.executionMs) });
+        first ??= result;
+        if ("skipped" in result && pauseCodes.has(String(result.skipped))) { stop = "paused"; break; }
+    }
+    const batch = { executed: seen.length, stop, verifications: Math.min(recoveries.length, B.maxVerifications) };
+    console.info("sav_intake_execution_batch", batch);
+    return first ? { ...first, batch } : { skipped: "no_execution", batch };
+}
+/** The executor's selection, unchanged (oldest update first), minus the executions this pass already ran. */
+async function nextIntakeExecution(policyId: string, mailboxId: string, seen: string[]) {
+    const handledIds = await listSavExternalCompletionMessageIds(requireDb(), false, mailboxId);
     const notHandled = handledIds.length ? sql`${savIntakeExecutions.messageId} not in (${sql.join(handledIds.map(id => sql`${id}::uuid`), sql`, `)})` : undefined;
-    const [execution] = await requireDb().select().from(savIntakeExecutions).where(and(notHandled, eq(savIntakeExecutions.policyId, config.policyId), or(eq(savIntakeExecutions.state, "pending"), and(eq(savIntakeExecutions.state, "waiting"), lte(savIntakeExecutions.updatedAt, new Date(Date.now() - 60000)), crmRecheckDueSql(sql`${savIntakeExecutions.id}`, sql`${savIntakeExecutions.messageId}`)), and(eq(savIntakeExecutions.state, "running"), or(sql`${savIntakeExecutions.leaseUntil} is null`, lte(savIntakeExecutions.leaseUntil, new Date()))), and(eq(savIntakeExecutions.state, "uncertain"), sql `(exists(select 1 from sav.intake_effects f where f.execution_id=${savIntakeExecutions.id} and f.state in ('dispatched','acked','uncertain') and f.reconcile_attempts<5 and (f.next_reconcile_at is null or f.next_reconcile_at<=now())) or not exists(select 1 from sav.intake_effects f where f.execution_id=${savIntakeExecutions.id} and f.state in ('dispatched','acked','uncertain')))`)), sql `exists(select 1 from sav.threads t where t.id=${savIntakeExecutions.threadId} and not t.ai_paused)`, sql `not exists(select 1 from sav.messages m where m.thread_id=${savIntakeExecutions.threadId} and m.direction='inbound' and m.id<>${savIntakeExecutions.messageId} and (least(m.received_at,m.created_at),m.created_at,m.id)>(select least(s.received_at,s.created_at),s.created_at,s.id from sav.messages s where s.id=${savIntakeExecutions.messageId}))`)).orderBy(savIntakeExecutions.updatedAt, savIntakeExecutions.id).limit(1);
-    return execution ? executeIntakePass(execution.id, options) : {
-        skipped: "no_execution"
-    };
+    const notSeen = seen.length ? sql`${savIntakeExecutions.id} not in (${sql.join(seen.map(id => sql`${id}::uuid`), sql`, `)})` : undefined;
+    const [execution] = await requireDb().select({ id: savIntakeExecutions.id }).from(savIntakeExecutions).where(and(notHandled, notSeen, eq(savIntakeExecutions.policyId, policyId), or(eq(savIntakeExecutions.state, "pending"), and(eq(savIntakeExecutions.state, "waiting"), lte(savIntakeExecutions.updatedAt, new Date(Date.now() - 60000)), crmRecheckDueSql(sql`${savIntakeExecutions.id}`, sql`${savIntakeExecutions.messageId}`)), and(eq(savIntakeExecutions.state, "running"), or(sql`${savIntakeExecutions.leaseUntil} is null`, lte(savIntakeExecutions.leaseUntil, new Date()))), and(eq(savIntakeExecutions.state, "uncertain"), sql `(exists(select 1 from sav.intake_effects f where f.execution_id=${savIntakeExecutions.id} and f.state in ('dispatched','acked','uncertain') and f.reconcile_attempts<5 and (f.next_reconcile_at is null or f.next_reconcile_at<=now())) or not exists(select 1 from sav.intake_effects f where f.execution_id=${savIntakeExecutions.id} and f.state in ('dispatched','acked','uncertain')))`)), sql `exists(select 1 from sav.threads t where t.id=${savIntakeExecutions.threadId} and not t.ai_paused)`, sql `not exists(select 1 from sav.messages m where m.thread_id=${savIntakeExecutions.threadId} and m.direction='inbound' and m.id<>${savIntakeExecutions.messageId} and (least(m.received_at,m.created_at),m.created_at,m.id)>(select least(s.received_at,s.created_at),s.created_at,s.id from sav.messages s where s.id=${savIntakeExecutions.messageId}))`)).orderBy(savIntakeExecutions.updatedAt, savIntakeExecutions.id).limit(1);
+    return execution?.id ?? null;
 }
 export async function readIntakeExecutionProgress(messageId: string) {
     const [row] = await requireDb().select().from(savIntakeExecutions).where(eq(savIntakeExecutions.messageId, messageId));
