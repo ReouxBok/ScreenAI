@@ -246,7 +246,6 @@ export type AccessAutoApprovalFacts = Readonly<{
   /** SAV-123 (N8): the decision carries the smart stamp, every open request is of the smart block, and `SAV_V2_ENTRY_SMART=on` (read now by B). The rule then
    * accepts the smart family (`other`) instead of `access`; every other check is the same. The block's mode (`SAV_V2_SMART_SUPPORT_MODE=auto`) is checked before. */
   smartSupport?: boolean;
-  smartMixedReply?: true;
 }>;
 export type AccessAutoApprovalOutcome = Readonly<{ allowed: true; basis: typeof ACCESS_AUTO_APPROVAL_BASIS }> | Readonly<{ allowed: false; reason: string }>;
 
@@ -261,7 +260,7 @@ export function decideAccessAutoApproval(input: Readonly<{ config: AccessAutoApp
   if (!["answer", "question", "reminder"].includes(input.purpose) && !terminal) return { allowed: false, reason: "purpose_not_auto" };
   if (!facts) return { allowed: false, reason: "facts_unread" };
   if (facts.case.owner !== "agent" || !facts.case.admitted) return { allowed: false, reason: "case_not_admitted" };
-  if (facts.case.sensitivity !== "none" && !(facts.smartMixedReply && (input.purpose === "answer" || input.purpose === "question"))) return { allowed: false, reason: "sensitive" };
+  if (facts.case.sensitivity !== "none") return { allowed: false, reason: "sensitive" };
   const family = facts.smartSupport ? "other" : "access";
   if (!facts.openFamilies.length || facts.openFamilies.some(open => open !== family)) return { allowed: false, reason: "not_access_only" };
   if (input.purpose !== "reminder") {

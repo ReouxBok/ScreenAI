@@ -550,10 +550,10 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
 
   const sensitive = new Set<SavCaseSensitiveFamily>(context.sensitiveCategories);
   for (const family of [...families.values(), ...proposal.understanding.requests.map(row => row.family)]) if (isSensitiveCaseFamily(family)) sensitive.add(family);
-  const mixedReply = autonomy && context.smartSensitiveParts && transfer?.parts.some(part => part.reason === "sensitive") &&
-    context.requests.every(row => !isSensitiveCaseFamily(row.family) || row.status === "handed_off" && transfer.parts.some(part => part.reason === "sensitive" && part.requestIds.includes(row.id)));
-  if (sensitive.size && (action.kind === "confirm_resolution" || !mixedReply && (action.kind === "ask" || action.kind === "answer")))
+  // SAV-187: finance or cancellation anywhere in the case, or a sensitive part in the transfer, never gets an automatic reply (mixed mails included).
+  if (sensitive.size && (action.kind === "confirm_resolution" || action.kind === "ask" || action.kind === "answer"))
     reject("sensitive_requires_human", "nextAction.kind", [...sensitive].sort().join(","));
+  if (transfer?.parts.some(part => part.reason === "sensitive")) reject("sensitive_requires_human", "smartAutonomy.transfer", "sensitive");
 
   // Knowledge: known, same revision, valid now (existing SAV72 rule), not superseded, not contradicted.
   const eligible = context.knowledge.filter(card => assessSavKnowledgeValidity(card, context.locale, context.audience, now).eligible);

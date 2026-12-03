@@ -1,4 +1,3 @@
-import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { readOriginalRequestTicket } from "../intake/original-request-ticket";
 // V2 entry (LOCAL, OFF unless SAV_V2_ENTRY=on and SAV_CASE_RECORDING=on). What joins V1's runtime to the V2 case, on the existing stores:
 //   customerReturnGate      before any claim, CRM read or model call of a run: a customer's answer on an open V2 case is consumed there and V1's run ends with it, in one transaction
@@ -98,7 +97,7 @@ const SENSITIVE_V1_KINDS = new Set(["finance", "cancellation"]);
  */
 export async function firstBlockEvidence(env: Env, messageId: string, gmailMessageId: string, requests: CaseRelayRequest[], registry: readonly CaseBlockDetector[] = SAV_CASE_BLOCK_REGISTRY,
   source: CaseEntrySource = {}): Promise<CaseAdmissionQualification["requests"]> {
-  if (savV2EntrySmartOn(env)) return smartSupportEvidence(messageId, gmailMessageId, requests, smartAutonomyEnabled(env));
+  if (savV2EntrySmartOn(env)) return smartSupportEvidence(messageId, gmailMessageId, requests);
   const mode = readAccessSkillMode(env);
   if (mode === "on") return accessSkillBlockEvidence(env, messageId, gmailMessageId, requests, registry, source);
   const legacy = await legacyBlockEvidence(env, messageId, gmailMessageId, requests, registry, source);
@@ -112,18 +111,15 @@ export async function firstBlockEvidence(env: Env, messageId: string, gmailMessa
  * cannot be read. Every request is kept, however many V1 relayed (review P1B: what one reply covers is the treatment's concern, never a second filter here).
  * No block detector, word list, model or policy is read here; identity, CRM and the case's sensitivity are still decided by `decideCaseAdmission`. Dated by the mail it reads, so a re-evaluation of the same mail gives the same evidence.
  */
-async function smartSupportEvidence(messageId: string, gmailMessageId: string, requests: CaseRelayRequest[], autonomy: boolean): Promise<CaseAdmissionQualification["requests"]> {
+async function smartSupportEvidence(messageId: string, gmailMessageId: string, requests: CaseRelayRequest[]): Promise<CaseAdmissionQualification["requests"]> {
   const outcome = (code: string) => console.info("sav_v2_entry_smart", { messageId, requests: requests.length, outcome: code });
-  const mixed = autonomy && requests.some(request => request.kind === "support") && requests.some(request => SENSITIVE_V1_KINDS.has(request.kind)) &&
-    requests.every(request => request.kind === "support" || SENSITIVE_V1_KINDS.has(request.kind));
-  if (!requests.length || (!mixed && requests.some(request => request.kind !== "support"))) { outcome("not_all_support"); return []; }
+  // SAV-187: a finance or cancellation request beside support keeps the whole mail with the team (no support part for the agent).
+  if (!requests.length || requests.some(request => request.kind !== "support")) { outcome("not_all_support"); return []; }
   const mail = await storedEntryMail(messageId, gmailMessageId);
   if (!mail) { outcome("mail_unavailable"); return []; }
   outcome("support");
   const provenance = smartSupportProvenance(mail.receivedAt.toISOString());
-  return requests.map(request => request.kind === "finance" || request.kind === "cancellation"
-    ? { requestId: request.requestId, family: request.kind, provenance: { kind: "team_part", reason: "sensitive", at: provenance.at } }
-    : { requestId: request.requestId, family: SAV_SMART_ENTRY_FAMILY, provenance });
+  return requests.map(request => ({ requestId: request.requestId, family: SAV_SMART_ENTRY_FAMILY, provenance }));
 }
 
 /** SAV-97: the rules the detectors read (`off`, `shadow`): the skill's own rule is never a detector's candidate, so configuring it changes nothing there. */
@@ -329,15 +325,11 @@ const rulesPort = (env: Env, accessSkillCompute: CaseEntryAccessSkillCompute = "
 export const creationOwnerForIntake = async (env: Env, input: Parameters<NonNullable<ExecutorAdapters["v2OwnerAtCreation"]>>[0]) => {
   const { decision, signal } = input;
   const disposition = decision.disposition;
-  const autonomy = savV2EntrySmartOn(env) && smartAutonomyEnabled(env);
-  const mixed = autonomy && SENSITIVE_V1_KINDS.has(decision.classification) && decision.requests.some(request => request.kind === "support")
-    && decision.requests.some(request => request.kind === decision.classification)
-    && decision.requests.every(request => request.kind === "support" || SENSITIVE_V1_KINDS.has(request.kind));
   if (!savV2EntryEnabled(env) || signal.aborted || decision.revision !== SAV_INTAKE_CONTRACT_REVISION
-    || decision.latestInboundMessageId !== decision.messageId || decision.classification !== "support" && !mixed
+    || decision.latestInboundMessageId !== decision.messageId || decision.classification !== "support"
     // SAV-92: a mail of several requests too (at least one support, no finance or cancellation); the entry decides each request below.
     || !decision.requests.some(request => request.kind === "support")
-    || !autonomy && decision.requests.some(request => SENSITIVE_V1_KINDS.has(request.kind))
+    || decision.requests.some(request => SENSITIVE_V1_KINDS.has(request.kind))
     || disposition.kind !== "ticket" || disposition.target.operation !== "create"
     || disposition.target.contactId !== disposition.contactScope.primaryContactId)
     return { assign: false as const, reason: "not_admitted" };

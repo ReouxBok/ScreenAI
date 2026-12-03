@@ -5,7 +5,7 @@ import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart-close";
 import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, type CaseCustomerContext } from "../investigation-customer-context";
 import { smartMask } from "./smart-net";
 import { caseReplyEditableBody } from "../case-reply-outbound";
-import { smartAutonomyEnabled, smartSensitivePartsTaken } from "./smart-autonomy";
+import { smartAutonomyEnabled } from "./smart-autonomy";
 import { smartUnwrapOutput } from "./smart-contract";
 import { SAV_CASE_LEXICAL_RECALL } from "../investigation-knowledge";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
@@ -94,7 +94,7 @@ export function smartCustomerReplied(events: readonly CaseEvent[]): boolean {
 export function smartFirstContactQuestion(input: Readonly<{ snapshot: CaseSnapshot; events: readonly CaseEvent[]; customerContext?: CaseCustomerContext; refused: unknown }>): CaseDecisionProposal | null {
   const { snapshot, events } = input, open = openRequests(snapshot);
   if (smartCustomerReplied(events) || snapshot.owner !== "agent" || snapshot.sensitivity !== "none" || !open.length || open.length > 5) return null;
-  if (snapshot.body.openRequests.some(row => isSensitiveCaseFamily(row.family)) || smartSensitivePartsTaken(snapshot, events)) return null;
+  if (snapshot.body.openRequests.some(row => isSensitiveCaseFamily(row.family))) return null;
   const refused = typeof input.refused === "object" && input.refused !== null ? input.refused as { commercialPart?: unknown; smartAutonomy?: { transfer?: unknown } } : null;
   if (refused?.commercialPart || refused?.smartAutonomy?.transfer) return null;
   const captureShown = input.customerContext?.attachments?.files.some(file => file.kind === "image" && file.part !== null) ?? false;
@@ -193,10 +193,9 @@ export function smartHandoffProposal(request: Pick<CaseInvestigationModelRequest
  * A reply that hands one of its needs to the team, or rests on no card the circuit retrieved, becomes a handoff with the brain's note: the circuit's
  * proposal has one action for the whole mail, and an answer must show a card the validator knows.
  */
-type SmartSensitiveTransferPart = { requestIds: string[]; need: string; reason: "sensitive" };
 
 export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<CaseInvestigationModelRequest, "snapshot" | "knowledge">,
-  closureOptions?: { source: CaseEvent["sourceRef"] | undefined; silent: boolean; autonomy?: boolean; sensitiveParts?: SmartSensitiveTransferPart[] }): CaseDecisionProposal | null {
+  closureOptions?: { source: CaseEvent["sourceRef"] | undefined; silent: boolean; autonomy?: boolean }): CaseDecisionProposal | null {
   if (result.outcome === "failed" || result.outcome === "interrupted") return null;
   const open = openRequests(request.snapshot), decision = result.decision;
   const autonomy = closureOptions?.autonomy === true;
@@ -244,13 +243,12 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
     && !commercial?.has(need.id) && (!need.sensitiveFamily || need.requestIds?.length === 0))
     .map(need => ({ requestIds: (need.requestIds ?? []).filter(id => !supportedIds.has(id) && open.some(row => row.id === id)),
       need: cut(need.ask, 600), reason: need.sensitiveFamily ? "sensitive" as const : "blocked" as const })) : [];
-  const transferred = [...(closureOptions?.sensitiveParts ?? []), ...parts];
-  if (transferred.length > 9 || text.length > 6000) return handoff(noteReason);
-  const blockedIds = new Set(transferred.flatMap(part => part.requestIds));
+  if (parts.length > 9 || text.length > 6000) return handoff(noteReason);
+  const blockedIds = new Set(parts.flatMap(part => part.requestIds));
   const handled = open.filter(row => !blockedIds.has(row.id));
   if (!handled.length) return handoff(noteReason);
-  const stamp = autonomy ? { smartAutonomy: { ...autonomyStamp.smartAutonomy!, ...(transferred.length ? {
-    transfer: { parts: transferred, note: cut(result.teamNote?.prochaineVerification || result.teamNoteText || "Reprendre les demandes transmises.", 1600) },
+  const stamp = autonomy ? { smartAutonomy: { ...autonomyStamp.smartAutonomy!, ...(parts.length ? {
+    transfer: { parts, note: cut(result.teamNote?.prochaineVerification || result.teamNoteText || "Reprendre les demandes transmises.", 1600) },
   } : {}) } } : {};
 
   const understanding = { requests: open.map(row => ({ id: row.id, summary: cut(caseRequestSearchText(row) || "Demande du client", 600) || "Demande du client", family: row.family, status: "open" as const })), newFacts: [] };
@@ -447,10 +445,6 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const noRepeatOn = autonomy || smartNoRepeatOn(deps.env());
     const input = smartTurnInputFromCase(request, noRepeatOn ? { answeredByLaterMail: true, autonomy } : {}), cap = deps.maxInputBytes();
     if (!input || cap === null) return { result: { status: "failed", uncertain: false, diagnostic: { stage: "preflight", code: input ? "policy_invalid" : "empty_response", networkAttempted: false } }, usage: none };
-    const sensitiveParts: SmartSensitiveTransferPart[] = autonomy && smartSensitivePartsTaken(request.snapshot, request.events)
-      ? request.snapshot.body.openRequests.filter(row => isSensitiveCaseFamily(row.family)).map(row => ({
-        requestIds: [row.id], need: cut(caseRequestSearchText(row) || "Demande sensible du client", 600), reason: "sensitive",
-      })) : [];
     // Smart images: null unless the reader granted this context (flag on, smart case); then the admitted files, or text only with the reasons.
     const files = smartCaseAttachments(request.customerContext, deps.attachmentFit ?? (() => ({ model: "", mediaTokens: 0, budget: null })));
     const investigateFirst = autonomy && smartInvestigateFirstOn(deps.env())
@@ -466,8 +460,8 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
       ...(smartCommercialForwardOn(deps.env()) ? { commercialForward: true } : {}),
       ...(close ? { smartClose: true } : {}), ...investigateFirst,
-      ...(autonomy ? { autonomy: true, requiredTeamParts: sensitiveParts, caseRequests: request.snapshot.body.openRequests.map(row => ({
-        id: row.id, summary: caseRequestSearchText(row) || row.summary, family: row.family, status: row.status === "handed_off" && isSensitiveCaseFamily(row.family) && !sensitiveParts.length ? "open" : row.status,
+      ...(autonomy ? { autonomy: true, caseRequests: request.snapshot.body.openRequests.map(row => ({
+        id: row.id, summary: caseRequestSearchText(row) || row.summary, family: row.family, status: row.status === "handed_off" && isSensitiveCaseFamily(row.family) ? "open" : row.status,
       })) } : {}),
     });
     deps.observe?.(result);
@@ -486,7 +480,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const silent = lastWasClosing || Boolean(lastSent && lastSent.at && latest && Date.parse(lastSent.at) <= Date.parse(latest.occurredAt)
       && (lastSent.text === SMART_CLOSING_REPLY || caseReplyEditableBody(lastSent.text) === SMART_CLOSING_REPLY));
     const usage = smartTurnUsage(result);
-    let proposal = smartProposalFromTurn(result, seen, close || autonomy ? { source: latest?.sourceRef, silent, autonomy, sensitiveParts } : undefined);
+    let proposal = smartProposalFromTurn(result, seen, close || autonomy ? { source: latest?.sourceRef, silent, autonomy } : undefined);
     if (proposal?.smartAutonomy && found.length) {
       const open = openRequests(request.snapshot);
       const liveBindings = found.flatMap(card => {

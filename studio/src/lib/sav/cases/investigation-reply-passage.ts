@@ -1,4 +1,4 @@
-import { smartAutonomyEnabled, smartSensitivePartsTaken } from "./smart/smart-autonomy";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { isTerminalReply, pendingHandoffReply, terminalReplyEnabled, terminalReplyInput } from "./case-terminal-reply";
 import { and, eq } from "drizzle-orm";
@@ -117,7 +117,6 @@ async function autoFacts(caseId: string, deps: CaseReplyPassageDeps, decision: {
     decision: decision ? { accepted: true, scopeCurrent: decision.draft.replyLimit !== "access_scope_unknown" && decision.draft.replyLimit !== "access_scope_changed",
       shownSourcesVerified: proven, nextAction: decision.nextAction } : null,
     ownerNow,
-    ...(autonomy && decision?.draft.smartAutonomy?.transfer && smartSensitivePartsTaken(snapshot, events) ? { smartMixedReply: true } : {}),
     ...(decision && isSmartSupportStamp(decision.draft.accessScope) && caseSmartSupportOpen(snapshot, autonomy ? events : undefined) && savV2EntrySmartOn(deps.store.env()) ? { smartSupport: true } : {}),
   };
   // SAV-123 (N8): the smart send fence on the text the rule would approve (the effect driver looks again before sending).
@@ -212,7 +211,7 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
     if (!facts) reasons.push("facts_unread");
     else {
       if (facts.case.owner !== "agent" || !facts.case.admitted) reasons.push("case_not_admitted");
-      if (facts.case.sensitivity !== "none" && !facts.smartMixedReply) reasons.push("sensitive");
+      if (facts.case.sensitivity !== "none") reasons.push("sensitive");
       const family = facts.smartSupport ? "other" : "access";
       if (!facts.openFamilies.length || facts.openFamilies.some(open => open !== family)) reasons.push("not_access_only");
       if (!["answer", "ask"].includes(latest.nextAction) && !(isTerminalReply(draft.reply.purpose) && terminalReplyEnabled(deps.store.env(), draft.reply.purpose, draft.reply.text))) reasons.push("decision_not_reply");

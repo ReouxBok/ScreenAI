@@ -1,4 +1,4 @@
-import { smartAutonomyEnabled, smartQualifiedSensitivePart } from "./smart/smart-autonomy";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import {
   SAV_CASE_ACCESS_BLOCK_ID, SAV_CASE_ADMISSION_REASONS, SAV_CASE_ADMISSION_REVISION, SAV_CASE_ADMISSION_TEAM_REASONS, SAV_CASE_SENSITIVE_FAMILIES,
   SAV_SMART_ENTRY_ADMISSION, SAV_SMART_ENTRY_POLICY_REVISION, caseAdmissionPolicySchema, caseAdmissionQualificationSchema, caseSensitivityForFamily, isSmartSupportProvenance,
@@ -92,12 +92,9 @@ function decideSmartCaseAdmission(qualification: CaseAdmissionQualification, cas
     family === "unknown" ? current : maxCaseSensitivity(current, caseSensitivityForFamily(family) ?? "none"), caseSensitivity);
   const reasons = new Set<CaseAdmissionReason>();
   const autonomy = smartAutonomyEnabled(process.env);
-  const sensitiveRequests = qualification.requests.filter(row => isSensitive(row.family));
-  const mixed = autonomy && sensitiveRequests.length > 0 && sensitiveRequests.every(smartQualifiedSensitivePart)
-    && qualification.requests.some(row => isSmartSupportProvenance(row.provenance))
-    && (caseSensitivity === "none" || sensitiveRequests.some(row => caseSensitivityForFamily(row.family as CaseRequestFamily) === caseSensitivity));
-  if (caseSensitivity !== "none" && !mixed) reasons.add("case_sensitive");
-  if (families.some(isSensitive) && !mixed) {
+  // SAV-187: finance or cancellation anywhere in the case keeps the whole case with the team, mixed mails included (no `admitted_smart_mixed` any more).
+  if (caseSensitivity !== "none") reasons.add("case_sensitive");
+  if (families.some(isSensitive)) {
     reasons.add("sensitive_family");
     if (families.some(family => !isSensitive(family))) reasons.add("mixed_sensitive");
   }
@@ -107,9 +104,9 @@ function decideSmartCaseAdmission(qualification: CaseAdmissionQualification, cas
   if (handled.some(request => !isSmartSupportProvenance(request.provenance))) reasons.add("qualification_unproven");
   if (qualification.identity.status !== "confirmed") reasons.add("identity_unconfirmed");
   if (qualification.crmContext !== "complete") reasons.add("context_incomplete");
-  if (!reasons.size) reasons.add(mixed ? "admitted_smart_mixed" : "admitted");
+  if (!reasons.size) reasons.add("admitted");
   const ordered = SAV_CASE_ADMISSION_REASONS.filter(reason => reasons.has(reason));
-  const target = SAV_CASE_ADMISSION_TEAM_REASONS.includes(ordered[0]!) ? "team" : (ordered[0] === "admitted" || ordered[0] === "admitted_smart_mixed") ? "agent" : "qualification";
+  const target = SAV_CASE_ADMISSION_TEAM_REASONS.includes(ordered[0]!) ? "team" : ordered[0] === "admitted" ? "agent" : "qualification";
   return {
     revision: SAV_CASE_ADMISSION_REVISION, target, reasons: ordered,
     nextStep: target === "agent" ? "none" : target === "team" ? "team_takeover" : "qualify",
@@ -128,7 +125,8 @@ export function caseAdmissionStatus(snapshot: Pick<CaseSnapshot, "owner" | "admi
   smartEntryOn: boolean = process.env.SAV_V2_ENTRY_SMART === "on"): CaseAdmissionStatus {
   if (snapshot.owner !== "agent") return { admitted: false, reason: "owner_not_agent" };
   if (!snapshot.admission) return { admitted: false, reason: "no_admission" };
-  if (snapshot.admission.reasons?.includes("admitted_smart_mixed") && !smartAutonomyEnabled(process.env)) return { admitted: false, reason: "not_admitted" };
+  // SAV-187 (old stock): a mixed admission recorded by an earlier release is never acted on; the case goes back to the team, never blocked.
+  if (snapshot.admission.reasons?.includes("admitted_smart_mixed")) return { admitted: false, reason: "not_admitted" };
   if (snapshot.admission.target !== "agent") return { admitted: false, reason: "not_admitted" };
   if (snapshot.admissionInputVersion > snapshot.admission.inputVersion) return { admitted: false, reason: "input_newer" };
   // SAV-123 (N8): a smart admission is decided under the entry's own fixed revision (`smart-entry.v1`), never under `SAV_V2_ADMISSION_POLICY_JSON` (contract

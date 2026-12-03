@@ -376,7 +376,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
   // Exclusions and admission before any lease, retrieval or model call.
   let admission = caseAdmissionStatus(read.snapshot, policyRevision);
   const autonomy = ports.smartAutonomy?.() === true;
-  let gate = caseInvestigationGate(read.snapshot, admission, autonomy, read.events);
+  let gate = caseInvestigationGate(read.snapshot, admission);
   // Q10: one automatic re-evaluation per run, only when a newer input is the sole reason the gate is closed (the
   // sensitive and owner reasons come first in the gate), then a fresh read. Not while actions are paused: the pause
   // contract stops admission writes too, so the case stays visibly stale until the pause ends.
@@ -408,7 +408,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     read = await ports.readCase(caseId);
     if (!read) return { status: "case_missing", caseId, modelCalls: 0 };
     admission = caseAdmissionStatus(read.snapshot, policyRevision);
-    gate = caseInvestigationGate(read.snapshot, admission, autonomy, read.events);
+    gate = caseInvestigationGate(read.snapshot, admission);
   }
   const { snapshot, events } = read, caseVersion = snapshot.version;
   if (!gate.open) return { status: "skipped", caseId, caseVersion, reason: gate.reason, ...(gate.detail === undefined ? {} : { detail: gate.detail }), modelCalls: 0 };

@@ -8,6 +8,7 @@ import {
   type CaseDecisionValidation, type CaseDecisionValidationContext,
 } from "./decision-contract";
 import { caseReplyTextSafetyProblems, requestsCredential, validateCaseDecision } from "./decision-validator";
+import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
 
 // Synthetic fixtures only. Cases C01–C10 are paraphrased patterns from the private scoping, without any customer content.
 const now = new Date("2026-10-27T12:00:00Z");
@@ -351,6 +352,14 @@ describe("SAV-6 sensitive requests stay human", () => {
     for (const extra of [{ qualification }, { admission: { target: "agent" } }])
       expect(codes(run(proposal(ask(), extra)))).toEqual(["proposal_schema_invalid"]);
   });
+  it.each(["sensitive", "blocked"] as const)("SAV-187: an autonomous reply whose transfer carries a %s part (no sensitive request on the case)", reason => {
+    const ctx = context({ smartAutonomy: true });
+    const smartAutonomy = { revision: "sav-smart-autonomy.v2", transfer: { parts: [{ requestIds: ["r2"], reason, need: "Part à reprendre par l'équipe." }], note: "Note fictive." } };
+    const result = codes(run(proposal(ask(), { smartAutonomy, reply: reply(`Quel résultat obtenez-vous ?\n\n${SMART_PARTIAL_TRANSFER_MENTION}`) }), ctx));
+    // The second net, for older decisions: a finance or cancellation part never rides on a reply; a non-sensitive part still may.
+    if (reason === "sensitive") expect(result).toContain("sensitive_requires_human");
+    else expect(result).not.toContain("sensitive_requires_human");
+  });
   it("detects a sensitive request first introduced by the proposal", () => {
     const understanding = { requests: [request("r1"), request("r2", "finance")], newFacts: [] };
     expect(codes(run(proposal(answer("k1"), { understanding })))).toEqual(["sensitive_requires_human"]);
@@ -673,11 +682,11 @@ describe("SAV-6 purity", () => {
     // Pilot ACCÈS scope (3/11): a pure datum check, nothing behind it but the schema library.
     expect(imports("investigation-access-scope.ts")).toEqual(["zod"]);
     // 26/11 `SAV_V2_SMART_NO_REPEAT`: a pure env read, nothing behind it but the case types.
-    expect(imports("decision-context.ts")).toEqual(["../request-retrieval", "./admission-policy", "./ask-before-handoff", "./case-types", "./decision-contract", "./smart-entry-switch", "./smart/smart-autonomy"]);
+    expect(imports("decision-context.ts")).toEqual(["../request-retrieval", "./admission-policy", "./ask-before-handoff", "./case-types", "./decision-contract", "./smart-entry-switch"]);
     expect(imports("smart-entry-switch.ts")).toEqual(["./case-types"]);
     // Pole A's admission rule is pure: no store, database or clock behind it.
     expect(imports("admission-policy.ts")).toEqual(["./case-types", "./smart/smart-autonomy"]);
-    expect(imports("smart/smart-autonomy.ts")).toEqual(["../case-smart-team-tasks", "../case-types"]);
+    expect(imports("smart/smart-autonomy.ts")).toEqual(["../case-types"]);
     expect(imports("case-smart-team-tasks.ts")).toEqual(["./case-types", "node:crypto", "zod"]);
   });
 });

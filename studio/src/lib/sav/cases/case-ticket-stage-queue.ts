@@ -10,6 +10,7 @@ import { executionJournal, type ExecutionTx } from "../intake/execution-store";
 import { TICKET_STAGE_CONTRACT, type TicketStagePayload } from "./case-ticket-stage";
 import { caseTeamPartRequests, SAV_CASE_ADMISSION_TEAM_REASONS, SAV_CASE_AWAITING_V2_ATTRIBUTION, type CaseSnapshot } from "./case-types";
 import { caseHandoffStageEnabled, planCaseTicketStage, readCaseTicketStageConfig, type CaseTicketStageTrigger } from "./customer-return";
+import { smartSensitiveNote } from "./smart/smart-handoff-note";
 
 
 export type EnqueueTicketStageResult =
@@ -99,8 +100,12 @@ export async function enqueueCaseTicketStage(tx: ExecutionTx, input: Readonly<{
   const threadless = input.trigger.kind === "handoff_recorded" && !snapshot.threadIds.length;
   if (!threadId && (!threadless || !await ticketHandbackSchemaInstalled(tx))) return { ok: false, reason: "no_thread" };
   const key = planned.intent.key;
+  // SAV-187: a sensitive hand-over of a mail case (finance or cancellation on the case, or found by the reading) gets its HubSpot note too, under the
+  // same note switch and permission as every hand-over note.
+  const sensitive = snapshot.threadIds.length > 0 && (snapshot.sensitivity !== "none" || snapshot.body.handoff?.reason === "sensitive_request");
+  const handoffNote = snapshot.body.handoff?.smartTransfer?.note ?? (sensitive ? smartSensitiveNote(snapshot.sensitivity !== "none" ? [snapshot.sensitivity] : []) : null);
   const payload: TicketStagePayload = { contract: TICKET_STAGE_CONTRACT, intent: planned.intent, trigger: input.trigger,
-    ...(planned.intent.target === "handoff" && snapshot.body.handoff?.smartTransfer?.note ? { smartHandoffNote: snapshot.body.handoff.smartTransfer.note } : {}),
+    ...(planned.intent.target === "handoff" && handoffNote ? { smartHandoffNote: handoffNote } : {}),
     ...(planned.intent.target === "closed" && input.smartClosure ? { smartClosure: input.smartClosure } : {}),
     ...(planned.intent.target === "closed" && input.closureFamilies ? { closureFamilies: [...new Set(input.closureFamilies)].slice(0, 20) } : {}) };
   const [created] = await tx.insert(savCaseEffectExecutions).values({
