@@ -456,6 +456,7 @@ export function v2EntryRelayDeps(env: Env, input: Omit<EntryDeps, "env"> = {}): 
   const sources = returnSources({ env, ...input });
   return {
     env, ...admissionSources(env), readCreatedTicketOwner: sources.readTicketOwner!, bindQualificationThread: qualificationRelayBinder(env),
+    claimUnownedTicket: async (ticketId, readOwner) => (await import("./unowned-ticket-claim")).claimUnownedTicket(ticketId, readOwner, { env }),
     routeReturn: async (messageId): Promise<CaseRelayResult | null> => {
       // SAV-80: outside the qualification scope a mail is never routed as a V2 return; the normal relay goes on.
       if (!(await savV2QualificationMessageAllowed(env, messageId)).allowed) return null;

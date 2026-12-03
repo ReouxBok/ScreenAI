@@ -14,7 +14,8 @@ import { savAgentPauseKey } from "../intake/agent-pause";
 import type { ExecutionPolicy } from "../intake/execution-policy";
 import { intakeRuntimeHash } from "../intake/runtime-contract";
 import { listCaseEvents, readCaseByTicket } from "./case-store";
-import { recordCaseAfterConfirmedIntake, type CaseBoundaryDeps } from "./intake-boundary";
+import { recordCaseAfterConfirmedIntake, sweepCaseRelays, type CaseBoundaryDeps } from "./intake-boundary";
+import { claimUnownedTicket } from "./unowned-ticket-claim";
 import { runSavOwnerHandover, sweepDueOwnerHandovers } from "./owner-handover";
 import {
   OWNER_HANDOVER_DELAY_MS, observeSavOwnerHandoverEvents, type OwnerHandoverTransition,
@@ -64,6 +65,7 @@ const ACCESS = SAV_HUBSPOT_SUPPORT.categories.access;
 
 let database: Awaited<ReturnType<typeof createSavTestDb>>;
 let mailboxId: string, administratorId: string, policyId: string, policyHash: string, restrictedId: string, restrictedHash: string;
+let grantedId: string, grantedHash: string;
 let nextTicket = Date.now() * 100;
 const testTickets = new Set<string>();
 
@@ -211,6 +213,7 @@ beforeAll(async () => {
   }
   [policyId, policyHash] = await policyWith(["start_case_owner_handover", "send_case_reply"]);
   [restrictedId, restrictedHash] = await policyWith(["send_case_reply"]);
+  [grantedId, grantedHash] = await policyWith(["start_case_owner_handover", "send_case_reply", "assign_v2_owner"]);
 }, 60_000);
 
 beforeEach(() => {
@@ -624,5 +627,92 @@ describe("owner handover from HubSpot's existing webhook", () => {
     await expect(recordCaseAfterConfirmedIntake(mail.messageId, admission())).resolves.toMatchObject({ owner: "agent" });
     expect(fixture.gmail).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("SAV-190 (Ugo 03/12): an existing ticket with no owner goes to Setup at the transmission; a person's ticket is never touched", () => {
+  const grant = () => { vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", grantedId); vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", grantedHash); };
+  function relayDeps(owner: { value: string | null }, assign: (ticketId: string, ownerId: string) => Promise<void>, read?: () => Promise<string | null>): CaseBoundaryDeps {
+    const reader = read ?? (async () => owner.value);
+    return { ...admission(), readCreatedTicketOwner: reader, claimUnownedTicket: (ticketId, readOwner) => claimUnownedTicket(ticketId, readOwner, { env: process.env, assign }) };
+  }
+
+  it("with assign_v2_owner in the authority, a linked ticket with no owner is set to Setup (read, write, read) and the case is the agent's; without it, nothing is read or written", async () => {
+    vi.stubEnv("SAV_V2_OWNER_HANDOVER", undefined);
+    const owner = { value: null as string | null };
+    const assign = vi.fn(async (_ticketId: string, ownerId: string) => { owner.value = ownerId; });
+    const ticketId = String(++nextTicket), mail = await storedMail(ticketId);
+    // Today's authority (no assign_v2_owner): the case waits exactly as before.
+    await expect(recordCaseAfterConfirmedIntake(mail.messageId, relayDeps(owner, assign))).resolves.toMatchObject({ owner: "human" });
+    expect(assign).not.toHaveBeenCalled();
+    expect(await readCaseByTicket(ticketId)).toMatchObject({ owner: "human", body: { handoff: { reason: "awaiting_v2_attribution" } } });
+    grant();
+    const reads = vi.fn(async () => owner.value);
+    await expect(recordCaseAfterConfirmedIntake(mail.messageId, relayDeps(owner, assign, reads))).resolves.toMatchObject({ owner: "agent" });
+    expect(assign).toHaveBeenCalledExactlyOnceWith(ticketId, OWNER);
+    // The relay's read, the read just before the write, the read after it.
+    expect(reads.mock.calls.length).toBeGreaterThanOrEqual(3);
+    await expect(recordCaseAfterConfirmedIntake(mail.messageId, relayDeps(owner, assign))).resolves.toMatchObject({ owner: "agent" });
+    expect(assign).toHaveBeenCalledTimes(1);
+  });
+
+  it("never writes a person's ticket, nor a case not admitted, and a person seen just before or after the write keeps the ticket", async () => {
+    vi.stubEnv("SAV_V2_OWNER_HANDOVER", undefined);
+    grant();
+    const assign = vi.fn(async () => {});
+    const human = String(++nextTicket), humanMail = await storedMail(human);
+    await expect(recordCaseAfterConfirmedIntake(humanMail.messageId, relayDeps({ value: HUMAN }, assign))).resolves.toMatchObject({ owner: "human" });
+    const notAdmitted = String(++nextTicket), notAdmittedMail = await storedMail(notAdmitted);
+    const refused = relayDeps({ value: null }, assign);
+    refused.readAdmissionPolicy = async () => ({ revision: "synthetic-policy", admittedFamilies: ["usage"], qualifiedRules: [], approvedBy: administratorId, approvedAt: new Date(SETTLED_EVENT_AT).toISOString() });
+    await expect(recordCaseAfterConfirmedIntake(notAdmittedMail.messageId, refused)).resolves.toMatchObject({ owner: "human" });
+    // Empty at the relay's read, a person at the read just before the write: never written.
+    const before = String(++nextTicket), beforeMail = await storedMail(before);
+    const early: (string | null)[] = [null];
+    await expect(recordCaseAfterConfirmedIntake(beforeMail.messageId, relayDeps({ value: null }, assign, async () => early.length ? early.shift()! : HUMAN))).resolves.toMatchObject({ owner: "human" });
+    expect(assign).not.toHaveBeenCalled();
+    // The window HubSpot leaves open: empty twice, a person after the write. The case is not the agent's.
+    const race = String(++nextTicket), raceMail = await storedMail(race);
+    const readings: (string | null)[] = [null, null, HUMAN];
+    await expect(recordCaseAfterConfirmedIntake(raceMail.messageId, relayDeps({ value: null }, assign, async () => readings.length ? readings.shift()! : HUMAN))).resolves.toMatchObject({ owner: "human" });
+    expect(assign).toHaveBeenCalledTimes(1);
+  });
+
+  it("old stock: a case already waiting for its attribution (recorded by the old code) is taken by the next relay catch-up once the right is granted", async () => {
+    vi.stubEnv("SAV_V2_OWNER_HANDOVER", undefined);
+    // One owner per ticket: the catch-up also reads the other waiting cases of this file.
+    const owners = new Map<string, string>();
+    const read = async (id: string) => owners.get(id) ?? null;
+    const ticketId = String(++nextTicket), mail = await storedMail(ticketId);
+    // The old code: no claim at all.
+    await recordCaseAfterConfirmedIntake(mail.messageId, { ...admission(), readCreatedTicketOwner: read });
+    expect(await readCaseByTicket(ticketId)).toMatchObject({ owner: "human", body: { handoff: { reason: "awaiting_v2_attribution" } } });
+    const assign = vi.fn(async (id: string, ownerId: string) => { owners.set(id, ownerId); });
+    grant();
+    const outcome = await sweepCaseRelays({ limit: 200, deps: { ...admission(), readCreatedTicketOwner: read,
+      claimUnownedTicket: (id, readOwner) => claimUnownedTicket(id, readOwner, { env: process.env, assign }) } });
+    expect(outcome).toMatchObject({ failed: {} });
+    expect((outcome as { recovered: number }).recovered).toBeGreaterThanOrEqual(1);
+    expect(assign).toHaveBeenCalledWith(ticketId, OWNER);
+    expect(await readCaseByTicket(ticketId)).toMatchObject({ owner: "agent" });
+  });
+
+  it("the write is one HubSpot PATCH of hubspot_owner_id to Setup on that ticket, and nothing else", async () => {
+    grant();
+    const ticketId = String(++nextTicket);
+    const fetchMock = vi.fn(async () => Response.json({ id: ticketId }));
+    vi.stubGlobal("fetch", fetchMock);
+    const readings: (string | null)[] = [null, OWNER];
+    await expect(claimUnownedTicket(ticketId, async () => readings.shift()!, { env: process.env })).resolves.toBe(OWNER);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(String(url)).toMatch(new RegExp(`/crm/v3/objects/tickets/${ticketId}$`));
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(String(init.body))).toEqual({ properties: { hubspot_owner_id: OWNER } });
+    // A refused write leaves the ticket unowned and the case waiting, logged with a code only.
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ message: "synthetic" }, { status: 403 })));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await expect(claimUnownedTicket(ticketId, async () => null, { env: process.env })).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledWith("sav_v2_unowned_claim", { ticketId, outcome: "write_failed", errorCode: "HUBSPOT_HTTP_403" });
   });
 });
