@@ -68,6 +68,8 @@ jobs:
           exit $status
       - name: One GitHub issue for the advisories to fix within 7 days
         # !cancelled() lifts the implicit success(): a red audit (critical in production) still updates the issue.
+        # Reporting only: never turns the job red (e.g. issues disabled on the repo); the audit step above is the only gate.
+        continue-on-error: true
         if: "!cancelled() && (steps.audit.outcome == 'success' || steps.audit.outcome == 'failure') && github.event_name == 'push' && github.ref == 'refs/heads/main'"
         env:
           GH_TOKEN: ${{ github.token }}
