@@ -799,11 +799,11 @@ function qualifySmartReturn(deps: CaseInvestigationRuntimeDeps) {
     smartSupport: deps.smartSupport, returnRules: caseReturnContentRule({ ruleId: "fixture", revision: "r1" }, deps.now) });
 }
 
-async function handoffPolicy() {
+async function handoffPolicy(extra: readonly string[] = []) {
   const executionPolicy: ExecutionPolicy = {
     revision: "sav-intake-execution-2026-10-21.v1", mailboxId, codeRevision: "a".repeat(40), enginePolicyHash: "b".repeat(64), resourcesHash: "c".repeat(64),
     receivedAfter: AT, createdAfter: AT, expiresAt: new Date(Date.now() + 60_000).toISOString(), maxDossiers: 10,
-    mutations: ["notify_case_handoff", "send_case_reply", "set_case_ticket_stage"], admission: { kind: "automatic" },
+    mutations: ["notify_case_handoff", "send_case_reply", "set_case_ticket_stage", ...extra] as ExecutionPolicy["mutations"], admission: { kind: "automatic" },
   };
   const hash = intakeRuntimeHash(executionPolicy);
   const [grant] = await f.db.insert(savIntakeExecutionPolicies).values({ revision: executionPolicy.revision, state: "approved",
@@ -1031,28 +1031,63 @@ describe("SAV-163 smart autonomy", () => {
       expect(await enqueueHandoffNotice(notice)).toMatchObject({ ok: true, created: false });
     });
 
-  /** SAV-187: what the team receives for a sensitive hand-over (one Slack, the hand-over stage with its HubSpot note), and what reached the customer. */
-  async function teamReceives(caseId: string) {
-    const { effectPolicy, env } = await handoffPolicy();
-    const notice = { caseId, policy: effectPolicy, env: () => env };
+  /**
+   * SAV-187: what the team receives for a sensitive hand-over, through the REAL passes of both paths that may write a HubSpot note (the hand-over stage and the
+   * Slack notice), three times each: the Slack posts, the note writes (creations and associations together), and what reached the customer.
+   * `grant`: the policy grants `append_case_note` (default) or not; `crmOwner`: the ticket owner the stage reads.
+   */
+  async function teamReceives(caseId: string, over: Readonly<{ grant?: boolean; crmOwner?: "v2" | "human" }> = {}) {
+    const { effectPolicy, executionPolicy, env } = await handoffPolicy(over.grant === false ? [] : ["append_case_note"]);
+    const settings = { ...env, SAV_HANDOFF_NOTICE: "on", SAV_V2_REPLY_NOTE: "on" };
+    const notice = { caseId, policy: effectPolicy, env: () => settings };
     const stage = await enqueueHandoffStage(notice);
     const notices = [await enqueueHandoffNotice(notice), await enqueueHandoffNotice(notice)];
+    const posts: EffectIntent[] = [], writes: EffectIntent[] = [];
+    const confirm = async (_intent: EffectIntent, ack: EffectAck | null) => ({ confirmed: true, attributed: true, ack: ack ?? undefined });
+    const slack = { dispatch: async (intent: EffectIntent) => { posts.push(intent); return { id: intent.key, channel: "C00000000" }; }, verify: confirm };
+    const hubspot = { dispatch: async (intent: EffectIntent) => { writes.push(intent); return { id: "5550001" }; }, verify: confirm };
+    const ticketStage = { dispatch: async (intent: EffectIntent) => ({ id: intent.ticketId! }), verify: confirm };
+    const context = { policy: executionPolicy, runtime: {} as never };
+    for (let pass = 0; pass < 3; pass++) {
+      await runHandoffNoticePass({ env: () => settings, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5, context,
+        crm: async () => ({ ticket: null, contacts: [] }), adapters: slack, hubspot });
+      await runCaseTicketStagePass({ env: () => settings, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5, context,
+        readTicketOwner: async () => over.crmOwner ?? "v2", adapters: ticketStage, hubspotNotes: hubspot });
+    }
     const executions = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, caseId));
-    const stages = executions.filter(row => row.replyKey.startsWith("case-stage:")).map(row => decryptSavPayload<TicketStagePayload>(row.payloadCiphertext));
     // A reply counts once it went out (a prepared reply the code cancelled stays in the table, never sent).
     const replies = executions.filter(row => row.state === "confirmed").map(row => decryptSavPayload<CaseEffectPayload>(row.payloadCiphertext))
       .filter(payload => payload.proposal?.recipient === SENDER);
     const snapshot = (await readCase(caseId))!;
     const outbound = (await listCaseEvents(caseId)).filter(event => event.direction === "agent_outbound");
-    return { snapshot, stage, notices, stages, notes: stages.filter(row => handoffNoteKeys(row, caseId, snapshot.threadIds)), replies, outbound };
+    // The passes also take other cases' due notices: only this case's posts and notes are counted.
+    const mine = (intent: EffectIntent) => intent.key.includes(caseId.toLowerCase());
+    const own = writes.filter(mine);
+    return { snapshot, stage, notices, slack: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).length,
+      notes: own.map(intent => intent.kind), noteTexts: own.flatMap(intent => intent.kind === "note_create" ? [intent.text] : []), replies, outbound };
   }
-  function expectTeamOnly(received: Awaited<ReturnType<typeof teamReceives>>, family: "finance" | "cancellation", note: unknown = expect.stringContaining(`Sujet sensible (${family})`)) {
+  const SENSITIVE_NOTE = expect.stringMatching(/sensible (et )?relève de l'équipe\./);
+  function expectTeamOnly(received: Awaited<ReturnType<typeof teamReceives>>, family: "finance" | "cancellation" | "none", note: unknown = SENSITIVE_NOTE, slack = 1) {
     expect(received.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending", sensitivity: family });
     expect(received.replies).toEqual([]);
     expect(received.outbound).toEqual([]);
     expect(received.notices).toMatchObject([{ ok: true, created: true }, { ok: true, created: false }]);
-    expect(received.notes.map(row => row.smartHandoffNote)).toEqual([note]);
+    expect(received.slack).toBe(slack);
+    // ONE note for the hand-over, both paths together: one creation and its association.
+    expect(received.notes).toEqual(["note_create", "note_associate"]);
+    expect(received.noteTexts).toEqual([note]);
   }
+
+  it.each([[true, "v2"], [true, "human"], [false, "v2"], [false, "human"]] as const)(
+    "SAV-187: a sensitive hand-over writes at most one HubSpot note across the stage and the Slack notice (append_case_note=%s, CRM owner %s)", async (grant, crmOwner) => {
+      const mail = await smartMail({ extra: "finance", text: "LinkedIn est connecté. Pouvez-vous aussi vérifier ma facture ?" });
+      const received = await teamReceives(mail.caseId, { grant, crmOwner });
+      expect(received.snapshot).toMatchObject({ owner: "human", sensitivity: "finance" });
+      expect(received.slack).toBe(1);
+      expect(received.notes).toEqual(grant ? ["note_create", "note_associate"] : []);
+      expect(received.noteTexts).toEqual(grant ? [SENSITIVE_NOTE] : []);
+      expect(received.replies).toEqual([]);
+    });
 
   it.each(["cancellation", "finance"] as const)("SAV-187: a mixed mail (support + %s) goes whole to the team: no model call, no reply, one note, one Slack", async family => {
     const text = `LinkedIn est connecté. ${family === "cancellation" ? "Je veux aussi résilier." : "Pouvez-vous aussi vérifier ma facture ?"}`;
@@ -1082,7 +1117,7 @@ describe("SAV-163 smart autonomy", () => {
     expect(await readCase(first.caseId)).toMatchObject({ owner: "human", sensitivity: "cancellation" });
   });
 
-  it.each(["witness", "second_mail", "old_stock"] as const)("SAV-187: a reply prepared before the sensitive request is never sent (%s)", async route => {
+  it.each(["witness", "second_mail", "old_stock", "old_sensitive_part", "old_blocked_part"] as const)("SAV-187: a reply prepared before the sensitive request is never sent (%s)", async route => {
     const mail = await smartMail();
     const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED] }) }, decide: { output: diagnostic() }, verify: { output: SMART_CONFORME } };
     expect(await runCaseInvestigationRuntime(mail.caseId, wiring({ env: AUTONOMY_ENV, script, cards: [] }).deps)).toMatchObject({ outcome: "accepted" });
@@ -1102,6 +1137,34 @@ describe("SAV-163 smart autonomy", () => {
       expect(await readCase(mail.caseId)).toMatchObject({ owner: "agent", sensitivity: "none" });
       return;
     }
+    if (route === "old_sensitive_part" || route === "old_blocked_part") {
+      // Review Astra P1 (SAV-187): a partial reply an earlier release prepared and approved under the ORDINARY admission (`admitted`, sensitivity none), its
+      // sealed transfer naming a part the team takes. `sensitive` (finance or cancellation the old reading found): never sent, the case goes to the team.
+      // `blocked` (an ordinary part the team takes, SAV-163 witness): sent once, as before.
+      const sealed = decryptSavPayload<CaseEffectPayload>(prepared!.payloadCiphertext);
+      const [request] = (await readCase(mail.caseId))!.body.openRequests;
+      const reason = route === "old_sensitive_part" ? "sensitive" as const : "blocked" as const;
+      expect(sealed.smartReply).toBeDefined();
+      await f.db.update(savCaseEffectExecutions).set({ payloadCiphertext: encryptSavPayload({ ...sealed,
+        smartReply: { ...sealed.smartReply!, transfer: { note: "Partie transmise à l'équipe.", parts: [{ requestIds: [request!.id], reason, need: "Reprendre la partie transmise." }] } } }) })
+        .where(eq(savCaseEffectExecutions.id, prepared!.id));
+      expect(caseAdmissionStatus((await readCase(mail.caseId))!, null)).toMatchObject({ admitted: true });
+      await send();
+      await send();
+      if (route === "old_blocked_part") {
+        expect(dispatch.mock.calls.map(([intent]) => intent.kind)).toEqual(["reply_send"]);
+        return;
+      }
+      expect(dispatch).not.toHaveBeenCalled();
+      const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, prepared!.id));
+      expect(after).toMatchObject({ state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_SENSITIVE_REQUEST" });
+      // The cancellation hands the case to the team at once (the existing « reply not sent » hand-over, its note on the stage), never left with the agent.
+      expectTeamOnly(await teamReceives(mail.caseId), "none", expect.stringContaining("n'a pas été envoyée"));
+      expect((await listCaseEvents(mail.caseId)).map(readSmartTeamTask).filter(task => task?.kind === "customer_notice")).toHaveLength(1);
+      await send();
+      expect(dispatch).not.toHaveBeenCalled();
+      return;
+    }
     if (route === "second_mail") await smartMail({ extra: "finance", text: "Et ma facture est fausse.", existing: mail });
     else {
       // A case an earlier release admitted as mixed (`admitted_smart_mixed`, sensitivity raised) with its reply already prepared: read by this code.
@@ -1115,7 +1178,8 @@ describe("SAV-163 smart autonomy", () => {
     // Never blocked: the next investigation pass hands the case to the team (no model call), and the team gets its note and one Slack.
     expect(await runCaseInvestigationRuntime(mail.caseId, wiring({ env: AUTONOMY_ENV }).deps)).toMatchObject({ modelCalls: 0 });
     // The old stock keeps the existing note of a cancelled reply (the team prevents the customer); a new mail gets the sensitive note.
-    expectTeamOnly(await teamReceives(mail.caseId), "finance", route === "old_stock" ? expect.stringContaining("n'a pas été envoyée") : undefined);
+    // Second mail: the earlier decision announces no « team part » on a case now sensitive; only the sensitive notice goes, with its one note.
+    expectTeamOnly(await teamReceives(mail.caseId), "finance", route === "old_stock" ? expect.stringContaining("n'a pas été envoyée") : SENSITIVE_NOTE);
     // A later effects pass, the case now with the team, still sends nothing. Old stock: cancelled (admission withdrawn). Second mail: held by the
     // provenance check that runs first (the decision no longer names the latest mail), as for any reply a new mail overtakes; never sent either way.
     await send();
@@ -1123,6 +1187,55 @@ describe("SAV-163 smart autonomy", () => {
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, prepared!.id));
     expect(after).toMatchObject(route === "old_stock" ? { state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_ADMISSION_WITHDRAWN" }
       : { state: "waiting", reason: "SAV_CASE_EFFECT_HOLD_PROVENANCE_UNPROVEN" });
+  });
+
+  it("SAV-187 (review Astra P1): an old mixed case (`admitted_smart_mixed`) with no reply queued goes to the team at the next pass, once, with nothing sent", async () => {
+    // A case an earlier release admitted as mixed (support + finance, sensitivity raised, the agent still owning it), BEFORE any reply was prepared:
+    // the mixed mail this code sends to the team, put back in the state the earlier release left it in.
+    // Recorded with the autonomy switch off, so the entry writes no team task (the earlier release kept the case with the agent and wrote none either).
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "off");
+    const mail = await smartMail({ extra: "finance", text: "LinkedIn est connecté. Pouvez-vous aussi vérifier ma facture ?" });
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
+    const row = (await readCase(mail.caseId))!;
+    await f.db.update(savCases).set({ owner: "agent", phase: "queued", admissionTarget: "agent", admissionReason: "admitted_smart_mixed",
+      payloadCiphertext: encryptSavPayload({ ...row.body, handoff: null }),
+      admissionCiphertext: encryptSavPayload({ ...row.admission!, target: "agent", reasons: ["admitted_smart_mixed"], sensitivity: "finance" }) })
+      .where(eq(savCases.id, mail.caseId));
+    expect(await readCase(mail.caseId)).toMatchObject({ owner: "agent", sensitivity: "finance" });
+    const notices = async () => (await listCaseEvents(mail.caseId)).map(readSmartTeamTask).filter(task => task?.kind === "customer_notice").length;
+    const noticesBefore = await notices();
+    const { deps, counts } = wiring({ env: AUTONOMY_ENV });
+    expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ status: "skipped", reason: "excluded_sensitive", modelCalls: 0 });
+    const moved = (await readCase(mail.caseId))!;
+    // The same hand-over as a sensitive admission withdrawn on a new mail (`sensitive_family`).
+    expect(moved).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "sensitive_family" } } });
+    // Second pass: nothing more (no second transfer, no model call).
+    expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ status: "skipped", reason: "excluded_sensitive", modelCalls: 0 });
+    expect(counts.brain).toEqual([]);
+    const events = await listCaseEvents(mail.caseId);
+    expect(events.filter(event => event.kind === "owner_changed" && event.detail?.transition === "handoff")).toHaveLength(1);
+    expect(noticesBefore).toBe(0);
+    expect(await notices()).toBe(1);
+    expect(events.map(readSmartTeamTask).filter(task => task?.kind === "sensitive_request")).toMatchObject([{ family: "finance" }]);
+    expect((await readCase(mail.caseId))!.version).toBe(moved.version);
+    expectTeamOnly(await teamReceives(mail.caseId), "finance");
+    expect(await rows(mail.caseId)).toMatchObject({ validations: 0 });
+  });
+
+  // SAV-187, P2-4 (Ugo 03/12: « changer mon abonnement c'est finance »): a subscription request beside a technical question sends the whole mail to the team.
+  it("SAV-187: a technical question and « changer mon abonnement » go whole to the team: no reply, one Slack, one note", async () => {
+    const text = "LinkedIn est connecté mais rien ne remonte. Comment changer mon abonnement ?";
+    const mail = await smartMail({ text });
+    const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED], sensitive: "yes",
+      sensible: { famille: "abonnement", preuve: "Comment changer mon abonnement ?" }, sensitiveFamilies: ["subscription"] }) },
+      decide: { output: diagnostic() }, verify: { output: SMART_CONFORME } };
+    const { deps, counts } = wiring({ env: AUTONOMY_ENV, text, script, cards: [] });
+    await runCaseInvestigationRuntime(mail.caseId, deps);
+    expect(counts.brain).toEqual(["understand"]);
+    expect(await passCaseInvestigationToReplyPlan(mail.caseId, passage({ env: AUTONOMY_ENV }))).not.toMatchObject({ status: "queued" });
+    expect(await readCase(mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "sensitive_request" } } });
+    expectTeamOnly(await teamReceives(mail.caseId), "none");
+    expect(await rows(mail.caseId)).toMatchObject({ validations: 0 });
   });
 
   // SAV-187: pure cancellation and pure finance alike.
@@ -1325,7 +1438,9 @@ describe("SAV-163 smart autonomy", () => {
     expect(received.replies).toEqual([]);
     expect(received.outbound).toEqual([]);
     expect(received.notices).toMatchObject([{ ok: true, created: true }, { ok: true, created: false }]);
-    expect(received.notes.map(row => row.smartHandoffNote)).toEqual([expect.stringContaining("Sujet sensible")]);
+    expect(received.slack).toBe(1);
+    expect(received.notes).toEqual(["note_create", "note_associate"]);
+    expect(received.noteTexts).toEqual([SENSITIVE_NOTE]);
   });
 
   it.each(["on", "off"])("SAV-163 review 6: hands off a truncated earlier unanswered mail (SMART_CLOSE=%s)", async close => {

@@ -255,7 +255,7 @@ export function awaitingHandoff(snapshot: Pick<CaseSnapshot, "owner" | "phase" |
  * next action is a handoff, persisted by the claim that took the case; and nothing may have happened to the case since (a newer mail or investigation re-opens the
  * question, a person already took it). A case a person had from the start, one never taken by V2 and one out of scope have no investigation record, hence no trigger.
  */
-export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ticketId" | "body" | "owner" | "phase"> & Partial<Pick<CaseSnapshot, "admission">>, events: readonly CaseInvestigationJournalEvent[]): HandoffNoticeTrigger {
+export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ticketId" | "body" | "owner" | "phase"> & Partial<Pick<CaseSnapshot, "admission" | "sensitivity">>, events: readonly CaseInvestigationJournalEvent[]): HandoffNoticeTrigger {
   const pending = snapshot.body.handoff?.smartTransfer;
   const transferReason = snapshot.body.handoff?.reason;
   if (pending && (transferReason === SMART_PARTIAL_TRANSFER || transferReason === SMART_UNSENT_TRANSFER) &&
@@ -282,7 +282,9 @@ export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ti
   // SAV-92: an accepted decision that keeps the case (an answer, a question...) still owes the team the part of the mail no active block covers: one notice per input,
   // the same key, fence and channel as a handoff, with nothing transferred. A handoff or a refusal already gives the whole case to the team.
   const isPartial = decision.validation.outcome === "accepted" && decision.validation.decision.smartAutonomy?.transfer;
-  const action = decided && decided.kind !== "handoff" ? isPartial ? null : teamPartHandoffAction(snapshot, decision.teamParts) : decided;
+  // SAV-187: a case that became sensitive went WHOLE to the team (its own sensitive notice says so): an earlier decision never announces a « team part » that
+  // the agent would go on treating beside it.
+  const action = decided && decided.kind !== "handoff" ? isPartial || (snapshot.sensitivity ?? "none") !== "none" ? null : teamPartHandoffAction(snapshot, decision.teamParts) : decided;
   if (!action || action.kind !== "handoff") return { ok: false, why: "not_handoff" };
   if (snapshot.body.handoff?.humanSince) return { ok: false, why: "taken_by_person" };
   // Review P2-4 and its counter-review: the whole mail went to the team at the bound of the team-part wait. Never the partial text saying the agent replied:

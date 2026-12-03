@@ -12,6 +12,8 @@ export type SmartReplyObligation = Readonly<{
   transfer?: NonNullable<NonNullable<CaseDecisionProposal["smartAutonomy"]>["transfer"]>;
 }>;
 export const smartReplyTransferHash = (obligation?: SmartReplyObligation) => obligation?.transfer ? caseEffectHash(obligation) : undefined;
+/** SAV-187: a reply sealed by an earlier release with a sensitive part (finance or cancellation passed to the team beside a partial answer) is never sent: the whole case goes to the team. */
+export const smartReplySensitiveTransfer = (obligation?: SmartReplyObligation) => Boolean(obligation?.transfer?.parts.some(part => part.reason === "sensitive"));
 
 /** Read the accepted decision under the case lock when sealing the parent and its approved text. */
 export async function sealSmartReplyObligation(tx: CaseTx, proposal: CaseReplyProposal, env: Record<string, string | undefined>): Promise<SmartReplyObligation | undefined> {
