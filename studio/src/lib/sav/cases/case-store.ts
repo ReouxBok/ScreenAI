@@ -385,6 +385,37 @@ export async function restoreReturnedCase(reopening: CaseReopening, commandKey: 
   });
 }
 
+/**
+ * SAV-190 (review Astra 03/12, P1-2): a person's assignment to the Agent SAV the agent does not take (7 days of waiting, a refused reattribution, a
+ * reading it refuses) on a ticket that ALREADY has a case. The ticket goes back to the team for real: the case gets a new hand-over (`handoff_pending`,
+ * the reason, no `humanSince`; one `owner_changed` per assignment, `commandKey`), so the existing hand-over stage writes « Nouveau » and no owner (only
+ * while Setup still has the ticket: a person who took it keeps it) and its note with the reason. Nothing is sent to the customer. An agent's case or a
+ * held one is left as it is.
+ */
+export async function returnCaseTicketToTeam(input: { ticketId: string; reason: string; commandKey: string }): Promise<"returned" | "replayed" | "no_case" | "kept"> {
+  if (!CRM_ID.test(input.ticketId)) fault("TICKET_INVALID");
+  if (!CODE.test(input.reason)) fault("REASON_INVALID");
+  await assertWritable(requireDb());
+  const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(input.commandKey), sourceRef: { type: "hubspot_object", id: input.ticketId } });
+  return withCaseTx(undefined, async tx => {
+    const [head] = await tx.select({ id: savCases.id }).from(savCases).where(eq(savCases.ticketId, input.ticketId));
+    if (!head) return "no_case";
+    const row = await lockedCase(tx, head.id);
+    const [done] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, row.id), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
+    if (done) return "replayed";
+    const current = toSnapshot(row);
+    if (current.owner !== "human") return "kept";
+    const body = parseBody({ ...current.body, handoff: { reason: input.reason } });
+    const [moved] = await tx.update(savCases).set({ ...NO_CLAIM, phase: "handoff_pending", payloadCiphertext: encryptSavPayload(body), updatedAt: new Date() })
+      .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
+    if (!moved) throw new CaseVersionStaleError(row.version);
+    await appendLocked(tx, moved, { ...event, detail: {
+      transition: "owner_handover_return", from: "human", to: "human", fromPhase: current.phase, toPhase: "handoff_pending", actor: { type: "system" }, reason: input.reason,
+    } });
+    return "returned";
+  });
+}
+
 /** A request a relayed message opens: an id and a neutral summary, never the customer's text, and
  * (v10) its searchable subject from V1's accepted analysis or the reason it has none. */
 export type CaseOpenedRequest = { id: string; summary: string; subject?: CaseRequestSubject };

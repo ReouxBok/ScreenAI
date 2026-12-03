@@ -8,7 +8,8 @@ import { encryptSavPayload } from "../crypto";
 import { ticketHandbackSchemaInstalled } from "./case-schema-v11";
 import { executionJournal, type ExecutionTx } from "../intake/execution-store";
 import { TICKET_STAGE_CONTRACT, type TicketStagePayload } from "./case-ticket-stage";
-import { caseTeamPartRequests, SAV_CASE_ADMISSION_TEAM_REASONS, SAV_CASE_AWAITING_V2_ATTRIBUTION, type CaseSnapshot } from "./case-types";
+import { caseThreadlessHandoffNoteText } from "./case-reply-summary-note";
+import { caseDedupeKey, caseTeamPartRequests, SAV_CASE_ADMISSION_TEAM_REASONS, SAV_CASE_AWAITING_V2_ATTRIBUTION, SAV_CASE_OWNER_RETURN_COMMAND, type CaseSnapshot } from "./case-types";
 import { caseHandoffStageEnabled, planCaseTicketStage, readCaseTicketStageConfig, type CaseTicketStageTrigger } from "./customer-return";
 
 
@@ -60,6 +61,11 @@ export async function openHandoffVersion(tx: ExecutionTx, snapshot: Pick<CaseSna
   return born?.version;
 }
 
+async function ownerReturnHandoff(tx: ExecutionTx, caseId: string, version: number) {
+  const [event] = await tx.select({ key: savCaseEvents.dedupeKey }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.caseVersion, version))).limit(1);
+  return !!event?.key.startsWith(caseDedupeKey.command(SAV_CASE_OWNER_RETURN_COMMAND));
+}
+
 /** A's rule on the facts read in the caller's transaction, exactly as the queue applies it (also read by the reply's summary note, SAV-92 16/11, so the
  * note names only a stage this very rule plans). Null: the key could not be built. Writes nothing. */
 export async function planCaseTicketStageNow(tx: ExecutionTx, input: Readonly<{ snapshot: StageCase; trigger: CaseTicketStageTrigger; env: () => Record<string, string | undefined> }>) {
@@ -99,8 +105,12 @@ export async function enqueueCaseTicketStage(tx: ExecutionTx, input: Readonly<{
   const threadless = input.trigger.kind === "handoff_recorded" && !snapshot.threadIds.length;
   if (!threadId && (!threadless || !await ticketHandbackSchemaInstalled(tx))) return { ok: false, reason: "no_thread" };
   const key = planned.intent.key;
+  // SAV-190 (review Astra 03/12, P1-2): a person's assignment the agent did not take, given back on a case WITH mail, leaves the same short note with its reason.
+  const ownerReturnNote = planned.intent.target === "handoff" && input.trigger.kind === "handoff_recorded" && snapshot.threadIds.length && !snapshot.body.handoff?.smartTransfer?.note
+    && await ownerReturnHandoff(tx, snapshot.caseId, input.trigger.caseVersion) ? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason) : undefined;
   const payload: TicketStagePayload = { contract: TICKET_STAGE_CONTRACT, intent: planned.intent, trigger: input.trigger,
     ...(planned.intent.target === "handoff" && snapshot.body.handoff?.smartTransfer?.note ? { smartHandoffNote: snapshot.body.handoff.smartTransfer.note } : {}),
+    ...(ownerReturnNote ? { smartHandoffNote: ownerReturnNote } : {}),
     ...(planned.intent.target === "closed" && input.smartClosure ? { smartClosure: input.smartClosure } : {}),
     ...(planned.intent.target === "closed" && input.closureFamilies ? { closureFamilies: [...new Set(input.closureFamilies)].slice(0, 20) } : {}) };
   const [created] = await tx.insert(savCaseEffectExecutions).values({

@@ -9,14 +9,14 @@ import { crmAllowsLinkedOwnerHandoverReply, readSavOwnerHandoverTicket } from ".
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { intakeExecutionConfig, readIntakeExecutionAuthority } from "../intake/execution-policy";
 import { normalizeEmailAddress } from "../policy";
-import { readCaseByTicket, reopenReturnedCaseForAgent, restoreReturnedCase, type CaseReopening, type CaseTx } from "./case-store";
-import { caseAwaitsV2Attribution, type CaseAdmissionQualification, type CaseSnapshot } from "./case-types";
+import { readCaseByTicket, reopenReturnedCaseForAgent, restoreReturnedCase, returnCaseTicketToTeam, type CaseReopening, type CaseTx } from "./case-store";
+import { caseAwaitsV2Attribution, SAV_CASE_OWNER_RETURN_COMMAND, type CaseAdmissionQualification, type CaseSnapshot } from "./case-types";
 import { readCaseTicketStageConfig } from "./customer-return";
 import { ownerHandoverMailRequest, recordCaseAfterConfirmedIntake, relayOwnerHandoverMail, relayPaused, v2HubspotOwnerId } from "./intake-boundary";
 import { SAV_V2_OWNER_HANDOVER_PERMISSION, savV2OwnerHandoverEnabled } from "./owner-handover-config";
 import {
   claimOwnerHandover, finishOwnerHandover, isHumanOwnerChange, listDueOwnerHandovers, ownerHandoverClaimIsCurrent,
-  OWNER_HANDOVER_MAX_WAIT_MS, ownerHandoverFromMarker, reopenPreOutcomeOwnerHandovers, type OwnerHandoverTransition,
+  OWNER_HANDOVER_MAX_WAIT_MS, ownerHandoverFromMarker, reopenPreOutcomeOwnerHandovers, reopenTemporaryOwnerHandovers, type OwnerHandoverTransition,
 } from "./owner-handover-markers";
 import { ownerHandoverPollFloor } from "./owner-handover-poll";
 import { readSavV2QualificationScope } from "./qualification-scope";
@@ -139,8 +139,12 @@ const WAIT_OUTCOMES: ReadonlySet<string> = new Set([
 export const ownerHandoverWaits = (status: string) => WAIT_OUTCOMES.has(status);
 
 // SAV-99 (Ugo 19/11): a ticket the agent does not take goes back to the team, once, with no mail (`handBackOwnerHandoverTicket`).
+// SAV-190 (review Astra 03/12, P1-2): a ticket that already has a case goes back on that case (`returnCaseTicketToTeam`: « Nouveau », no owner, note).
 async function handBackClaimed(input: OwnerHandoverTransition, claim: Claim, reason: string) {
   if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(requireDb())) return "superseded_or_paused";
+  const onCase = await returnCaseTicketToTeam({ ticketId: input.ticketId, reason, commandKey: `${SAV_CASE_OWNER_RETURN_COMMAND}${input.ticketId}.${Date.parse(input.observedAt)}` });
+  if (onCase === "returned" || onCase === "replayed") return `handed_back:${reason}`;
+  if (onCase === "kept") return "case_preserved";
   const back = await handBackOwnerHandoverTicket(input, reason);
   return back.status === "human_wait" ? `handed_back:${back.reason}` : `handback_${back.status}`;
 }
@@ -168,8 +172,14 @@ async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, e
   const db = requireDb(), ownerId = v2HubspotOwnerId(env);
   if (!ownerId) return "owner_unconfigured";
   if (await relayPaused(db)) return "paused";
-  // SAV-190: the right is read before HubSpot, so a handover waiting for it costs no CRM read.
-  const config = intakeExecutionConfig(env);
+  // SAV-190: the right is read before HubSpot, so a handover waiting for it costs no CRM read. An authority not configured (id or hash missing in
+  // `execute`) or the execution switched off waits too, its attempts kept (review Astra 03/12, point 4).
+  let config: ReturnType<typeof intakeExecutionConfig>;
+  try { config = intakeExecutionConfig(env); } catch (error) {
+    if (error instanceof Error && error.message === "SAV_INTAKE_EXECUTION_CONFIGURATION_REQUIRED") return "authority_missing";
+    if (error instanceof Error && error.message === "SAV_INTAKE_EXECUTION_DISABLED") return "paused";
+    throw error;
+  }
   if (!config) return "authority_missing";
   // A revoked, expired or not yet renewed authority (a release changes the code revision) is a cause that passes, not a failed attempt.
   const policy = await readIntakeExecutionAuthority(config).then(read => read.policy, (error: unknown) => {
@@ -192,8 +202,8 @@ async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, e
   // Several threads for one ticket, or (below) a thread tied to another ticket: the team sorts it out.
   if (!linked || linked.length > 1) return handBack("thread_ambiguous");
   if (!linked.length) {
-    // A case without a mail thread is not given back to the agent (no first mail over a case the team has).
-    if (returned) return "case_preserved";
+    // A case without a mail thread is not given back to the agent (no first mail over a case the team has): its ticket goes back to the team.
+    if (returned) return handBack("reattribution_no_thread");
     if (scope.mode === "qualification") return "outside_scope";
     if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(db)) return "superseded_or_paused";
     const started = (await startV2FromThreadlessTicket(input)).status;
@@ -232,7 +242,8 @@ async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, e
   if (returned) {
     if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(db)) return "superseded_or_paused";
     const reopen = await reopenReturnedCaseForAgent({ caseId: returned.caseId, ticketId: input.ticketId, commandKey: `owner-reattribution.${randomUUID()}` });
-    if ("refused" in reopen) return reopen.refused === "not_returned" ? "case_preserved" : `reattribution_${reopen.refused.replace(/^reattribution_/, "")}`;
+    // Refused (finance, cancellation, the limit of reattributions): the person's assignment is not kept in the agent's name (P1-2).
+    if ("refused" in reopen) return reopen.refused === "not_returned" ? "case_preserved" : handBack(`reattribution_${reopen.refused.replace(/^reattribution_/, "")}`);
     run.reopened = reopen.reopened;
   }
   let relay = await recordCaseAfterConfirmedIntake(source.id, deps);
@@ -282,6 +293,8 @@ export async function sweepDueOwnerHandovers(deadlineMs: number, env: Env = proc
   const now = new Date();
   const reopened = await reopenPreOutcomeOwnerHandovers(now, await ownerHandoverPollFloor(env, now));
   if (reopened) counts.reopened = reopened;
+  const resumed = await reopenTemporaryOwnerHandovers(now, await ownerHandoverPollFloor(env, now), [...WAIT_OUTCOMES]);
+  if (resumed) counts.resumed = resumed;
   for (const row of await listDueOwnerHandovers(now)) {
     if (Date.now() + 100_000 > deadlineMs) break;
     const { status } = await runSavOwnerHandover(ownerHandoverFromMarker(row), { env, deadlineMs, catchUp: true });

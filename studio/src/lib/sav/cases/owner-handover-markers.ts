@@ -1,5 +1,5 @@
 import "server-only";
-import { and, asc, eq, gte, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
@@ -177,6 +177,30 @@ export async function reopenPreOutcomeOwnerHandovers(now: Date, floor: Date, lim
     const [row] = await db.update(savSyncState).set({ status: "pending", lastError: OWNER_HANDOVER_CATEGORY_RECHECK, completedAt: null,
       updatedAt: new Date(now.getTime() - RETRY_MS) })
       .where(and(eq(savSyncState.key, key), eq(savSyncState.status, "complete"), isNull(savSyncState.lastError))).returning({ key: savSyncState.key });
+    if (row) reopened++;
+  }
+  return reopened;
+}
+
+/**
+ * SAV-190 (review Astra 03/12, P1-3): before SAV-190, a handover stopped by a cause that passes (a pause, a missing right or authority...) ended
+ * `complete` with that outcome, and was lost. Such a marker is taken ONCE more, as a waiting one: same transition, same attempt counter (nothing reset),
+ * the same guards in `runSavOwnerHandover` (owner still Setup by the same human transition, ticket open, pause, right, case). Only from the poll's floor,
+ * at most `limit` per pass. Its `lastError` becomes `waiting:<cause>`, and the new code never ends such a cause `complete`: never reopened twice.
+ */
+export async function reopenTemporaryOwnerHandovers(now: Date, floor: Date, causes: readonly string[], limit = 5) {
+  const outcomes = causes.map(ownerHandoverOutcome);
+  if (!outcomes.length) return 0;
+  const db = requireDb();
+  const rows = await db.select({ key: savSyncState.key, lastError: savSyncState.lastError }).from(savSyncState).where(and(sql`${savSyncState.key} like ${PREFIX + "%"}`,
+    eq(savSyncState.status, "complete"), inArray(savSyncState.lastError, outcomes), gte(savSyncState.startedAt, floor), lt(savSyncState.processedCount, MAX_ATTEMPTS)))
+    .orderBy(asc(savSyncState.startedAt), asc(savSyncState.key)).limit(limit);
+  let reopened = 0;
+  for (const { key, lastError } of rows) {
+    // Due at once for the sweep that follows, and only if nobody touched the row since.
+    const [row] = await db.update(savSyncState).set({ status: "waiting", lastError: OWNER_HANDOVER_WAIT_PREFIX + lastError!.slice("outcome:".length), completedAt: null,
+      updatedAt: new Date(now.getTime() - OWNER_HANDOVER_WAIT_RECHECK_MS) })
+      .where(and(eq(savSyncState.key, key), eq(savSyncState.status, "complete"), eq(savSyncState.lastError, lastError!))).returning({ key: savSyncState.key });
     if (row) reopened++;
   }
   return reopened;
