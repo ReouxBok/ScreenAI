@@ -19,7 +19,7 @@ import { intakeRuntimeHash } from "../intake/runtime-contract";
 import { listCaseEvents, readCaseByTicket, SAV_CASE_MAX_REATTRIBUTIONS, transitionCaseOwner } from "./case-store";
 import { readThreadlessAuthority } from "./threadless-guard";
 import { claimUnownedTicket } from "./unowned-ticket-claim";
-import { readOwnerHandoverReport } from "./owner-handover-report";
+import { readOwnerHandoverReport, ticketsWithoutIssueOverOneHour } from "./owner-handover-report";
 import { markContinuationStop, readContinuationStop } from "./continuation-stop";
 import { OWNER_HANDOVER_POLL_KEY } from "./owner-handover-poll";
 import { recordCaseAfterConfirmedIntake, sweepCaseRelays, type CaseBoundaryDeps } from "./intake-boundary";
@@ -1029,13 +1029,13 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
 });
 
 describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
-  it("ends the loop of an agent case whose ticket a person owns: one human_takeover, then never tried again (old stock with 900 failures)", async () => {
+  it("ends the loop of an agent case whose ticket a person owns: one human_takeover, then never tried again (old stock: a stop already marked 3 times)", async () => {
     const input = await scheduled();
     await storedMail(input.ticketId);
     liveTicket(input.ticketId);
     await expect(wake(input)).resolves.toEqual({ status: "relayed" });
     const agent = (await readCaseByTicket(input.ticketId))!;
-    for (let pass = 0; pass < 900; pass += 300) await markContinuationStop(agent.caseId, "sweep", "ticket_owner_human");
+    for (let pass = 0; pass < 3; pass++) await markContinuationStop(agent.caseId, "sweep", "ticket_owner_human");
     const { continueCaseAfterCommit } = await vi.importActual<typeof import("./v2-entry")>("./v2-entry");
     const point = vi.fn(async () => ({ status: "skipped", reason: "ticket_owner_human" }));
     await continueCaseAfterCommit(agent.caseId, "sweep", { env: process.env, continuation: point });
@@ -1056,13 +1056,14 @@ describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
 
   it("reconciles every assignment with one issue, gaps first, codes only", async () => {
     const now = new Date(SETTLED_EVENT_AT + 3 * 3_600_000);
-    const tickets = ["treated", "waiting", "lost", "fresh"].map(() => String(++nextTicket));
+    const tickets = ["treated", "waiting", "lost", "fresh", "handed"].map(() => String(++nextTicket));
     tickets.forEach(id => testTickets.add(id));
     const row = (ticketId: string, status: string, lastError: string | null, at: number) =>
       ({ key: ownerHandoverMarkerKey(ticketId), cursor: `hubspot-owner:${ticketId}:${at}:${OWNER}`, status, lastError, startedAt: new Date(at), updatedAt: new Date(at) });
     await database.db.insert(savSyncState).values([
       row(tickets[0]!, "complete", "outcome:relayed", SETTLED_EVENT_AT), row(tickets[1]!, "waiting", "waiting:permission_missing", SETTLED_EVENT_AT),
       row(tickets[2]!, "complete", "outcome:paused", SETTLED_EVENT_AT), row(tickets[3]!, "pending", null, now.getTime() - 60_000),
+      row(tickets[4]!, "complete", "outcome:human_wait", SETTLED_EVENT_AT),
     ]);
     const report = await readOwnerHandoverReport({ limit: 200 }, now);
     const mine = report.rows.filter(line => tickets.includes(line.ticketId));
@@ -1070,9 +1071,18 @@ describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
       { ticketId: tickets[2], source: "assignment", issue: "gap", code: "paused", ageHours: 3 },
       { ticketId: tickets[1], source: "assignment", issue: "waiting", code: "permission_missing", ageHours: 3 },
       { ticketId: tickets[3], source: "assignment", issue: "in_progress", code: "pending", ageHours: 0 },
+      { ticketId: tickets[4], source: "assignment", issue: "team", code: "human_wait", ageHours: 3 },
       { ticketId: tickets[0], source: "assignment", issue: "treated", code: "relayed", ageHours: 3 },
     ]);
-    expect(report.withoutIssueOverOneHour).toBeGreaterThanOrEqual(1);
+    // Review Astra point 7: tickets, not lines; a gap under one hour is not counted yet.
+    expect(report.truncated).toBe(false);
+    const all = await readOwnerHandoverReport({ limit: 10_000 }, now);
+    expect(all.withoutIssueOverOneHour).toBe(ticketsWithoutIssueOverOneHour(all.rows));
+    expect(ticketsWithoutIssueOverOneHour(mine)).toBe(1);
+    expect(ticketsWithoutIssueOverOneHour([
+      { ticketId: "1", issue: "gap", ageHours: 3 }, { ticketId: "1", issue: "gap", ageHours: 5 }, { ticketId: "2", issue: "gap", ageHours: 0 },
+      { ticketId: "3", issue: "gap", ageHours: 1 }, { ticketId: "4", issue: "waiting", ageHours: 9 },
+    ])).toBe(2);
     expect(JSON.stringify(report)).not.toMatch(/@|Demande/);
   });
 });

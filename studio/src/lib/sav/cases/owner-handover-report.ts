@@ -21,7 +21,8 @@ type Issue = "treated" | "waiting" | "team" | "closed" | "in_progress" | "gap";
 type Row = { ticketId: string; source: "assignment" | "case" | "poll"; issue: Issue; code: string; ageHours: number };
 
 const TREATED = new Set(["relayed", "awaiting_customer", "started", "queued"]);
-const TEAM = new Set(["owner_changed", "owner_transition_changed", "case_preserved"]);
+// `human_wait`: a ticket without mail handed back by the threadless entry (review Astra 03/12, point 7).
+const TEAM = new Set(["owner_changed", "owner_transition_changed", "case_preserved", "human_wait"]);
 
 function assignmentIssue(status: string, lastError: string | null, age: number): { issue: Issue; code: string } {
   if (status === "waiting") return { issue: "waiting", code: (lastError ?? "").slice(OWNER_HANDOVER_WAIT_PREFIX.length) || "unknown" };
@@ -31,8 +32,16 @@ function assignmentIssue(status: string, lastError: string | null, age: number):
   if (TREATED.has(outcome)) return { issue: "treated", code: outcome };
   if (outcome.startsWith("handed_back_") || TEAM.has(outcome)) return { issue: "team", code: outcome };
   if (outcome === "ticket_closed") return { issue: "closed", code: outcome };
-  // Ended with no agent and no team notice (a pause or a right before SAV-190, a refused reattribution, a switch off...): visible, never hidden.
+  // Ended with no agent and no team notice (a pause or a right before SAV-190 and not resumed yet, a switch off...): visible, never hidden.
   return { issue: "gap", code: outcome };
+}
+
+/**
+ * SAV-190 (review Astra 03/12, point 7): the TICKETS (not the lines: one ticket may be in several sources) with a gap of one hour or more. A ticket the
+ * poll could not read a few minutes ago is not counted yet.
+ */
+export function ticketsWithoutIssueOverOneHour(rows: readonly Pick<Row, "ticketId" | "issue" | "ageHours">[]) {
+  return new Set(rows.filter(row => row.issue === "gap" && row.ageHours >= 1).map(row => row.ticketId)).size;
 }
 
 export async function readOwnerHandoverReport(input: { limit: number }, now = new Date()) {
@@ -63,7 +72,7 @@ export async function readOwnerHandoverReport(input: { limit: number }, now = ne
   rows.sort((left, right) => order[left.issue] - order[right.issue] || right.ageHours - left.ageHours || left.ticketId.localeCompare(right.ticketId));
   return {
     readAt: now.toISOString(), windowDays: WINDOW_MS / 86_400_000, counts, awaitingAttribution,
-    withoutIssueOverOneHour: rows.filter(row => row.issue === "gap").length,
+    withoutIssueOverOneHour: ticketsWithoutIssueOverOneHour(rows),
     truncated: markers.length === SCAN || unread.length === SCAN || waitingCases.length === SCAN,
     rows: rows.slice(0, input.limit),
   };
