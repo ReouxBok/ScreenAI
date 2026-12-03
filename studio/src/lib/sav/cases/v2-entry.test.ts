@@ -324,18 +324,27 @@ describe("déclencheur réel après commit et reprise durable (CONTRAT-A-B)", ()
     await continueCaseAfterCommit(w.caseId, "sweep", entry({ continuation: async () => ({ status: "started" }) }));
     expect(await failureMark(w.caseId)).toBeUndefined();
   });
-  it("owner stop is durable, no_reply cannot hide it, and explicit owner return resumes normally", async () => {
+  it("owner stop is durable, no_reply cannot hide it, and explicit owner return resumes normally (unverified owner read)", async () => {
     const w = await waitingWithReturn();
     const before = await readCase(w.caseId);
-    await continueCaseAfterCommit(w.caseId, "sweep", entry({ continuation: async () => ({ status: "skipped", reason: "ticket_owner_human" }) }));
+    await continueCaseAfterCommit(w.caseId, "sweep", entry({ continuation: async () => ({ status: "skipped", reason: "ticket_owner_unverified" }) }));
     const mark = (await failureMark(w.caseId))!.technicalMetadata;
-    expect(mark).toMatchObject({ code: "ticket_owner_human", responsible: "ticket_owner", nextAction: "return_ticket_to_v2", failures: 1 });
+    expect(mark).toMatchObject({ code: "ticket_owner_unverified", responsible: "ticket_owner", nextAction: "return_ticket_to_v2", failures: 1 });
     await continueCaseAfterCommit(w.caseId, "sweep", entry({ continuation: async () => ({ status: "no_reply", reason: "no_reply" }) }));
     expect((await failureMark(w.caseId))!.technicalMetadata).toEqual(mark);
     expect(await readCase(w.caseId)).toEqual(before);
-    expect((await readCaseDiagnostics(w.ticketId))?.continuationStop).toMatchObject({ code: "ticket_owner_human", since: mark.since });
+    expect((await readCaseDiagnostics(w.ticketId))?.continuationStop).toMatchObject({ code: "ticket_owner_unverified", since: mark.since });
     await continueCaseAfterCommit(w.caseId, "sweep", entry({ continuation: async () => ({ status: "queued" }) }));
     expect(await failureMark(w.caseId)).toBeUndefined();
+  });
+  // SAV-190 (Ugo 03/12): a person owns the ticket, read and confirmed: the case leaves the agent once (no endless retry); a person gives it back by assigning
+  // the ticket to the agent again (`owner-handover.ts`, reattribution).
+  it("a confirmed human owner ends the agent's case once, with no durable stop left", async () => {
+    const w = await waitingWithReturn();
+    await continueCaseAfterCommit(w.caseId, "sweep", entry({ continuation: async () => ({ status: "skipped", reason: "ticket_owner_human" }) }));
+    expect(await readCase(w.caseId)).toMatchObject({ owner: "human", phase: "human_owned" });
+    expect(await failureMark(w.caseId)).toBeUndefined();
+    expect((await listCaseEvents(w.caseId)).filter(event => (event.detail as { transition?: string } | null)?.transition === "human_takeover")).toHaveLength(1);
   });
   it("a scope task retains its first date across retries and no_reply preserves an unexpected failure", async () => {
     const w = await waitingWithReturn();

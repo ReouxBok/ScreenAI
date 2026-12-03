@@ -17,7 +17,7 @@ import { caseRelayAdmissionDeps, type CaseApprovedRulePort } from "./admission-i
 import { readConfirmedV1Context } from "./admission-context-reader";
 import { hubspotTicketOwnerReader, type CaseOwnerReadTransport } from "./admission-owner-reader";
 import { admissionPolicyPort, admissionPolicyRevisionPort, qualifyTicketIdentity, type AdmissionPolicyRecord, type V1AdmissionAdapterPolicy } from "./admission-runtime";
-import { savCaseRecordingEnabled, v1IntentHash, type CaseTx } from "./case-store";
+import { readCase, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
 import { caseIdsStillHeldByBlock, markCaseBlockHold } from "./case-block-hold";
 import { settleCaseTeamPartWait, SAV_CASE_TEAM_PART_WAIT_CODE } from "./case-team-part-wait";
 import { caseDedupeKey, SAV_CASE_ACCESS_BLOCK_ID, SAV_CASE_AGENT_REQUESTS_PER_MAIL, type CaseAdmissionQualification, type CaseTeamPartReason } from "./case-types";
@@ -572,6 +572,21 @@ async function projectThread(threadId: string) {
   await (await import("../intake/console-store")).projectIntakeThread(threadId).catch(() => { console.error("sav_v2_entry_projection", { threadId }); });
 }
 
+/** SAV-190: the agent's case goes to the team as taken by the ticket's owner; nothing is written to HubSpot. False when the case moved meanwhile. */
+async function endTicketOwnedByHuman(caseId: string) {
+  const current = await readCase(caseId);
+  if (!current || current.owner !== "agent" || await relayPaused(requireDb())) return false;
+  try {
+    await transitionCaseOwner({ caseId, expectedVersion: current.version, transition: "human_takeover", actor: { type: "system" },
+      commandKey: `continuation-owner-human.${caseId}.${current.version}`, reason: "hubspot_owner_human", sourceRef: { type: "hubspot_object", id: current.ticketId } });
+    console.info("sav_v2_continuation_human_takeover", { caseId });
+    return true;
+  } catch (error) {
+    console.warn("sav_v2_continuation_human_takeover", { caseId, errorCode: errorCode(error) });
+    return false;
+  }
+}
+
 export type CaseContinuationOutcome = { status: string } | { status: "failed"; code: string };
 /** Called after the commit, on every path. It never undoes or fails what was committed; what went wrong is logged and marked, and the sweep tries the case again. */
 export async function continueCaseAfterCommit(caseId: string, trigger: CaseContinuationTrigger, input: EntryDeps): Promise<CaseContinuationOutcome> {
@@ -589,7 +604,10 @@ export async function continueCaseAfterCommit(caseId: string, trigger: CaseConti
     if (point) {
       const report = await point({ caseId, trigger, env: input.env, ...(input.immediateDeadlineMs === undefined ? {} : { deadlineMs: input.immediateDeadlineMs }) });
       const stopCode = continuationStopCode(report);
-      if (stopCode !== undefined) await markContinuation(caseId, trigger, stopCode);
+      // SAV-190: a person owns the ticket (read, confirmed): the case leaves the agent ONCE (`human_takeover`), instead of being tried again at every pass
+      // (3 cases had 1 000 to 3 000 failed passes on 02/12). An unverified read (failed, empty) is tried again as before.
+      if (report.status === "skipped" && report.reason === "ticket_owner_human" && await endTicketOwnedByHuman(caseId)) await markContinuation(caseId, trigger, null);
+      else if (stopCode !== undefined) await markContinuation(caseId, trigger, stopCode);
       // SAV-92 (16/11): refused only because the customer's last mail is still settling: ONE durable wake continues this case when the window ends
       // (the window itself is unchanged). Every guard is read again by that passage. A failure here never fails the pass; the sweep stays the fallback.
       if (report.status === "claim_refused" && report.reason === "settling" && report.retryAt) {
