@@ -86,7 +86,7 @@ async function executionOptions(deps: SavIntakeWakeDeps, runtime: IntakeRuntimeC
   if (!await occupationSchemaInstalled()) return "schema_absent";
   const { policy } = await readIntakeExecutionAuthority(config);
   const adapters = deps.adapters ?? createIntakeExecutorAdapters({ env: environment });
-  return { config, runtime, policy, adapters, env: environment, signal: AbortSignal.timeout(55_000) };
+  return { config, runtime, policy, adapters, env: environment, signal: AbortSignal.timeout(55_000), deadlineMs: Date.now() + 55_000 };
 }
 
 /** Step 2: never calls the model. Observed: admission then one executor pass.

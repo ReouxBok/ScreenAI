@@ -3,12 +3,20 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 import { eq, inArray } from "drizzle-orm";
 import { createSavTestDb } from "../../../../test/sav-db";
 import { executionProvider } from "../../../../test/sav-intake-execution-provider";
-import { savMailboxes, savThreads, savMessages, staffUsers, savIntakeExecutions, savIntakeEffects, savSyncState } from "@/db/schema";
-const state = vi.hoisted(() => ({ db: null as unknown, user: null as unknown }));
+import { savMailboxes, savThreads, savMessages, staffUsers, savIntakeExecutions, savIntakeEffects, savIntakeEffectJournal, savSyncState } from "@/db/schema";
+const state = vi.hoisted(() => ({ db: null as unknown, user: null as unknown, onCompletionList: null as null | (() => Promise<void>) }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 vi.mock("../hubspot-transport", async importOriginal => {
     const { virtualSavHubspotTransportModule } = await import("../../../../test/sav-virtual-hubspot-transport");
     return virtualSavHubspotTransportModule(await importOriginal<typeof import("../hubspot-transport")>());
+});
+// Test seam: the selection of the next execution reads the externally completed messages first; a test can let time pass there.
+vi.mock("../external-completion", async importOriginal => {
+    const original = await importOriginal<typeof import("../external-completion")>();
+    return { ...original, listSavExternalCompletionMessageIds: async (...args: Parameters<typeof original.listSavExternalCompletionMessageIds>) => {
+        await state.onCompletionList?.();
+        return original.listSavExternalCompletionMessageIds(...args);
+    } };
 });
 vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }));
 import { encryptSavPayload } from "../crypto";
@@ -19,7 +27,8 @@ import { approveIntakeExecutionPolicy, intakeExecutionConfig, type ExecutionPoli
 import { enqueueSavIntakeMessage, claimSavIntakeRun, saveSavIntakeResult } from "./runtime-store";
 import { createIntakeExecutorAdapters, type GmailRequest } from "./execution-adapters";
 import { admitIntakeExecution, getExecutionEffects } from "./execution-store";
-import { executeIntakePass, reconcileIntakeExecutor, SAV_INTAKE_EXECUTION_BATCH } from "./executor";
+import { executeIntakePass, reconcileIntakeExecutor, SAV_INTAKE_EXECUTION_BATCH, SAV_INTAKE_EFFECT_START_MARGIN_MS } from "./executor";
+import { executeSavIntakeWake } from "./event-pipeline";
 import { SAV_AGENT_PAUSE_CODES, SAV_AGENT_PAUSE_REVISION, savAgentPauseKey } from "./agent-pause";
 import type { ExecutionOptions } from "./execution-types";
 
@@ -31,9 +40,17 @@ const mutations: ExecutionPolicy["mutations"] = ["create_ticket", "link_ticket",
 const gmailThreads = new Map<string, string>();
 const ticketPosts = () => p.calls.filter(c => c.method === "POST" && c.path === "/crm/v3/objects/tickets").length;
 const confirmed = async () => (await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.state, "confirmed"))).length;
+/** Provider writes only: HubSpot searches are reads sent as POST. */
+const allPosts = () => p.calls.filter(c => c.method !== "GET" && !c.path.endsWith("/search")).length;
+const markers = async () => (await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.kind, "dispatched"))).length;
+const executionState = async (id: string) => (await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, id)))[0].state;
+type Batch = { selected: number; claimed: number; dispatched: number; confirmed: number; verifications: number; stop: string };
+/** Lets time pass for the executor's own clock (Date.now) without waiting: `skew.ms` is added from now on. */
+const skew = { ms: 0 };
+function skewClock() { const realNow = Date.now.bind(Date); skew.ms = 0; vi.spyOn(Date, "now").mockImplementation(() => realNow() + skew.ms); }
 
-/** One dossier: its own thread, sender and HubSpot contact, analysed by the real engine with a synthetic model answer, then admitted. */
-async function dossier(index: number, receivedAt = new Date(Date.now() - 3 * 86400_000)) {
+/** One mail: its own thread, sender and HubSpot contact, analysed by the real engine with a synthetic model answer (observed, not admitted). */
+async function observed(index: number, receivedAt = new Date(Date.now() - 3 * 86400_000)) {
     const sender = `client-${index}@example.invalid`, gmailThreadId = `gmail-thread-${index}`, gmailMessageId = randomUUID();
     const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId, customerEmail: sender }).returning();
     const [message] = await f.db.insert(savMessages).values({ threadId: thread.id, mailboxId, direction: "inbound", gmailMessageId, fromEmail: sender, toEmails: ["support@example.invalid"],
@@ -45,7 +62,11 @@ async function dossier(index: number, receivedAt = new Date(Date.now() - 3 * 864
         assessIssues: async ({ tickets, requests }) => ({ investigationComplete: true, tickets: tickets.map(({ ticket: t }) => ({ ticketId: t.id, relation: "same", requestIds: requests.map(r => r.id), evidenceIds: ["current", `ticket-${t.id}`, `history-${t.id}`] })) })
     }, options.runtime.policy, {}, () => new Date());
     await saveSavIntakeResult(lease, options.runtime, { revision: SAV_INTAKE_RUNTIME_REVISION, effects: "not_connected", plan, input: lease.input }, "observed");
-    const row = await admitIntakeExecution(id, options);
+    return id;
+}
+/** One dossier: an observed mail, admitted. */
+async function dossier(index: number, receivedAt?: Date) {
+    const row = await admitIntakeExecution(await observed(index, receivedAt), options);
     expect(row).not.toBeNull();
     return row!;
 }
@@ -102,21 +123,27 @@ beforeEach(async () => {
         adapters: createIntakeExecutorAdapters({ network, gmailRequest: gmail, gmailPermissions: async () => { }, env: () => environment }) };
     p.setContacts([]);
 });
-afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { state.onCompletionList = null; vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 it("a stock of 50 dossiers drops by up to 5 per pass, each with exactly one ticket, never twice", async () => {
     const rows = await stock(50);
-    const first = await run();
-    expect(first).toMatchObject({ state: "confirmed", batch: { executed: SAV_INTAKE_EXECUTION_BATCH.maxExecutions, stop: "bound" } });
+    const first = await run() as { batch: Batch };
+    expect(first).toMatchObject({ state: "confirmed", batch: { selected: SAV_INTAKE_EXECUTION_BATCH.maxExecutions, claimed: 5, verifications: 0, stop: "bound" } });
     expect(await confirmed()).toBe(5);
     expect(ticketPosts()).toBe(5);
+    // Exact counts: provider calls started by this pass (one marker each) and effects confirmed, read back from the database.
+    const done = await f.db.select().from(savIntakeEffects);
+    expect(first.batch.dispatched).toBe(await markers());
+    expect(first.batch.dispatched).toBe(done.filter(e => e.dispatchedAt).length);
+    expect(first.batch.confirmed).toBe(done.filter(e => e.state === "confirmed").length);
+    expect(first.batch.confirmed).toBeGreaterThanOrEqual(5);
     let left = 45, passes = 1;
     while (left > 0) {
-        const result = await run() as { batch: { executed: number } };
+        const result = await run() as { batch: Batch };
         passes++;
         const now = 50 - await confirmed();
         expect(now).toBeLessThan(left);
-        expect(result.batch.executed).toBeLessThanOrEqual(5);
+        expect(result.batch.selected).toBeLessThanOrEqual(5);
         left = now;
     }
     expect(passes).toBe(10);
@@ -126,30 +153,115 @@ it("a stock of 50 dossiers drops by up to 5 per pass, each with exactly one tick
     const creations = effects.filter(e => e.kind === "ticket_create");
     expect(new Set(creations.map(e => e.executionId)).size).toBe(50);
     expect(creations.every(e => e.state === "confirmed")).toBe(true);
-    expect(await run()).toMatchObject({ skipped: "no_execution", batch: { executed: 0, stop: "empty" } });
+    expect(await run()).toMatchObject({ skipped: "no_execution", batch: { selected: 0, claimed: 0, dispatched: 0, confirmed: 0, verifications: 0, stop: "empty" } });
 }, 120000);
 
 it("two passes in parallel on the same stock: every execution claimed once, one ticket per dossier", async () => {
     await stock(8);
-    const results = await Promise.all([run(), run()]) as { batch: { executed: number } }[];
+    const results = await Promise.all([run(), run()]) as { batch: Batch }[];
     // Each pass may have picked an execution the other one held: the lease refuses it, nothing is sent twice.
-    expect(results.every(r => r.batch.executed <= 5)).toBe(true);
+    expect(results.every(r => r.batch.selected <= 5)).toBe(true);
     while (await confirmed() < 8) await run();
     expect(ticketPosts()).toBe(8);
     const tickets = (await f.db.select().from(savIntakeExecutions)).map(r => r.ticketId);
     expect(new Set(tickets).size).toBe(8);
 }, 120000);
 
-it("a recent mail among the old stock is executed in the same pass, and the pass stops at its window", async () => {
+it("a recent mail woken while 6 old dossiers wait is executed at once, before any cron pass", async () => {
+    await stock(6);
+    const recent = await observed(6, new Date());
+    // The fast wake does not queue behind the stock: admission and execution of this mail only.
+    const woken = await executeSavIntakeWake(recent, { env: () => ({ ...environment, SAV_INTAKE_EVENT_DISPATCH: "on" }), adapters: options.adapters, readExternalCompletion: async () => null });
+    expect(woken).toMatchObject({ stage: "execution", state: "confirmed" });
+    expect(await confirmed()).toBe(1);
+    expect(ticketPosts()).toBe(1);
+    const [execution] = await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.runId, recent));
+    expect(execution.state).toBe("confirmed");
+}, 120000);
+
+it("without its wake, a recent mail behind 6 old dossiers is reached on the 2nd cron pass (the 7th with one execution per pass)", async () => {
     await stock(6);
     const recent = await dossier(6, new Date());
-    // A recent admission is updated last: the unchanged order (oldest update first) still reaches it once the window allows.
-    const tight = await run(Date.now() + SAV_INTAKE_EXECUTION_BATCH.reserveMs + 1000);
-    // Window already over: only the first execution runs, exactly as before this change.
-    expect(tight).toMatchObject({ batch: { executed: 1, stop: "deadline" } });
-    await run(); await run();
-    expect((await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, recent.id)))[0].state).toBe("confirmed");
+    const first = await run() as { batch: Batch };
+    expect(first.batch).toMatchObject({ selected: 5, claimed: 5, stop: "bound" });
+    expect(await executionState(recent.id)).not.toBe("confirmed");
+    const second = await run() as { batch: Batch };
+    expect(second.batch).toMatchObject({ selected: 2, claimed: 2, stop: "empty" });
+    expect(await executionState(recent.id)).toBe("confirmed");
     expect(ticketPosts()).toBe(7);
+}, 120000);
+
+it("window already over: only the first execution runs, exactly as before this change", async () => {
+    await stock(3);
+    const tight = await run(Date.now() + SAV_INTAKE_EXECUTION_BATCH.reserveMs + 1000) as { batch: Batch };
+    expect(tight.batch).toMatchObject({ selected: 1, claimed: 1, stop: "deadline" });
+    expect(await confirmed()).toBe(1);
+    expect(ticketPosts()).toBe(1);
+}, 120000);
+
+it("review 03/12: slow 2nd recovery, a send near the deadline is not started (0 marker, 0 POST), then sent once on resumption", async () => {
+    const rows = await stock(3);
+    for (const row of rows.slice(0, 2)) await executeIntakePass(row.id, options, { afterAck: async () => { throw Error("CRASH"); } });
+    await f.db.update(savIntakeEffects).set({ nextReconcileAt: null }).where(inArray(savIntakeEffects.executionId, rows.map(r => r.id)));
+    await f.db.update(savIntakeExecutions).set({ leaseUntil: null }).where(inArray(savIntakeExecutions.id, rows.map(r => r.id)));
+    skewClock();
+    // The second read-only verification takes 40 s of the first execution's 55 s: 15 s are left, less than the provider call needs.
+    let reads = 0;
+    const verify = options.adapters.verify;
+    options.adapters = { ...options.adapters, verify: async (...args) => {
+        if (++reads === 2) skew.ms += 40_000;
+        return verify(...args);
+    } };
+    expect(55_000 - 40_000).toBeLessThan(SAV_INTAKE_EFFECT_START_MARGIN_MS);
+    const posts = allPosts(), marked = await markers();
+    const short = await run() as { state: string; reason: string; executionId: string; batch: Batch };
+    expect(short).toMatchObject({ state: "waiting", reason: "SAV_INTAKE_EXECUTION_EFFECT_MARGIN", executionId: rows[2].id });
+    expect(short.batch).toMatchObject({ selected: 1, claimed: 1, dispatched: 0, confirmed: 0, verifications: 2, stop: "deadline" });
+    expect(await markers()).toBe(marked);
+    expect(allPosts()).toBe(posts);
+    const planned = (await getExecutionEffects(rows[2].id)).find(e => e.kind === "ticket_create")!;
+    expect(planned).toMatchObject({ state: "planned", dispatchedAt: null, dispatchToken: null });
+    // Next pass (5 min later): the same planned creation is sent once.
+    skew.ms = 0;
+    await f.db.update(savIntakeExecutions).set({ updatedAt: new Date(Date.now() - 120_000) }).where(eq(savIntakeExecutions.id, rows[2].id));
+    for (let i = 0; i < 3 && await executionState(rows[2].id) !== "confirmed"; i++) await run();
+    expect(await executionState(rows[2].id)).toBe("confirmed");
+    const creation = (await getExecutionEffects(rows[2].id)).find(e => e.kind === "ticket_create")!;
+    expect(creation.state).toBe("confirmed");
+    expect((await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.effectId, creation.id))).filter(j => j.kind === "dispatched")).toHaveLength(1);
+    expect(ticketPosts()).toBe(3);
+}, 120000);
+
+it("review 03/12: a later dossier's time is checked again after its selection; past the window it is not claimed", async () => {
+    const rows = await stock(3);
+    skewClock();
+    // While the 2nd dossier is selected (after the check that precedes the selection), 100 s pass: its 55 s no longer end inside the window.
+    state.onCompletionList = async () => { if (!skew.ms && await confirmed() >= 1) skew.ms = 100_000; };
+    const result = await run() as { batch: Batch };
+    expect(result.batch).toMatchObject({ selected: 1, claimed: 1, stop: "deadline" });
+    expect(await executionState(rows[0].id)).toBe("confirmed");
+    expect(await executionState(rows[1].id)).toBe("pending");
+    expect(await getExecutionEffects(rows[1].id)).toHaveLength(0);
+    expect(ticketPosts()).toBe(1);
+}, 120000);
+
+it("review 03/12, wake path: a send whose 55 s are almost spent is not started, then sent once by the cron", async () => {
+    p.setContacts([{ id: "1000", emails: ["client-0@example.invalid"] }]);
+    const id = await observed(0);
+    skewClock();
+    const history = options.adapters.prepareTicketHistory!;
+    options.adapters = { ...options.adapters, prepareTicketHistory: async (...args) => { skew.ms = 40_000; return history(...args); } };
+    const woken = await executeSavIntakeWake(id, { env: () => ({ ...environment, SAV_INTAKE_EVENT_DISPATCH: "on" }), adapters: options.adapters, readExternalCompletion: async () => null });
+    expect(woken).toMatchObject({ stage: "execution", state: "waiting", reason: "SAV_INTAKE_EXECUTION_EFFECT_MARGIN" });
+    expect(await markers()).toBe(0);
+    expect(allPosts()).toBe(0);
+    skew.ms = 0;
+    options.adapters = { ...options.adapters, prepareTicketHistory: history };
+    const [execution] = await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.runId, id));
+    await f.db.update(savIntakeExecutions).set({ updatedAt: new Date(Date.now() - 120_000) }).where(eq(savIntakeExecutions.id, execution.id));
+    await run();
+    expect(await executionState(execution.id)).toBe("confirmed");
+    expect(ticketPosts()).toBe(1);
 }, 120000);
 
 it("an uncertain action in the batch is only verified, never sent again", async () => {
@@ -184,8 +296,10 @@ it("a pause seen by the batch stops it: nothing more is claimed or sent", async 
             level: "actions_paused", setBy: "ugo@limova.ai", setAt: new Date().toISOString(), reason: "synthetic pause during a batch" }) });
         return result;
     } };
-    const result = await run() as { batch: { executed: number; stop: string } };
-    expect(result.batch).toMatchObject({ executed: 2, stop: "paused" });
+    const result = await run() as { batch: Batch };
+    // Exact counts: two dossiers selected, the second refused by the pause before its claim; one provider call made and confirmed,
+    // the next action of the first dossier withdrawn by the pause after its marker (its marker is gone).
+    expect(result.batch).toMatchObject({ selected: 2, claimed: 1, dispatched: 1, confirmed: 1, stop: "paused" });
     expect(ticketPosts()).toBe(1);
 }, 120000);
 
@@ -209,7 +323,7 @@ it("a dossier still eligible after its pass is not taken twice in the same pass 
     await f.client.exec(`CREATE OR REPLACE FUNCTION sav.sav188_keep_pending() RETURNS trigger AS $$ BEGIN NEW.state := 'pending'; NEW.lease_until := null; NEW.lease_token := null; RETURN NEW; END $$ LANGUAGE plpgsql;
         CREATE TRIGGER sav188_keep_pending BEFORE UPDATE ON sav.intake_executions FOR EACH ROW WHEN (NEW.id = '${rows[0].id}') EXECUTE FUNCTION sav.sav188_keep_pending();`);
     try {
-        expect(await run()).toMatchObject({ batch: { executed: 3, stop: "empty" } });
+        expect(await run()).toMatchObject({ batch: { selected: 3, stop: "empty" } });
         // The two other dossiers are done; the forced one lost its lease, so it sent nothing (never more than one ticket each).
         expect(await confirmed()).toBe(2);
         expect(ticketPosts()).toBe(2);

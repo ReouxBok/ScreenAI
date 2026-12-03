@@ -406,6 +406,9 @@ export type PassDriver = {
      * the verification-only driver) the protocol below is unchanged. */
     deferEffect?(lease: ExecutionLease, seen: Effect, reason: string): Promise<void>;
 };
+/** SAV-188 (review 03/12): time an effect needs left before its marker, the longest provider write (HubSpot write cap, hubspot-transport: 20 s). */
+export const SAV_INTAKE_EFFECT_START_MARGIN_MS = 20_000;
+const EFFECT_MARGIN_CODE = "SAV_INTAKE_EXECUTION_EFFECT_MARGIN";
 export type VerificationOutcome = { proof: Awaited<ReturnType<ExecutorAdapters["verify"]>> } | { error: string };
 export type VerificationSettlement = "confirmed" | "deferred" | "stale";
 const intakePassDriver: PassDriver = {
@@ -461,6 +464,10 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
                 // the ticket. Nothing was sent yet; no ticket exists to write on. Only local reads follow until the POST.
                 if (current.kind === "ticket_create" && !await creationOwnerStillGranted(lease, options, effectIntent(current)))
                     current = await withdrawCreationOwner(lease, current, "SAV_INTAKE_EXECUTION_V2_OWNER_WITHDRAWN");
+                // SAV-188 (review 03/12): decided BEFORE the marker. Too little time left for the provider call: no marker, no call; the effect stays
+                // planned and the execution waits, resumed by a later pass (an interrupted call would leave it uncertain and the client maybe without mail).
+                if (options.deadlineMs !== undefined && Date.now() + SAV_INTAKE_EFFECT_START_MARGIN_MS > options.deadlineMs)
+                    throw Error(EFFECT_MARGIN_CODE);
                 current = await markEffectDispatched(lease, current);
                 await hooks.afterMarker?.(current);
                 // Last pause check before the provider call. A pause seen here proves nothing
@@ -682,8 +689,9 @@ export async function reconcileIntakeExecutor(overrides: {
         env: environment
     });
     const recoveries = await pendingIntakeEffectRecoveries();
+    let verifications = 0;
     for (const row of recoveries.slice(0, B.maxVerifications))
-        await reconcileIntakeEffectsReadOnly(row.id, adapters, deadlineMs);
+        verifications += (await reconcileIntakeEffectsReadOnly(row.id, adapters, deadlineMs)).checked;
     let config: ReturnType<typeof intakeExecutionConfig>;
     try {
         config = intakeExecutionConfig(env);
@@ -708,24 +716,38 @@ export async function reconcileIntakeExecutor(overrides: {
         return fault("OBSERVATION_REQUIRED");
     const { policy } = await readIntakeExecutionAuthority(config);
     const signal = AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())), options: ExecutionOptions = {
-        config, runtime, policy, adapters, signal, env: environment
+        config, runtime, policy, adapters, signal, deadlineMs, env: environment
     };
     await scanIntakeExecutionCandidates(options);
     const seen: string[] = [];
-    let first: Awaited<ReturnType<typeof executeIntakePass>> | undefined, stop: IntakeExecutionBatchStop = "empty";
+    let first: Awaited<ReturnType<typeof executeIntakePass>> | undefined, stop: IntakeExecutionBatchStop = "empty", claimed = 0;
     for (;;) {
         if (seen.length >= B.maxExecutions) { stop = "bound"; break; }
         if (seen.length && Date.now() + B.executionMs > windowEnd) { stop = "deadline"; break; }
         const executionId = await nextIntakeExecution(config.policyId, runtime.mailboxId, seen);
         if (!executionId) break;
+        let pass = options;
+        if (seen.length) {
+            // Each later execution starts like a pass of its own: authority read again, then its own 55 s. Review 03/12: the time is checked again
+            // AFTER the selection and this read, so the whole 55 s still ends inside the window when its signal starts.
+            const later = (await readIntakeExecutionAuthority(config)).policy, startsAt = Date.now();
+            if (startsAt + B.executionMs > windowEnd) { stop = "deadline"; break; }
+            pass = { ...options, policy: later, signal: AbortSignal.timeout(B.executionMs), deadlineMs: startsAt + B.executionMs };
+        }
         seen.push(executionId);
-        // Each later execution starts like a pass of its own: authority read again, its own 55 s signal.
-        const result = await executeIntakePass(executionId, seen.length === 1 ? options
-            : { ...options, policy: (await readIntakeExecutionAuthority(config)).policy, signal: AbortSignal.timeout(B.executionMs) });
+        const result = await executeIntakePass(executionId, pass);
         first ??= result;
+        if ("state" in result) claimed++;
         if ("skipped" in result && pauseCodes.has(String(result.skipped))) { stop = "paused"; break; }
+        if ("reason" in result && result.reason === EFFECT_MARGIN_CODE) { stop = "deadline"; break; }
     }
-    const batch = { executed: seen.length, stop, verifications: Math.min(recoveries.length, B.maxVerifications) };
+    // Review 03/12: exact counts. selected = executions picked; claimed = passes that held the lease; dispatched = provider calls started by this pass
+    // (markers written now); confirmed = effects of these executions confirmed now; verifications = uncertain actions actually read.
+    const effects = seen.length ? await requireDb().select({ dispatchedAt: savIntakeEffects.dispatchedAt, confirmedAt: savIntakeEffects.confirmedAt })
+        .from(savIntakeEffects).where(inArray(savIntakeEffects.executionId, seen)) : [];
+    const since = (at: Date | null) => at !== null && at.getTime() >= startedAt;
+    const batch = { selected: seen.length, claimed, dispatched: effects.filter(e => since(e.dispatchedAt)).length,
+        confirmed: effects.filter(e => since(e.confirmedAt)).length, verifications, stop };
     console.info("sav_intake_execution_batch", batch);
     return first ? { ...first, batch } : { skipped: "no_execution", batch };
 }
