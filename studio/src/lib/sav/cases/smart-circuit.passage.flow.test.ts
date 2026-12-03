@@ -1066,20 +1066,22 @@ describe("SAV-163 smart autonomy", () => {
     return { snapshot, stage, notices, slack: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).length,
       notes: own.map(intent => intent.kind), noteTexts: own.flatMap(intent => intent.kind === "note_create" ? [intent.text] : []), replies, outbound };
   }
+  const UNSENT_NOTE = expect.stringContaining("n'a pas été envoyée");
   const SENSITIVE_NOTE = expect.stringMatching(/sensible (et )?relève de l'équipe\./);
-  function expectTeamOnly(received: Awaited<ReturnType<typeof teamReceives>>, family: "finance" | "cancellation" | "none", note: unknown = SENSITIVE_NOTE, slack = 1) {
+  function expectTeamOnly(received: Awaited<ReturnType<typeof teamReceives>>, family: "finance" | "cancellation" | "none", notes: readonly unknown[] = [SENSITIVE_NOTE], slack = 1) {
     expect(received.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending", sensitivity: family });
     expect(received.replies).toEqual([]);
     expect(received.outbound).toEqual([]);
     expect(received.notices).toMatchObject([{ ok: true, created: true }, { ok: true, created: false }]);
     expect(received.slack).toBe(slack);
-    // ONE note for the hand-over, both paths together: one creation and its association.
-    expect(received.notes).toEqual(["note_create", "note_associate"]);
-    expect(received.noteTexts).toEqual([note]);
+    // SAV-187 ships without a new HubSpot note (Ugo 03/12, option A): the notes of both paths are main's, counted here as they are.
+    expect(received.notes).toEqual(notes.flatMap(() => ["note_create", "note_associate"]));
+    expect(received.noteTexts).toHaveLength(notes.length);
+    expect(received.noteTexts).toEqual(expect.arrayContaining([...notes]));
   }
 
   it.each([[true, "v2"], [true, "human"], [false, "v2"], [false, "human"]] as const)(
-    "SAV-187: a sensitive hand-over writes at most one HubSpot note across the stage and the Slack notice (append_case_note=%s, CRM owner %s)", async (grant, crmOwner) => {
+    "SAV-187: a mixed mail's hand-over keeps main's HubSpot note, one Slack, nothing sent (append_case_note=%s, CRM owner %s)", async (grant, crmOwner) => {
       const mail = await smartMail({ extra: "finance", text: "LinkedIn est connecté. Pouvez-vous aussi vérifier ma facture ?" });
       const received = await teamReceives(mail.caseId, { grant, crmOwner });
       expect(received.snapshot).toMatchObject({ owner: "human", sensitivity: "finance" });
@@ -1159,7 +1161,8 @@ describe("SAV-163 smart autonomy", () => {
       const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, prepared!.id));
       expect(after).toMatchObject({ state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_SENSITIVE_REQUEST" });
       // The cancellation hands the case to the team at once (the existing « reply not sent » hand-over, its note on the stage), never left with the agent.
-      expectTeamOnly(await teamReceives(mail.caseId), "none", expect.stringContaining("n'a pas été envoyée"));
+      // As on main: the « reply not sent » note of the hand-over stage and the Slack notice's own note.
+      expectTeamOnly(await teamReceives(mail.caseId), "none", [UNSENT_NOTE, expect.any(String)]);
       expect((await listCaseEvents(mail.caseId)).map(readSmartTeamTask).filter(task => task?.kind === "customer_notice")).toHaveLength(1);
       await send();
       expect(dispatch).not.toHaveBeenCalled();
@@ -1179,7 +1182,7 @@ describe("SAV-163 smart autonomy", () => {
     expect(await runCaseInvestigationRuntime(mail.caseId, wiring({ env: AUTONOMY_ENV }).deps)).toMatchObject({ modelCalls: 0 });
     // The old stock keeps the existing note of a cancelled reply (the team prevents the customer); a new mail gets the sensitive note.
     // Second mail: the earlier decision announces no « team part » on a case now sensitive; only the sensitive notice goes, with its one note.
-    expectTeamOnly(await teamReceives(mail.caseId), "finance", route === "old_stock" ? expect.stringContaining("n'a pas été envoyée") : SENSITIVE_NOTE);
+    expectTeamOnly(await teamReceives(mail.caseId), "finance", route === "old_stock" ? [UNSENT_NOTE, expect.any(String)] : [SENSITIVE_NOTE]);
     // A later effects pass, the case now with the team, still sends nothing. Old stock: cancelled (admission withdrawn). Second mail: held by the
     // provenance check that runs first (the decision no longer names the latest mail), as for any reply a new mail overtakes; never sent either way.
     await send();

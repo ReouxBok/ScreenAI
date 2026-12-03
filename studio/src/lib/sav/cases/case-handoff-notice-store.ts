@@ -275,9 +275,8 @@ async function admitHandoffNotice(trigger: Extract<HandoffNoticeTrigger, { ok: t
   const { modelReason, conversationId, customerNotice } = analysis;
   const facts = { ...handoffNoticeFacts(trigger, snapshot.body, attachments), ...(modelReason ? { modelReason } : {}), ...(conversationId ? { conversationId } : {}),
     ...(customerNotice ? { customerNotice } : {}) };
-  // SAV-187 (review Astra P2): one note per hand-over. A smart transfer's note is its hand-over stage's (`smartHandoffNote`), whatever trigger this notice has.
   const note = trigger.reason === "agent_not_taken" || trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER ||
-    trigger.reason === "smart_transferred_task" && snapshot.body.handoff?.smartTransfer?.sent || snapshot.body.handoff?.smartTransfer?.note ? undefined : handoffNoteOf(facts, new Date().toISOString());
+    trigger.reason === "smart_transferred_task" && snapshot.body.handoff?.smartTransfer?.sent ? undefined : handoffNoteOf(facts, new Date().toISOString());
   return requireDb().transaction(async (tx): Promise<EnqueueHandoffNoticeResult> => {
     let key = handoffNoticeKey(trigger.caseId, trigger.inputKey);
     let noticeThreadId = threadId;
