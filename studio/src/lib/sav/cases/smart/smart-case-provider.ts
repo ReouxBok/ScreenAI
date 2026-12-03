@@ -2,8 +2,8 @@ import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../requ
 import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
 import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart-close";
-import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerQuotedHistory, SAV_CASE_QUOTED_HISTORY_MAX_CHARS,
-  type CaseCustomerContext } from "../investigation-customer-context";
+import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory,
+  caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContext, type CaseCustomerEarlierMail } from "../investigation-customer-context";
 import { SAV_SMART_MAIL_MAX_CHARS, smartMailChars, smartMask } from "./smart-net";
 import { caseReplyEditableBody } from "../case-reply-outbound";
 import { smartAutonomyEnabled } from "./smart-autonomy";
@@ -114,10 +114,12 @@ export function smartTurnInputFromCase(request: CaseInvestigationModelRequest, o
   if (!latest?.text.trim() && !options.autonomy) return null;
   const currentReply = options.autonomy ? caseCustomerCurrentReply(latest) : undefined;
   const quotedHistory = options.autonomy ? caseCustomerQuotedHistory(latest) : undefined;
+  const ownMail = options.autonomy ? caseCustomerLatestOwnPart(latest) : undefined;
   const thread: SmartThreadMessage[] = (request.customerContext?.thread ?? []).map(row => ({ from: row.from, at: row.at, text: row.text }));
   return { subject: latest?.subject ?? "", body: latest?.text ?? "", thread,
     ...(options.autonomy && latest ? { bodySource: caseCustomerCompleteGmailId(latest) ? "verified_prepared" : "prepared" } : {}),
-    ...(currentReply !== undefined ? { currentReply } : {}), ...(quotedHistory ? { quotedHistory } : {}),
+    ...(currentReply !== undefined ? { currentReply } : {}), ...(quotedHistory ? { quotedHistory: { text: quotedHistory } } : {}),
+    ...(ownMail !== undefined ? { ownMail } : {}),
     memory: smartMemoryFromCase(request.snapshot, request.events, options) };
 }
 
@@ -380,7 +382,7 @@ export const SAV_SMART_UNANSWERED_MAX_CHARS = SAV_CASE_QUOTED_HISTORY_MAX_CHARS;
 export type SmartUnreadCause = Readonly<
   | { code: "ticket_unreadable" | "latest_incomplete" | "earlier_incomplete" | "input_too_large" }
   | { code: "earlier_too_many"; count: number }
-  | { code: "earlier_too_long" | "mail_too_long" | "subject_too_long"; chars: number }>;
+  | { code: "earlier_too_long" | "mail_too_long" | "subject_too_long" | "quoted_too_long" | "earlier_quoted_too_long"; chars: number }>;
 
 const ALL_REQUESTS = "L'équipe doit lire ces messages et reprendre toutes les demandes.";
 /** The team notice masks every number of 3 digits or more (`case-handoff-notice.ts`): sizes are written in thousands (« 8,5 mille »); the exact count is in the trace. */
@@ -389,7 +391,9 @@ const thousands = (chars: number) => `${(Math.round(chars / 100) / 10).toLocaleS
 export function smartUnreadNote(cause: SmartUnreadCause): string {
   switch (cause.code) {
     case "ticket_unreadable": return "La description du ticket HubSpot n'a pas pu être lue en entier. L'équipe doit reprendre toutes les demandes et prévenir le client.";
-    case "latest_incomplete": return `Le dernier e-mail du client n'a pas pu être lu en entier (corps absent ou coupé à la réception, ou historique cité de plus de ${thousands(SAV_CASE_QUOTED_HISTORY_MAX_CHARS)} caractères). ${ALL_REQUESTS}`;
+    case "latest_incomplete": return `Le dernier e-mail du client n'a pas pu être lu en entier (corps absent ou coupé à la réception). ${ALL_REQUESTS}`;
+    case "quoted_too_long": return `Historique cité sous le dernier e-mail trop long (${thousands(cause.chars)} caractères, l'assistant en lit ${thousands(SAV_CASE_QUOTED_HISTORY_MAX_CHARS)} au plus) : il n'est jamais lu en partie, une demande sensible pourrait s'y trouver. ${ALL_REQUESTS}`;
+    case "earlier_quoted_too_long": return `Historiques cités dans les e-mails du client sans réponse trop longs (${thousands(cause.chars)} caractères, l'assistant en lit ${thousands(SAV_CASE_QUOTED_HISTORY_MAX_CHARS)} au plus) : jamais lus en partie, une demande sensible pourrait s'y trouver. ${ALL_REQUESTS}`;
     case "earlier_incomplete": return `Un e-mail du client resté sans réponse n'a pas pu être lu en entier (corps absent ou coupé à la réception). ${ALL_REQUESTS}`;
     case "earlier_too_many": return `Trop d'e-mails du client sans réponse (${cause.count}, l'assistant en lit ${SAV_SMART_UNANSWERED_MAX_MAILS} au plus). ${ALL_REQUESTS}`;
     case "earlier_too_long": return `E-mails du client sans réponse trop longs (${thousands(cause.chars)} caractères, l'assistant en lit ${thousands(SAV_SMART_UNANSWERED_MAX_CHARS)} au plus). ${ALL_REQUESTS}`;
@@ -407,24 +411,31 @@ type EarlierRead = Readonly<{ ok: true; texts: string[] } | { ok: false; cause: 
 function readEarlierUnansweredMails(request: CaseInvestigationModelRequest): EarlierRead {
   const inbound = request.events.filter(event => event.direction === "customer_inbound" && event.sourceRef.type === "email");
   const latest = inbound.at(-1), context = request.customerContext;
+  // SAV-189 (Astra STOP, 03/12): a quoted history longer than its bound is never read in part (a sensitive request could hide past the cut):
+  // no reply and no closure on it. The first-mail path has no Gmail thread, so no quoted history.
+  const overflow = caseCustomerQuotedOverflow(context?.latestMessage);
+  if (overflow) return { ok: false, cause: { code: "quoted_too_long", chars: overflow } };
   if (!latest || caseCustomerCompleteGmailId(context?.latestMessage) !== latest.sourceRef.id) return { ok: false, cause: { code: "latest_incomplete" } };
   const sent = request.events.findLast(event => event.kind === "outbound_observed" && event.sourceRef.type === "email"
     && event.direction === "agent_outbound" && event.caseVersion < latest.caseVersion
     && Date.parse(event.occurredAt) <= Date.parse(latest.occurredAt));
   const whole = caseCustomerEarlierWholeMails(context?.latestMessage);
-  const visible = whole ?? new Map(context?.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(view => [caseCustomerCompleteGmailId(view), view.text]));
+  const visible: ReadonlyMap<string | undefined, CaseCustomerEarlierMail> = whole
+    ?? new Map(context?.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(view => [caseCustomerCompleteGmailId(view), { text: view.text, ownChars: view.text.length, quotedChars: 0 }]));
   // Keep returns with a crossed receipt or a delayed journal entry in scope.
   const pending = inbound.slice(0, -1).filter(mail => !(sent && mail.caseVersion < sent.caseVersion && Date.parse(mail.occurredAt) <= Date.parse(sent.occurredAt)));
   if (whole && pending.length > SAV_SMART_UNANSWERED_MAX_MAILS) return { ok: false, cause: { code: "earlier_too_many", count: pending.length } };
-  const texts: string[] = [];
+  const mails: CaseCustomerEarlierMail[] = [];
   for (const mail of pending) {
-    const text = visible.get(mail.sourceRef.id);
-    if (!text) return { ok: false, cause: { code: "earlier_incomplete" } };
-    texts.push(smartMask(text));
+    const read = visible.get(mail.sourceRef.id);
+    if (!read?.text) return { ok: false, cause: { code: "earlier_incomplete" } };
+    mails.push(read);
   }
-  const chars = texts.reduce((sum, text) => sum + text.length, 0);
+  // Two bounds apart (Astra, 03/12): the customer's own words, then the histories they quote, each never read in part.
+  const chars = mails.reduce((sum, mail) => sum + mail.ownChars, 0), quoted = mails.reduce((sum, mail) => sum + mail.quotedChars, 0);
   if (whole && chars > SAV_SMART_UNANSWERED_MAX_CHARS) return { ok: false, cause: { code: "earlier_too_long", chars } };
-  return { ok: true, texts };
+  if (whole && quoted > SAV_CASE_QUOTED_HISTORY_MAX_CHARS) return { ok: false, cause: { code: "earlier_quoted_too_long", chars: quoted } };
+  return { ok: true, texts: mails.map(mail => smartMask(mail.text)) };
 }
 function earlierUnansweredMails(request: CaseInvestigationModelRequest): string[] | null {
   const read = readEarlierUnansweredMails(request);
@@ -505,7 +516,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     });
     deps.observe?.(result);
     if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") && result.reasons.includes("input:too_long")) {
-      const chars = smartMailChars(input.body);
+      const chars = smartMailChars(input.ownMail ?? input.body);
       return handoffUnreadInput(chars > SAV_SMART_MAIL_MAX_CHARS ? { code: "mail_too_long", chars } : { code: "subject_too_long", chars }, result);
     }
     if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") &&

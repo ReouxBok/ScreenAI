@@ -1,5 +1,5 @@
 import { containsPromptInjection } from "../../policy";
-import { maskCaseCustomerText, SAV_CASE_QUOTED_HISTORY_LABEL } from "../investigation-customer-context";
+import { maskCaseCustomerText } from "../investigation-customer-context";
 import { normalizeSensitiveText } from "../sensitive-words";
 
 /*
@@ -90,23 +90,22 @@ export function smartInstructionToModel(value: string): boolean {
 }
 
 /**
- * Autonomy: the length of the customer's own new words, the one the mail bound reads. SAV-189: a quoted history the reader appended after its label
- * (bounded on its own at 12 000 characters) never counts, whether or not its first line looks like an attribution.
+ * Autonomy: the length of the customer's own new words, the one the mail bound reads. SAV-189: give it the own part the reader recognized
+ * (`ownMail`), never the body with a quoted history appended (bounded on its own at 12 000 characters). No search for a label in the text.
  */
-export function smartMailChars(body: string): number {
-  const text = String(body ?? ""), label = text.indexOf(SAV_CASE_QUOTED_HISTORY_LABEL);
-  return smartFreshText(label >= 0 ? text.slice(0, label) : text).length;
+export function smartMailChars(ownText: string): number {
+  return smartFreshText(String(ownText ?? "")).length;
 }
 
 /** Step 0 on the integral raw texts (never truncated before reading). Technical stops only; `reasons` and `hints`: closed codes only. */
-export function smartSafetyNet(input: Readonly<{ subject: string; body: string }>, autonomy = false): SmartNetResult {
+export function smartSafetyNet(input: Readonly<{ subject: string; body: string; ownMail?: string }>, autonomy = false): SmartNetResult {
   const subject = String(input.subject ?? ""), body = String(input.body ?? "");
   const reasons: string[] = [];
   const instruction = smartInstructionToModel(`${subject}
 ${body}`);
   if (instruction && !autonomy) reasons.push("instruction_in_mail");
   if (!autonomy && !body.trim() && !subject.trim()) reasons.push("empty");
-  if ((autonomy ? smartMailChars(body) : smartMask(body).length) > SAV_SMART_MAIL_MAX_CHARS || smartMask(subject).length > SAV_SMART_SUBJECT_MAX_CHARS) reasons.push("too_long");
+  if ((autonomy ? smartMailChars(input.ownMail ?? body) : smartMask(body).length) > SAV_SMART_MAIL_MAX_CHARS || smartMask(subject).length > SAV_SMART_SUBJECT_MAX_CHARS) reasons.push("too_long");
   if (reasons.length) return { stop: true, reasons };
   const whole = `${norm(subject)}\n${norm(body)}`;
   if (autonomy) return { stop: false, hints: instruction ? ["instruction_in_mail"] : [] };

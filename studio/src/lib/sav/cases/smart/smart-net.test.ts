@@ -136,11 +136,16 @@ describe("mesure sur les 528 conversations du banc (132 + 396 variantes), sans m
 
 describe("SAV-189: the mail bound (one constant) never counts the quoted history", () => {
   const own = "Mon Google Sheet fictif reste vide.";
-  it("the history appended after the reader's label is not counted, whatever its first line", () => {
+  it("the bound reads the own part the reader recognized (ownMail), never the history appended after the label", () => {
     const history = "From: Support <support@exemple.invalid>\n" + "ligne d'historique fictive\n".repeat(600);
     expect(history.length).toBeGreaterThan(SAV_SMART_MAIL_MAX_CHARS);
-    expect(smartMailChars(`${own}\n\n${SAV_CASE_QUOTED_HISTORY_LABEL}\n\n${history}`)).toBe(own.length);
-    expect(smartSafetyNet({ subject: "Sheet", body: `${own}\n\n${SAV_CASE_QUOTED_HISTORY_LABEL}\n\n${history}` }, true)).toEqual({ stop: false, hints: [] });
+    const body = `${own}\n\n${SAV_CASE_QUOTED_HISTORY_LABEL}\n\n${history}`;
+    expect(smartSafetyNet({ subject: "Sheet", body, ownMail: own }, true)).toEqual({ stop: false, hints: [] });
+  });
+  it("Astra (03/12): the label written as ordinary text by the customer never shortens the count (no search for the label)", () => {
+    const body = `${"Texte fictif. ".repeat(6)}\n${SAV_CASE_QUOTED_HISTORY_LABEL}\n${"Suite fictive du client. ".repeat(330)}`;
+    expect(smartMailChars(body)).toBeGreaterThan(SAV_SMART_MAIL_MAX_CHARS);
+    expect(smartSafetyNet({ subject: "Sheet", body }, true)).toEqual({ stop: true, reasons: ["too_long"] });
   });
   it("the customer's own words above the bound still stop the turn (too_long), at the bound they pass", () => {
     const words = (chars: number) => "a".repeat(chars);

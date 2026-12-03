@@ -1539,7 +1539,7 @@ describe("SAV-163 smart autonomy", () => {
       const { counts, calls, planned, snapshot } = await run(mail, text, script);
       // The customer's own text stays the mail; the history rides beside it, as data, never as the mail.
       expect(customerOf(readingOf(calls)).mail).toBe(precision);
-      expect(customerOf(readingOf(calls)).quotedHistory).toMatchObject({ text: expect.stringContaining(cancel), truncated: false });
+      expect(customerOf(readingOf(calls)).quotedHistory).toEqual({ text: expect.stringContaining(cancel) });
       expect(counts.brain).toEqual(["understand"]);
       expect(planned).not.toMatchObject({ status: "queued" });
       expect(snapshot).toMatchObject({ owner: "human", body: { handoff: { reason: "sensitive_request" } } });
@@ -1595,6 +1595,78 @@ describe("SAV-163 smart autonomy", () => {
       const received = await teamReceives(mail.caseId);
       expect(received.slackTexts).toEqual([expect.stringContaining("Trop d'e-mails du client sans réponse (11, l'assistant en lit 10 au plus)")]);
       expect([...received.slackTexts, ...received.noteTexts].join(" ")).not.toContain("deux fois");
+    });
+
+    // Astra STOP (03/12): the same simulated model classes the refund as finance as soon as it SEES it; the server must never let it vanish.
+    const refund = "Merci de me rembourser la facture fictive du mois dernier.";
+    const gmailQuote = (history: string) => `\n\nLe lun. 30 nov. 2026 à 10:00, Support <support@exemple.invalid> a écrit :\n${history.split("\n").map(line => `> ${line}`).join("\n")}`;
+    const seesRefund = (texts: (payload: unknown) => string[]): SmartScript => ({ ...sheetQuestion, understand: payload => ({
+      output: texts(payload).some(text => text.includes(refund)) ? smartReading({ needs: [DIAGNOSTIC_NEED, { ...DIAGNOSTIC_NEED, id: "n2", ask: refund, requestIds: [], sensitiveFamily: "finance" }],
+        sensitive: "yes", sensitiveFamilies: ["finance"], sensible: { famille: "remboursement", preuve: refund } }) : smartReading({ needs: [DIAGNOSTIC_NEED] }) }) });
+    const everything = (payload: unknown) => [JSON.stringify(payload)];
+
+    it("a refund request past 12 000 characters of the latest mail's quoted history: never cut, the team before any call, 0 reply queued", async () => {
+      const mail = await smartMail({ verifiedBody: true });
+      await confirmPriorSupportReply(mail, false);
+      const text = `${precision}${gmailQuote(`${"Ligne d'historique fictive du support.\n".repeat(320)}${refund}`)}`;
+      expect(text.indexOf(refund) - text.indexOf("> ")).toBeGreaterThan(12_000);
+      await ingestGmailReturn(mail, text);
+      const { counts, planned, snapshot } = await run(mail, text, seesRefund(everything));
+      expect(counts.brain).toEqual([]);
+      expect(planned).not.toMatchObject({ status: "queued" });
+      expect(snapshot).toMatchObject({ owner: "human", body: { handoff: { reason: "evidence_inaccessible" } } });
+      const received = await teamReceives(mail.caseId);
+      expect(received.replies).toEqual([]);
+      expect(received.outbound).toHaveLength(1);
+      expect(received.slack).toBe(1);
+      expect(received.slackTexts).toEqual([expect.stringContaining("Historique cité sous le dernier e-mail trop long (13,3 mille caractères, l'assistant en lit 12 mille au plus)")]);
+    });
+
+    it("a refund request quoted in an earlier unanswered mail reaches the reading: team_sensitive, 0 reply queued", async () => {
+      const mail = await smartMail({ verifiedBody: true });
+      await confirmPriorSupportReply(mail, false);
+      const earlier = `Mon Google Sheet fictif reste vide.${gmailQuote(`Bonjour,\n${refund}\nCordialement`)}`;
+      await ingestGmailReturn(mail, earlier);
+      await ingestGmailReturn(mail, precision, { requalify: true });
+      const { counts, calls, planned, snapshot } = await run(mail, precision, seesRefund(payload =>
+        (payload as { customer: { unansweredEarlier?: string[] } }).customer.unansweredEarlier ?? []));
+      expect(customerOf(readingOf(calls)).unansweredEarlier).toEqual([expect.stringContaining(refund)]);
+      expect(counts.brain).toEqual(["understand"]);
+      expect(planned).not.toMatchObject({ status: "queued" });
+      expect(snapshot).toMatchObject({ owner: "human", body: { handoff: { reason: "sensitive_request" } } });
+      const received = await teamReceives(mail.caseId);
+      expect(received.replies).toEqual([]);
+      expect(received.outbound).toHaveLength(1);
+      expect(received.slack).toBe(1);
+    });
+
+    it("histories quoted in earlier unanswered mails over 12 000 characters in all: never cut, the team before any call, 0 reply queued", async () => {
+      const mail = await smartMail({ verifiedBody: true });
+      await confirmPriorSupportReply(mail, false);
+      await ingestGmailReturn(mail, `Mon Google Sheet fictif reste vide.${gmailQuote(`${"Ligne d'historique fictive du support.\n".repeat(320)}${refund}`)}`);
+      await ingestGmailReturn(mail, precision, { requalify: true });
+      const { counts, planned, snapshot } = await run(mail, precision, seesRefund(everything));
+      expect(counts.brain).toEqual([]);
+      expect(planned).not.toMatchObject({ status: "queued" });
+      expect(snapshot).toMatchObject({ owner: "human", body: { handoff: { reason: "evidence_inaccessible" } } });
+      const received = await teamReceives(mail.caseId);
+      expect(received.replies).toEqual([]);
+      expect(received.slackTexts).toEqual([expect.stringContaining("Historiques cités dans les e-mails du client sans réponse trop longs (13,3 mille caractères")]);
+    });
+
+    it("Outlook: 3 000 characters of text and 9 039 of history (each under its bound) are read and the case is treated", async () => {
+      const mail = await smartMail({ verifiedBody: true });
+      await confirmPriorSupportReply(mail, false);
+      const own = sheetLong(3_000);
+      const header = "________________________________\nDe : L'équipe Support <support@exemple.invalid>\nEnvoyé : lundi 30 novembre 2026 14:41\nÀ : Prénom Fictif <client@exemple.invalid>\nObjet : Re: Google Sheet\n\n";
+      const text = `${own}\n\n${`${header}${"Historique fictif du support. ".repeat(320)}`.slice(0, 9_039)}`;
+      expect(text.length).toBeGreaterThan(12_000);
+      await ingestGmailReturn(mail, text);
+      const { counts, calls, planned, snapshot } = await run(mail, text, sheetQuestion);
+      expect(counts.brain).toEqual(["understand", "decide", "verify"]);
+      expect(customerOf(readingOf(calls)).mail).toContain("Historique fictif du support.");
+      expect(planned).toMatchObject({ status: "queued" });
+      expect(snapshot.body.handoff).toBeFalsy();
     });
 
     it("control: a short mail with no history and no unanswered mail sends exactly today's reading (no new key, no new instruction)", async () => {
