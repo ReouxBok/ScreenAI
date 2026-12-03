@@ -121,7 +121,8 @@ async function ownerReadProof(input: { ticketId: string; messageId: string; admi
   try { reading = await deps.readCreatedTicketOwner(ticketId); }
   catch (error) { if (deps.ownerHandover) throw error; return "pending"; }
   // SAV-190: admitted (decided just above), no owner at all: Setup takes it with its right. A failure leaves the case waiting, as before.
-  if (reading === null && !input.manual && deps.claimUnownedTicket) reading = await deps.claimUnownedTicket(ticketId, deps.readCreatedTicketOwner).catch(() => null);
+  // Never on a person's assignment (`deps.ownerHandover`): there the reader turns « owner changed » (a person, maybe) into null, never an empty ticket.
+  if (reading === null && !input.manual && !deps.ownerHandover && deps.claimUnownedTicket) reading = await deps.claimUnownedTicket(ticketId, deps.readCreatedTicketOwner).catch(() => null);
   input.onReading?.(reading);
   return reading === ownerId ? { kind: "hubspot_owner_read", messageId: input.messageId, ticketId, ownerId, ...(input.manual ? { handover: "manual" as const } : {}) } : "pending";
 }

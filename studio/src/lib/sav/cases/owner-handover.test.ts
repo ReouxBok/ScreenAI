@@ -80,6 +80,8 @@ function ownerEvent(ticketId: string, options: { at?: number; owner?: string; so
 
 function liveTicket(ticketId: string, options: {
   at?: number; owner?: string; stage?: string; category?: string; categoryOnRecheck?: string; source?: string;
+  /** SAV-190: a person takes the ticket after the first read. */
+  ownerOnRecheck?: string;
   emailBatch?: { id: string; properties: { hs_timestamp: string | null; hs_email_direction: string } }[];
   paginateEmails?: boolean;
   conversations?: { active?: unknown[]; archived?: unknown[] };
@@ -123,10 +125,11 @@ function liveTicket(ticketId: string, options: {
     expect(request.searchParams.get("propertiesWithHistory")).toBe("hubspot_owner_id");
     expect(request.searchParams.get("properties")?.split(",")).toContain("hs_ticket_category");
     expect(init?.method ?? "GET").toBe("GET");
-    const category = ++ticketReads > 1 ? options.categoryOnRecheck ?? options.category : options.category;
+    const recheck = ++ticketReads > 1, category = recheck ? options.categoryOnRecheck ?? options.category : options.category;
+    const ownerNow = recheck ? options.ownerOnRecheck ?? owner : owner;
     return Response.json({
-      id: ticketId, archived: false, properties: { hubspot_owner_id: owner, hs_pipeline: "0", hs_pipeline_stage: options.stage ?? "1", hs_ticket_category: category ?? ACCESS },
-      propertiesWithHistory: { hubspot_owner_id: [{ timestamp: new Date(at).toISOString(), sourceType: options.source ?? "CRM_UI", value: owner }] },
+      id: ticketId, archived: false, properties: { hubspot_owner_id: ownerNow, hs_pipeline: "0", hs_pipeline_stage: options.stage ?? "1", hs_ticket_category: category ?? ACCESS },
+      propertiesWithHistory: { hubspot_owner_id: [{ timestamp: new Date(at).toISOString(), sourceType: options.source ?? "CRM_UI", value: ownerNow }] },
     });
   });
   vi.stubGlobal("fetch", read);
@@ -695,6 +698,50 @@ describe("SAV-190 (Ugo 03/12): an existing ticket with no owner goes to Setup at
     expect((outcome as { recovered: number }).recovered).toBeGreaterThanOrEqual(1);
     expect(assign).toHaveBeenCalledWith(ticketId, OWNER);
     expect(await readCaseByTicket(ticketId)).toMatchObject({ owner: "agent" });
+  });
+
+  it("a person's assignment (relay on, right granted): a person who takes the ticket during the wake keeps it; « owner changed » is never an empty ticket", async () => {
+    grant();
+    const assign = vi.fn(async () => {});
+    fixture.relayDeps = { ...admission(), claimUnownedTicket: (ticketId, readOwner) => claimUnownedTicket(ticketId, readOwner, { env: process.env, assign }) };
+    const input = await scheduled();
+    await storedMail(input.ticketId);
+    // Setup at the wake's first read, a person at the relay's read.
+    const crm = liveTicket(input.ticketId, { ownerOnRecheck: HUMAN });
+    const { status } = await wake(input);
+    expect(status).not.toBe("relayed");
+    expect(assign).not.toHaveBeenCalled();
+    expect(crm.mock.calls.every(([, init]) => (init?.method ?? "GET") !== "PATCH")).toBe(true);
+    expect(await readCaseByTicket(input.ticketId)).not.toMatchObject({ owner: "agent" });
+  });
+
+  it("LIMIT kept on purpose (Astra P1-1): HubSpot has no conditional write, so a person between the last read and the PATCH is overwritten; hence no assign_v2_owner in the authority, and without it not one PATCH", async () => {
+    // A CRM owner anyone can change, the relay's owner guard on (SAV_V2_OWNER_HANDOVER, beforeEach).
+    const crm = { owner: "" as string, source: "CRM_UI", reads: 0 };
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const ticketId = new globalThis.URL(url).pathname.split("/").at(-1)!;
+      if (init?.method === "PATCH") {
+        crm.owner = HUMAN; crm.source = "CRM_UI";  // the person, just before the PATCH lands
+        crm.owner = JSON.parse(String(init.body)).properties.hubspot_owner_id; crm.source = "INTEGRATION";
+        return Response.json({ id: ticketId });
+      }
+      crm.reads++;
+      return Response.json({ id: ticketId, archived: false, properties: { hubspot_owner_id: crm.owner, hs_pipeline: "0", hs_pipeline_stage: "1", hs_ticket_category: ACCESS },
+        propertiesWithHistory: { hubspot_owner_id: [{ timestamp: new Date().toISOString(), sourceType: crm.source, value: crm.owner }] } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const deps = (): CaseBoundaryDeps => ({ ...admission(), readCreatedTicketOwner: async () => null,
+      claimUnownedTicket: (ticketId, readOwner) => claimUnownedTicket(ticketId, readOwner, { env: process.env }) });
+    // Today's authority (no assign_v2_owner): the ticket is read, never written; the case waits.
+    const today = String(++nextTicket), todayMail = await storedMail(today);
+    await expect(recordCaseAfterConfirmedIntake(todayMail.messageId, deps())).resolves.toMatchObject({ owner: "human" });
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(0);
+    // With the right: the PATCH replaces the person's assignment. This is the defect the right stays absent for.
+    grant();
+    const raced = String(++nextTicket), racedMail = await storedMail(raced);
+    await recordCaseAfterConfirmedIntake(racedMail.messageId, deps());
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+    expect(crm.owner).toBe(OWNER);
   });
 
   it("the write is one HubSpot PATCH of hubspot_owner_id to Setup on that ticket, and nothing else", async () => {

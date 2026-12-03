@@ -9,8 +9,9 @@ import { v2HubspotOwnerId } from "./intake-boundary";
  * (`awaiting_v2_attribution`: 23 of the 37 waiting cases of the 7 days to 03/12 were linked or reopened tickets). The route: no owner -> Setup (the
  * V2 owner); a person's ticket stays theirs. Here, at the transmission (the relay of V1's confirmed mail, admission just decided): read the owner again,
  * write the V2 owner only if it is still empty, read it again; the relay attributes on that last reading, as for any ticket already in Setup's name.
- * A person seen at any read is never overwritten. HubSpot has no conditional write: the read just before narrows the window, it does not close it (the
- * relay reads the owner once more after its commit, `handBackIfOwnerMovedAfterCommit`). Right: `assign_v2_owner` (already in the contract, SAV-11/44).
+ * A person seen at any read is never overwritten. HubSpot has no conditional write (no compare-and-set on `hubspot_owner_id`): a person who takes the
+ * ticket between the read just before and the PATCH IS overwritten, and that cannot be closed here (review Astra 03/12, P1). Decision of Ugo (03/12):
+ * `assign_v2_owner` stays OUT of the authority; this code does nothing without it. Never on a person's assignment (`ownerHandover`, intake-boundary).
  * Without it in the authority: not one read or write more, the case waits exactly as before; once granted, the relay catch-up takes the waiting stock.
  */
 export const SAV_V2_CLAIM_UNOWNED_PERMISSION = "assign_v2_owner" as const;
