@@ -4,7 +4,7 @@
 // acknowledges or verifies anything itself. Not wired to any route, cron or action: OFF until `SAV_CASE_EFFECTS=supervised` AND a person approved a payload.
 import "server-only";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
-import { finalizeSmartTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
+import { finalizeSmartTransfer, smartReplySensitiveTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
 import { closeAfterConfirmedJ2 } from "./j2-confirmed-closure";
 import { isTerminalReply, smartCloseEnabled, terminalReplyEnabled } from "./case-terminal-reply";
 import { j2AutoGate } from "./j2-auto-reminder";
@@ -213,6 +213,8 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     const payload = payloads.get(lease)!;
     const { proposal } = payload;
     if (phase === "reply" && payload.smartReply?.transfer && !smartAutonomyEnabled(deps.env())) return fault("CANCELLED_SMART_AUTONOMY_OFF");
+    // SAV-187: a reply prepared and approved under an earlier release with a sensitive part never leaves, whoever approved it; the cancellation hands the case to the team.
+    if (phase === "reply" && smartReplySensitiveTransfer(payload.smartReply)) return fault("CANCELLED_SENSITIVE_REQUEST");
     if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
     const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
     if (phase === "reply" && (payload.smartReply || proposal.purpose === "handoff")) {

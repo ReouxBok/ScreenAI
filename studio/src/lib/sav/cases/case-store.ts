@@ -1,4 +1,4 @@
-import { smartAutonomyEnabled, smartSensitiveParts } from "./smart/smart-autonomy";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
 import { smartCloseEnabled } from "./case-terminal-reply";
 import { smartAdmission } from "./smart/smart-send-fence";
@@ -316,7 +316,7 @@ async function attributeLocked(tx: CaseTx, row: CaseRow, proof: CaseAttributionP
   const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(proof.kind === "hubspot_owner_read" ? `v2-attribution.owner-read.${proof.messageId}` : `v2-attribution.${proof.effectId}`), sourceRef });
   const [done] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, row.id), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
   const current = toSnapshot(row);
-  if (done || !caseAwaitsV2Attribution(current) || (current.sensitivity !== "none" && !(smartAutonomyEnabled(process.env) && smartSensitiveParts(current))) || current.body.openRequests.length >= SAV_CASE_OPEN_REQUESTS_MAX) return row;
+  if (done || !caseAwaitsV2Attribution(current) || current.sensitivity !== "none" || current.body.openRequests.length >= SAV_CASE_OPEN_REQUESTS_MAX) return row;
   const decision = decideCaseAdmission({ policy: admission.policy, qualification: admission.qualification, caseSensitivity: current.sensitivity });
   if (decision.target !== "agent" || !await attributionProven(tx, proof, current.ticketId)) return row;
   const moved = await recordAdmission(tx, row, decision, admission.qualification, sourceRef, {
@@ -384,7 +384,7 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
     let reevaluate = appended.appended;
     if (reevaluate && !created && input.admissionMode === "exclusions_only") {
       const decision = decideCaseAdmission({ policy: input.admission.policy, qualification, caseSensitivity: toSnapshot(appended.row).sensitivity });
-      reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!) || autonomy && decision.reasons[0] === "admitted_smart_mixed";
+      reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!);
     }
     row = reevaluate ? await applyAdmission(tx, appended.row, { ...input.admission, qualification }, event.sourceRef) : appended.row;
     if (autonomy && appended.appended && event.kind === "inbound_confirmed") {

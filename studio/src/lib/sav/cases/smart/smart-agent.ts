@@ -386,31 +386,12 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     delete legacy.sensitiveFamily;
     return legacy;
   }) };
-  const reported = reading.sensible;
-  const reportedFamily = reported?.famille === "resiliation" ? "cancellation"
-    : reported?.famille === "abonnement" ? "subscription"
-      : reported?.famille === "facturation" || reported?.famille === "remboursement" ? "finance" : reported?.famille;
   const sensible = reading.sensible;
   if (autonomy && !sensible) return end("failed", ["understand:sensible_missing"]);
   const families = [...new Set([...(sensible && sensible.famille !== "aucune" ? [sensible.famille] : []), ...reading.sensitiveFamilies])];
-  const trustedSensitive = autonomy ? ports.caseRequests?.filter(row => row.status === "handed_off" && reading!.needs.some(need =>
-    need.sensitiveFamily === row.family && need.requestIds?.includes(row.id))) ?? [] : [];
-  const sensitiveNeeds = reading.needs.filter(need => need.sensitiveFamily);
-  const unlinked = sensitiveNeeds.filter(need => need.requestIds?.length === 0);
-  // A new part of a return has no qualification yet. Use the model's typed reading and a verbatim
-  // quote of a verified mail to hand it to the team without changing the existing request families.
-  const discovered = autonomy && input.bodySource === "verified_prepared" && reading.sensitive === "yes"
-    && unlinked.length === 1 && unlinked[0]?.sensitiveFamily === reportedFamily
-    && sensible?.preuve && hasCurrentQuote(sensible.preuve)
-    && reading.needs.some(need => !need.sensitiveFamily && ports.caseRequests?.some(row =>
-      row.status === "open" && need.requestIds?.includes(row.id)))
-    ? unlinked[0] : null;
-  const mixed = reading.sensitive !== "doubt" && sensitiveNeeds.length > 0 && reading.needs.some(need => !need.sensitiveFamily) &&
-    sensitiveNeeds.every(need => need === discovered || trustedSensitive.some(part => part.family === need.sensitiveFamily && need.requestIds?.includes(part.id))) &&
-    [...reading.sensitiveFamilies, ...(reportedFamily && reportedFamily !== "aucune" ? [reportedFamily] : [])]
-      .every(family => discovered?.sensitiveFamily === family || trustedSensitive.some(part => part.family === family));
-  if (!mixed && (!sensible || sensible.famille !== "aucune" || reading.sensitive !== "no" || reading.sensitiveFamilies.length ||
-      autonomy && reading.needs.some(need => need.sensitiveFamily))) {
+  // SAV-187: finance or cancellation anywhere in the mail (late in the body, quoted, on a later exchange) ends the turn with the team, mixed mails included.
+  if (!sensible || sensible.famille !== "aucune" || reading.sensitive !== "no" || reading.sensitiveFamilies.length ||
+      autonomy && reading.needs.some(need => need.sensitiveFamily)) {
     const codes = [!sensible ? "understand:sensible_missing" : `understand:sensible_${sensible.famille}`, `understand:sensitive_${reading.sensitive}`, ...reading.sensitiveFamilies.map(family => `family:${family}`)];
     return end("team_sensitive", [...hints, ...codes], { sensitiveStop: "understand", note: null, noteText: smartSensitiveNote(families) });
   }
@@ -557,11 +538,6 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const bind = (current: SmartDecision) => {
     const done = smartRepairFactSources(current, sources, academy); if (done.repaired) reasons.push("facts:source_repaired");
     let result = commercialIds.size ? smartHandCommercialNeeds(done.decision, reading!, commercialIds, commercialAsks) : done.decision;
-    if (mixed) {
-      const sensitiveIds = new Set(reading!.needs.filter(need => need.sensitiveFamily).map(need => need.id));
-      result = { ...result, coverage: [...result.coverage.filter(row => !sensitiveIds.has(row.needId)),
-        ...[...sensitiveIds].map(needId => ({ needId, status: "handed" as const }))] };
-    }
     if (autonomy && !result.teamNote && (result.outcome === "handoff" || result.coverage.some(row => row.status === "handed")))
       result = { ...result, teamNote: smartFallbackNote({ reason: "other", reading, memory: memoryBefore }) };
     if (autonomy && result.outcome !== "handoff" && result.reply &&
@@ -620,7 +596,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
    * mail (their routing stays today's). Null: nothing safe to send, the caller keeps today's ending.
    */
   const safeQuestion = async (refusal: readonly string[]): Promise<SmartTurnResult | null> => {
-    if (!investigate || !reading || commercialIds.size || mixed || ports.requiredTeamParts?.length) return null;
+    if (!investigate || !reading || commercialIds.size || ports.requiredTeamParts?.length) return null;
     const needs = reading.needs;
     const asking = (reply: string) => decisionSchema.safeParse({ outcome: "ask", reply, teamNote: null, handoffReason: null,
       coverage: needs.map(need => ({ needId: need.id, status: "asked" })), facts: [], memory: { question: reply.slice(0, 400) } });

@@ -343,11 +343,10 @@ describe("admission policy (SAV-44), pure", () => {
     ]) };
     vi.stubEnv("SAV_V2_SMART_AUTONOMY", "off");
     expect(decide(mixed)).toMatchObject({ target: "team", sensitivity: "finance", reasons: ["sensitive_family", "mixed_sensitive"] });
+    // SAV-187: autonomy no longer admits a mixed mail; `admitted_smart_mixed` is only read back from older records (never produced).
     vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
-    const admittedMixed = decide(mixed);
-    expect(admittedMixed).toMatchObject({ target: "agent", sensitivity: "finance", reasons: ["admitted_smart_mixed"] });
-    for (const reason of admittedMixed.reasons) seen.add(reason);
-    expect([...seen].sort()).toEqual([...SAV_CASE_ADMISSION_REASONS].sort());
+    expect(decide(mixed)).toMatchObject({ target: "team", sensitivity: "finance", reasons: ["sensitive_family", "mixed_sensitive"] });
+    expect([...seen].sort()).toEqual(SAV_CASE_ADMISSION_REASONS.filter(reason => reason !== "admitted_smart_mixed").sort());
     const all = decide({ policy: null, qualification: q([{ ...access, family: "unknown" }, { requestId: "r2", family: "cancellation", provenance: hint() }], { crmContext: "unknown" }) });
     expect(all).toMatchObject({ target: "team", sensitivity: "cancellation", reasons: ["sensitive_family", "mixed_sensitive", "policy_missing", "family_unknown", "context_incomplete"] });
   });

@@ -220,6 +220,11 @@ export type CaseInvestigationPorts = {
    * (B7): the same, with pole A6's closed fields when A6 typed the refusal (null otherwise).
    */
   reevaluateAdmission(snapshot: CaseSnapshot): Promise<"reevaluated" | "handed_off" | "version_moved" | "qualification_unavailable" | { unavailable: CaseQualificationUnavailable | null }>;
+  /**
+   * SAV-187: a case the agent still owns although its gate is closed as sensitive (an earlier release's mixed admission, `admitted_smart_mixed`, read by this code)
+   * goes to the team once, with no model call, instead of staying with the agent untreated. `version_moved`: re-queue. Absent: nothing is written (as before).
+   */
+  handOffSensitive?(snapshot: CaseSnapshot): Promise<"handed_off" | "version_moved">;
   /** Exclusive lease on this case version (pole A `claimCaseForDecision`), or why it was refused. */
   /** `actionsPaused`: pole A's own pause reading, under the case lock, when it granted the claim. */
   claim(caseId: string, caseVersion: number): Promise<{ token: string; actionsPaused: boolean } | { refused: CaseInvestigationClaimRefusal; retryAt?: string }>;
@@ -376,7 +381,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
   // Exclusions and admission before any lease, retrieval or model call.
   let admission = caseAdmissionStatus(read.snapshot, policyRevision);
   const autonomy = ports.smartAutonomy?.() === true;
-  let gate = caseInvestigationGate(read.snapshot, admission, autonomy, read.events);
+  let gate = caseInvestigationGate(read.snapshot, admission);
   // Q10: one automatic re-evaluation per run, only when a newer input is the sole reason the gate is closed (the
   // sensitive and owner reasons come first in the gate), then a fresh read. Not while actions are paused: the pause
   // contract stops admission writes too, so the case stays visibly stale until the pause ends.
@@ -408,9 +413,15 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     read = await ports.readCase(caseId);
     if (!read) return { status: "case_missing", caseId, modelCalls: 0 };
     admission = caseAdmissionStatus(read.snapshot, policyRevision);
-    gate = caseInvestigationGate(read.snapshot, admission, autonomy, read.events);
+    gate = caseInvestigationGate(read.snapshot, admission);
   }
   const { snapshot, events } = read, caseVersion = snapshot.version;
+  // SAV-187: never left with the agent in silence. The ticket's owner is read first, as before any write on an agent case; not while actions are paused.
+  if (!gate.open && gate.reason === "excluded_sensitive" && snapshot.owner === "agent" && !actionsPaused && ports.handOffSensitive) {
+    const stop = await ticketOwnerStop(ports, snapshot);
+    if (stop) return { status: "skipped", caseId, caseVersion, ...stop, modelCalls: 0 };
+    if (await ports.handOffSensitive(snapshot) === "version_moved") return { status: "claim_refused", caseId, reason: "busy", modelCalls: 0 };
+  }
   if (!gate.open) return { status: "skipped", caseId, caseVersion, reason: gate.reason, ...(gate.detail === undefined ? {} : { detail: gate.detail }), modelCalls: 0 };
   const threadless = ports.threadlessInput ? ports.threadlessInput(snapshot, events) : null;
   const inputKey = ports.threadlessInput ? threadless?.inputKey ?? null : latestInvestigationInput(events);

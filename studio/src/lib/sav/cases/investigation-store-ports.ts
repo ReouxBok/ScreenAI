@@ -2,6 +2,7 @@ import { smartCloseEnabled } from "./case-terminal-reply";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { caseReplyTriggerOf } from "./investigation-intent";
+import { readSmartTeamTask } from "./case-smart-team-tasks";
 import { hasMultiQuestionWait, reconcileCaseQuestionAnswers } from "./case-question-followup";
 import { requireDb } from "@/db";
 import type { CaseAdmissionInput } from "./admission-policy";
@@ -9,7 +10,7 @@ import {
   CaseVersionStaleError, claimCaseForDecision, listCaseEvents, listCaseIdsForPolicyRevalidation, readCase, recordCaseObservation, reevaluateCaseAdmission,
   recordSmartTeamTask, releaseCaseClaim, revalidateCaseAdmissionForPolicy, transitionCaseOwner,
 } from "./case-store";
-import type { CaseEvent, CaseSnapshot, SourceRef } from "./case-types";
+import { SAV_CASE_SENSITIVE_FAMILIES, type CaseEvent, type CaseSnapshot, type SourceRef } from "./case-types";
 import { caseInvestigationObservationRecord, caseTechnicalHandoffWait, investigationHandoffCommand, readCaseInvestigationProgress } from "./investigation-record";
 import { isCaseQualificationUnavailable, serializeCaseQualificationUnavailable, type CaseQualificationUnavailable } from "./qualification-diagnostic";
 import type { CaseAdmissionSweepPorts } from "./investigation-policy-sweep";
@@ -90,6 +91,31 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         // dedupes a replay). A pole A exit reason, counted as a business transfer in the Q11 measure.
         await transitionCaseOwner({ caseId: snapshot.caseId, expectedVersion: snapshot.version, transition: "handoff", actor: { type: "agent" },
           commandKey: `q10-unqualified-${snapshot.caseId}-v${snapshot.version}`, reason: "out_of_scope" });
+        return "handed_off";
+      } catch (error) {
+        if (error instanceof CaseVersionStaleError) return "version_moved";
+        throw error;
+      }
+    },
+    handOffSensitive: async snapshot => {
+      try {
+        await requireDb().transaction(async tx => {
+          const moved = await transitionCaseOwner({ caseId: snapshot.caseId, expectedVersion: snapshot.version, transition: "handoff", actor: { type: "agent" },
+            commandKey: `sensitive-handoff-v${snapshot.version}`, reason: "sensitive_family" }, tx);
+          // As a sensitive mail at entry (`case-store.ts`): one task per open sensitive request, then the team prevents the customer (no automatic mail, Q2 of SAV-187).
+          if (!moved.replayed && smartAutonomyEnabled(process.env) && smartAdmission(snapshot.admission)) {
+            const sourceRef: SourceRef = { type: "hubspot_object", id: snapshot.ticketId };
+            for (const request of snapshot.body.openRequests) {
+              const family = SAV_CASE_SENSITIVE_FAMILIES.find(value => value === request.family);
+              if (family && request.status !== "resolved")
+                await recordSmartTeamTask(tx, snapshot.caseId, { kind: "sensitive_request", requestId: request.id, family, need: request.subject?.status === "available" ? request.subject.text : request.summary }, sourceRef);
+            }
+            // One « prevent the customer » task per case: an earlier one (an entry that already left the mail to the team) is not doubled.
+            if (!(await listCaseEvents(snapshot.caseId, undefined, tx)).some(event => readSmartTeamTask(event)?.kind === "customer_notice"))
+              await recordSmartTeamTask(tx, snapshot.caseId, { kind: "customer_notice", inputKey: `sensitive-handoff-v${snapshot.version}`,
+                need: "Prévenir le client par e-mail que l'équipe reprend sa demande." }, sourceRef);
+          }
+        });
         return "handed_off";
       } catch (error) {
         if (error instanceof CaseVersionStaleError) return "version_moved";

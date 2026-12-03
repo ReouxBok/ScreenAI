@@ -166,7 +166,6 @@ export type CaseDecisionValidationContext = {
    * answered, and the server's re-ask before a hand-over never restates it (`ask-before-handoff.ts`). */
   smartNoRepeat?: true;
   smartAutonomy?: true;
-  smartSensitiveParts?: true;
   trials: Array<{ id: string; requestId: string; knowledge: CaseDecisionKnowledgeRef; askedAt: string; outcome: CaseTrial["outcome"]; resultAt: string | null }>;
   /** `order` null: known only by its date (body handoff), so it cannot be placed safely against a message. */
   handoffs: Array<{ at: string; order: number | null; v2Attribution?: true }>;
