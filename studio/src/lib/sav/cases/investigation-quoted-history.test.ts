@@ -2,7 +2,7 @@
  * prefixed with « > ») made the latest mail « unreadable » for the smart agent. `readQuotedHistory` gives it whole, history labelled. Fictional data. */
 import { describe, expect, it } from "vitest";
 import {
-  buildCaseCustomerContext, caseCustomerCompleteGmailId, caseCustomerCurrentReply, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContextInput,
+  buildCaseCustomerContext, caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerQuotedHistory, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContextInput,
 } from "./investigation-customer-context";
 
 const outlookReply = [
@@ -83,5 +83,42 @@ describe("SAV_V2_SMART_READ_QUOTED_HISTORY: an Outlook reply is read whole", () 
     const context = build({ readQuotedHistory: true }, long);
     expect(context.latestMessage?.truncated).toBe(true);
     expect(caseCustomerCompleteGmailId(context.latestMessage)).toBeUndefined();
+  });
+});
+
+describe("SAV-189: the quoted history and the earlier mails are read whole (autonomy)", () => {
+  const reply = "Le tableau fictif reste vide.";
+  const gmailQuote = (history: string) => `${reply}\n\nLe lun. 30 nov. 2026 à 10:00, Support <support@exemple.invalid> a écrit :\n${history.split("\n").map(line => `> ${line}`).join("\n")}`;
+
+  it("a marked history stays out of the customer's text and rides beside it, labelled data, cut at 12 000 characters", () => {
+    const context = build({ readQuotedHistory: true }, gmailQuote("Je souhaite résilier mon abonnement fictif."));
+    expect(context.latestMessage).toMatchObject({ text: reply, truncated: false });
+    expect(caseCustomerQuotedHistory(context.latestMessage)).toEqual({ text: expect.stringContaining("résilier mon abonnement fictif"), truncated: false });
+    const long = build({ readQuotedHistory: true }, gmailQuote("ligne d'historique fictive\n".repeat(800)));
+    expect(long.latestMessage).toMatchObject({ text: reply, truncated: false });
+    expect(caseCustomerQuotedHistory(long.latestMessage)).toMatchObject({ truncated: true });
+    expect(caseCustomerQuotedHistory(long.latestMessage)!.text.length).toBeLessThanOrEqual(SAV_CASE_QUOTED_HISTORY_MAX_CHARS);
+  });
+
+  it("without readQuotedHistory or autonomy, nothing rides beside the view (today's context)", () => {
+    expect(caseCustomerQuotedHistory(build({}, gmailQuote("Historique fictif.")).latestMessage)).toBeUndefined();
+    expect(caseCustomerEarlierWholeMails(build({ fullLatestMessage: false }, gmailQuote("Historique fictif.")).latestMessage)).toBeUndefined();
+  });
+
+  it("earlier customer mails are kept whole (not the 400-character thread view); a cut or missing body is never listed", () => {
+    const earlier = `Première demande fictive.\n${"détail fictif du problème\n".repeat(60)}Fin.`;
+    expect(earlier.length).toBeGreaterThan(1_500);
+    const context = buildCaseCustomerContext({
+      latestMessageId: "m-latest", crm: { status: "missing", reason: "crm_unavailable" }, strictLatestMessage: true, fullLatestMessage: true, readQuotedHistory: true,
+      messages: [
+        { id: "m-1", direction: "inbound", at: "2026-11-30T10:00:00.000Z", subject: "Tableau", text: earlier, completeBody: true, gmailMessageId: "g-1" },
+        { id: "m-2", direction: "inbound", at: "2026-11-30T11:00:00.000Z", subject: "Tableau", text: "Relance fictive coupée", completeBody: false, gmailMessageId: "g-2" },
+        { id: "m-3", direction: "inbound", at: "2026-11-30T12:00:00.000Z", subject: "Tableau", text: null, completeBody: true, gmailMessageId: "g-3" },
+        { id: "m-latest", direction: "inbound", at: "2026-11-30T13:00:00.000Z", subject: "Tableau", text: reply, completeBody: true, gmailMessageId: "g-latest" },
+      ] });
+    expect(context.thread.find(view => view.text.startsWith("Première"))?.text).toHaveLength(400);
+    const whole = caseCustomerEarlierWholeMails(context.latestMessage)!;
+    expect([...whole.keys()]).toEqual(["g-1"]);
+    expect(whole.get("g-1")).toBe(earlier);
   });
 });

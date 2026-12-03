@@ -31,7 +31,8 @@ import { smartAdmission } from "./smart/smart-send-fence";
  * Bounded reads (a handful of rows), any failure degrades: the case goes on with what could be read and `missing` says the rest.
  */
 
-const MESSAGE_ROWS = 1 + SAV_CASE_CUSTOMER_CONTEXT_LIMITS.threadMessages + 4;
+/** SAV-189: enough rows for the latest mail, the support replies between, and up to `SAV_SMART_UNANSWERED_MAX_MAILS` earlier unanswered mails. */
+const MESSAGE_ROWS = 1 + SAV_CASE_CUSTOMER_CONTEXT_LIMITS.threadMessages + 10;
 /** How many of the case's latest customer mails are tried for V1's CRM snapshot (newest first). */
 const CRM_SOURCES = 4;
 
@@ -134,7 +135,8 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
       const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage, fullLatestMessage,
-        ...(fullLatestMessage && env.SAV_V2_SMART_READ_QUOTED_HISTORY === "on" ? { readQuotedHistory: true } : {}) });
+        // SAV-189 (Ugo, 03/12): autonomy always reads the quoted history (labelled data), whatever SAV_V2_SMART_READ_QUOTED_HISTORY says.
+        ...(fullLatestMessage ? { readQuotedHistory: true } : {}) });
       // SAV-92 review P2-2 (Ugo 14/11): the whole attachments feature (file view, evidence, its instruction with the "screenshot or link" rule) rides on
       // SAV_V2_ATTACHMENT_MEDIA. Off (the default, any unknown value): the context and the prompt stay exactly the v4 ones.
       const mode = caseAttachmentMediaMode(env);

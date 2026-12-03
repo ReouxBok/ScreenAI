@@ -30,8 +30,9 @@ export type SmartTraceSearch = Readonly<{
 }>;
 export type SmartCaseTrace = Readonly<{
   v: typeof SAV_SMART_TRACE_REVISION; caseId: string; inputKey: string; call: number; caseVersion: number; at: string;
-  /** `turn`: the brain ran; `refused_twice`: the validator refused twice, no brain ran (the case goes to the team). */
-  kind: "turn" | "refused_twice";
+  /** `turn`: the brain ran; `refused_twice`: the validator refused twice, no brain ran (the case goes to the team); `unread_input` (SAV-189): the input
+   * could not be read whole, no brain ran (the real cause in `reasons`, `unread:<code>`). */
+  kind: "turn" | "refused_twice" | "unread_input";
   outcome: string | null; sensitiveStop: string | null; reasons: readonly string[];
   needs: readonly Readonly<{ id: string; ask: string; search: string; theme: string | null }>[];
   searches: readonly SmartTraceSearch[];
@@ -79,7 +80,7 @@ type Request = Pick<CaseInvestigationModelRequest, "caseId" | "inputKey" | "call
 
 /** The trace of one turn (or of the second refusal, `result` null). Bounded: lists capped, texts cut, then the reply and note shortened to fit. */
 export function buildSmartCaseTrace(input: Readonly<{ request: Request; result: SmartTurnResult | null; proposal: CaseDecisionProposal | null; searches: readonly SmartTraceSearch[]; at: Date;
-  attachments?: SmartAttachmentTrace }>): SmartCaseTrace {
+  attachments?: SmartAttachmentTrace; unread?: string }>): SmartCaseTrace {
   const { request, result, proposal } = input;
   const diagnosisSkill = result ? smartDiagnosisSkill() : null;
   const titleOf = (id: string, version: string) => cut(request.knowledge.find(card => card.id === id && card.contentVersionId === version)?.title ?? "", 160);
@@ -93,8 +94,8 @@ export function buildSmartCaseTrace(input: Readonly<{ request: Request; result: 
   const cited = proposal?.reply?.citations.length ? proposal.reply.citations : action?.kind === "handoff" ? action.report.knowledge : [];
   const trace: SmartCaseTrace = {
     v: SAV_SMART_TRACE_REVISION, caseId: request.caseId, inputKey: request.inputKey, call: request.call, caseVersion: request.caseVersion, at: input.at.toISOString(),
-    kind: result ? "turn" : "refused_twice", outcome: result?.outcome ?? null, sensitiveStop: result?.sensitiveStop ?? null,
-    reasons: (result?.reasons ?? []).slice(0, 40).map(reason => cut(reason, 80)),
+    kind: result ? "turn" : input.unread ? "unread_input" : "refused_twice", outcome: result?.outcome ?? null, sensitiveStop: result?.sensitiveStop ?? null,
+    reasons: [...(input.unread ? [`unread:${input.unread}`] : []), ...(result?.reasons ?? [])].slice(0, 40).map(reason => cut(reason, 80)),
     needs: (result?.reading?.needs ?? []).slice(0, 9).map(need => ({ id: need.id, ask: cut(need.ask, 300), search: cut(need.search, 240), theme: need.theme ? cut(need.theme, 80) : null })),
     searches: input.searches.slice(0, 6),
     decision: { kind: action ? action.kind === "answer" || action.kind === "ask" || action.kind === "handoff" ? action.kind : "technical" : "technical",

@@ -161,6 +161,26 @@ describe("trace des tours réels de l'agent SAV", () => {
     expect(traces[1]!.teamNote).toContain("knowledge_not_valid");
   });
 
+  it("SAV-189 : un dossier non lu n'est plus étiqueté « refusé deux fois » : trace unread_input avec le vrai motif, 0 appel, coût 0", async () => {
+    const { caseId } = await caseFixture();
+    const script = smartScriptedModel(GOOD);
+    const autonomy = smartCaseDecisionProvider({ model: script.model, env: () => ({ ...ENV, SAV_V2_SMART_AUTONOMY: "on" }), now: () => AT, maxInputBytes: () => 100_000, trace: store() });
+    // No journal entry proves the latest mail whole: unread, before any model call.
+    const out = await autonomy(requestOf(caseId));
+    expect(out.result).toMatchObject({ status: "ok", output: { nextAction: { kind: "handoff", reason: "evidence_inaccessible",
+      report: { need: expect.stringContaining("Le dernier e-mail du client n'a pas pu être lu en entier") } } } });
+    expect(script.calls).toEqual([]);
+    const [trace] = await storedTraces(caseId);
+    expect(trace).toMatchObject({ kind: "unread_input", reasons: ["unread:latest_incomplete"], modelCalls: 0, costMicroUsd: 0, decision: { kind: "handoff", handoffReason: "evidence_inaccessible" } });
+    expect(JSON.stringify(trace)).not.toContain("refused_twice");
+  });
+
+  it("SAV-189 : la taille exacte d'un mail trop long est dans la trace (code fermé et compteur)", () => {
+    const trace = buildSmartCaseTrace({ request: requestOf("c-1"), result: null, proposal: null, searches: [], at: AT, unread: "mail_too_long:8500" });
+    expect(trace).toMatchObject({ kind: "unread_input", reasons: ["unread:mail_too_long:8500"] });
+    expect(buildSmartCaseTrace({ request: requestOf("c-1"), result: null, proposal: null, searches: [], at: AT }).kind).toBe("refused_twice");
+  });
+
   it("un enregistreur en échec (exception, base absente, lenteur) ne change jamais le résultat du tour", async () => {
     const { caseId } = await caseFixture();
     const reference = await provider(GOOD)(requestOf(caseId));

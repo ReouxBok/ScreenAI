@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { runSmartTurn } from "./smart-agent";
 import { SAV_SMART_BENCH_SELFTEST_CORPUS, SAV_SMART_BENCH_SELFTEST_VARIANTS } from "./smart-bench-selftest";
-import { smartFreshText, smartSafetyNet } from "./smart-net";
+import { SAV_SMART_MAIL_MAX_CHARS, smartFreshText, smartMailChars, smartSafetyNet } from "./smart-net";
+import { SAV_CASE_QUOTED_HISTORY_LABEL } from "../investigation-customer-context";
 import { SMART_CONFORME, smartGoodDecision, smartReading, smartScriptedModel, smartStaticKnowledge } from "./smart-test-doubles";
 
 /*
@@ -130,5 +131,21 @@ describe("mesure sur les 528 conversations du banc (132 + 396 variantes), sans m
     });
     expect({ conversations: all.length, turns }).toEqual({ conversations: 528, turns: 843 });
     expect({ stopped, reasons: [...reasons] }).toEqual({ stopped: 0, reasons: [] });
+  });
+});
+
+describe("SAV-189: the mail bound (one constant) never counts the quoted history", () => {
+  const own = "Mon Google Sheet fictif reste vide.";
+  it("the history appended after the reader's label is not counted, whatever its first line", () => {
+    const history = "From: Support <support@exemple.invalid>\n" + "ligne d'historique fictive\n".repeat(600);
+    expect(history.length).toBeGreaterThan(SAV_SMART_MAIL_MAX_CHARS);
+    expect(smartMailChars(`${own}\n\n${SAV_CASE_QUOTED_HISTORY_LABEL}\n\n${history}`)).toBe(own.length);
+    expect(smartSafetyNet({ subject: "Sheet", body: `${own}\n\n${SAV_CASE_QUOTED_HISTORY_LABEL}\n\n${history}` }, true)).toEqual({ stop: false, hints: [] });
+  });
+  it("the customer's own words above the bound still stop the turn (too_long), at the bound they pass", () => {
+    const words = (chars: number) => "a".repeat(chars);
+    expect(smartSafetyNet({ subject: "Sheet", body: words(SAV_SMART_MAIL_MAX_CHARS) }, true)).toEqual({ stop: false, hints: [] });
+    expect(smartSafetyNet({ subject: "Sheet", body: words(SAV_SMART_MAIL_MAX_CHARS + 1) }, true)).toEqual({ stop: true, reasons: ["too_long"] });
+    expect(SAV_SMART_MAIL_MAX_CHARS).toBe(8_000);
   });
 });

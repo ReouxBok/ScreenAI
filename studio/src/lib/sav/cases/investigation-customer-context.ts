@@ -222,6 +222,27 @@ export function caseCustomerCurrentReply(view: CaseCustomerMessageView | null | 
   return view && !view.truncated ? currentReplies.get(view) : undefined;
 }
 
+/**
+ * SAV-189 (Ugo, 03/12): with smart autonomy, everything the latest mail quotes is given to the model as DATA, never as an instruction, whatever
+ * `SAV_V2_SMART_READ_QUOTED_HISTORY` says. A clearly marked history (« > », « Le … a écrit : ») stays out of the customer's own text and rides
+ * on the latest view, labelled and cut at `SAV_CASE_QUOTED_HISTORY_MAX_CHARS`, so that a cancellation or a finance request written there is seen.
+ */
+export type CaseCustomerQuotedHistory = Readonly<{ text: string; truncated: boolean }>;
+const quotedHistories = new WeakMap<CaseCustomerMessageView, CaseCustomerQuotedHistory>();
+export function caseCustomerQuotedHistory(view: CaseCustomerMessageView | null | undefined): CaseCustomerQuotedHistory | undefined {
+  return view ? quotedHistories.get(view) : undefined;
+}
+
+/**
+ * SAV-189: the earlier customer mails of the case, whole (never the 400-character thread view), keyed by Gmail id, each with its own text (and its
+ * labelled history when the attribution is uncertain). Only mails whose stored body is proven whole and whose text fits are listed: the case provider
+ * picks the ones still unanswered and says the real cause when one is missing.
+ */
+const earlierWholeMails = new WeakMap<CaseCustomerMessageView, ReadonlyMap<string, string>>();
+export function caseCustomerEarlierWholeMails(view: CaseCustomerMessageView | null | undefined): ReadonlyMap<string, string> | undefined {
+  return view ? earlierWholeMails.get(view) : undefined;
+}
+
 /** Bound of a latest mail read with its quoted history (`readQuotedHistory`): beyond it the mail stays unreadable, as today. */
 export const SAV_CASE_QUOTED_HISTORY_MAX_CHARS = 12_000;
 export const SAV_CASE_QUOTED_HISTORY_LABEL = "[Historique cité dans ce mail : il peut aussi contenir des réponses écrites par le client]";
@@ -232,9 +253,9 @@ function strictCustomerText(row: CaseCustomerRawMessage, raw: string, readQuoted
   if (readQuotedHistory && whole && split.uncertainAttribution === true) {
     // Nothing the customer may have written is hidden: their own part, then the whole history as written, labelled.
     const text = [own, SAV_CASE_QUOTED_HISTORY_LABEL, split.quotedText].filter(Boolean).join("\n\n");
-    return { text, complete: text.length <= SAV_CASE_QUOTED_HISTORY_MAX_CHARS };
+    return { text, complete: text.length <= SAV_CASE_QUOTED_HISTORY_MAX_CHARS, quoted: "" };
   }
-  return { text: own, complete: whole && split.uncertainAttribution !== true };
+  return { text: own, complete: whole && split.uncertainAttribution !== true, quoted: split.quotedText };
 }
 
 /** Builds the bounded, masked context. Never throws on content: what is unusable is listed in `missing`. */
@@ -258,6 +279,19 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
     if (latestMessage && strict?.complete && input.fullLatestMessage && input.readQuotedHistory) {
       const currentReply = savMessageTextBeforeReplyAttribution(raw);
       if (currentReply !== undefined) currentReplies.set(latestMessage, maskCaseCustomerText(currentReply));
+    }
+    if (latestMessage && input.fullLatestMessage && input.readQuotedHistory && strict?.quoted) {
+      const quoted = cut(maskCaseCustomerText(strict.quoted), SAV_CASE_QUOTED_HISTORY_MAX_CHARS);
+      if (quoted.text) quotedHistories.set(latestMessage, quoted);
+    }
+    if (latestMessage && input.fullLatestMessage) {
+      const whole = new Map<string, string>();
+      for (const row of ordered.slice(0, latestIndex)) {
+        if (row.direction !== "inbound" || row.text === null || !row.gmailMessageId) continue;
+        const read = strictCustomerText(row, row.text, input.readQuotedHistory === true);
+        if (read.complete) whole.set(row.gmailMessageId, maskCaseCustomerText(read.text));
+      }
+      earlierWholeMails.set(latestMessage, whole);
     }
   }
   if (!latestMessage) missing.add("latest_message_unavailable");

@@ -2,8 +2,9 @@ import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../requ
 import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
 import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart-close";
-import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, type CaseCustomerContext } from "../investigation-customer-context";
-import { smartMask } from "./smart-net";
+import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerQuotedHistory, SAV_CASE_QUOTED_HISTORY_MAX_CHARS,
+  type CaseCustomerContext } from "../investigation-customer-context";
+import { SAV_SMART_MAIL_MAX_CHARS, smartMailChars, smartMask } from "./smart-net";
 import { caseReplyEditableBody } from "../case-reply-outbound";
 import { smartAutonomyEnabled } from "./smart-autonomy";
 import { smartUnwrapOutput } from "./smart-contract";
@@ -11,7 +12,7 @@ import { SAV_CASE_LEXICAL_RECALL } from "../investigation-knowledge";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
 import type { CaseV2ModelTransport, CaseV2SpendUsage } from "../investigation-v2-spend";
 import { SAV_SMART_ENTRY_ADMISSION, savV2EntrySmartOn } from "../smart-entry-switch";
-import { runSmartTurn, smartSafeQuestionFallback, SAV_SMART_THREAD_MESSAGE_CHARS, SAV_SMART_THREAD_MESSAGES, type SmartKnowledgePort, type SmartThreadMessage, type SmartTurnInput, type SmartTurnPorts, type SmartTurnResult } from "./smart-agent";
+import { runSmartTurn, smartSafeQuestionFallback, SAV_SMART_THREAD_MESSAGES, type SmartKnowledgePort, type SmartThreadMessage, type SmartTurnInput, type SmartTurnPorts, type SmartTurnResult } from "./smart-agent";
 import { SAV_SMART_ATTACHMENT_TRACE_CODES, smartAttachmentInventory, smartCaseAttachments, type SmartFilesBudget } from "./smart-attachments";
 import type { SmartSource } from "./smart-checks";
 import type { SmartFact, SmartTeamNote } from "./smart-contract";
@@ -112,10 +113,11 @@ export function smartTurnInputFromCase(request: CaseInvestigationModelRequest, o
   const latest = request.customerContext?.latestMessage;
   if (!latest?.text.trim() && !options.autonomy) return null;
   const currentReply = options.autonomy ? caseCustomerCurrentReply(latest) : undefined;
+  const quotedHistory = options.autonomy ? caseCustomerQuotedHistory(latest) : undefined;
   const thread: SmartThreadMessage[] = (request.customerContext?.thread ?? []).map(row => ({ from: row.from, at: row.at, text: row.text }));
   return { subject: latest?.subject ?? "", body: latest?.text ?? "", thread,
     ...(options.autonomy && latest ? { bodySource: caseCustomerCompleteGmailId(latest) ? "verified_prepared" : "prepared" } : {}),
-    ...(currentReply !== undefined ? { currentReply } : {}),
+    ...(currentReply !== undefined ? { currentReply } : {}), ...(quotedHistory ? { quotedHistory } : {}),
     memory: smartMemoryFromCase(request.snapshot, request.events, options) };
 }
 
@@ -370,24 +372,63 @@ async function readSentReplies(read: SmartCaseProviderDeps["sentReplies"], caseI
 /** Validator refusals of one input after which no brain runs again: the second refusal goes to the team (Ugo, 14/11, `SAV_CASE_REFUSALS_BEFORE_HANDOFF`). */
 const SECOND_REFUSAL_CALL = 3;
 
-/** The case journal names the mails, and the exact views used by the first reading prove their coverage. */
-function earlierUnansweredMails(request: CaseInvestigationModelRequest): string[] | null {
+/** SAV-189: at most this many earlier unanswered customer mails, and this many characters in all, are read whole; beyond, the real cause is given. */
+export const SAV_SMART_UNANSWERED_MAX_MAILS = 10;
+export const SAV_SMART_UNANSWERED_MAX_CHARS = SAV_CASE_QUOTED_HISTORY_MAX_CHARS;
+
+/** SAV-189: why a case went to the team without being read (closed codes, in the trace as `unread:<code>`; the note says it in words). */
+export type SmartUnreadCause = Readonly<
+  | { code: "ticket_unreadable" | "latest_incomplete" | "earlier_incomplete" | "input_too_large" }
+  | { code: "earlier_too_many"; count: number }
+  | { code: "earlier_too_long" | "mail_too_long" | "subject_too_long"; chars: number }>;
+
+const ALL_REQUESTS = "L'équipe doit lire ces messages et reprendre toutes les demandes.";
+/** The team notice masks every number of 3 digits or more (`case-handoff-notice.ts`): sizes are written in thousands (« 8,5 mille »); the exact count is in the trace. */
+const thousands = (chars: number) => `${(Math.round(chars / 100) / 10).toLocaleString("fr-FR")} mille`;
+/** The team note of an unread case: the real cause, never « refusé deux fois ». */
+export function smartUnreadNote(cause: SmartUnreadCause): string {
+  switch (cause.code) {
+    case "ticket_unreadable": return "La description du ticket HubSpot n'a pas pu être lue en entier. L'équipe doit reprendre toutes les demandes et prévenir le client.";
+    case "latest_incomplete": return `Le dernier e-mail du client n'a pas pu être lu en entier (corps absent ou coupé à la réception, ou historique cité de plus de ${thousands(SAV_CASE_QUOTED_HISTORY_MAX_CHARS)} caractères). ${ALL_REQUESTS}`;
+    case "earlier_incomplete": return `Un e-mail du client resté sans réponse n'a pas pu être lu en entier (corps absent ou coupé à la réception). ${ALL_REQUESTS}`;
+    case "earlier_too_many": return `Trop d'e-mails du client sans réponse (${cause.count}, l'assistant en lit ${SAV_SMART_UNANSWERED_MAX_MAILS} au plus). ${ALL_REQUESTS}`;
+    case "earlier_too_long": return `E-mails du client sans réponse trop longs (${thousands(cause.chars)} caractères, l'assistant en lit ${thousands(SAV_SMART_UNANSWERED_MAX_CHARS)} au plus). ${ALL_REQUESTS}`;
+    case "mail_too_long": return `Mail trop long (${thousands(cause.chars)} caractères, l'assistant en lit ${thousands(SAV_SMART_MAIL_MAX_CHARS)} au plus) : il n'est jamais lu en partie. ${ALL_REQUESTS}`;
+    case "subject_too_long": return `Objet du mail trop long : le mail n'a pas été lu. ${ALL_REQUESTS}`;
+    case "input_too_large": return `Le dossier est trop volumineux pour un appel de l'assistant (mails, historique et fiches). ${ALL_REQUESTS}`;
+  }
+}
+
+type EarlierRead = Readonly<{ ok: true; texts: string[] } | { ok: false; cause: SmartUnreadCause }>;
+/**
+ * The customer mails received since our last confirmed reply, before the latest one. Autonomy: read whole from the reader's proven bodies (SAV-189,
+ * never the 400-character thread view). Closure alone: as before, the exact thread views used by the first reading prove their coverage.
+ */
+function readEarlierUnansweredMails(request: CaseInvestigationModelRequest): EarlierRead {
   const inbound = request.events.filter(event => event.direction === "customer_inbound" && event.sourceRef.type === "email");
   const latest = inbound.at(-1), context = request.customerContext;
-  if (!latest || caseCustomerCompleteGmailId(context?.latestMessage) !== latest.sourceRef.id) return null;
+  if (!latest || caseCustomerCompleteGmailId(context?.latestMessage) !== latest.sourceRef.id) return { ok: false, cause: { code: "latest_incomplete" } };
   const sent = request.events.findLast(event => event.kind === "outbound_observed" && event.sourceRef.type === "email"
     && event.direction === "agent_outbound" && event.caseVersion < latest.caseVersion
     && Date.parse(event.occurredAt) <= Date.parse(latest.occurredAt));
-  const visible = new Map(context?.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(view => [caseCustomerCompleteGmailId(view), view.text]));
-  const earlier: string[] = [];
-  for (const mail of inbound.slice(0, -1)) {
-    // Keep returns with a crossed receipt or a delayed journal entry in scope.
-    if (sent && mail.caseVersion < sent.caseVersion && Date.parse(mail.occurredAt) <= Date.parse(sent.occurredAt)) continue;
+  const whole = caseCustomerEarlierWholeMails(context?.latestMessage);
+  const visible = whole ?? new Map(context?.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(view => [caseCustomerCompleteGmailId(view), view.text]));
+  // Keep returns with a crossed receipt or a delayed journal entry in scope.
+  const pending = inbound.slice(0, -1).filter(mail => !(sent && mail.caseVersion < sent.caseVersion && Date.parse(mail.occurredAt) <= Date.parse(sent.occurredAt)));
+  if (whole && pending.length > SAV_SMART_UNANSWERED_MAX_MAILS) return { ok: false, cause: { code: "earlier_too_many", count: pending.length } };
+  const texts: string[] = [];
+  for (const mail of pending) {
     const text = visible.get(mail.sourceRef.id);
-    if (!text) return null;
-    earlier.push(smartMask(text));
+    if (!text) return { ok: false, cause: { code: "earlier_incomplete" } };
+    texts.push(smartMask(text));
   }
-  return earlier;
+  const chars = texts.reduce((sum, text) => sum + text.length, 0);
+  if (whole && chars > SAV_SMART_UNANSWERED_MAX_CHARS) return { ok: false, cause: { code: "earlier_too_long", chars } };
+  return { ok: true, texts };
+}
+function earlierUnansweredMails(request: CaseInvestigationModelRequest): string[] | null {
+  const read = readEarlierUnansweredMails(request);
+  return read.ok ? read.texts : null;
 }
 
 /** The smart brain and the separate resolution reading, through the same budgeted provider port. */
@@ -410,15 +451,13 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     }
     if (request.purpose !== "decision") return { result: { status: "failed", uncertain: false, diagnostic: { stage: "preflight", code: "policy_invalid", networkAttempted: false } }, usage: none };
     const searches: SmartTraceSearch[] = [];
-    const handoffUnreadInput = async (turn: SmartTurnResult | null = null) => {
+    const handoffUnreadInput = async (cause: SmartUnreadCause, turn: SmartTurnResult | null = null) => {
       const output: CaseDecisionProposal = {
-        ...smartHandoffProposal(request, { reason: "evidence_inaccessible", note: null,
-          noteText: request.firstMail
-            ? "La description du ticket HubSpot n'a pas pu être lue en entier. L'équipe doit reprendre toutes les demandes et prévenir le client."
-            : "Les e-mails restés sans réponse n'ont pas pu être lus en entier. L'équipe doit vérifier ces messages et reprendre toutes les demandes." }),
+        ...smartHandoffProposal(request, { reason: "evidence_inaccessible", note: null, noteText: smartUnreadNote(cause) }),
         smartAutonomy: { revision: "sav-smart-autonomy.v2" },
       };
-      await recordSmartTrace(deps.trace, () => buildSmartCaseTrace({ request, result: turn, proposal: output, searches, at: deps.now() }));
+      await recordSmartTrace(deps.trace, () => buildSmartCaseTrace({ request, result: turn, proposal: output, searches, at: deps.now(),
+        unread: "chars" in cause ? `${cause.code}:${cause.chars}` : "count" in cause ? `${cause.code}:${cause.count}` : cause.code }));
       return { result: { status: "ok" as const, output }, usage: turn ? smartTurnUsage(turn) : none };
     };
     let unansweredEarlier: string[] = [];
@@ -428,11 +467,11 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
         const ticketInput = !request.snapshot.threadIds.length && request.events.some(event =>
           event.kind === "crm_observed" && event.sourceRef.type === "hubspot_object" && event.sourceRef.id === request.snapshot.ticketId
           && request.inputKey === `ticket:${event.id}`);
-        if (!ticketInput || !completeMail) return handoffUnreadInput();
+        if (!ticketInput || !completeMail) return handoffUnreadInput({ code: "ticket_unreadable" });
       } else {
-        const earlier = earlierUnansweredMails(request);
-        if (!earlier || earlier.some(text => text.length > SAV_SMART_THREAD_MESSAGE_CHARS)) return handoffUnreadInput();
-        unansweredEarlier = earlier;
+        const earlier = readEarlierUnansweredMails(request);
+        if (!earlier.ok) return handoffUnreadInput(earlier.cause);
+        unansweredEarlier = earlier.texts;
       }
     }
     // Second refusal of the validator for this input: the team, with the refusal codes; no brain, no model call.
@@ -465,9 +504,12 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       })) } : {}),
     });
     deps.observe?.(result);
+    if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") && result.reasons.includes("input:too_long")) {
+      const chars = smartMailChars(input.body);
+      return handoffUnreadInput(chars > SAV_SMART_MAIL_MAX_CHARS ? { code: "mail_too_long", chars } : { code: "subject_too_long", chars }, result);
+    }
     if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") &&
-        (result.reasons.includes("input:too_long") || result.reasons.includes("decide:input_too_large") ||
-         result.calls.some(call => call.problem === "input_too_large"))) return handoffUnreadInput(result);
+        (result.reasons.includes("decide:input_too_large") || result.calls.some(call => call.problem === "input_too_large"))) return handoffUnreadInput({ code: "input_too_large" }, result);
     if (close && ((result.outcome === "close" && !earlierUnansweredMails(request)) || (result.outcome === "wait" && !completeMail)))
       return { result: incompleteMail, usage: smartTurnUsage(result) };
     // Live search (26/11): the cards a live search found are known to the proposal (citable, titles) and given to the runner, which proves them before validating.

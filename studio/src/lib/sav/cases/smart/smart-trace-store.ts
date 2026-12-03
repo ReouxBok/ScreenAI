@@ -27,7 +27,7 @@ export const smartTraceKey = (trace: Pick<SmartCaseTrace, "caseId" | "inputKey" 
 
 /** The cost of the turn's calls at V2's approved prices; null when a sent call has no usage or the policy is absent. */
 export function smartTraceCost(trace: SmartCaseTrace, env: Env): number | null {
-  if (trace.kind === "refused_twice") return 0;
+  if (trace.kind !== "turn") return 0;
   const prices = smartPrices(env);
   if (!prices || trace.calls.filter(row => row.sent).length !== trace.modelCalls) return null;
   let total = 0;

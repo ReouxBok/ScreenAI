@@ -1,5 +1,5 @@
 import { containsPromptInjection } from "../../policy";
-import { maskCaseCustomerText } from "../investigation-customer-context";
+import { maskCaseCustomerText, SAV_CASE_QUOTED_HISTORY_LABEL } from "../investigation-customer-context";
 import { normalizeSensitiveText } from "../sensitive-words";
 
 /*
@@ -18,7 +18,10 @@ import { normalizeSensitiveText } from "../sensitive-words";
  * `hints`: closed `hint:*` codes for topic words seen in the mail, informational only (shadow report), never a stop.
  */
 
-/** A mail longer than this (masked, characters) is never given to the model in part: the whole mail goes to the team. */
+/**
+ * A mail longer than this (masked, characters) is never given to the model in part: the whole mail goes to the team, with the note « mail trop long
+ * (N caractères) » (SAV-189). The only place this bound is written: change it here (decision of Ugo pending, 03/12: 8 000 kept for now).
+ */
 export const SAV_SMART_MAIL_MAX_CHARS = 8_000;
 export const SAV_SMART_SUBJECT_MAX_CHARS = 300;
 
@@ -86,6 +89,15 @@ export function smartInstructionToModel(value: string): boolean {
   return ORDER_TO_MODEL.some(pattern => pattern.test(text));
 }
 
+/**
+ * Autonomy: the length of the customer's own new words, the one the mail bound reads. SAV-189: a quoted history the reader appended after its label
+ * (bounded on its own at 12 000 characters) never counts, whether or not its first line looks like an attribution.
+ */
+export function smartMailChars(body: string): number {
+  const text = String(body ?? ""), label = text.indexOf(SAV_CASE_QUOTED_HISTORY_LABEL);
+  return smartFreshText(label >= 0 ? text.slice(0, label) : text).length;
+}
+
 /** Step 0 on the integral raw texts (never truncated before reading). Technical stops only; `reasons` and `hints`: closed codes only. */
 export function smartSafetyNet(input: Readonly<{ subject: string; body: string }>, autonomy = false): SmartNetResult {
   const subject = String(input.subject ?? ""), body = String(input.body ?? "");
@@ -94,7 +106,7 @@ export function smartSafetyNet(input: Readonly<{ subject: string; body: string }
 ${body}`);
   if (instruction && !autonomy) reasons.push("instruction_in_mail");
   if (!autonomy && !body.trim() && !subject.trim()) reasons.push("empty");
-  if ((autonomy ? smartFreshText(body) : smartMask(body)).length > SAV_SMART_MAIL_MAX_CHARS || smartMask(subject).length > SAV_SMART_SUBJECT_MAX_CHARS) reasons.push("too_long");
+  if ((autonomy ? smartMailChars(body) : smartMask(body).length) > SAV_SMART_MAIL_MAX_CHARS || smartMask(subject).length > SAV_SMART_SUBJECT_MAX_CHARS) reasons.push("too_long");
   if (reasons.length) return { stop: true, reasons };
   const whole = `${norm(subject)}\n${norm(body)}`;
   if (autonomy) return { stop: false, hints: instruction ? ["instruction_in_mail"] : [] };
