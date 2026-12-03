@@ -13,6 +13,14 @@ export const OWNER_HANDOVER_DELAY_MS = 305_000;
 const LEASE_MS = 300_000;
 const RETRY_MS = 120_000;
 const MAX_ATTEMPTS = 5;
+/**
+ * SAV-190 (Ugo 03/12): a handover that cannot start for a cause that will pass (a pause, a missing right, a renewed authority) is never `complete`:
+ * it WAITS (`waiting`, the cause in `lastError`), without consuming an attempt, and is tried again every WAIT_RECHECK_MS after the due ones.
+ * After OWNER_HANDOVER_MAX_WAIT_MS it goes back to the team with its real cause (`owner-handover.ts`). Never a lost assignment.
+ */
+export const OWNER_HANDOVER_WAIT_RECHECK_MS = 600_000;
+export const OWNER_HANDOVER_MAX_WAIT_MS = 7 * 86_400_000;
+export const OWNER_HANDOVER_WAIT_PREFIX = "waiting:";
 const CRM_ID = /^\d{1,30}$/;
 
 export type OwnerEvent = {
@@ -96,13 +104,15 @@ function dueMarkers(now: Date) {
     or(
       and(eq(savSyncState.status, "pending"), or(eq(savSyncState.processedCount, 0), lte(savSyncState.updatedAt, new Date(now.getTime() - RETRY_MS)))),
       and(eq(savSyncState.status, "running"), lte(savSyncState.updatedAt, new Date(now.getTime() - LEASE_MS))),
+      and(eq(savSyncState.status, "waiting"), lte(savSyncState.updatedAt, new Date(now.getTime() - OWNER_HANDOVER_WAIT_RECHECK_MS))),
     ));
 }
 
 export function listDueOwnerHandovers(now: Date) {
   return requireDb().select().from(savSyncState)
     .where(and(sql`${savSyncState.key} like ${PREFIX + "%"}`, dueMarkers(now)))
-    .orderBy(asc(savSyncState.startedAt), asc(savSyncState.key)).limit(5);
+    // A waiting handover never takes the place of a new one.
+    .orderBy(sql`${savSyncState.status} = 'waiting'`, asc(savSyncState.startedAt), asc(savSyncState.key)).limit(5);
 }
 
 export function ownerHandoverFromMarker(row: Marker): OwnerHandoverTransition {
@@ -130,7 +140,15 @@ export async function ownerHandoverClaimIsCurrent(row: Marker, tx?: CaseTx) {
 /** SAV-99 (19/11): a finished handover now keeps WHY it ended (`outcome:<status>`), so a later reading never has to guess it. */
 export const ownerHandoverOutcome = (status: string) => `outcome:${status.replace(/[^a-z0-9_]/gi, "_").slice(0, 60)}`;
 
-export async function finishOwnerHandover(row: Marker, retry: boolean, now: Date, outcome?: string) {
+export async function finishOwnerHandover(row: Marker, retry: boolean, now: Date, outcome?: string, wait?: boolean) {
+  if (wait && !retry && outcome) {
+    // SAV-190: the claim's attempt is given back; the cause stays readable.
+    await requireDb().update(savSyncState).set({
+      status: "waiting", lastError: OWNER_HANDOVER_WAIT_PREFIX + ownerHandoverOutcome(outcome).slice("outcome:".length), updatedAt: now, completedAt: null,
+      processedCount: sql`greatest(${savSyncState.processedCount} - 1, 0)`,
+    }).where(sameClaim(row));
+    return;
+  }
   const status = retry ? row.processedCount < MAX_ATTEMPTS ? "pending" : "failed" : "complete";
   await requireDb().update(savSyncState).set({
     status, lastError: retry ? "owner_handover_read_or_relay_failed" : outcome ? ownerHandoverOutcome(outcome) : null, updatedAt: now,

@@ -13,12 +13,15 @@ import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { savAgentPauseKey } from "../intake/agent-pause";
 import type { ExecutionPolicy } from "../intake/execution-policy";
 import { intakeRuntimeHash } from "../intake/runtime-contract";
-import { listCaseEvents, readCaseByTicket } from "./case-store";
+import { listCaseEvents, readCaseByTicket, SAV_CASE_MAX_REATTRIBUTIONS, transitionCaseOwner } from "./case-store";
+import { readThreadlessAuthority } from "./threadless-guard";
+import { OWNER_HANDOVER_POLL_KEY } from "./owner-handover-poll";
 import { recordCaseAfterConfirmedIntake, sweepCaseRelays, type CaseBoundaryDeps } from "./intake-boundary";
 import { claimUnownedTicket } from "./unowned-ticket-claim";
 import { runSavOwnerHandover, sweepDueOwnerHandovers } from "./owner-handover";
 import {
-  OWNER_HANDOVER_DELAY_MS, observeSavOwnerHandoverEvents, type OwnerHandoverTransition,
+  OWNER_HANDOVER_DELAY_MS, OWNER_HANDOVER_MAX_WAIT_MS, OWNER_HANDOVER_WAIT_RECHECK_MS, observeSavOwnerHandoverEvents, ownerHandoverMarkerKey,
+  type OwnerHandoverTransition,
 } from "./owner-handover-markers";
 
 const fixture = vi.hoisted(() => ({
@@ -66,6 +69,7 @@ const ACCESS = SAV_HUBSPOT_SUPPORT.categories.access;
 let database: Awaited<ReturnType<typeof createSavTestDb>>;
 let mailboxId: string, administratorId: string, policyId: string, policyHash: string, restrictedId: string, restrictedHash: string;
 let grantedId: string, grantedHash: string;
+let renewedId: string, renewedHash: string;
 let nextTicket = Date.now() * 100;
 const testTickets = new Set<string>();
 
@@ -202,10 +206,10 @@ beforeAll(async () => {
   const [administrator] = await database.db.insert(staffUsers).values({ clerkId: "synthetic-owner-admin", email: MAILBOX, role: "admin" }).returning();
   mailboxId = mailbox!.id;
   administratorId = administrator!.id;
-  async function policyWith(mutations: ExecutionPolicy["mutations"]) {
+  async function policyWith(mutations: ExecutionPolicy["mutations"], after = "2026-01-01T00:00:00Z") {
     const policy: ExecutionPolicy = {
       revision: "sav-intake-execution-2026-10-21.v1", mailboxId, codeRevision: CODE_REVISION, enginePolicyHash: "e".repeat(64),
-      resourcesHash: "f".repeat(64), receivedAfter: "2026-01-01T00:00:00Z", createdAfter: "2026-01-01T00:00:00Z",
+      resourcesHash: "f".repeat(64), receivedAfter: after, createdAfter: after,
       expiresAt: new Date(Date.now() + 3600_000).toISOString(), maxDossiers: 1, mutations, admission: { kind: "automatic" },
     };
     const policyHash = intakeRuntimeHash(policy);
@@ -217,6 +221,8 @@ beforeAll(async () => {
   [policyId, policyHash] = await policyWith(["start_case_owner_handover", "send_case_reply"]);
   [restrictedId, restrictedHash] = await policyWith(["send_case_reply"]);
   [grantedId, grantedHash] = await policyWith(["start_case_owner_handover", "send_case_reply", "assign_v2_owner"]);
+  // SAV-190: an authority renewed after the assignment (a release), with the rights.
+  [renewedId, renewedHash] = await policyWith(["start_case_owner_handover", "send_case_reply", "admit_case_hubspot_ticket"], new Date(SETTLED_EVENT_AT + 60_000).toISOString());
 }, 60_000);
 
 beforeEach(() => {
@@ -761,5 +767,179 @@ describe("SAV-190 (Ugo 03/12): an existing ticket with no owner goes to Setup at
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await expect(claimUnownedTicket(ticketId, async () => null, { env: process.env })).resolves.toBeNull();
     expect(warn).toHaveBeenCalledWith("sav_v2_unowned_claim", { ticketId, outcome: "write_failed", errorCode: "HUBSPOT_HTTP_403" });
+  });
+});
+
+async function marker(ticketId: string) {
+  const [row] = await database.db.select().from(savSyncState).where(eq(savSyncState.key, ownerHandoverMarkerKey(ticketId)));
+  return row!;
+}
+
+async function withPause<T>(run: () => Promise<T>) {
+  await database.db.insert(savSyncState).values({ key: savAgentPauseKey("v2"), cursor: "synthetic-unreadable-pause" });
+  try { return await run(); } finally { await database.db.delete(savSyncState).where(eq(savSyncState.key, savAgentPauseKey("v2"))); }
+}
+
+async function handedToTeam(ticketId: string, reason = "out_of_capability") {
+  const current = (await readCaseByTicket(ticketId))!;
+  return (await transitionCaseOwner({ caseId: current.caseId, expectedVersion: current.version, transition: "handoff", actor: { type: "agent" },
+    commandKey: `synthetic-handoff.${randomUUID()}`, reason })).case;
+}
+
+describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", () => {
+  it("waits during a pause without consuming an attempt, then is taken once the pause is lifted", async () => {
+    const input = await scheduled();
+    await storedMail(input.ticketId);
+    liveTicket(input.ticketId);
+    await withPause(async () => {
+      await expect(wake(input)).resolves.toEqual({ status: "paused" });
+      await expect(wake(input, DUE + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "paused" });
+    });
+    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0, lastError: "waiting:paused", completedAt: null });
+    expect(fetch).not.toHaveBeenCalled();
+    // Not before the recheck delay, then taken: one case, the agent's.
+    await expect(wake(input, DUE + OWNER_HANDOVER_WAIT_RECHECK_MS + 1)).resolves.toEqual({ status: "not_due_or_claimed" });
+    await expect(wake(input, DUE + 2 * OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "relayed" });
+    expect(await readCaseByTicket(input.ticketId)).toMatchObject({ owner: "agent" });
+    expect(await marker(input.ticketId)).toMatchObject({ status: "complete", processedCount: 1, lastError: "outcome:relayed" });
+    expect(fixture.continueCase).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a missing right or an authority not yet renewed, then takes the ticket when the right is back", async () => {
+    const input = await scheduled();
+    await storedMail(input.ticketId);
+    liveTicket(input.ticketId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", restrictedId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", restrictedHash);
+    await expect(wake(input)).resolves.toEqual({ status: "permission_missing" });
+    // A release: the code revision changed, the authority is not renewed yet. Before SAV-190 a failed attempt (5 = lost).
+    vi.stubEnv("VERCEL_GIT_COMMIT_SHA", "b".repeat(40));
+    for (let pass = 1; pass <= 6; pass++) await expect(wake(input, DUE + pass * OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "authority_missing" });
+    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0, lastError: "waiting:authority_missing" });
+    expect(fetch).not.toHaveBeenCalled();
+    vi.stubEnv("VERCEL_GIT_COMMIT_SHA", CODE_REVISION);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", policyId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", policyHash);
+    await expect(wake(input, DUE + 7 * OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "relayed" });
+    expect(await readCaseByTicket(input.ticketId)).toMatchObject({ owner: "agent" });
+  });
+
+  it("after 7 days of waiting, goes back to the team with its real cause; still paused, it keeps waiting (never lost)", async () => {
+    const input = await scheduled();
+    liveTicket(input.ticketId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", restrictedId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", restrictedHash);
+    await expect(wake(input)).resolves.toEqual({ status: "permission_missing" });
+    await expect(wake(input, SETTLED_EVENT_AT + OWNER_HANDOVER_MAX_WAIT_MS - 1)).resolves.toEqual({ status: "permission_missing" });
+    expect(fixture.handBack).not.toHaveBeenCalled();
+    const expired = SETTLED_EVENT_AT + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS;
+    await withPause(async () => {
+      await expect(wake(input, expired)).resolves.toEqual({ status: "superseded_or_paused" });
+    });
+    expect(fixture.handBack).not.toHaveBeenCalled();
+    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0 });
+    await expect(wake(input, expired + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    expect(fixture.handBack).toHaveBeenCalledExactlyOnceWith(input, "waited_permission_missing");
+    expect(await marker(input.ticketId)).toMatchObject({ status: "complete", lastError: "outcome:handed_back_waited_permission_missing" });
+    expect(fixture.threadless).not.toHaveBeenCalled();
+  });
+
+  it("old stock: a marker the old code finished on a pause stays as it is (no replay); a pending one is taken by the new code", async () => {
+    const lost = await scheduled(), pending = await scheduled();
+    await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: "outcome:paused", completedAt: new Date(DUE) })
+      .where(eq(savSyncState.key, ownerHandoverMarkerKey(lost.ticketId)));
+    await storedMail(pending.ticketId);
+    liveTicket(pending.ticketId);
+    await expect(wake(lost, DUE + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "not_due_or_claimed" });
+    await expect(wake(pending)).resolves.toEqual({ status: "relayed" });
+    expect(await marker(lost.ticketId)).toMatchObject({ status: "complete", lastError: "outcome:paused" });
+  });
+
+  it("relaxes the date bound for an owner assignment only (the poll's floor), the right still read today", async () => {
+    const at = new Date(SETTLED_EVENT_AT).toISOString(), key = `hubspot-owner:123:${SETTLED_EVENT_AT}:${OWNER}`;
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", renewedId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", renewedHash);
+    // No poll floor held: the authority's dates, as before.
+    await expect(readThreadlessAuthority(process.env, "admit_case_hubspot_ticket", at, key)).resolves.toBeNull();
+    const floor = SETTLED_EVENT_AT - 86_400_000;
+    await database.db.insert(savSyncState).values({ key: OWNER_HANDOVER_POLL_KEY, status: "idle", cursor: JSON.stringify({ v: 1, after: floor, floor, complete: true }) });
+    try {
+      await expect(readThreadlessAuthority(process.env, "admit_case_hubspot_ticket", at, key)).resolves.toMatchObject({ mailboxId });
+      // Never an app ticket, never without the key, never before the floor, never without the right today.
+      await expect(readThreadlessAuthority(process.env, "admit_case_hubspot_ticket", at, `hubspot-app-ticket:123:${SETTLED_EVENT_AT}`)).resolves.toBeNull();
+      await expect(readThreadlessAuthority(process.env, "admit_case_hubspot_ticket", at)).resolves.toBeNull();
+      await expect(readThreadlessAuthority(process.env, "admit_case_hubspot_ticket", new Date(floor - 1).toISOString(), key)).resolves.toBeNull();
+      await expect(readThreadlessAuthority(process.env, "send_case_new_thread", at, key)).resolves.toBeNull();
+    } finally {
+      await database.db.delete(savSyncState).where(eq(savSyncState.key, OWNER_HANDOVER_POLL_KEY));
+    }
+  });
+
+  it("a person assigning again a ticket the agent gave back: the case returns to the agent, once per assignment", async () => {
+    const input = await scheduled();
+    const mail = await storedMail(input.ticketId);
+    liveTicket(input.ticketId);
+    await expect(wake(input)).resolves.toEqual({ status: "relayed" });
+    const team = await handedToTeam(input.ticketId);
+    expect(team).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    const againAt = SETTLED_EVENT_AT + 1000;
+    await observeSavOwnerHandoverEvents([ownerEvent(input.ticketId, { at: againAt })]);
+    liveTicket(input.ticketId, { at: againAt });
+    await expect(wake(fixture.start.mock.lastCall![1][0], DUE + 1000)).resolves.toEqual({ status: "relayed" });
+    const back = (await readCaseByTicket(input.ticketId))!;
+    expect(back).toMatchObject({ caseId: team.caseId, owner: "agent", phase: "queued", threadIds: [mail.threadId] });
+    const events = await listCaseEvents(back.caseId);
+    expect(events.filter(event => event.detail?.transition === "owner_reattribution")).toHaveLength(1);
+    expect(events.filter(event => event.detail?.transition === "v2_attribution").map(event => event.dedupeKey))
+      .toEqual([`cmd:v2-attribution.owner-read.${mail.messageId}`, `cmd:v2-attribution.owner-read.${mail.messageId}.reattribution-1`]);
+    expect(fixture.continueCase).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a finance or cancellation case with the team, and stops the back and forth after the limit", async () => {
+    const sensitive = await scheduled();
+    await storedMail(sensitive.ticketId);
+    liveTicket(sensitive.ticketId);
+    await expect(wake(sensitive)).resolves.toEqual({ status: "relayed" });
+    const kept = await handedToTeam(sensitive.ticketId, "sensitive_family");
+    const at = SETTLED_EVENT_AT + 1000;
+    await observeSavOwnerHandoverEvents([ownerEvent(sensitive.ticketId, { at })]);
+    liveTicket(sensitive.ticketId, { at });
+    await expect(wake(fixture.start.mock.lastCall![1][0], DUE + 1000)).resolves.toEqual({ status: "reattribution_sensitive" });
+    expect(await readCaseByTicket(sensitive.ticketId)).toEqual(kept);
+
+    const looping = await scheduled();
+    await storedMail(looping.ticketId);
+    liveTicket(looping.ticketId);
+    await expect(wake(looping)).resolves.toEqual({ status: "relayed" });
+    for (let round = 1; round <= SAV_CASE_MAX_REATTRIBUTIONS + 1; round++) {
+      await handedToTeam(looping.ticketId);
+      const roundAt = SETTLED_EVENT_AT + round * 1000;
+      await observeSavOwnerHandoverEvents([ownerEvent(looping.ticketId, { at: roundAt })]);
+      liveTicket(looping.ticketId, { at: roundAt });
+      const expected = round <= SAV_CASE_MAX_REATTRIBUTIONS ? "relayed" : "reattribution_limit";
+      await expect(wake(fixture.start.mock.lastCall![1][0], DUE + round * 1000)).resolves.toEqual({ status: expected });
+    }
+    expect(await readCaseByTicket(looping.ticketId)).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "out_of_capability" } } });
+  });
+
+  it("puts the case back with the team exactly as it was when the relay does not give it to the agent", async () => {
+    const input = await scheduled();
+    await storedMail(input.ticketId);
+    liveTicket(input.ticketId);
+    await expect(wake(input)).resolves.toEqual({ status: "relayed" });
+    const team = await handedToTeam(input.ticketId);
+    const at = SETTLED_EVENT_AT + 1000;
+    await observeSavOwnerHandoverEvents([ownerEvent(input.ticketId, { at })]);
+    liveTicket(input.ticketId, { at });
+    // The family is no longer admitted: the fresh admission sends it to the team.
+    fixture.relayDeps = admission("usage");
+    fixture.relayDeps.readAdmissionPolicy = async () => ({ revision: "synthetic-policy", admittedFamilies: ["access"], qualifiedRules: [], approvedBy: administratorId,
+      approvedAt: new Date(SETTLED_EVENT_AT).toISOString() });
+    const result = await wake(fixture.start.mock.lastCall![1][0], DUE + 1000);
+    expect(result.status).not.toBe("relayed");
+    const after = (await readCaseByTicket(input.ticketId))!;
+    expect(after).toMatchObject({ owner: "human", phase: team.phase, body: { handoff: team.body.handoff } });
+    expect((await listCaseEvents(after.caseId)).map(event => event.detail?.transition).filter(Boolean).slice(-2))
+      .toEqual(["owner_reattribution", "owner_reattribution_undone"]);
   });
 });

@@ -227,7 +227,7 @@ async function passOne(parent: Parent, deps: PassDeps) {
       || parent.replyKey !== caseReplyKey(proposal.caseId, proposal.triggerEventId)) return;
   const kind = gmail ? CRM_KIND : SEND_KIND;
   const permission = gmail ? THREADLESS_CRM_PERMISSION : THREADLESS_SEND_PERMISSION;
-  const authority = await readThreadlessAuthority(env, permission, input.observedAt);
+  const authority = await readThreadlessAuthority(env, permission, input.observedAt, input.ownerTransitionKey);
   if (!authority || !gmail && !authority.policy.mutations.includes(THREADLESS_ADMIT_PERMISSION)) {
     if (!gmail) await waitBeforeSend(parent, "threadless_authority_unavailable", false);
     return;

@@ -313,7 +313,11 @@ async function attributionProven(tx: CaseTx, proof: CaseAttributionProof, ticket
  * and the case stays with the team; never a fault, so the relayed mail is kept. */
 async function attributeLocked(tx: CaseTx, row: CaseRow, proof: CaseAttributionProof, admission: CaseAdmissionInput & { qualification: CaseAdmissionQualification }, sourceRef: SourceRef,
   phase: "queued" | "awaiting_customer" = "queued") {
-  const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(proof.kind === "hubspot_owner_read" ? `v2-attribution.owner-read.${proof.messageId}` : `v2-attribution.${proof.effectId}`), sourceRef });
+  // SAV-190: a case a person gave back to the agent (`reopenReturnedCaseForAgent`) is attributed again on the same mail: each attribution after the
+  // first gets its own key. No earlier attribution: the key of before, byte for byte.
+  const earlier = await priorAttributions(tx, row.id);
+  const base = proof.kind === "hubspot_owner_read" ? `v2-attribution.owner-read.${proof.messageId}` : `v2-attribution.${proof.effectId}`;
+  const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(earlier.all ? `${base}.reattribution-${earlier.all}` : base), sourceRef });
   const [done] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, row.id), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
   const current = toSnapshot(row);
   if (done || !caseAwaitsV2Attribution(current) || current.sensitivity !== "none" || current.body.openRequests.length >= SAV_CASE_OPEN_REQUESTS_MAX) return row;
@@ -325,6 +329,60 @@ async function attributeLocked(tx: CaseTx, row: CaseRow, proof: CaseAttributionP
   return (await appendLocked(tx, moved, { ...event, detail: {
     transition: "v2_attribution", from: "human", to: "agent", fromPhase: current.phase, toPhase: phase, actor: { type: "system" }, reason: proof.kind, proof,
   } })).row;
+}
+
+async function priorAttributions(tx: Pick<CaseTx, "select">, caseId: string) {
+  const rows = await tx.select({ key: savCaseEvents.dedupeKey }).from(savCaseEvents)
+    .where(and(eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.kind, "owner_changed"), like(savCaseEvents.dedupeKey, "cmd:v2-attribution.%")));
+  return { all: rows.length, reattributions: rows.filter(row => row.key.includes(".reattribution-")).length };
+}
+
+/**
+ * SAV-190 (Ugo 03/12): a person assigns again to the Agent SAV a ticket whose case went to the team (handed back or taken). The case waits for its
+ * V2 attribution once more, and the ordinary relay (fresh admission, sensitivity, the owner read now) decides, as for a first attribution. Never a
+ * sensitive case (finance, cancellation...: its sensitivity, a sensitive request or a sensitive hand-over reason), never a held one, and at most
+ * SAV_CASE_MAX_REATTRIBUTIONS times per case, so a ticket cannot go back and forth without end. The previous hand-over is returned so the caller can
+ * put it back when the relay does not give the case to the agent (`restoreReturnedCase`).
+ */
+export const SAV_CASE_MAX_REATTRIBUTIONS = 2;
+const SENSITIVE_HANDOFF_REASON = /sensitive|financ|billing|factur|cancel|resili|subscription|abonnement|refund|rembours/;
+export type CaseReopening = { caseId: string; previousPhase: CasePhase; previousHandoff: CaseBody["handoff"] };
+export async function reopenReturnedCaseForAgent(input: { caseId: string; commandKey: string; ticketId: string }):
+  Promise<{ reopened: CaseReopening } | { refused: "not_returned" | "sensitive" | "reattribution_limit" }> {
+  await assertWritable(requireDb());
+  return withCaseTx(undefined, async tx => {
+    const row = await lockedCase(tx, input.caseId);
+    const current = toSnapshot(row);
+    if (caseAwaitsV2Attribution(current)) return { reopened: { caseId: current.caseId, previousPhase: current.phase, previousHandoff: current.body.handoff } };
+    if (current.owner !== "human" || (current.phase !== "handoff_pending" && current.phase !== "human_owned")) return { refused: "not_returned" };
+    if (current.sensitivity !== "none" || SENSITIVE_HANDOFF_REASON.test(current.body.handoff?.reason ?? "")
+      || current.body.openRequests.some(request => (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(request.family))) return { refused: "sensitive" };
+    if ((await priorAttributions(tx, row.id)).reattributions >= SAV_CASE_MAX_REATTRIBUTIONS) return { refused: "reattribution_limit" };
+    const event = validEvent({ kind: "human_command", dedupeKey: caseDedupeKey.command(input.commandKey), sourceRef: { type: "hubspot_object", id: input.ticketId } });
+    const body = parseBody({ ...current.body, handoff: { reason: SAV_CASE_AWAITING_V2_ATTRIBUTION } });
+    const [moved] = await tx.update(savCases).set({ phase: "handoff_pending", payloadCiphertext: encryptSavPayload(body), updatedAt: new Date() })
+      .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
+    if (!moved) throw new CaseVersionStaleError(row.version);
+    await appendLocked(tx, moved, { ...event, detail: { transition: "owner_reattribution", fromPhase: current.phase, reason: current.body.handoff?.reason ?? null } });
+    return { reopened: { caseId: current.caseId, previousPhase: current.phase, previousHandoff: current.body.handoff } };
+  });
+}
+
+/** SAV-190: the relay did not give the reopened case to the agent; it goes back to the team exactly as it was (same phase, same hand-over). */
+export async function restoreReturnedCase(reopening: CaseReopening, commandKey: string) {
+  await assertWritable(requireDb());
+  return withCaseTx(undefined, async tx => {
+    const row = await lockedCase(tx, reopening.caseId);
+    const current = toSnapshot(row);
+    if (!caseAwaitsV2Attribution(current) || reopening.previousHandoff?.reason === SAV_CASE_AWAITING_V2_ATTRIBUTION) return false;
+    const event = validEvent({ kind: "human_command", dedupeKey: caseDedupeKey.command(commandKey), sourceRef: { type: "hubspot_object", id: current.ticketId } });
+    const body = parseBody({ ...current.body, handoff: reopening.previousHandoff });
+    const [moved] = await tx.update(savCases).set({ phase: reopening.previousPhase, payloadCiphertext: encryptSavPayload(body), updatedAt: new Date() })
+      .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
+    if (!moved) throw new CaseVersionStaleError(row.version);
+    await appendLocked(tx, moved, { ...event, detail: { transition: "owner_reattribution_undone", toPhase: reopening.previousPhase } });
+    return true;
+  });
 }
 
 /** A request a relayed message opens: an id and a neutral summary, never the customer's text, and

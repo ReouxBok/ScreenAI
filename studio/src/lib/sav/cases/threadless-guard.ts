@@ -41,13 +41,22 @@ export async function threadlessAccessRevision(env: Env, db: Reader = requireDb(
   } catch { return null; }
 }
 
-export async function readThreadlessAuthority(env: Env, permission: SavIntakeMutation, observedAt: string) {
+/** SAV-190: the owner assignments' key (`owner-handover-markers.ts`); never an app ticket's, never a mail's. */
+const OWNER_ASSIGNMENT_KEY = /^hubspot-owner:\d{1,30}:\d{1,16}:/;
+
+/**
+ * SAV-190 (Ugo 03/12): for an owner ASSIGNMENT only, the date bound is the poll's held floor, not the authority's `receivedAfter`/`createdAfter`
+ * (renewed at every release, so an assignment made just before a release was refused, then lost). The right is still required today, on the
+ * current, approved, unexpired authority. Any other key (an app ticket) or no poll floor: the authority's dates, as before.
+ */
+export async function readThreadlessAuthority(env: Env, permission: SavIntakeMutation, observedAt: string, ownerTransitionKey?: string) {
   try {
     const config = intakeExecutionConfig(env);
     if (!config) return null;
     const { policy } = await readIntakeExecutionAuthority(config);
-    if (policy.admission.kind !== "automatic" || !policy.mutations.includes(permission)
-        || Date.parse(observedAt) <= Math.max(Date.parse(policy.receivedAfter), Date.parse(policy.createdAfter))) return null;
+    const floor = ownerTransitionKey && OWNER_ASSIGNMENT_KEY.test(ownerTransitionKey) ? await (await import("./owner-handover-poll")).ownerHandoverPollHeldFloor() : null;
+    const after = floor ? floor.getTime() - 1 : Math.max(Date.parse(policy.receivedAfter), Date.parse(policy.createdAfter));
+    if (policy.admission.kind !== "automatic" || !policy.mutations.includes(permission) || Date.parse(observedAt) <= after) return null;
     const [mailbox] = await requireDb().select({ id: savMailboxes.id }).from(savMailboxes)
       .where(and(eq(savMailboxes.id, policy.mailboxId), eq(savMailboxes.email, THREADLESS_MAILBOX), eq(savMailboxes.active, true)));
     return mailbox ? { config, policy, mailboxId: mailbox.id } : null;

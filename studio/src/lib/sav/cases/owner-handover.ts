@@ -1,4 +1,5 @@
 import "server-only";
+import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
@@ -8,14 +9,14 @@ import { crmAllowsLinkedOwnerHandoverReply, readSavOwnerHandoverTicket } from ".
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { intakeExecutionConfig, readIntakeExecutionAuthority } from "../intake/execution-policy";
 import { normalizeEmailAddress } from "../policy";
-import { readCaseByTicket, type CaseTx } from "./case-store";
+import { readCaseByTicket, reopenReturnedCaseForAgent, restoreReturnedCase, type CaseReopening, type CaseTx } from "./case-store";
 import { caseAwaitsV2Attribution, type CaseAdmissionQualification, type CaseSnapshot } from "./case-types";
 import { readCaseTicketStageConfig } from "./customer-return";
 import { ownerHandoverMailRequest, recordCaseAfterConfirmedIntake, relayOwnerHandoverMail, relayPaused, v2HubspotOwnerId } from "./intake-boundary";
 import { SAV_V2_OWNER_HANDOVER_PERMISSION, savV2OwnerHandoverEnabled } from "./owner-handover-config";
 import {
   claimOwnerHandover, finishOwnerHandover, isHumanOwnerChange, listDueOwnerHandovers, ownerHandoverClaimIsCurrent,
-  ownerHandoverFromMarker, reopenPreOutcomeOwnerHandovers, type OwnerHandoverTransition,
+  OWNER_HANDOVER_MAX_WAIT_MS, ownerHandoverFromMarker, reopenPreOutcomeOwnerHandovers, type OwnerHandoverTransition,
 } from "./owner-handover-markers";
 import { ownerHandoverPollFloor } from "./owner-handover-poll";
 import { readSavV2QualificationScope } from "./qualification-scope";
@@ -127,31 +128,72 @@ async function manualQualification(messageId: string, ticketId: string, env: Env
   return { qualification: { requests, identity: { status: "confirmed", source: { type: "hubspot_object", id: read.contact.id } }, crmContext: "complete", teamSignals: [] } };
 }
 
-async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options): Promise<string> {
+/**
+ * SAV-190 (Ugo 03/12): the outcomes of a cause that passes (pause, missing right or authority, threadless entry or hand-back unavailable). The handover
+ * waits (`finishOwnerHandover(..., wait)`), its attempt given back, and is tried again; after OWNER_HANDOVER_MAX_WAIT_MS it goes back to the team with
+ * that cause (`waited_<cause>`). A hand-back that cannot be done yet (paused, authority) keeps waiting: an assignment is never lost.
+ */
+const WAIT_OUTCOMES: ReadonlySet<string> = new Set([
+  "paused", "authority_missing", "permission_missing", "unavailable", "superseded_or_paused", "handback_paused", "handback_unavailable",
+]);
+export const ownerHandoverWaits = (status: string) => WAIT_OUTCOMES.has(status);
+
+// SAV-99 (Ugo 19/11): a ticket the agent does not take goes back to the team, once, with no mail (`handBackOwnerHandoverTicket`).
+async function handBackClaimed(input: OwnerHandoverTransition, claim: Claim, reason: string) {
+  if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(requireDb())) return "superseded_or_paused";
+  const back = await handBackOwnerHandoverTicket(input, reason);
+  return back.status === "human_wait" ? `handed_back:${back.reason}` : `handback_${back.status}`;
+}
+
+/** SAV-190: what this run changed on a case the team had (`reopenReturnedCaseForAgent`), to put back when the agent does not get it. */
+type Run = { reopened?: CaseReopening };
+const reattributionTaken = (status: string) => status === "relayed" || status === "awaiting_customer";
+
+async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options, now: Date): Promise<string> {
+  const run: Run = {};
+  let status: string;
+  try {
+    status = await takeOwnerHandover(input, claim, env, options, run);
+  } catch (error) {
+    if (run.reopened) await restoreReturnedCase(run.reopened, `owner-reattribution-undone.${randomUUID()}`);
+    throw error;
+  }
+  if (run.reopened && !reattributionTaken(status)) await restoreReturnedCase(run.reopened, `owner-reattribution-undone.${randomUUID()}`);
+  if (!WAIT_OUTCOMES.has(status) || now.getTime() - Date.parse(input.observedAt) < OWNER_HANDOVER_MAX_WAIT_MS) return status;
+  const cause = status.startsWith("handback_") ? status.slice("handback_".length) : status === "superseded_or_paused" ? "paused" : status;
+  return handBackClaimed(input, claim, `waited_${cause}`);
+}
+
+async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options, run: Run): Promise<string> {
   const db = requireDb(), ownerId = v2HubspotOwnerId(env);
   if (!ownerId) return "owner_unconfigured";
   if (await relayPaused(db)) return "paused";
+  // SAV-190: the right is read before HubSpot, so a handover waiting for it costs no CRM read.
+  const config = intakeExecutionConfig(env);
+  if (!config) return "authority_missing";
+  // A revoked, expired or not yet renewed authority (a release changes the code revision) is a cause that passes, not a failed attempt.
+  const policy = await readIntakeExecutionAuthority(config).then(read => read.policy, (error: unknown) => {
+    if (error instanceof Error && /^SAV_INTAKE_EXECUTION_(?:PERMISSION_REVOKED|POLICY_EXPIRED)$/.test(error.message)) return null;
+    throw error;
+  });
+  if (!policy) return "authority_missing";
+  if (!policy.mutations.includes(SAV_V2_OWNER_HANDOVER_PERMISSION)) return "permission_missing";
   const live = await openHandoverTicket(input, ownerId, env);
   if ("skipped" in live) return live.skipped;
   const current = await readCaseByTicket(input.ticketId);
-  if (current && !caseAwaitsV2Attribution(current)) return "case_preserved";
+  // SAV-190 (Ugo 03/12): a case the team has (handed back, taken) may come back to the agent when a person assigns its ticket again (below).
+  const returned = current && !caseAwaitsV2Attribution(current) ? current : null;
+  if (returned && returned.owner !== "human") return "case_preserved";
   const scope = readSavV2QualificationScope(env);
   if (scope.mode === "closed") return "outside_scope";
-  const config = intakeExecutionConfig(env);
-  if (!config) return "authority_missing";
-  const { policy } = await readIntakeExecutionAuthority(config);
-  if (!policy.mutations.includes(SAV_V2_OWNER_HANDOVER_PERMISSION)) return "permission_missing";
 
-  // SAV-99 (Ugo 19/11): a ticket the agent does not take goes back to the team, once, with no mail (`handBackOwnerHandoverTicket`).
-  const handBack = async (reason: string) => {
-    if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(db)) return "superseded_or_paused";
-    const back = await handBackOwnerHandoverTicket(input, reason);
-    return back.status === "human_wait" ? `handed_back:${back.reason}` : `handback_${back.status}`;
-  };
+  const handBack = (reason: string) => handBackClaimed(input, claim, reason);
   const linked = await linkedThreads(input.ticketId, current, db);
   // Several threads for one ticket, or (below) a thread tied to another ticket: the team sorts it out.
   if (!linked || linked.length > 1) return handBack("thread_ambiguous");
   if (!linked.length) {
+    // A case without a mail thread is not given back to the agent (no first mail over a case the team has).
+    if (returned) return "case_preserved";
     if (scope.mode === "qualification") return "outside_scope";
     if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(db)) return "superseded_or_paused";
     const started = (await startV2FromThreadlessTicket(input)).status;
@@ -162,7 +204,8 @@ async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim
   const { thread, mailbox } = linked[0]!;
   if (thread.hubspotTicketId && thread.hubspotTicketId !== input.ticketId) return handBack("thread_ambiguous");
   if (!mailbox.active || mailbox.email !== MAILBOX || mailbox.id !== policy.mailboxId || !thread.gmailThreadId) return handBack("thread_unreadable");
-  if (thread.aiPaused) return "paused";
+  // A person paused the agent on this thread: their decision, not a pause that passes (SAV-190).
+  if (thread.aiPaused) return "thread_paused";
   const source = await lastStoredInbound(thread.id, db);
   const gmail = await readThreadEnd(thread.gmailThreadId);
   if (!source || !gmail) return handBack("thread_unreadable");
@@ -186,6 +229,12 @@ async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim
       },
     },
   };
+  if (returned) {
+    if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(db)) return "superseded_or_paused";
+    const reopen = await reopenReturnedCaseForAgent({ caseId: returned.caseId, ticketId: input.ticketId, commandKey: `owner-reattribution.${randomUUID()}` });
+    if ("refused" in reopen) return reopen.refused === "not_returned" ? "case_preserved" : `reattribution_${reopen.refused.replace(/^reattribution_/, "")}`;
+    run.reopened = reopen.reopened;
+  }
   let relay = await recordCaseAfterConfirmedIntake(source.id, deps);
   // SAV-99 (Ugo 19/11): no V1 proof is required for a manual assignment. V1 never executed this mail: the agent reads it itself (`manualQualification`).
   if ("skipped" in relay && relay.skipped === "owner_handover_no_v1_execution") {
@@ -215,13 +264,13 @@ export async function runSavOwnerHandover(input: OwnerHandoverTransition, option
   if (!claim) return { status: "not_due_or_claimed" };
   let status: string;
   try {
-    status = await processOwnerHandover(input, claim, env, options);
+    status = await processOwnerHandover(input, claim, env, options, now());
   } catch {
     await finishOwnerHandover(claim, true, now());
     console.warn("sav_v2_owner_handover", { status: "read_or_relay_failed" });
     return { status: "read_or_relay_failed" };
   }
-  await finishOwnerHandover(claim, false, now(), status);
+  await finishOwnerHandover(claim, false, now(), status, WAIT_OUTCOMES.has(status));
   console.info("sav_v2_owner_handover", { status });
   return { status };
 }
