@@ -26,9 +26,6 @@ jobs:
       - run: npm ci --prefix proxy
       - run: npm ci --prefix studio
       - run: node scripts/package-braces-remediation.mjs --check
-      - run: node scripts/audit-dependencies.mjs
-      - run: node scripts/audit-dependencies.mjs proxy
-      - run: node scripts/audit-dependencies.mjs studio
       - run: npm test
       - run: npm run typecheck --prefix studio
       - run: npm run lint --prefix studio
@@ -38,6 +35,44 @@ jobs:
       - run: npm run sav:replay --prefix studio -- --technical-preflight
       - run: npm test --prefix proxy
       - run: npm run build --prefix studio
+
+  # SAV-184: the dependency audit is its own job, so tests, typecheck, lint and build always run and give
+  # their own verdict. It fails only on a critical advisory reachable from production dependencies; every
+  # other high or critical advisory goes to one GitHub issue to fix within 7 days (pushes to main only).
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            proxy/package-lock.json
+            studio/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix proxy
+      - run: npm ci --prefix studio
+      - name: Audit (blocks only a critical advisory in production dependencies)
+        id: audit
+        run: |
+          status=0
+          node scripts/audit-dependencies.mjs . --out "$RUNNER_TEMP/audit-root.json" || status=1
+          node scripts/audit-dependencies.mjs proxy --out "$RUNNER_TEMP/audit-proxy.json" || status=1
+          node scripts/audit-dependencies.mjs studio --out "$RUNNER_TEMP/audit-studio.json" || status=1
+          exit $status
+      - name: One GitHub issue for the advisories to fix within 7 days
+        # !cancelled() lifts the implicit success(): a red audit (critical in production) still updates the issue.
+        if: "!cancelled() && (steps.audit.outcome == 'success' || steps.audit.outcome == 'failure') && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node scripts/dependency-audit-issue.mjs "$RUNNER_TEMP/audit-root.json" "$RUNNER_TEMP/audit-proxy.json" "$RUNNER_TEMP/audit-studio.json"
 
   studio-browser:
     runs-on: ubuntu-latest
@@ -115,7 +150,7 @@ jobs:
   # never produce a green release gate, even when its siblings succeeded.
   verify:
     if: always()
-    needs: [verify-core, studio-browser, extension-browser, sav-native]
+    needs: [verify-core, dependency-audit, studio-browser, extension-browser, sav-native]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -126,7 +161,7 @@ jobs:
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           const results = JSON.parse(process.env.JOB_RESULTS);
-          const required = ['verify-core', 'studio-browser', 'extension-browser', 'sav-native'];
+          const required = ['verify-core', 'dependency-audit', 'studio-browser', 'extension-browser', 'sav-native'];
           assert.deepEqual(Object.keys(results).sort(), [...required].sort());
           for (const name of required) {
             assert.equal(results[name].result, 'success', `${name}: ${results[name].result}`);
