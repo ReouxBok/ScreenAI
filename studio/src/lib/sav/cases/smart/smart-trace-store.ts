@@ -1,5 +1,6 @@
+import { SMART_REFUSAL_PREFIX, readSmartRefusals } from "./smart-refusal-store";
 import "server-only";
-import { and, asc, desc, eq, isNotNull, like, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, like, lt, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCases, savIntakeEffects, savSyncState } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../../crypto";
@@ -53,7 +54,7 @@ export function smartCaseTraceStore(deps: Readonly<{ env: () => Env; now?: () =>
       const slot = await db.insert(savSyncState).values({ key: SAV_SMART_TRACE_PRUNE_KEY, status: "done", startedAt: at, completedAt: at, updatedAt: at })
         .onConflictDoUpdate({ target: savSyncState.key, set: { completedAt: at, updatedAt: at }, setWhere: lt(savSyncState.completedAt, new Date(at.getTime() - SAV_SMART_TRACE_PRUNE_EVERY_MS)) })
         .returning({ key: savSyncState.key });
-      if (slot.length) await db.delete(savSyncState).where(and(like(savSyncState.key, `${SAV_SMART_TRACE_PREFIX}:%`), lt(savSyncState.startedAt, new Date(at.getTime() - SAV_SMART_TRACE_RETENTION_MS))));
+      if (slot.length) await db.delete(savSyncState).where(and(or(like(savSyncState.key, `${SAV_SMART_TRACE_PREFIX}:%`), like(savSyncState.key, `${SMART_REFUSAL_PREFIX}:%`)), lt(savSyncState.startedAt, new Date(at.getTime() - SAV_SMART_TRACE_RETENTION_MS))));
     } catch (error) {
       log("sav_smart_trace_write_failed", { caseId: trace.caseId, call: trace.call, code: error instanceof Error && /^[A-Z0-9_]{3,80}$/.test(error.message) ? error.message : "write_failed" });
     }
@@ -126,7 +127,7 @@ export async function readSmartTracesForThread(threadId: string) {
     const out = [];
     for (const row of cases) {
       const caseTraces = traces.get(row.id) ?? [];
-      out.push({ caseId: row.id, summary: summarizeSmartCaseTraces(caseTraces), turns: caseTraces, sentReplies: await readConfirmedReplies(row.id) });
+      out.push({ caseId: row.id, summary: summarizeSmartCaseTraces(caseTraces), turns: caseTraces, sentReplies: await readConfirmedReplies(row.id), refusedDrafts: await readSmartRefusals(row.id) });
     }
     return { available: true as const, cases: out };
   } catch {

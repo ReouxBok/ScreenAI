@@ -17,12 +17,18 @@ export function finalTextProblem(payload: Pick<CaseEffectPayload, "proposal" | "
 
 export async function smartReplyOrOriginProblem(db: Pick<CaseTx, "select">, payload: CaseEffectPayload) {
   const current = finalTextProblem(payload);
-  const { caseId, triggerEventId, purpose } = payload.proposal;
-  if (current || purpose !== "reminder" || !/^timer:[a-f0-9-]{36}$/i.test(triggerEventId)) return current;
+  if (current) return current;
+  const origin = await confirmedReminderOrigin(db, payload.proposal);
+  return origin ? finalTextProblem(origin) : null;
+}
+
+export async function confirmedReminderOrigin(db: Pick<CaseTx, "select">, proposal: CaseEffectPayload["proposal"]) {
+  const { caseId, triggerEventId, purpose } = proposal;
+  if (purpose !== "reminder" || !/^timer:[a-f0-9-]{36}$/i.test(triggerEventId)) return null;
   const [origin] = await db.select({ ciphertext: savCaseEffectExecutions.payloadCiphertext }).from(savCaseTimers)
     .innerJoin(savIntakeEffects, sql`${savIntakeEffects.id}::text = ${savCaseTimers.questionEffectId}`)
     .innerJoin(savCaseEffectExecutions, eq(savCaseEffectExecutions.id, savIntakeEffects.executionId))
     .where(and(eq(savCaseTimers.caseId, caseId), eq(savCaseTimers.id, triggerEventId.slice(6)), eq(savCaseEffectExecutions.caseId, caseId),
       eq(savIntakeEffects.kind, "reply_send"), eq(savIntakeEffects.state, "confirmed")));
-  return origin ? finalTextProblem(decryptSavPayload<CaseEffectPayload>(origin.ciphertext)) : null;
+  return origin ? decryptSavPayload<CaseEffectPayload>(origin.ciphertext) : null;
 }

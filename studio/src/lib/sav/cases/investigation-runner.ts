@@ -1,3 +1,4 @@
+import type { SmartRefusal } from "./smart/smart-refusal-store";
 import { caseDecisionProposalSchema } from "./decision-contract";
 import type { CaseModelTransportDiagnostic } from "./investigation-transport-diagnostic";
 import { assessSavKnowledgeValidity, savRetrievalCardSizeFixOn, savRetrievalModelCard, type SavRetrievalCandidate } from "../request-retrieval";
@@ -195,6 +196,7 @@ export const caseInvestigationAnalysisAllowed = (level: string) => level === "ru
 const analysisAllowed = caseInvestigationAnalysisAllowed;
 
 export type CaseInvestigationPorts = {
+  refused?: (draft: SmartRefusal) => Promise<void>;
   /** Knowledge scope used for validity, as for intake retrieval. */
   scope: { locale: string; audience: string };
   /**
@@ -768,6 +770,13 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       closure = null;
       const latest = refusal();
       attempts.push({ call: modelCalls, result: "validated", outcome: validation.outcome, kinds: latest?.kinds ?? [], codes: latest?.codes ?? [] });
+      if (decisionContext.smartAutonomy && validation.outcome === "needs_review" && ports.refused) {
+        const reply = (sent.output as Partial<CaseDecisionProposal> | null)?.reply?.text;
+        if (typeof reply === "string") await ports.refused({ caseId, inputKey, call: modelCalls, pass: rejectionsUsed(), body: reply,
+          control: "validateur", next: brainRewrote() || rejectionsUsed() >= 2 || modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS ? "equipe" : "reecriture",
+          problems: validation.rejections.map(row => ({ code: row.detail ?? row.code, sentence: row.path === "reply.text" ? reply : "" })),
+          sources: knowledge.map(card => ({ cardId: card.id, version: card.contentVersionId })) });
+      }
       await save(null);
     }
     // Every allowed call failed technically: visible as such, never retried in silence nor turned into a team need.

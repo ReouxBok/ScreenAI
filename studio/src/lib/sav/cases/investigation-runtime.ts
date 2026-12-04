@@ -1,3 +1,4 @@
+import { storeSmartRefusal } from "./smart/smart-refusal-store";
 import { markSavCaseCallDispatched, releaseSavCaseCall, reserveSavCaseCall, settleSavCaseCall } from "./case-calls";
 import { caseBudgetedKnowledge, type CaseEmbeddingSpendPort, type CaseEmbeddingTransport, type CaseKnowledgeVectorSearch } from "./investigation-budgeted-retrieval";
 import { caseCallLedgerAdapter, type CaseCallLedgerAdapterOptions, type CaseCallLedgerPort } from "./investigation-call-ledger";
@@ -83,7 +84,7 @@ export async function runCaseInvestigationRuntime(caseId: string, deps: CaseInve
   // The freshness check of the budgeted search reads the case the same way the runner does.
   readCase = ports.readCase;
   const readExact = deps.knowledge.vectors!.readExact?.bind(deps.knowledge.vectors);
-  return runCaseInvestigation(caseId, "observe", { ...ports, accessScope: deps.accessScope ?? (async () => null),
+  return runCaseInvestigation(caseId, "observe", { ...ports, refused: storeSmartRefusal, accessScope: deps.accessScope ?? (async () => null),
     ...(deps.temporaryIncidents ? { temporaryIncidents: deps.temporaryIncidents } : {}),
     ...(deps.temporaryKnowledge ? { temporaryKnowledge: deps.temporaryKnowledge } : {}),
     ...(deps.customerContext ? { customerContext: deps.customerContext } : {}),

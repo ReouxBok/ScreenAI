@@ -1,3 +1,4 @@
+import { readSmartRefusals, storeSmartRefusal } from "./smart/smart-refusal-store";
 import { threadlessSmartFirstMail } from "./app-tickets-config";
 import { smartTraceKey } from "./smart/smart-trace-store";
 import type { CaseDecisionProposal } from "./decision-contract";
@@ -168,7 +169,7 @@ function wiring(options: { attachment?: boolean; env?: Record<string, string>; t
   const counts = { brain: [] as string[], gemini: 0, money: 0 };
   const env = { ...GEMINI_ENV, ...SMART, ...options.env }, text = options.text ?? SHEET_TEXT;
   const brain = smartScriptedModel(options.script ?? SCRIPT);
-  const smart = smartCaseDecisionProvider({ model: async call => { counts.brain.push(call.kind); return brain.model(call); }, env: () => env, now: () => new Date(), maxInputBytes: () => 100_000, sentReplies: options.sentReplies,
+  const smart = smartCaseDecisionProvider({ refused: storeSmartRefusal, model: async call => { counts.brain.push(call.kind); return brain.model(call); }, env: () => env, now: () => new Date(), maxInputBytes: () => 100_000, sentReplies: options.sentReplies,
     ...(options.attachment ? { attachmentFit: () => ({ model: "gemini-3.synthetic", mediaTokens: 20000,
       budget: { reserveMicroUsd: 200000, maxOutputTokens: 1024, cost: () => 1 } }) } : {}) });
   const transport = caseGeminiDecisionProvider({ env: () => env, network: (async () => { counts.gemini++; throw Error("GEMINI_FORBIDDEN"); }) as typeof fetch, smart });
@@ -2170,6 +2171,9 @@ describe("SAV-212 matrice des effets", () => {
       reverify: { output: SMART_CONFORME } }, { attachment: true });
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
     expect(result.transport).toEqual([]);
+    const recorded = await readSmartRefusals(result.mail.caseId);
+    expect(recorded.drafts.filter(row => row.control === "cerveau")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ body: reply, pass: 1, next: "reecriture" }), expect.objectContaining({ body: reply, pass: 2, next: "equipe" })]));
     const received = await teamReceives(result.mail.caseId);
     expect(received.slack).toBe(1);
     expect(received.notes).toEqual(["note_create", "note_associate"]);
@@ -2285,6 +2289,9 @@ describe("SAV-212 matrice des effets", () => {
       const script: SmartScript = { ...SCRIPT, decide: { output: diagnostic() } };
       const result = await turn(situation, SHEET_TEXT, script, { validator: row === "validatorSafety" ? "safety" : "quality" });
       expect(result.report.modelCalls).toBe(2);
+      const refusals = (await readSmartRefusals(result.mail.caseId)).drafts.filter(row => row.control === "validateur");
+      expect(refusals).toContainEqual(expect.objectContaining({ body: DIAGNOSTIC, next: "reecriture" }));
+      if (row === "validatorSafety") expect(refusals).toContainEqual(expect.objectContaining({ body: DIAGNOSTIC, next: "equipe" }));
       if (row === "validatorQuality") expect(result.replies).toEqual([DIAGNOSTIC]);
       else {
         expect(result.replies).toEqual([]);
@@ -2458,7 +2465,12 @@ describe("SAV-212 matrice des effets", () => {
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, reminder));
     expect(after).toMatchObject({ state: "refused", reason: `SAV_CASE_EFFECT_CANCELLED_${reason.toUpperCase()}` });
     if (reason === "no_need") expect(await readCase(result.mail.caseId)).toMatchObject({ owner: "agent" });
-    else expect(await readCase(result.mail.caseId)).toMatchObject({ phase: "handoff_pending", body: { handoff: { smartTransfer: { note: expect.stringContaining("texte_incomplet") } } } });
+    else {
+      expect(await readCase(result.mail.caseId)).toMatchObject({ phase: "handoff_pending", body: { handoff: { smartTransfer: { note: expect.stringContaining("texte_incomplet") } } } });
+      expect((await readSmartRefusals(result.mail.caseId)).drafts).toEqual(expect.arrayContaining([
+        expect.objectContaining({ body: "1. 2. 3.", problems: [{ code: "texte_incomplet", sentence: "1. 2. 3." }] }),
+        expect.objectContaining({ body: "Avez-vous pu lire notre réponse ?", problems: [{ code: "origine_texte_incomplet", sentence: "1. 2. 3." }] })]));
+    }
   });
 
   it("arrête un corps changé depuis la contre-lecture malgré son approbation valide", async () => {
@@ -2477,6 +2489,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.transport).toEqual([]);
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, effect!.id));
     expect(after).toMatchObject({ state: "refused", reason: expect.stringMatching(/texte_incomplet/i) });
+    expect((await readSmartRefusals(result.mail.caseId)).drafts).toContainEqual(expect.objectContaining({ control: "derniere_porte", body: "1. 2. 3.", next: "equipe" }));
     expect(await readCase(result.mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
   });
 });

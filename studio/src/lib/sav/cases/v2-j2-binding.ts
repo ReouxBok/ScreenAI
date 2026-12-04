@@ -1,3 +1,4 @@
+import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
 import { incompleteSmartReply } from "./smart/smart-reply-form";
 import { reviewedReplyBody } from "./case-reply-outbound";
 import { finalizeSmartTransfer } from "./case-smart-transfer-store";
@@ -93,6 +94,7 @@ export async function produceAutoJ2(timer: Pick<J2Timer,"id"|"caseId">, caseVers
       await lockCaseForWrite(tx, timer.caseId);
       await finalizeSmartTransfer(tx, origin, { inputKey: origin.triggerEventId, decisionVersion: origin.caseVersion }, false, false, "texte_incomplet");
     });
+    await storeFinalReplyRefusal(origin, "texte_incomplet", "equipe");
     return "texte_incomplet";
   }
   const text = await readJ2ReminderText(timer.caseId, j2TriggerEventId(timer.id), deps.env(), origin);

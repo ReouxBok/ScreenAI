@@ -1,3 +1,4 @@
+import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
 import { smartReplyOrOriginProblem } from "./smart/smart-reply-final";
 import { smartNoNeedForTrigger } from "./smart-no-need";
 // SAV-10 (pole C), INTEGRATION PATCH: the driver that lets the EXISTING executor (`intake/executor.ts::executeIntakePass`) run the effects of a case.
@@ -531,6 +532,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
       }, payload.smartReply);
     },
     async end(lease, state, reason) {
+      let refused: { proposal: CaseEffectPayload["proposal"]; reason: string } | undefined;
       await requireDb().transaction(async tx => {
         // A cancellation is final (the key is never reused); a hold, a pause or an uncertainty keeps the execution open.
         const cancelled = reason.startsWith("SAV_CASE_EFFECT_CANCELLED_");
@@ -549,11 +551,13 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
               await lockCaseForWrite(tx, proposal.caseId);
               const seal = payload.smartReply ?? { inputKey: proposal.triggerEventId, decisionVersion: proposal.caseVersion };
               await finalizeSmartTransfer(tx, proposal, seal, false, reason.endsWith("_OWNER_HUMAN"), refusal);
+              if (refusal) refused = { proposal, reason: refusal };
             }
           }
         }
         await executionJournal(tx, lease.row.id, row ? (cancelled ? "case_effect_cancelled" : "pass_waiting") : "obsolete_pass", { state, reason });
       });
+      if (refused) await storeFinalReplyRefusal(refused.proposal, refused.reason, "equipe");
     },
   };
   return driver;

@@ -1,3 +1,4 @@
+import type { SmartRefusal } from "./smart-refusal-store";
 import { createHash } from "node:crypto";
 import { savReplyFooter } from "../../reply-format";
 import { savRetrievalCardSizeFixOn, SAV_RETRIEVAL_TRUNCATION_MARKER, truncateSavRetrievalText } from "../../request-retrieval";
@@ -73,6 +74,7 @@ export type SmartKnowledgeResult = Readonly<{
 export type SmartKnowledgePort = (needs: SmartReading["needs"]) => Promise<SmartKnowledgeResult>;
 export type SmartTurnPorts = Readonly<{
   model: SmartModelPort; knowledge: SmartKnowledgePort;
+  refused?: (draft: Omit<SmartRefusal, "caseId" | "inputKey" | "call">) => Promise<void>;
   /** The byte cap of one call (`smartInputCap`): the payload is reduced to fit, never sent above. */
   maxInputBytes: number;
   /** Today (YYYY-MM-DD): a temporary card whose end has passed is never given to the model. */
@@ -295,13 +297,21 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       outcome: "handoff", reply, coverage: reading.needs.map(need => ({ needId: need.id, status: "handed" })),
       facts: [], handoffReason: "other", teamNote: note,
     });
-    if (!checked.success || !smartServerChecks({ decision: checked.data, reading, customerText, sources: [], autonomy: true, ...(investigate ? { investigateFirst: true } : {}) }).ok)
+    const server = checked.success ? smartServerChecks({ decision: checked.data, reading, customerText, sources: [], autonomy: true, ...(investigate ? { investigateFirst: true } : {}) }) : null;
+    if (!checked.success || !server?.ok) {
+      if (ports.refused) await ports.refused({ body: reply, control: "cerveau", pass: 1, next: "equipe", sources: [],
+        problems: (server?.codes ?? ["output_invalid"]).map(code => ({ code, sentence: reply })) });
       return end("handoff", reasons, { note });
+    }
     const verified = await call("verify",
       `Vérifie que cette réponse indique uniquement le transfert à l'équipe, sans conseil, fait, tarif, promesse ou délai. JSON : {"verdict":"conforme","problems":[]} si conforme, sinon {"verdict":"non_conforme","problems":[{"code":"unlisted_claim","sentence":"..."}]}.`,
       { reply }, 0);
     const verdict = verified.status === "ok" ? parseSmartOutput(smartVerdictSchemaFor({}), verified.output) : null;
-    if (!verdict?.ok || verdict.value.verdict !== "conforme" || verdict.value.problems.length) return end("handoff", reasons, { note });
+    if (!verdict?.ok || verdict.value.verdict !== "conforme" || verdict.value.problems.length) {
+      if (ports.refused) await ports.refused({ body: reply, control: "contre_lecture", pass: 1, next: "equipe", sources: [],
+        problems: verdict?.ok && verdict.value.problems.length ? verdict.value.problems : [{ code: "avis_non_verifie", sentence: reply }] });
+      return end("handoff", reasons, { note });
+    }
     decision = checked.data;
     return end("handoff", reasons, { note, replyWithFooter: `${reply}\n\n${savReplyFooter("fr", "automated")}` });
   };
@@ -548,7 +558,18 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       noteText: `Réponse refusée après réécriture : ${codes.join(", ") || reason}.`,
     });
   };
+  const remember = async (result: Awaited<ReturnType<typeof review>>, draft: SmartDecision, pass: number, next: SmartRefusal["next"]) => {
+    if (!ports.refused || draft.reply === null) return;
+    const common = { body: draft.reply, pass, next, sources: sources.map(({ cardId, version }) => ({ cardId, version })) };
+    if (result.codes.length) await ports.refused({ ...common, control: "cerveau", problems: result.codes.flatMap(code => {
+      const indicated = result.factProblems.filter(row => row.code === code);
+      return indicated.length ? indicated.map(({ sentence }) => ({ code, sentence })) : [{ code, sentence: "" }];
+    }) });
+    if (result.verdict?.verdict === "non_conforme" || result.verdict?.problems.length) await ports.refused({ ...common,
+      control: "contre_lecture", problems: result.verdict.problems.length ? result.verdict.problems : [{ code: "non_conforme", sentence: "" }] });
+  };
   const first = await review(decision, "verify");
+  if (refused(first)) await remember(first, decision, 1, ports.rewriteAlreadyUsed ? "equipe" : "reecriture");
   checks.first = first.codes; verdicts.first = first.verdict;
   if (first.failed === "deadline") return end("interrupted", [...reasons, "verify:deadline"]);
   // 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): on a first contact, a technical failure of the counter-read waits and is retried (the circuit's technical
@@ -578,6 +599,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   if (!parsedFix.ok) return handoff([...reasons, "correct:output_invalid", "refused_once"], "panne");
   decision = gate.mustHandOff && parsedFix.value.outcome !== "handoff" ? forceHandoff(parsedFix.value, "trop_d_echanges") : bind(parsedFix.value);
   const second = await review(decision, "reverify");
+  if (refused(second)) await remember(second, decision, 2, "equipe");
   checks.second = second.codes; verdicts.second = second.verdict;
   if (second.failed === "deadline") return end("interrupted", [...reasons, "reverify:deadline"]);
   if (second.failed || refused(second)) {

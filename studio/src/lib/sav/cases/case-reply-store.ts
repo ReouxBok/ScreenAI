@@ -1,3 +1,4 @@
+import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
 import { incompleteSmartReply } from "./smart/smart-reply-form";
 import { smartAdmission, type Admission } from "./smart/smart-send-fence";
 import { reviewedReplyBody, caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
@@ -160,7 +161,7 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
   const owner = await judgeCurrentTicketOwner(deps.readTicketOwner, ticketId);
   if (!owner.ok) return refuse(owner.code);
   const revision = await deps.currentPolicyRevision();
-  return requireDb().transaction(async (tx): Promise<SubmitCaseReplyResult> => {
+  const result = await requireDb().transaction(async (tx): Promise<SubmitCaseReplyResult> => {
     const facts = await readCaseReplyFacts(tx, requested, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
     if (smartAdmission(facts.admissionRecord as Admission) && incompleteSmartReply(reviewedReplyBody(requested.text))) return refuse("proposal_invalid", "texte_incomplet");
     if (facts.caseVersion === null) return refuse("case_unknown");
@@ -203,6 +204,8 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
     }).returning({ id: savCaseReplyValidations.id });
     return { ok: true, id: created!.id, created: true, state: "proposed" };
   });
+  if (!result.ok && result.detail === "texte_incomplet") await storeFinalReplyRefusal(requested, result.detail, "reecriture");
+  return result;
 }
 
 export type DecideCaseReplyResult = Readonly<{ ok: true; id: string; state: CaseReplyValidationState; changed: boolean }> | CaseReplyRefusal;
@@ -258,7 +261,7 @@ export async function decideCaseReply(input: Readonly<{
   if (action === "approve") { const wrongMode = caseReplyTextProblemForBasis(proposal.text, authorization.basis); if (wrongMode) return refuse("proposal_invalid", wrongMode); }
   const revision = action === "approve" ? await deps.currentPolicyRevision() : null;
   try {
-    return await requireDb().transaction(async (tx): Promise<DecideCaseReplyResult> => {
+    const result = await requireDb().transaction(async (tx): Promise<DecideCaseReplyResult> => {
       // Case first, validation second (see the lock order above). An approval reads the facts under that same case lock.
       const facts = action === "approve" ? await readCaseReplyFacts(tx, proposal, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() }) : null;
       const lockedVersion = facts ? facts.caseVersion : await lockCase(tx, row.caseId);
@@ -278,6 +281,8 @@ export async function decideCaseReply(input: Readonly<{
         .where(and(eq(savCaseReplyValidations.id, validationId), eq(savCaseReplyValidations.state, "proposed")));
       return { ok: true, id: validationId, state: target, changed: true };
     });
+    if (!result.ok && result.detail === "texte_incomplet") await storeFinalReplyRefusal(proposal, result.detail, "reecriture");
+    return result;
   } catch (error) {
     // Two approvals of two payloads of the same trigger: the partial unique index lets exactly one through.
     if (uniqueViolation(error)) return refuse("trigger_already_approved");
