@@ -1,4 +1,3 @@
-import { savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import {
   SAV_CASE_ACCESS_BLOCK_ID, SAV_CASE_ADMISSION_REASONS, SAV_CASE_ADMISSION_REVISION, SAV_CASE_ADMISSION_TEAM_REASONS, SAV_CASE_SENSITIVE_FAMILIES,
@@ -54,7 +53,8 @@ export function decideCaseAdmission(input: CaseAdmissionInput & { caseSensitivit
     if (families.some(family => !isSensitive(family))) reasons.add("mixed_sensitive");
   }
   for (const signal of qualification.teamSignals) reasons.add(signal.kind);
-  const smartFallback = unifiedCaseEntryOn() && savV2EntrySmartOn(process.env) && !policy?.success;
+  // `SAV_V2_UNIFIED_ENTRY=on` and `SAV_V2_ENTRY_SMART=on` (`smart-entry-switch.ts`), read inline like `caseAdmissionStatus` below: this rule stays pure (SAV-6 purity test).
+  const smartFallback = process.env.SAV_V2_UNIFIED_ENTRY === "on" && process.env.SAV_V2_ENTRY_SMART === "on" && !policy?.success;
   if (smartFallback) {
     // The smart entry did not prove any request. A historical rule or intake hint
     // cannot substitute for its reading, even with a confirmed contact.
