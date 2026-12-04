@@ -106,7 +106,8 @@ beforeEach(async () => {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 describe("pilot access: the dedicated owner as read now — confirmed, empty, another person, unknown", () => {
-  it("confirmed: a ticket V1 created with the dedicated owner, still read as it, goes to the agent once (2 GET: the read, then the check after the commit; system actor, no write)", async () => {
+  it.each(["off", "on"])("confirmed: a ticket V1 created with the dedicated owner, still read as it, goes to the agent once (2 GET: the read, then the check after the commit; system actor, no write)", async mode => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", mode);
     const c = crm(), m = await mail({ created: true, owner: PILOT });
     c.owners.set(m.ticketId, PILOT);
     const relayed = await recordCaseAfterConfirmedIntake(m.messageId, deps(c));

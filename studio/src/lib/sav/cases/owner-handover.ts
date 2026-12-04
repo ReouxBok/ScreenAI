@@ -19,7 +19,8 @@ import {
 } from "./owner-handover-markers";
 import { ownerHandoverPollFloor } from "./owner-handover-poll";
 import { readSavV2QualificationScope } from "./qualification-scope";
-import { handBackOwnerHandoverTicket, startV2FromThreadlessTicket } from "./threadless-entry";
+import { enterCase } from "./case-entry";
+import { handBackOwnerHandoverTicket } from "./threadless-entry";
 import { readOwnerHandoverContact, threadlessIdentityReason } from "./threadless-source";
 import { savV2EntrySmartOn } from "./smart-entry-switch";
 import { continueCaseAfterCommit, firstBlockEvidence, v2EntryRelayDeps } from "./v2-entry";
@@ -154,7 +155,7 @@ async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim
   if (!linked.length) {
     if (scope.mode === "qualification") return "outside_scope";
     if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(db)) return "superseded_or_paused";
-    const started = (await startV2FromThreadlessTicket(input)).status;
+    const started = (await enterCase({ kind: "owner_ticket", input })).status;
     // A mail on the ticket in HubSpot but no thread in contact@: nothing the agent can answer on, and no new thread over an existing exchange.
     return started === "existing_thread" ? handBack("thread_unreadable") : started;
   }
@@ -186,13 +187,15 @@ async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim
       },
     },
   };
-  let relay = await recordCaseAfterConfirmedIntake(source.id, deps);
-  // SAV-99 (Ugo 19/11): no V1 proof is required for a manual assignment. V1 never executed this mail: the agent reads it itself (`manualQualification`).
-  if ("skipped" in relay && relay.skipped === "owner_handover_no_v1_execution") {
-    const read = await manualQualification(source.id, input.ticketId, env);
-    if ("handBack" in read) return handBack(read.handBack);
-    relay = await relayOwnerHandoverMail(source.id, read.qualification, deps);
-  }
+  const relay = await enterCase({ kind: "owner_mail",
+    confirmed: () => recordCaseAfterConfirmedIntake(source.id, deps),
+    manual: async () => {
+      const read = await manualQualification(source.id, input.ticketId, env);
+      if ("handBack" in read) return handBack(read.handBack);
+      return relayOwnerHandoverMail(source.id, read.qualification, deps);
+    },
+  });
+  if (typeof relay === "string") return relay;
   if ("skipped" in relay) {
     if (relay.skipped === "intake_not_confirmed") throw Error("SAV_OWNER_HANDOVER_INTAKE_NOT_CONFIRMED");
     if (relay.skipped === "owner_handover_ticket_mismatch") return handBack("thread_ambiguous");

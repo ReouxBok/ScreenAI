@@ -271,6 +271,7 @@ const exportRows: Record<string, unknown>[] = [];
 
 describe("three scenarios on the real pipeline, each down to what a person would see; never a send without a person's approval", () => {
   it("SYN-P1 connection on an existing account: V1 POST carries the V2 owner, relay reads it, B investigates once, C stores a draft with the AI mention, unsent; once approved it leaves once", async () => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
     const mail = await v1Confirmed();
     expect(posts()).toHaveLength(1);
     expect((posts()[0]!.body as { properties: Record<string, unknown> }).properties.hubspot_owner_id).toBe(PILOT);

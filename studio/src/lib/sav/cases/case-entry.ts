@@ -1,3 +1,4 @@
+import type { startV2FromThreadlessTicket, ThreadlessEntryResult } from "./threadless-entry";
 import type { CustomerReturnDeps, CustomerReturnOutcome } from "./customer-return-store";
 import type { CaseRelayResult } from "./intake-boundary";
 
@@ -14,9 +15,25 @@ type RelayPorts = {
 
 /** Choose the proof before opening a case. Each writer rechecks its proof under the ticket lock. */
 type ReturnEntry = { kind: "customer_return"; messageId: string; deps: CustomerReturnDeps };
+type OwnerTicketEntry = { kind: "owner_ticket"; input: Parameters<typeof startV2FromThreadlessTicket>[0] };
+type OwnerMailEntry = {
+  kind: "owner_mail";
+  confirmed: () => Promise<CaseRelayResult>;
+  manual: () => Promise<CaseRelayResult | string>;
+};
+export function enterCase(entry: OwnerTicketEntry): Promise<ThreadlessEntryResult>;
+export function enterCase(entry: OwnerMailEntry): Promise<CaseRelayResult | string>;
 export function enterCase(entry: ReturnEntry): Promise<CustomerReturnOutcome>;
 export function enterCase(entry: RelayEntry): Promise<CaseRelayResult>;
-export async function enterCase(entry: ReturnEntry | RelayEntry): Promise<CustomerReturnOutcome | CaseRelayResult> {
+export async function enterCase(entry: ReturnEntry | RelayEntry | OwnerTicketEntry | OwnerMailEntry): Promise<CustomerReturnOutcome | CaseRelayResult | ThreadlessEntryResult | string> {
+  if (entry.kind === "owner_ticket") {
+    const { startV2FromThreadlessTicket } = await import("./threadless-entry");
+    return startV2FromThreadlessTicket(entry.input);
+  }
+  if (entry.kind === "owner_mail") {
+    const relay = await entry.confirmed();
+    return "skipped" in relay && relay.skipped === "owner_handover_no_v1_execution" ? entry.manual() : relay;
+  }
   if (entry.kind === "customer_return") {
     const { routeCustomerReturn } = await import("./customer-return-store");
     return routeCustomerReturn(entry.messageId, entry.deps);
