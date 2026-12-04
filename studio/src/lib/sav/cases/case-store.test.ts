@@ -32,7 +32,7 @@ const ADMITTED: CaseAdmissionInput = { policy: POLICY, qualification: qualified(
 const UNQUALIFIED: CaseAdmissionInput = { policy: null, qualification: qualified([{ requestId: "r1", family: "unknown", provenance: hint() }]) };
 const sensitive = (family: "finance" | "cancellation"): CaseAdmissionInput => ({ policy: POLICY, qualification: qualified([{ requestId: "r1", family, provenance: hint() }]) });
 const admissionOf = (value: CaseSensitivity | CaseAdmissionInput) => typeof value === "string" ? value === "none" ? ADMITTED : sensitive(value) : value;
-const inbound = (ticketId: string, gmailId: string, admission: CaseSensitivity | CaseAdmissionInput = ADMITTED, threadId = randomUUID()) => openCaseEvent({
+const inbound = (ticketId: string, gmailId: string, admission: CaseSensitivity | CaseAdmissionInput = ADMITTED, threadId: string = randomUUID()) => openCaseEvent({
   ticketId, threadId, admission: admissionOf(admission), kind: "inbound_confirmed", dedupeKey: caseDedupeKey.inbound(gmailId), sourceRef: { type: "email", id: gmailId }, occurredAt: RECEIVED,
 });
 const keys = async (caseId: string) => (await listCaseEvents(caseId)).map(e => e.dedupeKey);
@@ -364,6 +364,55 @@ describe("admission policy (SAV-44), pure", () => {
     expect(caseAdmissionStatus({ ...snapshot, admissionInputVersion: 4 }, "policy-r1")).toEqual({ admitted: false, reason: "input_newer" });
     expect(caseAdmissionStatus(snapshot, null)).toEqual({ admitted: false, reason: "policy_missing" });
     expect(caseAdmissionStatus(snapshot, "policy-r2")).toEqual({ admitted: false, reason: "policy_changed" });
+  });
+});
+
+describe("unified entry on historical admissions", () => {
+  beforeEach(() => vi.stubEnv("SAV_V2_ENTRY_SMART", "on"));
+  it.each([undefined, "off"])("keeps the original decision and owner with switch %s", async value => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", value);
+    const { case: c } = await inbound(ticket(), "legacy-off", UNQUALIFIED);
+    expect(c).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "policy_missing" } },
+      admission: { target: "qualification", nextStep: "qualify", reasons: ["policy_missing", "family_unknown"] } });
+  });
+  it("requalifies a stored refusal without a new inbound and remains readable after rollback", async () => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+    const { case: old } = await inbound(ticket(), "legacy-resume", UNQUALIFIED);
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+    const replay = () => inbound(old.ticketId, "legacy-resume", ADMITTED, old.threadIds[0]);
+    const { case: current, appended } = await replay();
+    expect(appended).toBe(false);
+    expect((await replay()).case.version).toBe(current.version);
+    expect(current).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "qualification_unproven" } },
+      admission: { reasons: ["qualification_unproven"], target: "qualification", policyRevision: null } });
+    expect((await listCaseEvents(old.caseId)).map(e => e.kind)).toEqual(["inbound_confirmed", "admission_decided", "admission_decided"]);
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+    expect(await readCase(old.caseId)).toEqual(current);
+  });
+  it("uses the newer mail's qualification on a pending legacy refusal", async () => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+    const { case: old } = await inbound(ticket(), "old-input", UNQUALIFIED);
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+    const { case: newer } = await openCaseEvent({ ticketId: old.ticketId, threadId: old.threadIds[0]!, admissionMode: "exclusions_only",
+      admission: { policy: null, qualification: qualified([]) }, kind: "inbound_confirmed", dedupeKey: caseDedupeKey.inbound("new-input"),
+      sourceRef: { type: "email", id: "new-input" }, occurredAt: AT });
+    expect(newer).toMatchObject({ owner: "human", body: { handoff: { reason: "no_request" } }, admission: { reasons: ["no_request"] } });
+    expect((await inbound(old.ticketId, "old-input", UNQUALIFIED, old.threadIds[0])).case).toEqual(newer);
+  });
+  it.each([null, { broken: true }])("requires smart proof when policy is unavailable", policy => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+    const decide = (qualification: CaseAdmissionQualification) => decideCaseAdmission({ qualification, policy, caseSensitivity: "none" });
+    expect(decide(ADMITTED.qualification)).toMatchObject({ reasons: ["qualification_unproven"], target: "qualification" });
+    expect(decide(qualified([]))).toMatchObject({ reasons: ["no_request"], target: "qualification" });
+    expect(decide(qualified(UNQUALIFIED.qualification.requests, { identity: { status: "unknown" } }))).toMatchObject({
+      reasons: ["identity_unconfirmed", "qualification_unproven"], target: "qualification" });
+    expect(decide(qualified([{ requestId: "r", family: "other", provenance: smartSupportProvenance(AT) }]))).toMatchObject({ reasons: ["admitted"], target: "agent" });
+  });
+  it("keeps a family exclusion under a valid policy with no autonomous effect", async () => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+    const { case: c } = await inbound(ticket(), "excluded", { ...ADMITTED, policy: { ...POLICY, admittedFamilies: ["usage"], qualifiedRules: [] } });
+    expect(c).toMatchObject({ owner: "human", phase: "handoff_pending", admission: { target: "qualification", reasons: ["family_not_admitted"] } });
+    expect((await listCaseEvents(c.caseId)).map(e => e.kind)).toEqual(["inbound_confirmed", "admission_decided"]);
   });
 });
 

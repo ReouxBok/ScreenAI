@@ -1,3 +1,4 @@
+import { savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
 import { smartCloseEnabled } from "./case-terminal-reply";
@@ -190,6 +191,12 @@ async function recordAdmission(tx: CaseTx, row: CaseRow, decision: CaseAdmission
   return next;
 }
 
+function pendingLegacyRefusal(snapshot: CaseSnapshot) {
+  const reason = snapshot.body.handoff?.reason;
+  return snapshot.owner === "human" && snapshot.phase === "handoff_pending" && !snapshot.body.handoff?.humanSince
+    && (reason === "policy_missing" || reason === "policy_invalid");
+}
+
 /** Re-evaluated admission applied to the case: sensitivity only rises; an agent case that
  * is no longer admitted goes to the team ("to take", not "taken"); a human or held case
  * keeps its owner whatever the result. */
@@ -200,7 +207,8 @@ async function applyAdmission(tx: CaseTx, row: CaseRow, admission: CaseAdmission
   const withdraw = current.owner === "agent" && decision.target !== "agent";
   const extra: CaseUpdate = { sensitivity: decision.sensitivity };
   // v9: a case waiting for its V2 owner that is no longer admitted shows the team's real reason.
-  if (caseAwaitsV2Attribution(current) && decision.target !== "agent") extra.payloadCiphertext = encryptSavPayload(parseBody({ ...current.body, handoff: { reason: decision.reasons[0]! } }));
+  const refreshLegacyReason = unifiedCaseEntryOn() && savV2EntrySmartOn(process.env) && pendingLegacyRefusal(current);
+  if ((caseAwaitsV2Attribution(current) || refreshLegacyReason) && decision.target !== "agent") extra.payloadCiphertext = encryptSavPayload(parseBody({ ...current.body, handoff: { reason: decision.reasons[0]! } }));
   if (withdraw) Object.assign(extra, { ...NO_CLAIM, owner: "human", phase: "handoff_pending", payloadCiphertext: encryptSavPayload(parseBody({ ...current.body, handoff: { reason: decision.reasons[0]! } })) });
   const recorded = await recordAdmission(tx, row, decision, qualification, sourceRef, extra);
   if (!withdraw) return recorded;
@@ -382,11 +390,27 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
     const appended = await appendLocked(tx, row!, event, input.threadId);
     const autonomy = smartAutonomyEnabled(process.env) && process.env.SAV_V2_ENTRY_SMART === "on";
     let reevaluate = appended.appended;
+    let admission = { ...input.admission, qualification };
+    const legacy = !created && unifiedCaseEntryOn() && savV2EntrySmartOn(process.env) && row!.owner === "human"
+      && row!.phase === "handoff_pending" && pendingLegacyRefusal(toSnapshot(row!));
     if (reevaluate && !created && input.admissionMode === "exclusions_only") {
-      const decision = decideCaseAdmission({ policy: input.admission.policy, qualification, caseSensitivity: toSnapshot(appended.row).sensitivity });
-      reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!);
+      const decision = decideCaseAdmission({ ...admission, caseSensitivity: toSnapshot(appended.row).sensitivity });
+      reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!) || (legacy && decision.target === "qualification");
     }
-    row = reevaluate ? await applyAdmission(tx, appended.row, { ...input.admission, qualification }, event.sourceRef) : appended.row;
+    if (!appended.appended && legacy && event.kind === "inbound_confirmed") {
+      const current = toSnapshot(appended.row);
+      // A retry can explain this input's previous refusal, never overwrite a later input or take over a human-owned ticket.
+      const stored = current.admission;
+      if (stored?.target === "qualification" && stored.inputVersion === current.admissionInputVersion) {
+        const [original] = await tx.select({ version: savCaseEvents.caseVersion }).from(savCaseEvents)
+          .where(and(eq(savCaseEvents.caseId, current.caseId), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
+        if (original?.version === stored.inputVersion) {
+          admission = { policy: null, qualification: stored.qualification };
+          reevaluate = decideCaseAdmission({ ...admission, caseSensitivity: current.sensitivity }).target === "qualification";
+        }
+      }
+    }
+    row = reevaluate ? await applyAdmission(tx, appended.row, admission, event.sourceRef) : appended.row;
     if (autonomy && appended.appended && event.kind === "inbound_confirmed") {
       let hasSensitive = false;
       for (const request of input.opens ?? []) {

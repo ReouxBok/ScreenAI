@@ -1,3 +1,4 @@
+import { unifiedCaseEntryOn } from "../cases/smart-entry-switch";
 import "server-only";
 import { SAV_INTAKE_NOISE_GUARDS, SAV_INTAKE_NOISE_REASONS } from "./noise-filter";
 import { publicIntakeRoutingDecision } from "./routing-rules";
@@ -99,7 +100,7 @@ export function intakeDiagnosticPayload(ciphertext: string) {
     const waitingCause = code(payload.reason) ? null : contextReasons.length ? "context_required" : object(plan.progress).kind === "human_choice" ? "human_choice" : plan.decision ? "plan_without_code" : "unknown";
     return { readable: true, reason: code(payload.reason), waitingCause, budgetLimit: publicIntakeBudgetLimit(payload.budgetLimit),
       // SAV-88: what V1 decided, allow-listed codes only, so "plan_without_code" is never read without its decision.
-      decision: plan.decision ? { disposition: ["ticket", "no_ticket", "request_identification", "collect_context"].includes(String(disposition.kind)) ? String(disposition.kind) : null,
+      decision: plan.decision ? { disposition: (disposition.kind === "sender_ticket" && unifiedCaseEntryOn() || ["ticket", "no_ticket", "request_identification", "collect_context"].includes(String(disposition.kind))) ? String(disposition.kind) : null,
         reason: ["qualified_other", "acknowledgement_only", "outside_support", "sender_contact_absent", "declared_registration_address_absent"].includes(String(disposition.reason)) ? String(disposition.reason) : null,
         operation: ["create", "link", "reopen"].includes(String(object(disposition.target).operation)) ? String(object(disposition.target).operation) : null,
         classification: ["support", "finance", "cancellation", "unknown", "mixed", "commercial", "investor", "partnership", "other", "acknowledgement"].includes(String(decision.classification)) ? String(decision.classification) : null,
