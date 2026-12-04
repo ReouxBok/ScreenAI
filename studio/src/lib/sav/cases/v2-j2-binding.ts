@@ -1,3 +1,7 @@
+import { incompleteSmartReply } from "./smart/smart-reply-form";
+import { reviewedReplyBody } from "./case-reply-outbound";
+import { finalizeSmartTransfer } from "./case-smart-transfer-store";
+import { lockCaseForWrite } from "./case-store";
 import { savSharedSpendAvailable } from "../shared-spend";
 import "server-only";
 import { smartCloseEnabled } from "./case-terminal-reply";
@@ -84,6 +88,13 @@ export async function produceAutoJ2(timer: Pick<J2Timer,"id"|"caseId">, caseVers
   if (config.mode !== "on") return "j2_auto_off";
   const origin = await readJ2Origin(timer.caseId, j2TriggerEventId(timer.id), await deps.currentPolicyRevision(), new Date(), deps.env());
   if (!origin) return "reminder_origin_unproven";
+  if (smartAdmission((await readCase(timer.caseId))?.admission) && incompleteSmartReply(reviewedReplyBody(origin.text))) {
+    await requireDb().transaction(async tx => {
+      await lockCaseForWrite(tx, timer.caseId);
+      await finalizeSmartTransfer(tx, origin, { inputKey: origin.triggerEventId, decisionVersion: origin.caseVersion }, false, false, "texte_incomplet");
+    });
+    return "texte_incomplet";
+  }
   const text = await readJ2ReminderText(timer.caseId, j2TriggerEventId(timer.id), deps.env(), origin);
   if (!text) return "reminder_origin_unproven";
   const proposal: CaseReplyProposal = { caseId: timer.caseId, caseVersion, triggerEventId: j2TriggerEventId(timer.id), purpose: "reminder",

@@ -1,3 +1,5 @@
+import { incompleteSmartReply } from "./smart/smart-reply-form";
+import { createHash as replyHash } from "node:crypto";
 import { loginCustomerStatement, reportsOngoingLoginFailure, reportsRestoredAccess } from "./restored-access";
 import { splitSavMessageText } from "../message-context";
 import { assessSavKnowledgeValidity, type SavRetrievalCandidate } from "../request-retrieval";
@@ -13,7 +15,7 @@ import { caseAskBeforeHandoffEnabled, caseReaskBeforeHandoff } from "./ask-befor
 import { accessSkillKernelHits } from "./access-skill/access-skill-kernel";
 import { readAccessSkillMode } from "./access-skill/access-skill-mode";
 import { temporaryKnowledgePromise } from "./temporary-knowledge-promise";
-import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
+import { mentionsTeamTransfer } from "./smart/smart-autonomy";
 
 /*
  * Pure and deterministic: no model, network, database, clock or effect. `now` is an argument.
@@ -459,8 +461,13 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
   const autonomy = context.smartAutonomy === true && proposal.smartAutonomy?.revision === "sav-smart-autonomy.v2";
   const transfer = autonomy ? proposal.smartAutonomy?.transfer : undefined;
   if (proposal.smartAutonomy && !autonomy) reject("proposal_schema_invalid", "smartAutonomy", "autonomy_off");
+  if (autonomy && proposal.reply) {
+    if (incompleteSmartReply(proposal.reply.text)) reject("proposal_schema_invalid", "reply.text", "texte_incomplet");
+    if (proposal.smartAutonomy?.reviewedTextHash && replyHash("sha256").update(proposal.reply.text).digest("hex") !== proposal.smartAutonomy.reviewedTextHash)
+      reject("proposal_schema_invalid", "reply.text", "texte_modifie");
+  }
   if (transfer && action.kind !== "ask" && action.kind !== "answer") reject("proposal_schema_invalid", "smartAutonomy.transfer", "reply_required");
-  if (transfer && !proposal.reply?.text.includes(SMART_PARTIAL_TRANSFER_MENTION))
+  if (transfer && !mentionsTeamTransfer(proposal.reply?.text ?? ""))
     reject("proposal_schema_invalid", "reply.text", "smart_transfer_mention_missing");
   if (action.kind === "answer" && !action.steps.length && (!autonomy || !proposal.smartAutonomy?.source))
     reject("proposal_schema_invalid", "nextAction.steps", "too_small");

@@ -1,3 +1,4 @@
+import { incompleteSmartReply } from "./smart-reply-form";
 import { normalizeSavEvidenceText, savEvidenceContains } from "../../evidence-text";
 import {
   SAV_OTHER_PLATFORM_COMPETITORS, SAV_OTHER_PLATFORM_CONNECTED, SAV_OTHER_PLATFORM_LIMOVA, SAV_OTHER_PLATFORM_THIRD_PARTIES, savOtherPlatformClauses,
@@ -358,6 +359,7 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
   const reply = decision.reply?.trim() ?? "", foldedReply = fold(reply);
   const needIds = new Set(reading.needs.map(need => need.id));
 
+  if (input.autonomy && (reply || decision.outcome !== "handoff") && incompleteSmartReply(reply)) codes.add("texte_incomplet");
   if (input.admittedScreenshot && decision.outcome === "ask" && requestsSameScreenshot(reply)) codes.add("question_repeated");
 
   // Coverage.

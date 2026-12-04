@@ -1,3 +1,4 @@
+import { smartReplyOrOriginProblem } from "./smart/smart-reply-final";
 import { smartNoNeedForTrigger } from "./smart-no-need";
 // SAV-10 (pole C), INTEGRATION PATCH: the driver that lets the EXISTING executor (`intake/executor.ts::executeIntakePass`) run the effects of a case.
 // There is one executor and one ledger (`sav.intake_effects`): this file only says what is different for a case execution —
@@ -29,7 +30,7 @@ import { recordCaseComponentOutcome } from "./case-component-outcome";
 import { enqueueCaseHandoffStage } from "./case-handoff-stage";
 import { caseHandoffStageEnabled, caseTicketStageKey } from "./customer-return";
 import { TICKET_STAGE_KEY_PREFIX } from "./case-ticket-stage";
-import { lockCaseForWrite } from "./case-store";
+import { lockCaseForWrite, readCase } from "./case-store";
 import { caseReplyNoteEnabled, caseReplySummaryWithStage, isCaseReplySummary, type CaseReplySummaryStage } from "./case-reply-summary-note";
 import {
   caseNoteAssociationKey, caseNoteKey, caseRecipientCheck, caseReplyKey, checkCaseReplyApproval, decideCaseEffect, readCaseEffectsMode, SAV_CASE_EFFECT_PERMISSIONS,
@@ -37,7 +38,7 @@ import {
 } from "./case-effects";
 import { readCaseReplyFacts } from "./case-reply-facts";
 import { accessSkillSendProblem } from "./access-skill/access-skill-send-fence";
-import { smartSendProblem } from "./smart/smart-send-fence";
+import { smartAdmission, smartSendProblem } from "./smart/smart-send-fence";
 import { smartSwitchProblem } from "./smart-support-scope";
 import { caseReplyEditableBody } from "./case-reply-outbound";
 import { caseReplyStoredTextProblem, caseReplyTextProblemForBasis } from "./case-reply-mode";
@@ -226,6 +227,10 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
     const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
     if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "no_need") return fault("CANCELLED_NO_NEED");
+    if (phase === "reply" && smartAdmission(facts.admissionRecord as Parameters<typeof smartAdmission>[0])) {
+      const problem = await smartReplyOrOriginProblem(tx, payload);
+      if (problem) return fault(problem);
+    }
     if (phase === "reply" && (payload.smartReply || proposal.purpose === "handoff")) {
       const manual = await customerNoticeWithTeamState(tx, proposal.caseId, proposal.triggerEventId);
       if (manual === "confirmed") return fault("CANCELLED_CUSTOMER_NOTICE_WITH_TEAM");
@@ -381,6 +386,8 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
       if (await deps.pilotProvenance(payload.proposal, { basis: stored?.basis ?? null })) {
         if (await smartNoNeedForTrigger(requireDb(), payload.proposal.caseId, payload.proposal.triggerEventId))
           return refuseNewWork(lease, "CANCELLED_NO_NEED");
+        const problem = await smartReplyOrOriginProblem(requireDb(), payload);
+        if (problem && smartAdmission((await readCase(payload.proposal.caseId))?.admission)) return refuseNewWork(lease, problem);
         return refuseNewWork(lease, "HOLD_PROVENANCE_UNPROVEN");
       }
     }
@@ -532,14 +539,16 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
         }).where(and(eq(savCaseEffectExecutions.id, lease.row.id), eq(savCaseEffectExecutions.leaseToken, lease.token))).returning({ id: savCaseEffectExecutions.id });
         if (row && cancelled) {
           const payload = payloads.get(lease);
-          if (payload?.smartReply && !reason.endsWith("_NO_NEED")) {
+          const refusal = /_TEXTE_(?:INCOMPLET|MODIFIE)$/.test(reason) ? reason.slice("SAV_CASE_EFFECT_CANCELLED_".length).toLowerCase() : undefined;
+          if (payload && (payload.smartReply || refusal) && !reason.endsWith("_NO_NEED")) {
             const { proposal } = payload;
             const [engaged] = await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(and(
               eq(savIntakeEffects.businessKey, caseReplyKey(proposal.caseId, proposal.triggerEventId)), ne(savIntakeEffects.state, "planned"),
             )).limit(1);
             if (!engaged) {
               await lockCaseForWrite(tx, proposal.caseId);
-              await finalizeSmartTransfer(tx, proposal, payload.smartReply, false, reason.endsWith("_OWNER_HUMAN"));
+              const seal = payload.smartReply ?? { inputKey: proposal.triggerEventId, decisionVersion: proposal.caseVersion };
+              await finalizeSmartTransfer(tx, proposal, seal, false, reason.endsWith("_OWNER_HUMAN"), refusal);
             }
           }
         }

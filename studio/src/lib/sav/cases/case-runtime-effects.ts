@@ -71,6 +71,7 @@ export type CaseReplyDraftInput = Readonly<{
    * mention. The right to send under either is the persisted authorization basis written by `decideCaseReply` (`case-reply-mode.ts`); this field grants nothing and the
    * proposal stays `proposed`. Any other value is refused (`validation_invalid`): there is one word for it, `automated`.
    */
+  reviewed?: boolean;
   validation?: "human" | "automated";
 }>;
 
@@ -117,7 +118,8 @@ export async function proposeCaseReplyFromDraft(input: CaseReplyDraftInput, deps
     ...(input.reply.procedures?.length ? { procedures: input.reply.procedures } : {}),
   };
   // `automated` is formatting only: the shared preparer is called with the mode (UX's guidance), not the human-only finalizer. No right comes out of it.
-  const proposal = input.validation === "automated" ? { ...draft, text: prepareCaseReplyText(draft.text, language.language, "automated", draft.purpose) } : finalizeCaseReplyProposal(draft, { language: language.language, validation: "human" });
+  const proposal = input.reviewed ? { ...draft, text: prepareCaseReplyText(draft.text, language.language, input.validation === "automated" ? "automated" : "manual_reviewed", draft.purpose, { reviewed: true }) }
+    : input.validation === "automated" ? { ...draft, text: prepareCaseReplyText(draft.text, language.language, "automated", draft.purpose) } : finalizeCaseReplyProposal(draft, { language: language.language, validation: "human" });
   const submitted = await submitCaseReplyProposal(proposal, deps);
   if (!submitted.ok) return no(submitted.code, submitted.detail);
   // SAV-94: a reply stored before the layout pass is the stored row as it is: its hash is returned, never the hash of a re-formatted text.

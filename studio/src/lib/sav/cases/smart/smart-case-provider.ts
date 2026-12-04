@@ -175,6 +175,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const open = openRequests(request.snapshot), decision = result.decision;
   const autonomy = closureOptions?.autonomy === true;
   const autonomyStamp = autonomy ? { smartAutonomy: { revision: "sav-smart-autonomy.v2" as const,
+    ...(result.reviewedTextHash ? { reviewedTextHash: result.reviewedTextHash } : {}),
     ...(result.corrected ? { rewritten: true as const } : {}),
     ...(result.reasons.includes("refused_after_correction") ? { silentHandoff: true as const } : {}),
     ...(result.reasons.includes("understand:no_need") ? { noNeed: true as const } : {}) } } : {};

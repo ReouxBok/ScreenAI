@@ -199,7 +199,7 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
   else if (gate.send === "person") reasons.push(gate.code);
   else if (!language) reasons.push("language_human_required");
   else {
-    const text = prepareCaseReplyText(draft.reply.text, language.language, "automated", draft.reply.purpose);
+    const text = prepareCaseReplyText(draft.reply.text, language.language, "automated", draft.reply.purpose, { reviewed: !!draft.smartAutonomy?.reviewedTextHash });
     let proven = false;
     try {
       proven = (await readPilotReplyProvenance({ caseId, triggerEventId: draft.triggerEventId!, purpose: draft.reply.purpose, text }, deps.provenance)).status === "proven";
@@ -222,7 +222,7 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
   // `automated` is formatting only (CONTRAT-B-C-UX): asked for here after the proofs, never a right; C decides what it stores.
   const input: CaseReplyDraftInput & Readonly<{ validation?: "automated" }> = {
     caseId, triggerEventId: draft.triggerEventId, decidedOn: draft.decidedOn, reply: draft.reply,
-    language: languageInput, ...(auto ? { validation: "automated" as const } : {}),
+    reviewed: !!draft.smartAutonomy?.reviewedTextHash, language: languageInput, ...(auto ? { validation: "automated" as const } : {}),
   };
   const proposed = await proposeCaseReplyFromDraft(input, deps.store);
   if (!proposed.ok) return { status: "proposal_refused", caseId, code: proposed.code, ...(proposed.detail ? { detail: proposed.detail } : {}) };

@@ -92,6 +92,7 @@ const smartAutonomySchema = z.object({
   revision: z.literal("sav-smart-autonomy.v2"),
   noNeed: z.literal(true).optional(),
   rewritten: z.literal(true).optional(),
+  reviewedTextHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   silentHandoff: z.literal(true).optional(),
   source: z.enum(["client", "diagnostic", "academy"]).optional(),
   liveBindings: z.array(knowledgeRefSchema.extend({ requestIds: ids(6, 1) })).max(6).optional(),

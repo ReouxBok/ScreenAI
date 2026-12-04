@@ -276,7 +276,7 @@ export const SAV_SMART_CHECK_CODES = [
   "third_party_fact_unsourced", "link_not_allowed", "other_platform_recommended", "third_party_named", "credential_request", "promise_unsourced",
   "account_action_claimed", "kernel_in_reply", "team_note_missing", "diagnostic_evidence_missing",
   // v2, the progress rule (HARNAIS 2): the only two refusals it adds.
-  "question_repeated", "trial_repeated",
+  "question_repeated", "trial_repeated", "texte_incomplet",
   // N2 (20/11): the reply COMMITS to a sensitive action on the account (replaces `kernel_in_reply`, no longer emitted: a mere word never refuses).
   "sensitive_commitment",
   // SAV-122 (PORTE 2E, P1): a sentence of the reply takes up the instruction the reading found in the mail.

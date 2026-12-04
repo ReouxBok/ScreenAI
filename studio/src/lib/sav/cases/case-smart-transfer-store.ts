@@ -9,6 +9,7 @@ import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER, SMART_PARTIAL_TRANSFER_ME
 export type SmartReplyObligation = Readonly<{
   inputKey: string;
   decisionVersion: number;
+  reviewedTextHash?: string;
   transfer?: NonNullable<NonNullable<CaseDecisionProposal["smartAutonomy"]>["transfer"]>;
 }>;
 export const smartReplyTransferHash = (obligation?: SmartReplyObligation) => obligation?.transfer ? caseEffectHash(obligation) : undefined;
@@ -16,7 +17,7 @@ export const smartReplyTransferHash = (obligation?: SmartReplyObligation) => obl
 export const smartReplySensitiveTransfer = (obligation?: SmartReplyObligation) => Boolean(obligation?.transfer?.parts.some(part => part.reason === "sensitive"));
 
 /** Read the accepted decision under the case lock when sealing the parent and its approved text. */
-export async function sealSmartReplyObligation(tx: CaseTx, proposal: CaseReplyProposal, env: Record<string, string | undefined>): Promise<SmartReplyObligation | undefined> {
+export async function sealSmartReplyObligation(tx: CaseTx, proposal: CaseReplyProposal, env: Record<string, string | undefined>, humanCorrection = false): Promise<SmartReplyObligation | undefined> {
   if ((!smartAutonomyEnabled(env) && !proposal.text.includes(SMART_PARTIAL_TRANSFER_MENTION)) ||
       !["answer", "question", "handoff"].includes(proposal.purpose)) return;
   const events = await listCaseEvents(proposal.caseId, undefined, tx);
@@ -34,11 +35,11 @@ export async function sealSmartReplyObligation(tx: CaseTx, proposal: CaseReplyPr
   const accepted = record.validation.decision;
   if (!accepted.smartAutonomy) return;
   const { transfer } = accepted.smartAutonomy;
-  return { inputKey, decisionVersion: read.caseVersion, ...(transfer ? { transfer } : {}) };
+  return { inputKey, decisionVersion: read.caseVersion, ...(!humanCorrection && accepted.smartAutonomy.reviewedTextHash ? { reviewedTextHash: accepted.smartAutonomy.reviewedTextHash } : {}), ...(transfer ? { transfer } : {}) };
 }
 
 /** Settle the obligation stored with the reply. A confirmed send survives later inputs and switch changes. */
-export async function finalizeSmartTransfer(tx: CaseTx, proposal: CaseReplyProposal, seal: SmartReplyObligation | undefined, sent: boolean, preserveOwner = false) {
+export async function finalizeSmartTransfer(tx: CaseTx, proposal: CaseReplyProposal, seal: SmartReplyObligation | undefined, sent: boolean, preserveOwner = false, refusal?: string) {
   if (!seal || sent && !seal.transfer) return null;
   const snapshot = await readCase(proposal.caseId, tx);
   if (!snapshot) return null;
@@ -47,7 +48,7 @@ export async function finalizeSmartTransfer(tx: CaseTx, proposal: CaseReplyPropo
   const sourceRef = events.find(row => caseReplyTriggerOf([row], `in:${row.id}`) === proposal.triggerEventId)?.sourceRef
     ?? { type: "hubspot_object" as const, id: snapshot.ticketId };
   const note = sent && transfer ? [transfer.note, ...transfer.parts.map(part => part.need)].join("\n").slice(0, 2400)
-    : "La réponse de l'Agent SAV n'a pas été envoyée. Reprendre le message et prévenir le client par e-mail.";
+    : refusal ? `Réponse arrêtée : ${refusal}. Reprendre la demande du client.` : "La réponse de l'Agent SAV n'a pas été envoyée. Reprendre le message et prévenir le client par e-mail.";
   const current = await recordSmartTeamTask(tx, proposal.caseId,
     sent ? { kind: "transferred_request", inputKey, need: note } : { kind: "customer_notice", inputKey: proposal.triggerEventId, need: note }, sourceRef);
   const commandKey = `smart-transfer-v${decisionVersion}`;

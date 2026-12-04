@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { savReplyFooter } from "../../reply-format";
 import { savRetrievalCardSizeFixOn, SAV_RETRIEVAL_TRUNCATION_MARKER, truncateSavRetrievalText } from "../../request-retrieval";
 import { smartRelevanceView, smartRepairFactSources, smartServerChecks, type SmartCheckResult, type SmartSource } from "./smart-checks";
@@ -127,6 +128,7 @@ export type SmartTurnResult = Readonly<{
   reading: SmartReading | null;
   decision: SmartDecision | null;
   /** The text the customer would have received (masked inputs, footer with the AI mention added by the server), or null. */
+  reviewedTextHash?: string;
   replyWithFooter: string | null;
   checks: Readonly<{ first: readonly SmartCheckCode[] | null; second: readonly SmartCheckCode[] | null }>;
   verdicts: Readonly<{ first: SmartVerdict | null; second: SmartVerdict | null }>;
@@ -272,6 +274,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       && reading!.needs.some(need => !commercialIds.has(need.id))
       && reading!.needs.every(need => commercialIds.has(need.id) || decision!.coverage.some(row => row.needId === need.id && row.status !== "handed"));
     return {
+      ...(extra.replyWithFooter && decision?.reply ? { reviewedTextHash: createHash("sha256").update(decision.reply).digest("hex") } : {}),
       outcome, reasons: [...new Set(reasons)], sensitiveStop: extra.sensitiveStop ?? null, reading, decision, replyWithFooter: extra.replyWithFooter ?? null, checks, verdicts, corrected, calls,
       sources: sources.map(row => ({ cardId: row.cardId, version: row.version, needIds: row.needIds })), missing, steps,
       teamNote: note, teamNoteText: extra.noteText ?? (note ? renderSmartTeamNote(note) : null), memory: merged.memory, progressed: merged.progressed,
@@ -491,7 +494,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     let result = commercialIds.size ? smartHandCommercialNeeds(done.decision, reading!, commercialIds, commercialAsks) : done.decision;
     if (autonomy && !result.teamNote && (result.outcome === "handoff" || result.coverage.some(row => row.status === "handed")))
       result = { ...result, teamNote: smartFallbackNote({ reason: "other", reading, memory: memoryBefore }) };
-    return result;
+    return result.reply ? { ...result, reply: result.reply.trim() } : result;
   };
   decision = bind(decision);
   if (gate.mustHandOff && decision.outcome !== "handoff") decision = forceHandoff(decision, "trop_d_echanges");

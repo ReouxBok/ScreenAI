@@ -1,6 +1,8 @@
-import { caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
+import { incompleteSmartReply } from "./smart/smart-reply-form";
+import { smartAdmission, type Admission } from "./smart/smart-send-fence";
+import { reviewedReplyBody, caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
 import { sealSmartReplyObligation, type SmartReplyObligation } from "./case-smart-transfer-store";
-import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
+import { smartAutonomyEnabled, mentionsTeamTransfer, SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
 // SAV-10 (pole C): the DURABLE human validation of a prepared reply, and its idempotent hand-off to the executor's queue.
 //   submit  -> `proposed`   what the agent prepared, stored exactly as the person will read it (B produces the proposal, this stores it, it never sends it)
 //   decide  -> `approved` | `declined`   a person, authorized by an INJECTED port that refuses by default, for THIS payload, case version and recipient
@@ -160,6 +162,7 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
   const revision = await deps.currentPolicyRevision();
   return requireDb().transaction(async (tx): Promise<SubmitCaseReplyResult> => {
     const facts = await readCaseReplyFacts(tx, requested, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
+    if (smartAdmission(facts.admissionRecord as Admission) && incompleteSmartReply(reviewedReplyBody(requested.text))) return refuse("proposal_invalid", "texte_incomplet");
     if (facts.caseVersion === null) return refuse("case_unknown");
     if (requested.caseVersion > facts.caseVersion) return refuse("version_unknown");
     let proposal = requested;
@@ -265,6 +268,7 @@ export async function decideCaseReply(input: Readonly<{
       if (locked.state !== "proposed") return refuse("not_proposed", locked.state);
       if (expectedCaseVersion !== undefined && lockedVersion !== expectedCaseVersion) return refuse("case_version_changed");
       if (facts) {
+        if (smartAdmission(facts.admissionRecord as Admission) && incompleteSmartReply(reviewedReplyBody(proposal.text))) return refuse("proposal_invalid", "texte_incomplet");
         if (!facts.admission.admitted) return refuse(facts.admission.reason === "input_newer" ? "new_input" : "not_admitted", facts.admission.reason);
         if (facts.storedSender === null || lower(facts.storedSender) !== locked.recipient) return refuse("recipient_changed");
         // B-7: under the case lock every approval of this case is serialized, so the second name of a situation sees the first one's approval here.
@@ -362,9 +366,9 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
     // B-7: the last fence before an execution exists. A situation that another approved reply already queued (or sent) is never queued a second time, even if a database
     // written before the guard holds two approvals for it.
     if (await findCaseReplySituationTaker(tx, { caseId: row.caseId, replyKey: row.replyKey, triggerEventId: proposal.triggerEventId, scope: "queue" })) return refuse("situation_already_answered");
-    const smartReply = await sealSmartReplyObligation(tx, proposal, deps.env());
+    const smartReply = await sealSmartReplyObligation(tx, proposal, deps.env(), row.authorizationBasis === CASE_REPLY_STUDIO_CORRECTION_BASIS);
     if (smartReply?.transfer && !smartAutonomyEnabled(deps.env())) return refuse("effects_off");
-    if (smartAutonomyEnabled(deps.env()) && Boolean(smartReply?.transfer) !== proposal.text.includes(SMART_PARTIAL_TRANSFER_MENTION))
+    if (smartAutonomyEnabled(deps.env()) && (smartReply?.transfer ? !mentionsTeamTransfer(proposal.text) : proposal.text.includes(SMART_PARTIAL_TRANSFER_MENTION)))
       return refuse("provenance_unproven", "smart_transfer_mention_unproven");
     if (proposal.ticketSource) {
       if (!savV2NewThreadEnabled(deps.env()) || note) return refuse("effects_off");
