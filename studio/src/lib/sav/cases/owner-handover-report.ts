@@ -22,8 +22,10 @@ type Issue = "treated" | "waiting" | "team" | "team_requested" | "closed" | "in_
 type Row = { ticketId: string; source: "assignment" | "case" | "poll"; issue: Issue; code: string; ageHours: number };
 
 const TREATED = new Set(["relayed", "awaiting_customer", "started", "queued"]);
-// `human_wait`: a ticket without mail handed back by the threadless entry (review Astra 03/12, point 7).
-const TEAM = new Set(["owner_changed", "owner_transition_changed", "case_preserved", "human_wait"]);
+// Review Astra 04/12 r3 (point 3): only what HubSpot itself showed (a person took the ticket) or a case the agent keeps. A threadless `human_wait` is a
+// hand-back REQUESTED (confirmed by its stage, like `handed_back_*`); `owner_transition_changed` means a later assignment to Setup the markers never saw:
+// Setup still has the ticket, so it is a gap (counted from the outcome), never « team ».
+const TEAM = new Set(["owner_changed", "case_preserved"]);
 
 function assignmentIssue(status: string, lastError: string | null, age: number): { issue: Issue; code: string } {
   if (status === "waiting") return { issue: "waiting", code: (lastError ?? "").slice(OWNER_HANDOVER_WAIT_PREFIX.length) || "unknown" };
@@ -32,7 +34,8 @@ function assignmentIssue(status: string, lastError: string | null, age: number):
   const outcome = lastError?.startsWith("outcome:") ? lastError.slice("outcome:".length) : "outcome_unknown";
   if (TREATED.has(outcome)) return { issue: "treated", code: outcome };
   // SAV-190 (review Astra 04/12, point 2): a hand-back is only requested until its HubSpot stage is confirmed (`confirmHandBacks`).
-  if (outcome.startsWith("handed_back_")) return { issue: "team_requested", code: outcome };
+  if (outcome.startsWith("handed_back_") || outcome === "human_wait") return { issue: "team_requested", code: outcome };
+  if (outcome === "owner_transition_changed") return { issue: "gap", code: outcome };
   if (TEAM.has(outcome)) return { issue: "team", code: outcome };
   if (outcome === "ticket_closed") return { issue: "closed", code: outcome };
   // Ended with no agent and no team notice (a pause or a right before SAV-190 and not resumed yet, a switch off...): visible, never hidden.
@@ -81,6 +84,8 @@ export async function readOwnerHandoverReport(input: { limit: number }, now = ne
     const row: Row = { ticketId: marker.key.slice(MARKER_PREFIX.length), source: "assignment", ...assignmentIssue(marker.status, marker.lastError, age), ageHours: Math.floor(age / HOUR_MS) };
     rows.push(row);
     if (row.issue === "team_requested") handBackDates.set(row, { assignedAt: marker.startedAt, requestedAt: marker.completedAt ?? marker.updatedAt });
+    // Its age is the time since the outcome: the poll normally observes the later assignment within minutes, replacing this marker.
+    if (row.code === "owner_transition_changed") row.ageHours = Math.floor((now.getTime() - (marker.completedAt ?? marker.updatedAt).getTime()) / HOUR_MS);
   }
   await confirmHandBacks(rows, handBackDates, now);
   const unread = await db.select().from(savSyncState).where(and(like(savSyncState.key, `${OWNER_HANDOVER_POLL_SEEN_PREFIX}%`), eq(savSyncState.status, "skipped"))).limit(SCAN);

@@ -1064,7 +1064,7 @@ describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
 
   it("reconciles every assignment with one issue, gaps first, codes only", async () => {
     const now = new Date(SETTLED_EVENT_AT + 3 * 3_600_000);
-    const tickets = ["treated", "waiting", "lost", "fresh", "handed"].map(() => String(++nextTicket));
+    const tickets = ["treated", "waiting", "lost", "fresh", "handed", "superseded"].map(() => String(++nextTicket));
     tickets.forEach(id => testTickets.add(id));
     const row = (ticketId: string, status: string, lastError: string | null, at: number) =>
       ({ key: ownerHandoverMarkerKey(ticketId), cursor: `hubspot-owner:${ticketId}:${at}:${OWNER}`, status, lastError, startedAt: new Date(at), updatedAt: new Date(at) });
@@ -1072,21 +1072,25 @@ describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
       row(tickets[0]!, "complete", "outcome:relayed", SETTLED_EVENT_AT), row(tickets[1]!, "waiting", "waiting:permission_missing", SETTLED_EVENT_AT),
       row(tickets[2]!, "complete", "outcome:paused", SETTLED_EVENT_AT), row(tickets[3]!, "pending", null, now.getTime() - 60_000),
       row(tickets[4]!, "complete", "outcome:human_wait", SETTLED_EVENT_AT),
+      // Review Astra r3 (point 3): a later assignment to Setup never observed; Setup still has the ticket.
+      row(tickets[5]!, "complete", "outcome:owner_transition_changed", SETTLED_EVENT_AT),
     ]);
     const report = await readOwnerHandoverReport({ limit: 200 }, now);
     const mine = report.rows.filter(line => tickets.includes(line.ticketId));
     expect(mine).toEqual([
-      { ticketId: tickets[2], source: "assignment", issue: "gap", code: "paused", ageHours: 3 },
+      ...[{ ticketId: tickets[2], source: "assignment", issue: "gap", code: "paused", ageHours: 3 },
+        { ticketId: tickets[5], source: "assignment", issue: "gap", code: "owner_transition_changed", ageHours: 3 }].sort((a, b) => a.ticketId!.localeCompare(b.ticketId!)),
+      // Review Astra r3 (point 3): handed back without mail, no HubSpot stage confirmed: requested, not « team ».
+      { ticketId: tickets[4], source: "assignment", issue: "team_requested", code: "human_wait", ageHours: 3 },
       { ticketId: tickets[1], source: "assignment", issue: "waiting", code: "permission_missing", ageHours: 3 },
       { ticketId: tickets[3], source: "assignment", issue: "in_progress", code: "pending", ageHours: 0 },
-      { ticketId: tickets[4], source: "assignment", issue: "team", code: "human_wait", ageHours: 3 },
       { ticketId: tickets[0], source: "assignment", issue: "treated", code: "relayed", ageHours: 3 },
     ]);
     // Review Astra point 7: tickets, not lines; a gap under one hour is not counted yet.
     expect(report.truncated).toBe(false);
     const all = await readOwnerHandoverReport({ limit: 10_000 }, now);
     expect(all.withoutIssueOverOneHour).toBe(ticketsWithoutIssueOverOneHour(all.rows));
-    expect(ticketsWithoutIssueOverOneHour(mine)).toBe(1);
+    expect(ticketsWithoutIssueOverOneHour(mine)).toBe(3);
     expect(ticketsWithoutIssueOverOneHour([
       { ticketId: "1", issue: "gap", ageHours: 3 }, { ticketId: "1", issue: "gap", ageHours: 5 }, { ticketId: "2", issue: "gap", ageHours: 0 },
       { ticketId: "3", issue: "gap", ageHours: 1 }, { ticketId: "4", issue: "waiting", ageHours: 9 },
@@ -1197,6 +1201,8 @@ describe("review Astra 04/12: the hand-back on the real executor, on a CRM that 
     await expect(wake(before.input, before.expired)).resolves.toEqual({ status: "owner_transition_changed" });
     expect(await readCaseByTicket(before.input.ticketId)).toMatchObject({ body: { handoff: { reason: "awaiting_v2_attribution" } } });
     expect(early.crm.patches).toEqual([]);
+    // Review Astra r3 (point 3): Setup still has the ticket, so the report never says « team ».
+    expect((await reportRow(before.input.ticketId, new Date(before.expired + 2 * 3_600_000))).row).toMatchObject({ issue: "gap", code: "owner_transition_changed", ageHours: 2 });
 
     // After the decision, before the executor: a person gives the ticket to Setup again (no webhook). No PATCH; Setup keeps the new assignment.
     const after = await waitingSevenDays();
