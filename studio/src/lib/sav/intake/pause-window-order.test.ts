@@ -139,8 +139,13 @@ describe("ordre du stock après une pause (SAV-211 D)", () => {
     const messageOf = (id: string) => mails.find(r => r.id === id)!.messageId;
     const release = runtime("b".repeat(40));
     expect(await catchupSavIntake(release)).toBe(4);
-    const queued = await f.db.select({ messageId: savIntakeRuns.messageId }).from(savIntakeRuns).where(eq(savIntakeRuns.configHash, release.configHash));
-    expect(queued.map(r => r.messageId).sort()).toEqual(ids.slice(0, 4).map(messageOf).sort());
+    // Exact order (Astra r3), no sort: queued oldest first, then due in that same order, as 74aa794f.
+    const queued = await f.db.select({ id: savIntakeRuns.id, messageId: savIntakeRuns.messageId }).from(savIntakeRuns).where(eq(savIntakeRuns.configHash, release.configHash))
+      .orderBy(savIntakeRuns.createdAt, savIntakeRuns.id);
+    const oldestFour = ids.slice(0, 4).map(messageOf);
+    expect(queued.map(r => r.messageId)).toEqual(oldestFour);
+    const due = await pendingSavIntakeRuns(release, new Date(), undefined, 10);
+    expect(due.map(r => queued.find(q => q.id === r.id)?.messageId)).toEqual(oldestFour);
   });
 
   it("an unreadable window row is ignored (plain window), never an error", async () => {
