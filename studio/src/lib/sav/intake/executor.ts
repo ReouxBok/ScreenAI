@@ -15,6 +15,7 @@ import { assertSavOutboundRecipientAllowed } from "../policy";
 import { intakeExecutionConfig, readIntakeExecutionAuthority } from "./execution-policy";
 import { assertSavAgentActionsAllowed, readSavAgentPause, savAgentPauseCode, SAV_AGENT_PAUSE_CODES } from "./agent-pause";
 import { savIntakeRuntimeConfig, intakeRuntimeHash, type IntakeRuntimeConfig } from "./runtime-contract";
+import { intakeRunBound } from "./run-binding";
 import { createIntakeExecutorAdapters, renderIntakeNote, savIntakeEmailVerifyReceiptEnabled } from "./execution-adapters";
 import { intakeTicketDescription, intakeUnreadAttachmentNotice } from "./ticket-description";
 import { savEffectiveReceivedAt } from "../message-order";
@@ -290,7 +291,10 @@ async function creationOwnerStillGranted(lease: ExecutionLease, options: Executi
 }
 async function live(lease: ExecutionLease, options: ExecutionOptions, permission?: string) {
     const config = intakeExecutionConfig(options.env()), runtime = savIntakeRuntimeConfig(options.env());
-    if (!config || !runtime || lease.row.policyId !== options.config.policyId || lease.row.policyHash !== options.config.policyHash || lease.payload.runtimeConfigHash !== options.runtime.configHash || options.signal.aborted || config.policyId !== options.config.policyId || config.policyHash !== options.config.policyHash || runtime.configHash !== options.runtime.configHash)
+    if (!config || !runtime || lease.row.policyId !== options.config.policyId || lease.row.policyHash !== options.config.policyHash || options.signal.aborted || config.policyId !== options.config.policyId || config.policyHash !== options.config.policyHash || runtime.configHash !== options.runtime.configHash)
+        return fault("DISABLED");
+    // SAV-195 (195-4): switch on, an execution admitted under a configuration bound to today's (same routing key) goes on; absent, equality only.
+    if (lease.payload.runtimeConfigHash !== options.runtime.configHash && !await intakeRunBound(requireDb(), { configHash: lease.payload.runtimeConfigHash }, options.runtime))
         return fault("DISABLED");
     // Checked before every marker and every provider dispatch, like the authority below.
     await assertSavAgentActionsAllowed(requireDb());

@@ -1,4 +1,5 @@
 import "server-only";
+import { intakeRunBound, intakeRunBoundSql } from "./run-binding";
 import { and, eq, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savIntakeRuns, savMessages, savThreads } from "@/db/schema";
@@ -41,20 +42,20 @@ export type SafetyNetCategory =
 export type SafetyNetItem = { messageId: string; threadId: string; ageHours: number; over24h: boolean; category: SafetyNetCategory; cause: string | null };
 
 type Row = { message_id: string; thread_id: string; received_at: string | Date; run_id: string | null; run_state: string | null; run_attempts: number | null;
-  run_config: string | null; run_payload: string | null; blocking: string | null; lifetime: string | null; granted: boolean; claimed: boolean; usedHere: boolean; failed: boolean; ai_paused?: boolean | null };
+  run_config: string | null; run_bound?: boolean | null; run_payload: string | null; blocking: string | null; lifetime: string | null; granted: boolean; claimed: boolean; usedHere: boolean; failed: boolean; ai_paused?: boolean | null };
 
 function rows<T>(result: unknown): T[] {
   return (Array.isArray(result) ? result : (result as { rows?: T[] }).rows ?? []) as T[];
 }
 
 /** Latest inbound of each open thread of the mailbox with no ticket at all (thread, V1 execution or confirmed creation), oldest first. Read only. */
-async function readCandidates(runtime: Pick<IntakeRuntimeConfig, "mailboxId">, limit: number) {
+async function readCandidates(runtime: Pick<IntakeRuntimeConfig, "mailboxId" | "configHash" | "releaseBinding">, limit: number) {
   const db = requireDb();
   const handled = await listSavExternalCompletionMessageIds(db, false, runtime.mailboxId);
   const notHandled = handled.length ? sql`m.id not in (${sql.join(handled.map(id => sql`${id}::uuid`), sql`, `)})` : sql`true`;
   const others = SAV_INTAKE_BLOCKING_JOURNAL_KINDS.filter(k => k !== "attempts_exhausted");
   return rows<Row>(await db.execute(sql`select m.id as message_id, m.thread_id, least(m.received_at, m.created_at) as received_at,
-      t.ai_paused as ai_paused, r.id as run_id, r.state as run_state, r.attempts as run_attempts, r.config_hash as run_config, r.payload_ciphertext as run_payload,
+      t.ai_paused as ai_paused, r.id as run_id, r.state as run_state, r.attempts as run_attempts, r.config_hash as run_config, ${intakeRunBoundSql(sql`r.config_hash`, runtime)} as run_bound, r.payload_ciphertext as run_payload,
       (select bj.kind from sav.intake_journal bj where bj.run_id = r.id and bj.kind in (${sql.join(others.map(k => sql`${k}`), sql`, `)}) order by bj.created_at desc limit 1) as blocking,
       case when ${intakeActiveBlockSql(sql`r.id`, ["attempts_exhausted"])} then 'attempts_exhausted' else null end as lifetime,
       exists(select 1 from sav.intake_journal g where g.run_id = r.id and g.kind = ${SAV_INTAKE_RESCUE_KINDS.granted}) as granted,
@@ -72,7 +73,7 @@ async function readCandidates(runtime: Pick<IntakeRuntimeConfig, "mailboxId">, l
     order by least(m.received_at, m.created_at) asc, m.created_at asc, m.id asc limit ${Math.max(1, Math.min(500, limit))}`));
 }
 
-function categorize(row: Row, runtime: Pick<IntakeRuntimeConfig, "configHash">, now: Date): SafetyNetItem | null {
+function categorize(row: Row, now: Date): SafetyNetItem | null {
   const receivedAt = new Date(row.received_at), ageMs = now.getTime() - receivedAt.getTime();
   let payload: IntakeRuntimePayload | null = null;
   try { payload = row.run_payload ? decryptSavPayload<IntakeRuntimePayload>(row.run_payload) : null; } catch { payload = null; }
@@ -93,7 +94,7 @@ function categorize(row: Row, runtime: Pick<IntakeRuntimeConfig, "configHash">, 
     if (row.claimed) return item("manual", "rescue_used");
     if (row.granted) return item("rescue_pending", "attempts_exhausted");
     // A version without a free slot, or bound to an older configuration, cannot take the rescue now: a person decides.
-    const rescuable = (row.run_attempts ?? 0) < SAV_INTAKE_ATTEMPT_POLICY.perVersion && row.run_config === runtime.configHash;
+    const rescuable = (row.run_attempts ?? 0) < SAV_INTAKE_ATTEMPT_POLICY.perVersion && Boolean(row.run_bound);
     return item(rescuable ? "rescue_eligible" : "manual", rescuable ? "attempts_exhausted" : "attempts_exhausted_version");
   }
   if (!base.over24h) return null;
@@ -106,10 +107,10 @@ function categorize(row: Row, runtime: Pick<IntakeRuntimeConfig, "configHash">, 
 export type SafetyNetReport = { mode: SafetyNetMode; skipped?: string; withoutTicketOver24h: number; manual: number; eligible: number; granted: number; items: SafetyNetItem[] };
 
 /** Read only. Ids, ages and codes only: no address, no subject, no amount. */
-export async function listTicketSafetyNet(runtime: Pick<IntakeRuntimeConfig, "mailboxId" | "configHash">, now = new Date(), limit = 500) {
+export async function listTicketSafetyNet(runtime: Pick<IntakeRuntimeConfig, "mailboxId" | "configHash" | "releaseBinding">, now = new Date(), limit = 500) {
   const candidates = await readCandidates(runtime, limit);
   for (const row of candidates) if (!row.lifetime && !row.usedHere && row.run_id && await lifetimeExhausted(row.run_id, row.message_id)) row.lifetime = "attempts_exhausted";
-  return candidates.map(row => categorize(row, runtime, now)).filter((x): x is SafetyNetItem => x !== null);
+  return candidates.map(row => categorize(row, now)).filter((x): x is SafetyNetItem => x !== null);
 }
 /** SAV-88 review B1: the version a deployment re-creates after the lifetime cap is never claimed, so it never gets the
  * attempts_exhausted marker. The exhaustion is derived from the same budget the V1 claim applies; a run that already
@@ -129,7 +130,7 @@ export async function grantIntakeRescue(messageId: string, runtime: IntakeRuntim
     if (!message) return false;
     const [thread] = await tx.select().from(savThreads).where(eq(savThreads.id, message.threadId)).for("update");
     const [run] = await tx.select().from(savIntakeRuns).where(and(eq(savIntakeRuns.messageId, messageId), eq(savIntakeRuns.isCurrent, true))).for("update");
-    if (!thread || !run || thread.aiPaused || thread.hubspotTicketId || run.configHash !== runtime.configHash || run.attempts >= SAV_INTAKE_ATTEMPT_POLICY.perVersion) return false;
+    if (!thread || !run || thread.aiPaused || thread.hubspotTicketId || !await intakeRunBound(tx, run, runtime) || run.attempts >= SAV_INTAKE_ATTEMPT_POLICY.perVersion) return false;
     if (await readSavExternalCompletion(message, tx)) return false;
     const [fresh] = rows<{ lifetime: boolean; other: boolean; granted: boolean; used: boolean; ticket: boolean }>(await tx.execute(sql`select
         ${intakeActiveBlockSql(sql`${run.id}::uuid`, ["attempts_exhausted"])} as lifetime,

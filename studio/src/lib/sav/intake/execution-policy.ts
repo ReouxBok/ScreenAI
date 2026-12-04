@@ -6,7 +6,7 @@ import { requireDb } from "@/db";
 import { staffUsers, savIntakeExecutionPolicies, auditLogs } from "@/db/schema";
 import { canAccessSav } from "../access";
 import { encryptSavPayload, decryptSavPayload } from "../crypto";
-import { intakeRuntimeHash } from "./runtime-contract";
+import { intakeRuntimeHash, savIntakeReleaseBinding } from "./runtime-contract";
 import { savIntakeMutationSchema } from "./contract";
 import { authorizeSavStaffUser, savRequestUser, type SavClerkUser } from "./console-auth";
 export const executionPolicySchema = z.object({
@@ -25,6 +25,8 @@ export type ExecutionConfig = {
     policyId: string;
     policyHash: string;
     codeRevision: string;
+    /** SAV-195 (195-4), switch on: the authority no longer names the code revision (Ugo, decision 2). */
+    releaseBinding?: true;
 };
 export function intakeExecutionConfig(env: Record<string, string | undefined> = process.env): ExecutionConfig | null {
     if (env.SAV_INTAKE_EXECUTION_MODE !== "execute")
@@ -38,7 +40,7 @@ export function intakeExecutionConfig(env: Record<string, string | undefined> = 
     });
     if (!p.success)
         throw Error("SAV_INTAKE_EXECUTION_CONFIGURATION_REQUIRED");
-    return p.data;
+    return savIntakeReleaseBinding(env) ? { ...p.data, releaseBinding: true as const } : p.data;
 }
 /** Verified session -> existing authoritative staff row. No provisioning/bypass. */
 export async function executionAdministrator() {
@@ -91,7 +93,7 @@ export async function readIntakeExecutionAuthority(config: ExecutionConfig, now 
     if (!row || row.state !== "approved" || row.policyHash !== config.policyHash || !staff?.active || !["admin", "owner"].includes(staff.role) || !canAccessSav(staff.email, staff.role))
         throw Error("SAV_INTAKE_EXECUTION_PERMISSION_REVOKED");
     const policy = executionPolicySchema.parse(decryptSavPayload(row.payloadCiphertext));
-    if (intakeRuntimeHash(policy) !== row.policyHash || policy.codeRevision !== config.codeRevision || Date.parse(policy.expiresAt) <= now.getTime()
+    if (intakeRuntimeHash(policy) !== row.policyHash || !config.releaseBinding && policy.codeRevision !== config.codeRevision || Date.parse(policy.expiresAt) <= now.getTime()
         || policy.budgetProfile===SAV_INTAKE_OPERATIONAL_PROFILE && !intakeOperationalTermValid(policy.expiresAt,now))
         throw Error("SAV_INTAKE_EXECUTION_POLICY_EXPIRED");
     return {
@@ -121,7 +123,7 @@ export async function readIntakeExecutionAuthorityState(env: Record<string, stri
         let policy: z.infer<typeof executionPolicySchema>;
         try { policy = executionPolicySchema.parse(decryptSavPayload(row.payloadCiphertext)); } catch { return "unreadable"; }
         if (intakeRuntimeHash(policy) !== row.policyHash) return "policy_incoherent";
-        if (policy.codeRevision !== config.codeRevision) return "code_revision_changed";
+        if (!config.releaseBinding && policy.codeRevision !== config.codeRevision) return "code_revision_changed";
         if (Date.parse(policy.expiresAt) <= now.getTime() || policy.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE && !intakeOperationalTermValid(policy.expiresAt, now)) return "expired";
         return "valid";
     } catch { return "unreadable"; }

@@ -1,4 +1,5 @@
 import "server-only";
+import { intakeRunBoundSql } from "./run-binding";
 import { start } from "workflow/api";
 import { and, asc, eq, inArray, isNull, notExists, or, lte, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -134,7 +135,7 @@ export async function dispatchPendingSavIntakeWakes(options: { env?: Env; start?
   // Filter before LIMIT: blocked older dossiers must not consume every page.
   // The marker is only scheduling metadata. A terminal state alone cannot
   // hide work left in the durable run/execution tables.
-  const ready = and(eq(savIntakeRuns.isCurrent, true), eq(savIntakeRuns.configHash, config.configHash), notHandled,
+  const ready = and(eq(savIntakeRuns.isCurrent, true), intakeRunBoundSql(sql`${savIntakeRuns.configHash}`, config), notHandled,
     or(sql`${savIntakeRuns.leaseUntil} is null`, lte(savIntakeRuns.leaseUntil, now)),
     sql`exists(select 1 from sav.threads t where t.id=${savIntakeRuns.threadId} and not t.ai_paused)`,
     sql`exists(select 1 from sav.messages m where m.id=${savIntakeRuns.messageId} and m.thread_id=${savIntakeRuns.threadId}
