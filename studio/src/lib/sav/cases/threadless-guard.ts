@@ -43,6 +43,7 @@ export async function threadlessAccessRevision(env: Env, db: Reader = requireDb(
 
 /** SAV-190: the owner assignments' key (`owner-handover-markers.ts`); never an app ticket's, never a mail's. */
 const OWNER_ASSIGNMENT_KEY = /^hubspot-owner:\d{1,30}:\d{1,16}:/;
+export const isOwnerAssignmentKey = (key: string) => OWNER_ASSIGNMENT_KEY.test(key);
 
 /**
  * SAV-190 (Ugo 03/12): for an owner ASSIGNMENT only, the date bound is the poll's held floor, not the authority's `receivedAfter`/`createdAfter`

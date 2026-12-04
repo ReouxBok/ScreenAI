@@ -5,7 +5,7 @@
 // behind). HubSpot offers no conditional write, so the read-then-write gap is the residual limit, declared in the report. Anything unclear AFTER the PATCH may have applied:
 // it stays uncertain and is only verified. The token comes from the injected environment and appears nowhere else.
 import type { EffectAck, EffectIntent, ExecutorAdapters } from "../intake/execution-types";
-import { caseHandoffStageEnabled, readCaseTicketStageConfig, verifyCaseTicketStage, type CaseTicketStageIntent } from "./customer-return";
+import { caseHandoffStageEnabled, caseTicketStageWrites, readCaseTicketStageConfig, verifyCaseTicketStage, type CaseTicketStageIntent } from "./customer-return";
 import { ticketStageTarget } from "./case-ticket-stage";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 
@@ -75,20 +75,16 @@ export function createCaseTicketStageAdapters(deps: CaseTicketStageDeps): Pick<E
       if (!current) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_UNREADABLE`);
       // Only a ticket of the Support pipeline is ever moved: a ticket of another pipeline (commercial...) owned by the same V2 owner gets no write.
       if (current.pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}PIPELINE_NOT_SUPPORT`);
-      // Ugo (04/12, SAV-190 r5): a hand-over is written whoever owns the ticket; only the owner it clears depends on the owner read here (below).
-      if (stage.target !== "handoff" && current.ownerId !== intent.expectedOwnerId) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}OWNER_CHANGED`);
+      if (!caseTicketStageWrites(stage.target, current.ownerId === intent.expectedOwnerId)) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}OWNER_CHANGED`);
       if (stage.target === "waiting_customer" && current.stage === config.closed) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
       // SAV-92 (17/11): a closed ticket (stage 4, or the configured closed stage) is never reopened by a hand-over.
       if (stage.target === "handoff" && (current.stage === config.closed || current.stage === SAV_HUBSPOT_SUPPORT.stages.closed)) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
-      // The hand-over is the only write that may also clear the owner (empty value = no owner in HubSpot); every other target writes the stage alone.
-      // Ugo (04/12, SAV-190 r5): the owner is cleared ONLY if the read above still shows the V2 owner (Setup); a person (or no owner) is never written: the
-      // PATCH carries the stage alone. Decided on this read, never on the queued payload, so a hand-over queued in any earlier format follows it too.
-      // Accepted limit (Ugo 04/12): HubSpot has no conditional write; a person taking the ticket between this read and the PATCH, while the read showed Setup,
-      // is cleared. The window is that one round trip (no other network call in between).
+      // The hand-over is the only write that also clears the owner (empty value = no owner in HubSpot); every other target writes the stage alone.
       // Ugo (25/11): under `SAV_V2_HANDOFF_PRIORITY=high`, the hand-over also sets the ticket's priority to HIGH (V1's value at ticket creation). Off: unchanged.
+      // SAV-190 r6 (Ugo 04/12): never for the hand-back of an assignment the agent did not take (`keepPriority`): « Nouveau » and its note only.
       const properties = stage.target === "handoff"
-        ? { hs_pipeline_stage: stage.stageId, ...(current.ownerId === intent.expectedOwnerId ? { hubspot_owner_id: "" } : {}),
-          ...(handoffPriorityHigh(deps.env()) ? { hs_ticket_priority: "HIGH" } : {}) } : { hs_pipeline_stage: stage.stageId };
+        ? { hs_pipeline_stage: stage.stageId, hubspot_owner_id: "", ...(handoffPriorityHigh(deps.env()) && !intent.keepPriority ? { hs_ticket_priority: "HIGH" } : {}) }
+        : { hs_pipeline_stage: stage.stageId };
       let response: Response;
       try {
         response = await call("PATCH", stage.ticketId, signal, { properties });

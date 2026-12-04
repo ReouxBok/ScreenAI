@@ -107,7 +107,7 @@ export function caseNotTakenWhy(reason: string | null | undefined) {
 }
 
 export function caseThreadlessHandoffNoteText(reason: string | null | undefined) {
-  // SAV-190 (review Astra 04/12, point 2): written BEFORE the stage, so it says what is asked, not what is done. Ugo (04/12, r5): the owner is cleared only
-  // if it is still the Agent SAV when the stage is written; a person who took the ticket keeps it.
-  return `Ticket attribué à l'Agent SAV mais non pris en charge : ${caseNotTakenWhy(reason)}. Aucun mail envoyé au client. Remise à l'équipe demandée : le ticket repasse en « Nouveau », sans propriétaire s'il est encore à l'Agent SAV ; une personne qui l'a pris le garde.`;
+  // SAV-190 (review Astra 04/12, point 2): written BEFORE the stage, so it says what is asked, not what is done. Model r6: the stage is written only while the
+  // Agent SAV still has the ticket (`caseTicketStageWrites`); a person who took it before gets neither the stage nor this note.
+  return `Ticket attribué à l'Agent SAV mais non pris en charge : ${caseNotTakenWhy(reason)}. Aucun mail envoyé au client. Remise à l'équipe demandée : le ticket repasse en « Nouveau », sans propriétaire.`;
 }

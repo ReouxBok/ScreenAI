@@ -28,7 +28,6 @@ import { THREADLESS_MAILBOX } from "./threadless-transport";
 
 const CUSTOMER = "customer@example.invalid";
 const OWNER = "810102";
-const HUMAN_OWNER = "810199";
 const CONTACT = "610103";
 const REVISION = "threadless-handback-fixture";
 const RULE = { ruleId: "access-fixture", revision: "synthetic-v1" };
@@ -264,24 +263,6 @@ describe("SAV-99: an assigned ticket without mail, the category never decides", 
     expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
   });
 
-  it("Ugo 04/12 r5: the owner read just before the PATCH decides: still Setup -> cleared; a person -> stage and note only, their name intact", async () => {
-    for (const person of [false, true]) {
-      const s = ticket({ subject: "Export de mes contacts", content: "Comment exporter la liste de mes contacts au format CSV ?" }, SAV_HUBSPOT_SUPPORT.categories.access);
-      const at = Date.parse(s.input.observedAt);
-      // A person's assignment (the key of `owner-handover-markers.ts`): nothing in the queue marks it; only the read decides.
-      const input = { ...s.input, ownerTransitionKey: `hubspot-owner:${s.input.ticketId}:${at}:${OWNER}` };
-      expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait", reason: "no_block_match" });
-      if (person) s.record.properties.hubspot_owner_id = HUMAN_OWNER;
-      const done = await runHandBack(() => person ? "human" : "v2", s.input.ticketId);
-      expect(s.counts.stageWrites).toEqual([person ? { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new } : { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" }]);
-      expect(s.record.properties.hubspot_owner_id).toBe(person ? HUMAN_OWNER : null);
-      expect(JSON.stringify(done.notes[0])).toContain("sans propriétaire s'il est encore à l'Agent SAV");
-      const row = await caseOf(s.input.ticketId);
-      expect((await executionsOf(row!.id)).find(execution => execution.replyKey.startsWith("case-stage:"))).toMatchObject({ state: "confirmed" });
-      expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
-    }
-  });
-
   it("a SAV-99 handover before the stage bound does not queue its note or stage", async () => {
     const s = ticket({ subject: "Export", content: "Comment exporter mes contacts ?" }, "");
     vi.stubEnv("SAV_V2_HANDOFF_STAGE_SINCE", new Date(Date.parse(s.input.observedAt) + 1).toISOString());
@@ -333,13 +314,24 @@ describe("SAV-99: an assigned ticket without mail, the category never decides", 
     expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
   });
 
-  it("Ugo 04/12 r5: a ticket a person took back before the executor's read: the note and « Nouveau » are written, the person's name is never written", async () => {
+  it("SAV-190 r6 (review Astra r5, point 1): under SAV_V2_HANDOFF_PRIORITY=high, a person's assignment handed back writes « Nouveau » and its note, never the priority; an app ticket keeps main's HIGH", async () => {
+    vi.stubEnv("SAV_V2_HANDOFF_PRIORITY", "high");
+    for (const assignment of [true, false]) {
+      const s = ticket({ subject: "Export de mes contacts", content: "Comment exporter la liste de mes contacts au format CSV ?" }, SAV_HUBSPOT_SUPPORT.categories.access);
+      const at = Date.parse(s.input.observedAt);
+      const ownerTransitionKey = assignment ? `hubspot-owner:${s.input.ticketId}:${at}:${OWNER}` : `${APP_TICKET_TRANSITION_PREFIX}${s.input.ticketId}:${at}:${OWNER}`;
+      expect(await startV2FromThreadlessTicket({ ...s.input, ownerTransitionKey })).toMatchObject({ status: "human_wait" });
+      const done = await runHandBack(() => "v2", s.input.ticketId);
+      expect(done.notes.map(intent => intent.kind)).toEqual(["note_create", "note_associate"]);
+      expect(s.counts.stageWrites).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "", ...(assignment ? {} : { hs_ticket_priority: "HIGH" }) }]);
+    }
+  });
+
+  it("a ticket the V2 owner no longer holds (a person took it back) is never moved: the stage holds, nothing is written", async () => {
     const s = ticket({ subject: "Export", content: "Comment exporter mes contacts ?" }, "");
     expect(await startV2FromThreadlessTicket(s.input)).toMatchObject({ status: "human_wait" });
     s.record.properties.hubspot_owner_id = "999";
     const done = await runHandBack(() => "human", s.input.ticketId);
-    expect(done.notes.map(intent => intent.kind)).toEqual(["note_create", "note_associate"]);
-    expect(s.counts.stageWrites).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new }]);
-    expect(s.record.properties.hubspot_owner_id).toBe("999");
+    expect([done.notes, s.counts.stageWrites]).toEqual([[], []]);
   });
 });

@@ -67,6 +67,13 @@ async function ownerReturnHandoff(tx: ExecutionTx, caseId: string, version: numb
   return !!event?.key.startsWith(caseDedupeKey.command(SAV_CASE_OWNER_RETURN_COMMAND));
 }
 
+/** SAV-190 r6: the case without mail was opened by a person's assignment to Setup (its stored transition key), not by an app ticket. */
+async function threadlessFromOwnerAssignment(tx: ExecutionTx, caseId: string): Promise<boolean> {
+  const [{ readCaseThreadlessSource }, { isOwnerAssignmentKey }] = await Promise.all([import("./case-store"), import("./threadless-guard")]);
+  const source = await readCaseThreadlessSource(tx, caseId);
+  return !!source && isOwnerAssignmentKey(source.ownerTransitionKey);
+}
+
 /** A's rule on the facts read in the caller's transaction, exactly as the queue applies it (also read by the reply's summary note, SAV-92 16/11, so the
  * note names only a stage this very rule plans). Null: the key could not be built. Writes nothing. */
 export async function planCaseTicketStageNow(tx: ExecutionTx, input: Readonly<{ snapshot: StageCase; trigger: CaseTicketStageTrigger; env: () => Record<string, string | undefined> }>) {
@@ -107,12 +114,15 @@ export async function enqueueCaseTicketStage(tx: ExecutionTx, input: Readonly<{
   if (!threadId && (!threadless || !await ticketHandbackSchemaInstalled(tx))) return { ok: false, reason: "no_thread" };
   const key = planned.intent.key;
   // SAV-190 (review Astra 03/12, P1-2): a person's assignment the agent did not take, given back on a case WITH mail, leaves the same short note with its reason.
-  // Ugo (04/12, r5): what happens to the owner is decided by the executor on the owner it reads just before writing, never by this payload.
   const ownerReturn = planned.intent.target === "handoff" && input.trigger.kind === "handoff_recorded" && await ownerReturnHandoff(tx, snapshot.caseId, input.trigger.caseVersion);
+  // SAV-190 r6 (Ugo 04/12): such a hand-back, or the one of a ticket without mail born from a person's assignment (never an app ticket's), writes « Nouveau »
+  // and its note, never the priority.
+  const ownerHandBack = ownerReturn || (threadless && await threadlessFromOwnerAssignment(tx, snapshot.caseId));
   const ownerReturnNote = ownerReturn && snapshot.threadIds.length && !snapshot.body.handoff?.smartTransfer?.note ? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason) : undefined;
   const payload: TicketStagePayload = { contract: TICKET_STAGE_CONTRACT, intent: planned.intent, trigger: input.trigger,
     ...(planned.intent.target === "handoff" && snapshot.body.handoff?.smartTransfer?.note ? { smartHandoffNote: snapshot.body.handoff.smartTransfer.note } : {}),
     ...(ownerReturnNote ? { smartHandoffNote: ownerReturnNote } : {}),
+    ...(ownerHandBack ? { ownerHandBack: true as const } : {}),
     ...(planned.intent.target === "closed" && input.smartClosure ? { smartClosure: input.smartClosure } : {}),
     ...(planned.intent.target === "closed" && input.closureFamilies ? { closureFamilies: [...new Set(input.closureFamilies)].slice(0, 20) } : {}) };
   const [created] = await tx.insert(savCaseEffectExecutions).values({

@@ -202,6 +202,16 @@ export type CaseTicketStageDecision =
   | Readonly<{ action: "hold"; code: "stages_off" | "paused" | "owner_unread" }>
   | Readonly<{ action: "cancel"; code: "owner_changed" | "new_input" | "case_moved" }>;
 
+/**
+ * SAV-190 (Ugo's answer pending; the default is `main`'s behaviour): a ticket stage, a hand-over included, is written only while the V2 owner (Setup) still has
+ * the ticket. A person who took it before the read is left untouched: no stage, no note. The ONE place of this decision, read by the driver's fence (below) and
+ * by the executor's last read (`case-ticket-stage-hubspot.ts`). Ugo's « non » (« Nouveau » and the note, the person keeps the ticket) = return true for a
+ * `handoff` here, leave `hubspot_owner_id` out of that PATCH and confirm « Nouveau » whoever owns it (`verifyCaseTicketStage`).
+ */
+export function caseTicketStageWrites(_target: CaseTicketStageTarget, heldByV2Owner: boolean): boolean {
+  return heldByV2Owner;
+}
+
 /** Same order as the reply gate: confirmed is final; an engaged write (marker, ack, uncertain) is verified only, whatever changed since; only a planned one is judged. */
 export function decideCaseTicketStage(state: CaseEffectLedgerState, target: CaseTicketStageTarget, live: CaseTicketStageLive): CaseTicketStageDecision {
   if (state === "confirmed") return { action: "done" };
@@ -209,8 +219,7 @@ export function decideCaseTicketStage(state: CaseEffectLedgerState, target: Case
   if (live.config.mode !== "on") return { action: "hold", code: "stages_off" };
   if (live.pause.intake !== "running" || live.pause.v2 !== "running") return { action: "hold", code: "paused" };
   if (live.ownerNow === "unknown") return { action: "hold", code: "owner_unread" };
-  // Ugo (04/12, SAV-190 r5): a hand-over goes on whoever owns the ticket (the executor clears the owner only if it is still the V2 owner).
-  if (live.ownerNow !== "v2" && target !== "handoff") return { action: "cancel", code: "owner_changed" };
+  if (!caseTicketStageWrites(target, live.ownerNow === "v2")) return { action: "cancel", code: "owner_changed" };
   if (target === "waiting_customer" && live.customerRepliedSince) return { action: "cancel", code: "new_input" };
   if (!live.caseStillTarget) return { action: "cancel", code: "case_moved" };
   return { action: "dispatch" };
@@ -219,8 +228,8 @@ export function decideCaseTicketStage(state: CaseEffectLedgerState, target: Case
 /** Reading back after a marker. Only the stage asked AND the V2 owner kept confirm; a failed read proves nothing (still uncertain, verify again, never resend). */
 export function verifyCaseTicketStage(intent: CaseTicketStageIntent, observed: Readonly<{ stage: string | null; ownerId: string | null }> | undefined, v2OwnerId: string): "confirmed" | "not_applied" | "unreadable" {
   if (!observed) return "unreadable";
-  // SAV-92 (17/11): a hand-over is confirmed by « Nouveau » AND the V2 owner gone. Ugo (04/12, SAV-190 r5): no owner, or a person who took the ticket (kept).
-  if (intent.target === "handoff") return observed.stage === intent.stageId && observed.ownerId !== v2OwnerId ? "confirmed" : "not_applied";
+  // SAV-92 (17/11): a hand-over is confirmed by « Nouveau » AND no owner (the V2 owner it was written from is precisely what must be gone).
+  if (intent.target === "handoff") return observed.stage === intent.stageId && observed.ownerId === null ? "confirmed" : "not_applied";
   return observed.stage === intent.stageId && observed.ownerId === v2OwnerId ? "confirmed" : "not_applied";
 }
 
