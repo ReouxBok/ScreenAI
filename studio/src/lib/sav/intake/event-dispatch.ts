@@ -1,7 +1,7 @@
 import "server-only";
 import { intakeRunBoundSql } from "./run-binding";
 import { start } from "workflow/api";
-import { and, asc, eq, inArray, notExists, or, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notExists, or, lte, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { auditLogs, savIntakeExecutions, savIntakeRuns } from "@/db/schema";
 import { savIntakeRuntimeConfig } from "./runtime-contract";
@@ -41,10 +41,16 @@ export async function savIntakeWakeStage(runId: string, db: Reader = requireDb()
   const [execution] = await db.select({ state: savIntakeExecutions.state }).from(savIntakeExecutions).where(eq(savIntakeExecutions.messageId, run.messageId));
   if (execution) return ["confirmed", "refused"].includes(execution.state) ? null : "execution";
   if (run.state === "observed") return "admission";
-  // A run already claimed once belongs to the cron's bounded retry, not to a wake.
-  return ["pending", "waiting"].includes(run.state) && run.attempts === 0 ? "analysis" : null;
+  // SAV-188 (Ugo 03/12, Q1): a run claimed once with no retry scheduled (its retry is due now) is woken too. A run in a scheduled
+  // retry chain (leaseUntil set) or claimed twice stays with the cron. The claim re-checks every attempt limit under its locks.
+  return ["pending", "waiting"].includes(run.state) && savIntakeWakeAttemptDue(run) ? "analysis" : null;
 }
 
+/** Q1: first analysis, or second analysis whose retry is due (none scheduled). Its SQL twin is `wakeAttemptDueSql`. */
+export function savIntakeWakeAttemptDue(run: { attempts: number; leaseUntil: Date | null }) {
+  return run.attempts === 0 || run.attempts === 1 && run.leaseUntil === null;
+}
+const wakeAttemptDueSql = () => or(eq(savIntakeRuns.attempts, 0), and(eq(savIntakeRuns.attempts, 1), isNull(savIntakeRuns.leaseUntil)));
 const wakeRow = (runId: string) => and(eq(auditLogs.entityType, "sav_intake_wake"), eq(auditLogs.entityId, runId), eq(auditLogs.action, "sav_intake_wake_requested"));
 export async function readSavIntakeWake(runId: string) {
   const [row] = await requireDb().select().from(auditLogs).where(wakeRow(runId));
@@ -140,7 +146,7 @@ export async function dispatchPendingSavIntakeWakes(options: { env?: Env; start?
         or w.technical_metadata->>'lastDispatchedAt'>${new Date(now.getTime() - REDISPATCH_AFTER_MS).toISOString()}))`);
   // SAV-92 fix 4: recent mail first, then the stock; a backlog (more than the normal batch) widens the batch.
   const analyses = await pendingSavIntakeRuns(config, now, and(ready,
-    eq(savIntakeRuns.attempts, 0), inArray(savIntakeRuns.state, ["pending", "waiting"])), SAV_INTAKE_DISPATCH_LANES.catchUpBatch);
+    wakeAttemptDueSql(), inArray(savIntakeRuns.state, ["pending", "waiting"])), SAV_INTAKE_DISPATCH_LANES.catchUpBatch);
   const limit = Math.max(1, Math.min(SAV_INTAKE_DISPATCH_LANES.catchUpBatch, options.limit
     ?? (analyses.length > SAV_INTAKE_DISPATCH_LANES.normalBatch ? SAV_INTAKE_DISPATCH_LANES.catchUpBatch : SAV_INTAKE_DISPATCH_LANES.normalBatch)));
   const ids = new Set(analyses.slice(0, limit).map(run => run.id));
