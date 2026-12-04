@@ -1,3 +1,4 @@
+import { readOperationalCases, type OperationalCase } from "./case-operational-state";
 import { savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
@@ -1045,6 +1046,7 @@ export async function readCaseQualificationDiagnostic(caseId: string, caller: Ca
  * view, not a snapshot: a case changed while paging moves to the top and may be seen twice. */
 export const SAV_CASE_LIST_PAGE_MAX = 100;
 export type CaseListItem = {
+  operational?: OperationalCase;
   caseId: string; ticketId: string; owner: string; phase: string; sensitivity: string; version: number; threadCount: number;
   contractRevision: string; contractSupported: boolean; admission: { target: string; reason: string | null; inputNewer: boolean } | null;
   claimUntil: string | null; createdAt: string; updatedAt: string;
@@ -1064,21 +1066,26 @@ export async function listCasesPage(input: { phase?: CasePhase; owner?: CaseOwne
   }
   // Microseconds, so the next page starts exactly after the last row and never skips a same-millisecond change.
   const exactAt = sql<string>`to_char(${savCases.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
-  const rows = await requireDb().select({
-    id: savCases.id, ticketId: savCases.ticketId, owner: savCases.owner, phase: savCases.phase, sensitivity: savCases.sensitivity, version: savCases.version,
-    threadIds: savCases.threadIds, contractRevision: savCases.contractRevision, admissionTarget: savCases.admissionTarget, admissionReason: savCases.admissionReason,
-    admissionVersion: savCases.admissionVersion, admissionInputVersion: savCases.admissionInputVersion, claimUntil: savCases.claimUntil, createdAt: savCases.createdAt, updatedAt: savCases.updatedAt, exactAt,
-  }).from(savCases).where(and(...(input.phase ? [eq(savCases.phase, input.phase)] : []), ...(input.owner ? [eq(savCases.owner, input.owner)] : []),
-    ...(after ? [sql`(${savCases.updatedAt}, ${savCases.id}) < (${after.at}::timestamptz, ${after.id}::uuid)`] : [])))
-    .orderBy(desc(savCases.updatedAt), desc(savCases.id)).limit(limit + 1);
-  const page = rows.slice(0, limit), last = page.at(-1);
-  return {
-    items: page.map(row => ({ caseId: row.id, ticketId: row.ticketId, owner: row.owner, phase: row.phase, sensitivity: row.sensitivity, version: row.version, threadCount: row.threadIds.length,
-      contractRevision: row.contractRevision, contractSupported: row.contractRevision === SAV_CASE_CONTRACT_REVISION || row.contractRevision in SAV_CASE_CONTRACT_UPGRADES,
-      admission: row.admissionTarget === null ? null : { target: row.admissionTarget, reason: row.admissionReason, inputNewer: row.admissionVersion === null || row.admissionInputVersion > row.admissionVersion },
-      claimUntil: row.claimUntil?.toISOString() ?? null, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() })),
-    nextCursor: rows.length > limit && last ? Buffer.from(JSON.stringify({ at: last.exactAt, id: last.id, filters })).toString("base64url") : null,
+  const project = unifiedCaseEntryOn();
+  const read = async (db: Pick<CaseTx, "select" | "execute">) => {
+    const rows = await db.select({
+      id: savCases.id, ticketId: savCases.ticketId, owner: savCases.owner, phase: savCases.phase, sensitivity: savCases.sensitivity, version: savCases.version,
+      threadIds: savCases.threadIds, contractRevision: savCases.contractRevision, admissionTarget: savCases.admissionTarget, admissionReason: savCases.admissionReason,
+      admissionVersion: savCases.admissionVersion, admissionInputVersion: savCases.admissionInputVersion, claimUntil: savCases.claimUntil, createdAt: savCases.createdAt, updatedAt: savCases.updatedAt, exactAt,
+    }).from(savCases).where(and(...(input.phase ? [eq(savCases.phase, input.phase)] : []), ...(input.owner ? [eq(savCases.owner, input.owner)] : []),
+      ...(after ? [sql`(${savCases.updatedAt}, ${savCases.id}) < (${after.at}::timestamptz, ${after.id}::uuid)`] : [])))
+      .orderBy(desc(savCases.updatedAt), desc(savCases.id)).limit(limit + 1);
+    const page = rows.slice(0, limit), last = page.at(-1);
+    const states = project ? await readOperationalCases(db, page.map(row => row.id)) : null;
+    return {
+      items: page.map(row => ({ ...(states ? { operational: states.get(row.id) } : {}), caseId: row.id, ticketId: row.ticketId, owner: row.owner, phase: row.phase, sensitivity: row.sensitivity, version: row.version, threadCount: row.threadIds.length,
+        contractRevision: row.contractRevision, contractSupported: row.contractRevision === SAV_CASE_CONTRACT_REVISION || row.contractRevision in SAV_CASE_CONTRACT_UPGRADES,
+        admission: row.admissionTarget === null ? null : { target: row.admissionTarget, reason: row.admissionReason, inputNewer: row.admissionVersion === null || row.admissionInputVersion > row.admissionVersion },
+        claimUntil: row.claimUntil?.toISOString() ?? null, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() })),
+      nextCursor: rows.length > limit && last ? Buffer.from(JSON.stringify({ at: last.exactAt, id: last.id, filters })).toString("base64url") : null,
+    };
   };
+  return project ? requireDb().transaction(read, { isolationLevel: "repeatable read", accessMode: "read only" }) : read(requireDb());
 }
 
 /** A customer mail that `decideCustomerReturn` routed to the case of its thread (V2 customer return, LOCAL, OFF: called by nothing in production). */

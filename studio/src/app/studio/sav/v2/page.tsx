@@ -1,3 +1,4 @@
+import { operationalLabels, operationalReasonLabels } from "@/lib/sav/cases/case-operational-state";
 import Link from "next/link";
 import { listCasesPage, readCaseDiagnostics, savCaseRecordingEnabled, type CaseListItem } from "@/lib/sav/cases/case-store";
 import { SAV_CASE_OWNERS, SAV_CASE_PHASES, type CaseOwner, type CasePhase } from "@/lib/sav/cases/case-types";
@@ -65,7 +66,8 @@ export default async function SavV2PilotPage({ searchParams }: { searchParams: P
           <ul className={styles.list}>{list.items.map(item => <li key={item.caseId} id={`case-${item.ticketId}`}>
             <Link className={styles.result} href={caseHref(item.ticketId, here)}>
               <strong>Ticket {item.ticketId}</strong>
-              <span>{ownerLabel(item.owner)} · {phaseLabel(item.phase)} · version {item.version}{item.admission?.inputNewer ? " · admission à réévaluer" : ""}{item.contractSupported ? "" : " · contrat non lisible par cette version"}</span>
+              <span>{ownerLabel(item.owner)} · {item.operational ? operationalLabels[item.operational.state] : phaseLabel(item.phase)}{item.operational?.paused ? " · en pause" : ""} · version {item.version}{item.admission?.inputNewer ? " · admission à réévaluer" : ""}{item.contractSupported ? "" : " · contrat non lisible par cette version"}</span>
+              {item.operational?.reason ? <span>{operationalReasonLabels[item.operational.reason] ?? phaseLabel(item.operational.reason)}</span> : null}
               {item.sensitivity !== "none" ? <Badge tone="danger">Sensible : équipe</Badge> : null}
             </Link>
           </li>)}</ul>

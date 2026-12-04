@@ -84,6 +84,24 @@ it("names an admission handoff by its closed admission reason instead of other_i
     expect((await run()).rows[0]).toMatchObject({ state: "handed_to_team", handoffReason: reason });
   }
 });
+it("shows a handoff only after the stage receipt of the current owner transition", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  try {
+    const c = await fixture({ owner: "human", phase: "handoff_pending", handoff: "decision_refused" });
+    const transition = (version: number) => f.db.insert(savCaseEvents).values({ caseId: c.caseId, kind: "owner_changed",
+      direction: "internal", dedupeKey: `cmd:handoff-${version}`, caseVersion: version, occurredAt: at,
+      payloadCiphertext: encryptSavPayload({ detail: { from: "agent", to: "human" } }) });
+    await transition(2);
+    const executionId = await effect(c, "ticket_stage", "confirmed", at);
+    await f.db.update(savCaseEffectExecutions).set({ replyKey: `case-stage:${c.caseId}:handoff:handoff-v2` }).where(eq(savCaseEffectExecutions.id, executionId));
+    expect((await run()).rows[0]?.operational?.state).toBe("team");
+    await transition(3);
+    const pending = await effect(c, "ticket_stage", "planned");
+    await f.db.update(savCaseEffectExecutions).set({ replyKey: `case-stage:${c.caseId}:handoff:handoff-v3` }).where(eq(savCaseEffectExecutions.id, pending));
+    expect((await run({ state: "processing" })).rows[0]).toMatchObject({ state: "processing", operational: { state: "processing", reason: "handoff_pending" } });
+    expect((await run({ state: "handed_to_team" })).rows).toHaveLength(0);
+  } finally { vi.stubEnv("SAV_V2_UNIFIED_ENTRY", undefined); }
+});
 it("exposes closed fields and sanitized handoff codes without customer content", async () => {
   const c = await fixture({ owner: "human", phase: "human_owned", handoff: "private@example.invalid" }); const page = await run();
   expect(page.rows[0]).toMatchObject({ ...c, state: "handed_to_team", handoffReason: "other_internal_reason", validatorRefusals: 0, cost: { confirmedMicroUsd: null, reservedMicroUsd: null, reason: "no_recorded_call" } });
