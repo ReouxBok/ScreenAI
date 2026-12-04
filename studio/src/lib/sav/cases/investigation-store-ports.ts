@@ -176,7 +176,7 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
             if (saved.applied && !saved.replayed) {
               await transitionCaseOwner({ caseId, expectedVersion: saved.case.version, transition: "handoff",
                 actor: { type: "agent" }, commandKey: investigationHandoffCommand(saved.case.version), reason: handoffReason }, tx);
-              if (smartAutonomyEnabled(process.env) && smartAdmission(saved.case.admission)) {
+              if (smartAutonomyEnabled(process.env) && smartAdmission(saved.case.admission) && handoffReason !== "decision_refused" && !(accepted?.smartAutonomy?.silentHandoff && handoffReason === "repeated_failure")) {
                 const events = await listCaseEvents(caseId, undefined, tx);
                 const trigger = caseReplyTriggerOf(events, kept.inputKey);
                 const source = events.find(row => row.id === kept.inputKey.slice(kept.inputKey.indexOf(":") + 1));

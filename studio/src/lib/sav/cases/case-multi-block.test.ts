@@ -117,11 +117,12 @@ const backend: SavRetrievalBackend = { readRevision: async () => "kb-r1",
 /** The synthetic model: ONE decision answering every open request, each step on its own block's card, in ONE reply. `cross`: the routine's step cites Access's card. */
 const answer = (cross = false) => (request: CaseInvestigationModelRequest) => {
   const snapshot: CaseSnapshot = request.snapshot, open = snapshot.body.openRequests.filter(row => row.status === "open");
+  const mention = snapshot.body.openRequests.some(row => row.status === "handed_off") ? `\n\n${SAV_CASE_TEAM_PART_MENTION}` : "";
   const cardOf = (family: string) => family === "access" || cross ? refOf(LOGIN) : refOf(ROUTINE_CARD);
   return { status: "ok" as const, output: { caseVersion: snapshot.version,
     understanding: { requests: open.map(row => ({ id: row.id, summary: "Demande du client.", family: row.family, status: "open" })), newFacts: [] },
     nextAction: { kind: "answer", requestIds: open.map(row => row.id), steps: open.map(row => ({ text: "Suivre la fiche citée.", knowledge: cardOf(row.family) })), expectedResult: "Tout fonctionne." },
-    reply: { text: `Bonjour, pour la connexion, depuis ${ACCESS} : suivez la fiche. Pour la routine : suivez sa fiche.`,
+    reply: { text: `Bonjour, pour la connexion, depuis ${ACCESS} : suivez la fiche. Pour la routine : suivez sa fiche.${mention}`,
       citations: [...new Map(open.map(row => cardOf(row.family)).map(ref => [ref.knowledgeId, ref])).values()], impossibilityClaims: [], accountAdvice: "none" } } };
 };
 

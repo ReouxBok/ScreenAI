@@ -8,7 +8,6 @@ import { decryptSavPayload } from "../crypto";
 import { caseAdmissionStatus } from "./admission-policy";
 import { readSavBlockSwitch, savBlockReplyGate } from "./block-switch";
 import { SAV_CASE_ACCESS_BLOCK_ID } from "./case-types";
-import { SAV_CASE_TEAM_PART_MENTION } from "./decision-contract";
 import { enqueueHandoffNotice } from "./case-handoff-notice-store";
 import type { CaseReplyProposal } from "./case-effects";
 import { prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
@@ -181,7 +180,7 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
   }
   // SAV-92 (review of batch 2, finding 1): a reply telling the customer part of the mail went to the team is proposed only once that part's notice is durably
   // queued (same execution ledger, never cancelled by a later mail). Otherwise nothing is proposed: the case waits visibly, no promise without the handoff.
-  if (draft.reply.text.trimEnd().endsWith(SAV_CASE_TEAM_PART_MENTION)) {
+  if (draft.hasTeamParts) {
     const queued = deps.policy ? await enqueueHandoffNotice({ caseId, policy: deps.policy, env: deps.store.env, inputKey: draft.inputKey }).catch(() => null) : null;
     if (!queued?.ok) return { status: "proposal_refused", caseId, code: "team_part_handoff_unavailable", detail: queued ? (queued.why ?? queued.code) : deps.policy ? "notice_unreadable" : "execution_policy_absent" };
   }

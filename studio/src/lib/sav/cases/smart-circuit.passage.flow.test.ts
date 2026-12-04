@@ -34,6 +34,8 @@ import type { SavRetrievalCandidate } from "../request-retrieval";
 import { closeAfterConfirmedJ2 } from "./j2-confirmed-closure";
 import { createCaseEffectDriver, createCaseEffectRecoveryDriver } from "./case-effect-driver";
 import { buildReplySendIntent } from "./case-effect-intents";
+import { buildCaseCustomerAttachments, withCaseCustomerAttachments } from "./investigation-customer-attachments";
+import { grantSmartCaseAttachments } from "./smart/smart-attachments";
 import { buildCaseCustomerContext, maskCaseCustomerText } from "./investigation-customer-context";
 import { splitSavMessageText } from "../message-context";
 import { caseCustomerContextReader } from "./investigation-customer-context-reader";
@@ -160,11 +162,13 @@ async function smartMail(options: { extra?: FixtureRequestKind | readonly Fixtur
 }
 
 /** The production wiring of the runtime, with only the transports doubled: no scope, no block policy, the smart switch, the real provider selection. */
-function wiring(options: { env?: Record<string, string>; text?: string; script?: SmartScript; sentReplies?: () => Promise<{ at: string; text: string }[]>; cards?: readonly SavRetrievalCandidate[]; thread?: { at: string; from: "customer" | "support"; text: string }[] } = {}) {
+function wiring(options: { attachment?: boolean; env?: Record<string, string>; text?: string; script?: SmartScript; sentReplies?: () => Promise<{ at: string; text: string }[]>; cards?: readonly SavRetrievalCandidate[]; thread?: { at: string; from: "customer" | "support"; text: string }[] } = {}) {
   const counts = { brain: [] as string[], gemini: 0, money: 0 };
   const env = { ...GEMINI_ENV, ...SMART, ...options.env }, text = options.text ?? SHEET_TEXT;
   const brain = smartScriptedModel(options.script ?? SCRIPT);
-  const smart = smartCaseDecisionProvider({ model: async call => { counts.brain.push(call.kind); return brain.model(call); }, env: () => env, now: () => new Date(), maxInputBytes: () => 100_000, sentReplies: options.sentReplies });
+  const smart = smartCaseDecisionProvider({ model: async call => { counts.brain.push(call.kind); return brain.model(call); }, env: () => env, now: () => new Date(), maxInputBytes: () => 100_000, sentReplies: options.sentReplies,
+    ...(options.attachment ? { attachmentFit: () => ({ model: "gemini-3.synthetic", mediaTokens: 20000,
+      budget: { reserveMicroUsd: 200000, maxOutputTokens: 1024, cost: () => 1 } }) } : {}) });
   const transport = caseGeminiDecisionProvider({ env: () => env, network: (async () => { counts.gemini++; throw Error("GEMINI_FORBIDDEN"); }) as typeof fetch, smart });
   const deps: CaseInvestigationRuntimeDeps = {
     mode: "observe", holder: "sav-v2-investigation", scope: { locale: "fr-FR", audience: "support" }, now: () => new Date(Date.now() + 6 * 60_000), leaseSeconds: 60,
@@ -1036,42 +1040,6 @@ describe("SAV-163 smart autonomy", () => {
       expect(await enqueueHandoffNotice(notice)).toMatchObject({ ok: true, created: false });
     });
 
-  /**
-   * SAV-187: what the team receives for a sensitive hand-over, through the REAL passes of both paths that may write a HubSpot note (the hand-over stage and the
-   * Slack notice), three times each: the Slack posts, the note writes (creations and associations together), and what reached the customer.
-   * `grant`: the policy grants `append_case_note` (default) or not; `crmOwner`: the ticket owner the stage reads.
-   */
-  async function teamReceives(caseId: string, over: Readonly<{ grant?: boolean; crmOwner?: "v2" | "human" }> = {}) {
-    const { effectPolicy, executionPolicy, env } = await handoffPolicy(over.grant === false ? [] : ["append_case_note"]);
-    const settings = { ...env, SAV_HANDOFF_NOTICE: "on", SAV_V2_REPLY_NOTE: "on" };
-    const notice = { caseId, policy: effectPolicy, env: () => settings };
-    const stage = await enqueueHandoffStage(notice);
-    const notices = [await enqueueHandoffNotice(notice), await enqueueHandoffNotice(notice)];
-    const posts: EffectIntent[] = [], writes: EffectIntent[] = [];
-    const confirm = async (_intent: EffectIntent, ack: EffectAck | null) => ({ confirmed: true, attributed: true, ack: ack ?? undefined });
-    const slack = { dispatch: async (intent: EffectIntent) => { posts.push(intent); return { id: intent.key, channel: "C00000000" }; }, verify: confirm };
-    const hubspot = { dispatch: async (intent: EffectIntent) => { writes.push(intent); return { id: "5550001" }; }, verify: confirm };
-    const ticketStage = { dispatch: async (intent: EffectIntent) => ({ id: intent.ticketId! }), verify: confirm };
-    const context = { policy: executionPolicy, runtime: {} as never };
-    for (let pass = 0; pass < 3; pass++) {
-      await runHandoffNoticePass({ env: () => settings, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5, context,
-        crm: async () => ({ ticket: null, contacts: [] }), adapters: slack, hubspot });
-      await runCaseTicketStagePass({ env: () => settings, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5, context,
-        readTicketOwner: async () => over.crmOwner ?? "v2", adapters: ticketStage, hubspotNotes: hubspot });
-    }
-    const executions = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, caseId));
-    // A reply counts once it went out (a prepared reply the code cancelled stays in the table, never sent).
-    const replies = executions.filter(row => row.state === "confirmed").map(row => decryptSavPayload<CaseEffectPayload>(row.payloadCiphertext))
-      .filter(payload => payload.proposal?.recipient === SENDER);
-    const snapshot = (await readCase(caseId))!;
-    const outbound = (await listCaseEvents(caseId)).filter(event => event.direction === "agent_outbound");
-    // The passes also take other cases' due notices: only this case's posts and notes are counted.
-    const mine = (intent: EffectIntent) => intent.key.includes(caseId.toLowerCase());
-    const own = writes.filter(mine);
-    return { snapshot, stage, notices, slack: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).length,
-      slackTexts: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).map(intent => intent.text ?? ""),
-      notes: own.map(intent => intent.kind), noteTexts: own.flatMap(intent => intent.kind === "note_create" ? [intent.text] : []), replies, outbound };
-  }
   const UNSENT_NOTE = expect.stringContaining("n'a pas été envoyée");
   const SENSITIVE_NOTE = expect.stringMatching(/sensible (et )?relève de l'équipe\./);
   function expectTeamOnly(received: Awaited<ReturnType<typeof teamReceives>>, family: "finance" | "cancellation" | "none", notes: readonly unknown[] = [SENSITIVE_NOTE], slack = 1) {
@@ -2031,6 +1999,43 @@ describe.each(prodVariants)("SAV-185 au profil de production ($label)", ({ env, 
   });
 });
 
+/**
+ * SAV-187: what the team receives for a sensitive hand-over, through the REAL passes of both paths that may write a HubSpot note (the hand-over stage and the
+ * Slack notice), three times each: the Slack posts, the note writes (creations and associations together), and what reached the customer.
+ * `grant`: the policy grants `append_case_note` (default) or not; `crmOwner`: the ticket owner the stage reads.
+ */
+async function teamReceives(caseId: string, over: Readonly<{ grant?: boolean; crmOwner?: "v2" | "human" }> = {}) {
+  const { effectPolicy, executionPolicy, env } = await handoffPolicy(over.grant === false ? [] : ["append_case_note"]);
+  const settings = { ...env, SAV_HANDOFF_NOTICE: "on", SAV_V2_REPLY_NOTE: "on" };
+  const notice = { caseId, policy: effectPolicy, env: () => settings };
+  const stage = await enqueueHandoffStage(notice);
+  const notices = [await enqueueHandoffNotice(notice), await enqueueHandoffNotice(notice)];
+  const posts: EffectIntent[] = [], writes: EffectIntent[] = [];
+  const confirm = async (_intent: EffectIntent, ack: EffectAck | null) => ({ confirmed: true, attributed: true, ack: ack ?? undefined });
+  const slack = { dispatch: async (intent: EffectIntent) => { posts.push(intent); return { id: intent.key, channel: "C00000000" }; }, verify: confirm };
+  const hubspot = { dispatch: async (intent: EffectIntent) => { writes.push(intent); return { id: "5550001" }; }, verify: confirm };
+  const ticketStage = { dispatch: async (intent: EffectIntent) => ({ id: intent.ticketId! }), verify: confirm };
+  const context = { policy: executionPolicy, runtime: {} as never };
+  for (let pass = 0; pass < 3; pass++) {
+    await runHandoffNoticePass({ env: () => settings, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5, context,
+      crm: async () => ({ ticket: null, contacts: [] }), adapters: slack, hubspot });
+    await runCaseTicketStagePass({ env: () => settings, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5, context,
+      readTicketOwner: async () => over.crmOwner ?? "v2", adapters: ticketStage, hubspotNotes: hubspot });
+  }
+  const executions = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, caseId));
+  // A reply counts once it went out (a prepared reply the code cancelled stays in the table, never sent).
+  const replies = executions.filter(row => row.state === "confirmed").map(row => decryptSavPayload<CaseEffectPayload>(row.payloadCiphertext))
+    .filter(payload => payload.proposal?.recipient === SENDER);
+  const snapshot = (await readCase(caseId))!;
+  const outbound = (await listCaseEvents(caseId)).filter(event => event.direction === "agent_outbound");
+  // The passes also take other cases' due notices: only this case's posts and notes are counted.
+  const mine = (intent: EffectIntent) => intent.key.includes(caseId.toLowerCase());
+  const own = writes.filter(mine);
+  return { snapshot, stage, notices, slack: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).length,
+    slackTexts: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).map(intent => intent.text ?? ""),
+    notes: own.map(intent => intent.kind), noteTexts: own.flatMap(intent => intent.kind === "note_create" ? [intent.text] : []), replies, outbound };
+}
+
 describe("SAV-212 matrice des effets", () => {
   const env = { ...AUTONOMY_ENV, SAV_V2_SMART_INVESTIGATE_FIRST: "on", SAV_V2_CLOSING_HANDOFF_REPLY: "on" };
   beforeEach(() => {
@@ -2041,13 +2046,9 @@ describe("SAV-212 matrice des effets", () => {
   type Row = keyof typeof controlMatrix;
   type Gap = "K-A" | "K-B" | "K-C" | "K-D";
   const knownGaps: Partial<Record<Row, Partial<Record<number, Gap>>>> = {
-    oversizedMail: { 1: "K-B" },
     reminder: { 2: "K-C" },
-    inadequateCorrection: { 1: "K-B", 2: "K-C" },
-    unsafeCorrection: { 1: "K-B" },
-    missingBugEvidence: { 1: "K-B" },
+    inadequateCorrection: { 2: "K-C" },
     modelHandoff: { 2: "K-C" },
-    missingCard: { 1: "K-B" },
     verifiedClosure: { 2: "K-C" },
     noClosure: { 2: "K-C" },
     correctionAccepted: { 2: "K-C" },
@@ -2075,7 +2076,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(rows.flat().filter(cell => cell !== null)).toHaveLength(55);
   });
 
-  async function turn(situation: number, text: string, script: SmartScript, options: { previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; validator?: "quality" | "safety" } = {}) {
+  async function turn(situation: number, text: string, script: SmartScript, options: { attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; validator?: "quality" | "safety" } = {}) {
     const mail = await smartMail({ text: situation === 1 || options.previousUnreadable ? SHEET_TEXT : text, verifiedBody: true });
     if (options.previousUnreadable) {
       await f.db.update(savMessages).set({ bodyCiphertext: "illisible-fictif" }).where(eq(savMessages.threadId, mail.threadId));
@@ -2084,7 +2085,7 @@ describe("SAV-212 matrice des effets", () => {
       await confirmPriorSupportReply(mail, false);
       await ingestGmailReturn(mail, text);
     }
-    const { deps, counts } = wiring({ env, text, script, cards: options.cards });
+    const { deps, counts } = wiring({ env, text, script, attachment: options.attachment, cards: options.cards });
     if (options.validator) {
       const provide = deps.model.provider!;
       deps.model.provider = async request => {
@@ -2097,7 +2098,14 @@ describe("SAV-212 matrice des effets", () => {
         return { ...result, output: { ...proposal, nextAction: { kind: "ask", questions } } };
       };
     }
-    const report = await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) });
+    const reader = caseCustomerContextReader({ env: () => env });
+    const report = await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: async (snapshot, events) => {
+      const context = await reader(snapshot, events);
+      return options.attachment ? grantSmartCaseAttachments(withCaseCustomerAttachments(context, buildCaseCustomerAttachments([{
+        message: "latest", filename: "capture-erreur.png", mimeType: "image/png", size: 20200, reading: null,
+        media: { ok: true, value: { hash: "synthetic", bytes: Buffer.from("fixture"), mimeType: "image/png", pages: null } },
+      }])), true) : context;
+    } });
     expect(report).toMatchObject({ status: "recorded" });
     const authority = await handoffPolicy();
     const settings = { ...authority.env, ...env, SAV_CASE_EFFECTS: "supervised", SAV_V2_J2_AUTO: "on", SAV_V2_J2_CONTEXTUAL: "on" };
@@ -2148,6 +2156,19 @@ describe("SAV-212 matrice des effets", () => {
     }
     return { mail, report, plan, settings, transport, effects, send, replies, calls: counts.brain, snapshot };
   }
+
+  it("deux demandes de capture déjà admise : aucun envoi, un Slack et une note de transfert", async () => {
+    const reply = "Pouvez-vous nous envoyer une capture du problème ?";
+    const draft = smartGoodDecision({ outcome: "ask", reply, facts: [], memory: { question: reply }, coverage: [{ needId: "n1", status: "asked" }] });
+    const result = await turn(0, SHEET_TEXT, { ...SCRIPT, decide: { output: draft }, correct: { output: draft },
+      reverify: { output: SMART_CONFORME } }, { attachment: true });
+    expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
+    expect(result.transport).toEqual([]);
+    const received = await teamReceives(result.mail.caseId);
+    expect(received.slack).toBe(1);
+    expect(received.notes).toEqual(["note_create", "note_associate"]);
+    expect(received.noteTexts.join(" ")).toContain("information déjà fournie redemandée");
+  });
 
   cells("humanRequested", [0, 1], async situation => {
     const notice = "Une personne de notre équipe reprend votre demande.";

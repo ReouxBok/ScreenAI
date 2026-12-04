@@ -38,7 +38,6 @@ export type CaseInvestigationRuntimeDeps = {
   /** SAV-123 (N8): `SAV_V2_ENTRY_SMART=on`, read at each run; absent, no smart case is decided without a scope (unchanged). */
   smartSupport?: CaseInvestigationPorts["smartSupport"];
   smartAutonomy?: CaseInvestigationPorts["smartAutonomy"];
-  smartFirstContactQuestion?: CaseInvestigationPorts["smartFirstContactQuestion"];
   /** Live search (26/11): the smart brain's live search (switch read at each run, live cards by call key); absent: unchanged. */
   smartLiveSearch?: CaseInvestigationPorts["smartLiveSearch"];
   temporaryIncidents?: CaseInvestigationPorts["temporaryIncidents"];
@@ -91,7 +90,6 @@ export async function runCaseInvestigationRuntime(caseId: string, deps: CaseInve
     ...(deps.threadlessInput ? { threadlessInput: deps.threadlessInput } : {}),
     ...(deps.smartSupport ? { smartSupport: deps.smartSupport } : {}),
     ...(deps.smartAutonomy ? { smartAutonomy: deps.smartAutonomy } : {}),
-    ...(deps.smartFirstContactQuestion ? { smartFirstContactQuestion: deps.smartFirstContactQuestion } : {}),
     ...(deps.smartLiveSearch ? { smartLiveSearch: deps.smartLiveSearch } : {}),
     // Scope-first knowledge (11/11): the exact-version read of the block's scope sources, and the transport's own preflight to fit the input.
     ...(readExact ? { readScopeCards: readExact } : {}), ...(deps.model.preflight ? { preflight: deps.model.preflight } : {}) });

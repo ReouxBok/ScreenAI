@@ -52,6 +52,13 @@ const codes = (result: CaseDecisionValidation) => result.outcome === "needs_revi
 const run = (input: unknown, ctx: Context = context()) => validateCaseDecision(input, ctx, now);
 const accepted = (input: unknown, ctx?: Context) => { const result = run(input, ctx); expect(codes(result)).toEqual([]); expect(result.outcome).toBe("accepted"); return result; };
 
+it("une mention de transfert manquante est refusée sans ajout au brouillon", () => {
+  const draft = proposal(ask(), { reply: reply("Quel résultat obtenez-vous ?") });
+  expect(run(draft, context({ teamParts: [{ id: "r2" }] }))).toMatchObject({
+    outcome: "needs_review", rejections: [{ path: "reply.text", detail: "team_part_mention_missing" }],
+  });
+});
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe("login closure requires the customer's whole, latest positive statement", () => {

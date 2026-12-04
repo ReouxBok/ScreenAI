@@ -48,6 +48,7 @@ export type CaseDecisionDraft = {
   /** SAV-92 (multi-block): every block scope the decision was validated under; each must still be the one in force. */
   blockScopes?: CaseAccessScopeStamp[];
   /** 26/11 (smart brain, `SAV_V2_SMART_COMMERCIAL_FORWARD`): the commercial asks an answer or a question leaves out, to forward to sales before it is proposed. */
+  hasTeamParts?: boolean;
   commercialPart?: Readonly<{ asks: readonly string[] }>;
   smartAutonomy?: CaseDecisionProposal["smartAutonomy"];
 };
@@ -79,7 +80,8 @@ export function caseDecisionDraft(caseId: string, stored: CaseInvestigationStore
   const triggerEventId = caseReplyTriggerOf(events, stored.inputKey);
   const terminal = closingHandoffReplyEnabled(env) && !decision.actionsPaused && !proposal.understanding.requests.some(row => isSensitiveCaseFamily(row.family));
   const autonomy = proposal.smartAutonomy && smartAutonomyEnabled(env);
-  if (proposal.smartAutonomy && !autonomy && (proposal.smartAutonomy.source || proposal.smartAutonomy.transfer || action.kind === "handoff"))
+  if (proposal.smartAutonomy?.silentHandoff && action.kind === "handoff") replyLimit = "no_reply";
+  else if (proposal.smartAutonomy && !autonomy && (proposal.smartAutonomy.source || proposal.smartAutonomy.transfer || action.kind === "handoff"))
     replyLimit = "no_reply";
   else if (autonomy && action.kind === "handoff" && !decision.actionsPaused && proposal.reply && action.reason !== "sensitive_request")
     reply = { purpose: "handoff", text: proposal.reply.text };
@@ -145,6 +147,7 @@ export function caseDecisionDraft(caseId: string, stored: CaseInvestigationStore
   return { caseId, inputKey: stored.inputKey, triggerEventId, decidedOn: decision.caseVersion,
     decisionContract: decision.validation.contractRevision, reply, replyLimit, noteText: caseDecisionNoteText(proposal.nextAction, decision.knowledge),
     citations: reply && (reply.purpose === "closing" || reply.purpose === "handoff") ? [] : proposal.reply ? [...proposal.reply.citations] : [], shownSources: reply && (reply.purpose === "closing" || reply.purpose === "handoff") ? [] : caseShownSources(proposal), decidedWhileActionsPaused: decision.actionsPaused, ...(stamp ? { accessScope: stamp } : {}),
+    ...(decision.teamParts?.length ? { hasTeamParts: true } : {}),
     ...(blockStamps ? { blockScopes: blockStamps } : {}),
     ...(autonomy ? { smartAutonomy: proposal.smartAutonomy } : {}),
     ...(proposal.commercialPart && reply && (reply.purpose === "answer" || reply.purpose === "question") ? { commercialPart: { asks: [...proposal.commercialPart.asks] } } : {}) };

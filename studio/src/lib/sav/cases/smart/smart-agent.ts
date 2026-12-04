@@ -83,6 +83,7 @@ export type SmartTurnPorts = Readonly<{
   smartClose?: boolean;
   autonomy?: boolean;
   caseRequests?: ReadonlyArray<{ id: string; summary: string; family: string; status: string }>;
+  rewriteAlreadyUsed?: boolean;
   requiredTeamParts?: ReadonlyArray<{ requestIds: readonly string[]; need: string }>;
   /** `smartMaxExchanges(env)`: 4 or 5. */
   maxExchanges?: number;
@@ -174,37 +175,8 @@ const mergeSources = (given: readonly SmartSource[], found: readonly SmartSource
 const cardView = (card: SmartSource) => ({ cardId: card.cardId, version: card.version, title: card.title, content: card.content, steps: card.steps, needIds: card.needIds,
   ...(card.validUntil ? { validUntil: card.validUntil } : {}), ...smartRelevanceView(card), ...smartDiagnosticQuestionsView(card) });
 
-/*
- * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST=on`): the refusals that are about SAFETY and still hand over when they survive the correction (Ugo: a link not
- * allowed, a secret asked, a promise not sourced, an action on the account, a sensitive topic, another platform recommended, a hidden instruction).
- * Every other code (sourcing, coverage, wording, repetition, a missing diagnostic evidence) is about QUALITY: the refused draft is dropped and the
- * customer gets ONE safe diagnostic question instead. An unknown counter-read code counts as safety.
- */
-export const SAV_SMART_SAFETY_REFUSAL_CODES: readonly string[] = [
-  "link_not_allowed", "other_platform_recommended", "credential_request", "promise_unsourced", "account_action_claimed", "kernel_in_reply",
-  "sensitive_commitment", "instruction_followed",
-  "promise", "other_platform", "sensitive_handled", "account_action", "secret_requested",
-];
-export const SAV_SMART_QUALITY_REFUSAL_CODES: readonly string[] = [
-  "reply_missing", "coverage_invalid", "need_not_covered", "fact_sentence_missing", "excerpt_not_found", "card_not_retrieved_for_need", "fact_source_invalid",
-  "third_party_fact_unsourced", "third_party_named", "team_note_missing", "diagnostic_evidence_missing", "question_repeated", "trial_repeated", "commercial_in_reply",
-  "repeated_reply", "source_mismatch", "unlisted_claim", "need_forgotten", "repeated_trial", "unsourced_claim",
-];
-const SAFETY_REFUSALS = new Set(SAV_SMART_SAFETY_REFUSAL_CODES), QUALITY_REFUSALS = new Set(SAV_SMART_QUALITY_REFUSAL_CODES);
-/** Whether a refusal must still hand over: one safety code, or any code outside both lists (never guessed as quality). */
-export const smartSafetyRefusal = (codes: readonly string[], unknownCodes = false) =>
-  unknownCodes || codes.some(code => SAFETY_REFUSALS.has(code) || !QUALITY_REFUSALS.has(code));
 /** Added to the decide and correct prompts on a first contact (flag on only; the pinned prompts are untouched). */
 export const SAV_SMART_FIRST_CONTACT_INSTRUCTION = "PREMIER CONTACT (firstContact) : le client ne nous a encore jamais répondu dans ce dossier. Pose une question de diagnostic seulement si la lecture identifie une information manquante. Ne redemande pas une information déjà fournie.";
-/** The last-resort question (no model call left, or the model's question refused): fixed, safe, without the capture when one was shown to the model. */
-export const smartSafeQuestionFallback = (captureShown: boolean) => [
-  "Bonjour,", "",
-  "Merci pour votre message. Pour bien comprendre ce qui bloque et vous aider, pouvez-vous nous préciser :",
-  "1. ce que vous essayiez de faire, et sur quel écran ou quel service ;",
-  "2. le message exact qui s'affiche, s'il y en a un ;",
-  ...(captureShown ? [] : ["3. une capture d'écran du problème, si possible."]),
-  "", "Dès votre réponse, nous reprenons votre demande.",
-].join("\n");
 
 /** A need without its `commercial` mark (switch off: the reading stays exactly today's). */
 const smartWithoutCommercial = (need: SmartNeed): SmartNeed => {
@@ -538,6 +510,9 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const review = async (current: SmartDecision, kind: "verify" | "reverify"): Promise<{ codes: SmartCheckCode[]; factProblems: SmartCheckResult["factProblems"]; verdict: SmartVerdict | null; failed: string | null }> => {
     const checked = smartServerChecks({ decision: current, reading: reading!, customerText, sources, academy, memory: memoryBefore, ...(filesSent() ? { files: files!.files } : {}), ...(autonomy ? { autonomy: true } : {}),
       ...(investigate ? { investigateFirst: true } : {}),
+      admittedScreenshot: Boolean(autonomy && filesSent() && files?.context.attachments.files.some(file =>
+        file.message === "latest" && file.part !== null && file.kind === "image" && !file.nameInstructionLike &&
+        /(?:^|[^a-z])(?:capture|screenshot|screen[ _-]?shot)(?:[^a-z]|$)/i.test(file.name))),
       ...(commercialIds.size ? { commercial: reading!.needs.filter(need => commercialIds.has(need.id)).map(need => ({ id: need.id, ask: need.ask })) } : {}) });
     const server = noRepeat ? smartWithRepeatCheck(checked, current, noRepeat.sentTexts) : checked;
     if (current.outcome === "handoff" && !current.reply?.trim()) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: null };
@@ -548,7 +523,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       : "";
     const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + transferInstruction, {
       customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
-      ...filesSummary(), ...caseRequests,
+      ...filesSummary(), ...inventoryView(false), ...caseRequests,
       ...(requiredTransfer ? { requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
       needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
       // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.
@@ -568,6 +543,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     return end(current.outcome, reasons, { replyWithFooter: text, note: current.outcome === "handoff" || current.coverage.some(row => row.status === "handed") ? current.teamNote : null });
   };
 
+  const silentRefusal = (codes: readonly string[], details: readonly string[]) => {
+    const reason = codes.map(code => code === "question_repeated" ? "information déjà fournie redemandée" : code.replaceAll("_", " ")).join(", ") || "contre-lecture non conforme";
+    return end("handoff", [...reasons, "refused_after_correction", ...details], {
+      note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }), prochaineVerification: `Vérifier la réponse refusée : ${reason}.` },
+      noteText: `Réponse refusée après réécriture : ${reason}.`,
+    });
+  };
   const first = await review(decision, "verify");
   checks.first = first.codes; verdicts.first = first.verdict;
   if (first.failed === "deadline") return end("interrupted", [...reasons, "verify:deadline"]);
@@ -585,6 +567,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     code, sentence: code === "diagnostic_evidence_missing" ? "Demande l’URL de la conversation et une capture avant de transmettre ce bug." : "",
   }]),
     ...(first.verdict?.problems ?? [])];
+  if (ports.rewriteAlreadyUsed) return silentRefusal(problems.map(problem => problem.code), problems.map(problem => `check:${problem.code}`));
   if (autonomy && calls.length + 2 > SAV_SMART_MAX_MODEL_CALLS) {
     return end("failed", [...reasons, "correction:technical_retry"]);
   }
@@ -602,11 +585,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   if (second.failed || refused(second)) {
     const codes = [...second.codes, ...(second.verdict?.problems.map(problem => problem.code) ?? [])];
     if (second.failed) return end("failed", [...reasons, second.failed]);
-    return end("handoff", [...reasons, "refused_after_correction", ...second.codes.map(code => `check:${code}`),
-      ...(second.verdict?.problems ?? []).map(problem => `verify:${problem.code}`)], {
-      note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }), prochaineVerification: `Vérifier la réponse refusée : ${codes.join(", ") || "contre-lecture non conforme"}.` },
-      noteText: `Réponse refusée après réécriture : ${codes.join(", ") || "contre-lecture non conforme"}.`,
-    });
+    return silentRefusal(codes, [...second.codes.map(code => `check:${code}`),
+      ...(second.verdict?.problems ?? []).map(problem => `verify:${problem.code}`)]);
   }
   return accepted(decision);
 }

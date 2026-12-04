@@ -107,10 +107,11 @@ const backend: SavRetrievalBackend = { readRevision: async () => "kb-r1", search
 /** The synthetic model: ONE decision answering every open request together (the team's part is not open), in ONE reply. */
 const answer = (request: CaseInvestigationModelRequest) => {
   const snapshot: CaseSnapshot = request.snapshot, open = snapshot.body.openRequests.filter(row => row.status === "open");
+  const mention = snapshot.body.openRequests.some(row => row.status === "handed_off") ? `\n\n${SAV_CASE_TEAM_PART_MENTION}` : "";
   return { status: "ok" as const, output: { caseVersion: snapshot.version,
     understanding: { requests: open.map(row => ({ id: row.id, summary: "Connexion impossible.", family: "access", status: "open" })), newFacts: [] },
     nextAction: { kind: "answer", requestIds: open.map(row => row.id), steps: [{ text: "Suivre la fiche citée.", knowledge: refOf(LOGIN) }], expectedResult: "La connexion fonctionne." },
-    reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche.`, citations: [refOf(LOGIN)], impossibilityClaims: [], accountAdvice: "none" } } };
+    reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche.${mention}`, citations: [refOf(LOGIN)], impossibilityClaims: [], accountAdvice: "none" } } };
 };
 
 /** B's runner on A's stores; the qualification is the one the relay stored (the entry's reading is deterministic on the same run). */

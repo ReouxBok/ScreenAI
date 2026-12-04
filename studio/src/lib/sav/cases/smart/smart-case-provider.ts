@@ -3,7 +3,7 @@ import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../cas
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
 import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart-close";
 import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory,
-  caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContext, type CaseCustomerEarlierMail } from "../investigation-customer-context";
+  caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerEarlierMail } from "../investigation-customer-context";
 import { SAV_SMART_MAIL_MAX_CHARS, smartMailChars, smartMask } from "./smart-net";
 import { caseReplyEditableBody } from "../case-reply-outbound";
 import { smartAutonomyEnabled } from "./smart-autonomy";
@@ -12,7 +12,7 @@ import { SAV_CASE_LEXICAL_RECALL } from "../investigation-knowledge";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
 import type { CaseV2ModelTransport, CaseV2SpendUsage } from "../investigation-v2-spend";
 import { SAV_SMART_ENTRY_ADMISSION, savV2EntrySmartOn } from "../smart-entry-switch";
-import { runSmartTurn, smartSafeQuestionFallback, SAV_SMART_THREAD_MESSAGES, type SmartKnowledgePort, type SmartThreadMessage, type SmartTurnInput, type SmartTurnPorts, type SmartTurnResult } from "./smart-agent";
+import { runSmartTurn, SAV_SMART_THREAD_MESSAGES, type SmartKnowledgePort, type SmartThreadMessage, type SmartTurnInput, type SmartTurnPorts, type SmartTurnResult } from "./smart-agent";
 import { SAV_SMART_ATTACHMENT_TRACE_CODES, smartAttachmentInventory, smartCaseAttachments, type SmartFilesBudget } from "./smart-attachments";
 import type { SmartSource } from "./smart-checks";
 import type { SmartFact, SmartTeamNote } from "./smart-contract";
@@ -86,27 +86,7 @@ export function smartCustomerReplied(events: readonly CaseEvent[]): boolean {
   return ours.length > 0 && events.some(event => event.direction === "customer_inbound" && ours.some(out => out.caseVersion < event.caseVersion));
 }
 
-/*
- * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): on a first contact (the customer has not answered us yet), the circuit's last resort when the validator still
- * refuses the brain's draft for a quality reason: the fixed diagnostic question, one per open request, without the capture line when a readable image was
- * received. Null when it would drop something: a reply already received, a sensitive case or request, a sensitive or blocked part to transfer, a
- * commercial part to forward, or more than five open requests. The validator checks it like any proposal.
- */
-export function smartFirstContactQuestion(input: Readonly<{ snapshot: CaseSnapshot; events: readonly CaseEvent[]; customerContext?: CaseCustomerContext; refused: unknown }>): CaseDecisionProposal | null {
-  const { snapshot, events } = input, open = openRequests(snapshot);
-  if (smartCustomerReplied(events) || snapshot.owner !== "agent" || snapshot.sensitivity !== "none" || !open.length || open.length > 5) return null;
-  if (snapshot.body.openRequests.some(row => isSensitiveCaseFamily(row.family))) return null;
-  const refused = typeof input.refused === "object" && input.refused !== null ? input.refused as { commercialPart?: unknown; smartAutonomy?: { transfer?: unknown } } : null;
-  if (refused?.commercialPart || refused?.smartAutonomy?.transfer) return null;
-  const captureShown = input.customerContext?.attachments?.files.some(file => file.kind === "image" && file.part !== null) ?? false;
-  const text = smartSafeQuestionFallback(captureShown);
-  return {
-    caseVersion: snapshot.version, smartAutonomy: { revision: "sav-smart-autonomy.v2" },
-    understanding: { requests: open.map(row => ({ id: row.id, summary: cut(caseRequestSearchText(row) || "Demande du client", 600) || "Demande du client", family: row.family, status: "open" as const })), newFacts: [] },
-    reply: { text, citations: [], impossibilityClaims: [], accountAdvice: "none" },
-    nextAction: { kind: "ask", questions: open.map(row => ({ text: cut(text, 600), requestId: row.id, reducesUncertainty: "Préciser la situation du client avant de répondre.", seeks: [{ kind: "other" as const }] })) },
-  };
-}
+
 
 /** `SmartTurnInput` from the circuit's request: the latest customer mail, the thread before it, the memory derived from the case. Null: no mail to read. */
 export function smartTurnInputFromCase(request: CaseInvestigationModelRequest, options: Readonly<{ answeredByLaterMail?: boolean; autonomy?: boolean }> = {}): SmartTurnInput | null {
@@ -204,6 +184,8 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const open = openRequests(request.snapshot), decision = result.decision;
   const autonomy = closureOptions?.autonomy === true;
   const autonomyStamp = autonomy ? { smartAutonomy: { revision: "sav-smart-autonomy.v2" as const,
+    ...(result.corrected ? { rewritten: true as const } : {}),
+    ...(result.reasons.includes("refused_after_correction") ? { silentHandoff: true as const } : {}),
     ...(result.reasons.includes("understand:no_need") ? { noNeed: true as const } : {}) } } : {};
   const handoff = (reason: Extract<CaseDecisionProposal["nextAction"], { kind: "handoff" }>["reason"], note = result.teamNote) =>
     ({ ...smartHandoffProposal(request, { reason, note, noteText: result.teamNoteText, cited: result.sources }), ...autonomyStamp,
@@ -227,7 +209,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
     };
   }
   if (result.outcome === "team_sensitive") return handoff("sensitive_request");
-  const noteReason = (result.teamNote?.raison && HANDOFF_REASON[result.teamNote.raison]) || "diagnosis_out_of_tools";
+  const noteReason = result.reasons.includes("refused_after_correction") ? "repeated_failure" : (result.teamNote?.raison && HANDOFF_REASON[result.teamNote.raison]) || "diagnosis_out_of_tools";
   if (result.outcome !== "reply" && result.outcome !== "ask") return handoff(noteReason);
   const text = decision?.reply?.trim();
   // PR #339 review: a thank-you or a confirmation without request (the brain's courtesy reply, `understand:no_need`) still goes to the team in production (the
@@ -469,7 +451,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const handoffUnreadInput = async (cause: SmartUnreadCause, turn: SmartTurnResult | null = null) => {
       const output: CaseDecisionProposal = {
         ...smartHandoffProposal(request, { reason: "evidence_inaccessible", note: null, noteText: smartUnreadNote(cause) }),
-        smartAutonomy: { revision: "sav-smart-autonomy.v2" },
+        smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true },
       };
       await recordSmartTrace(deps.trace, () => buildSmartCaseTrace({ request, result: turn, proposal: output, searches, at: deps.now(),
         unread: "chars" in cause ? `${cause.code}:${cause.chars}` : "count" in cause ? `${cause.code}:${cause.count}` : cause.code }));
@@ -509,7 +491,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       ? smartLiveKnowledge({ circuit, circuitCards: request.knowledge, search: noRepeat ? smartLiveSearchWithGuidance(deps.liveSearch(request)) : deps.liveSearch(request) }) : null;
     const knowledge = live?.port ?? circuit;
     const result = await runSmartTurn({ ...input, ...(unansweredEarlier.length ? { unansweredEarlier } : {}) }, {
-      model: smartModelWithFeedback(deps.model, request.feedback), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
+      rewriteAlreadyUsed: autonomy && request.feedback.length > 0, model: smartModelWithFeedback(deps.model, request.feedback), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
       today: deps.now().toISOString().slice(0, 10), recordOwn: true, ...(deps.academy ? { academy: deps.academy } : {}), ...(deps.maxExchanges ? { maxExchanges: deps.maxExchanges } : {}),
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
       ...(smartCommercialForwardOn(deps.env()) ? { commercialForward: true } : {}),

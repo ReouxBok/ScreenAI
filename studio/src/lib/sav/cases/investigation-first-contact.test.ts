@@ -6,15 +6,6 @@ import {
 } from "./case-types";
 import { caseDecisionRefusalQualityOnly, caseDecisionRefusalSafety, caseDecisionRefusalKinds } from "./decision-recovery";
 import { runCaseInvestigation, type CaseInvestigationModelResult, type CaseInvestigationPorts, type CaseInvestigationProgress, type CaseInvestigationRecord } from "./investigation-runner";
-import { smartFirstContactQuestion } from "./smart/smart-case-provider";
-import { smartSafeQuestionFallback } from "./smart/smart-agent";
-import { smartInvestigateFirstOn } from "./smart/smart-switch";
-
-/*
- * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`), SYNTHETIC only: on a first contact, a draft the circuit's validator keeps refusing for a QUALITY reason does not
- * go to the team: the fixed diagnostic question is decided instead, if the validator accepts it. A safety refusal, a customer who already answered us, or
- * the switch off: today's hand-over, unchanged. Fake ports, scripted proposals, no model, no network, no customer data.
- */
 
 const NOW = new Date("2026-11-30T10:00:00Z");
 const card: SavRetrievalCandidate = { id: "fiche-fictive", contentVersionId: "v1", title: "Fiche fictive", content: "Procédure fictive.", source: "fixture",
@@ -45,8 +36,7 @@ const askingSecret = (version = 2) => ({ caseVersion: version, understanding: un
   reply: { text: "Bonjour,\n\nPouvez-vous nous envoyer votre mot de passe ?", citations: [], impossibilityClaims: [], accountAdvice: "none" },
   nextAction: { kind: "ask", questions: [{ text: "Pouvez-vous nous envoyer votre mot de passe ?", requestId: "r1", reducesUncertainty: "x", seeks: [{ kind: "credential" }] }] } });
 
-function run(options: { ids: string[]; events?: CaseEvent[]; outputs: unknown[]; investigateFirst: boolean; port?: boolean }) {
-  const env: Record<string, string> = options.investigateFirst ? { SAV_V2_SMART_INVESTIGATE_FIRST: "on" } : {};
+function run(options: { ids: string[]; events?: CaseEvent[]; outputs: unknown[]; prior?: CaseInvestigationProgress }) {
   const snapshot = snapshotOf(options.ids, Math.max(2, ...(options.events ?? FIRST).map(row => row.caseVersion + 1)));
   const events = options.events ?? FIRST;
   const answers: CaseInvestigationModelResult[] = options.outputs.map(output => ({ status: "ok", output }));
@@ -64,15 +54,13 @@ function run(options: { ids: string[]; events?: CaseEvent[]; outputs: unknown[];
     customerTexts: async () => Object.fromEntries(events.filter(row => row.direction === "customer_inbound").map(row => [`email:${row.sourceRef.id}`, "Bonjour, ça ne marche pas."])),
     revisions: async () => ({ rules: "rules", playbookId: "playbook", model: "synthetic-model", prompt: "prompt" }),
     callModel: async () => { calls += 1; return answers.shift() ?? { status: "failed", uncertain: false }; },
-    progress: { load: async (caseId, key) => structuredClone(progress.get(`${caseId}:${key}`) ?? null), save: async (caseId, key, value) => { progress.set(`${caseId}:${key}`, structuredClone(value)); } },
+    progress: { load: async (caseId, key) => structuredClone(progress.get(`${caseId}:${key}`) ?? options.prior ?? null), save: async (caseId, key, value) => { progress.set(`${caseId}:${key}`, structuredClone(value)); } },
     record: async record => { records.push(record); },
     now: () => NOW,
     readTicketOwner: async () => "v2",
     accessScope: async () => null,
     smartSupport: () => true,
     smartAutonomy: () => true,
-    // The production wiring (`investigation-v2-factory.ts`): the switch read at each run, null when off.
-    ...(options.port === false ? {} : { smartFirstContactQuestion: question => smartInvestigateFirstOn(env) ? smartFirstContactQuestion(question) : null }),
   };
   return { go: () => runCaseInvestigation("case-fictif", "observe", ports), records, calls: () => calls };
 }
@@ -93,56 +81,40 @@ describe("30/11 SAV_V2_SMART_INVESTIGATE_FIRST: validator refusals classed safet
   });
 });
 
-describe("30/11 SAV_V2_SMART_INVESTIGATE_FIRST: a first contact never ends with the team for a quality refusal", () => {
-  it("the brain's safe question refused by the validator on a first contact: the fixed question is decided, no team", async () => {
-    const fixture = run({ ids: ["r1", "r2"], outputs: [safeQuestionLeavingOneOut(), safeQuestionLeavingOneOut(), safeQuestionLeavingOneOut()], investigateFirst: true });
-    expect(await fixture.go()).toMatchObject({ status: "recorded", outcome: "accepted", refusal: null });
-    const [record] = fixture.records;
-    expect(record.refusalHandoff).toBeUndefined();
-    expect(record.flags).toMatchObject({ firstContactQuestion: true, sameRefusalRepeated: true });
-    expect(record.validation.outcome).toBe("accepted");
-    const decision = record.validation.outcome === "accepted" ? record.validation.decision : null;
-    expect(decision?.nextAction).toMatchObject({ kind: "ask", questions: [{ requestId: "r1" }, { requestId: "r2" }] });
-    expect(decision?.reply?.text).toBe(smartSafeQuestionFallback(false));
-    expect(record.attempts.filter(row => row.result === "validated").map(row => row.result === "validated" && row.codes)).toEqual([["proposal_request_uncovered"], ["proposal_request_uncovered"]]);
+describe("SAV-212 — refus du validateur", () => {
+  it("après une réécriture du cerveau le premier refus du validateur transmet le dossier", async () => {
+    const proposal = { ...safeQuestionLeavingOneOut(), smartAutonomy: { ...STAMP.smartAutonomy, rewritten: true } };
+    const fixture = run({ ids: ["r1", "r2"], outputs: [proposal] });
+    expect(await fixture.go()).toMatchObject({ status: "recorded", outcome: "needs_review" });
+    expect(fixture.calls()).toBe(1);
+    expect(fixture.records[0].refusalHandoff).toEqual({ reason: "decision_refused", refusals: 2, codes: ["proposal_request_uncovered"] });
+  });
+  it("ancien stock : un premier refus persisté ne laisse qu'une correction au réveil", async () => {
+    const draft = safeQuestionLeavingOneOut();
+    const fixture = run({ ids: ["r1", "r2"], outputs: [draft], prior: {
+      modelCalls: 1, attempts: [{ call: 1, result: "validated", outcome: "needs_review", kinds: ["missing_information"], codes: ["proposal_request_uncovered"] }],
+      waiting: null, proposal: { output: draft, proposedOn: 2 }, last: null, closure: null, recordedOn: null,
+    } });
+    expect(await fixture.go()).toMatchObject({ status: "recorded", outcome: "needs_review" });
+    expect(fixture.calls()).toBe(1);
+    expect(fixture.records[0].refusalHandoff?.refusals).toBe(2);
+  });
+  it("deux refus sur le premier contact rendent le dossier avec le motif exact", async () => {
+    const fixture = run({ ids: ["r1", "r2"], outputs: [safeQuestionLeavingOneOut(), safeQuestionLeavingOneOut()] });
+    expect(await fixture.go()).toMatchObject({ status: "recorded", outcome: "needs_review" });
+    expect(fixture.records[0].refusalHandoff).toEqual({ reason: "decision_refused", refusals: 2, codes: ["proposal_request_uncovered"] });
     expect(fixture.calls()).toBe(2);
   });
-  it("switch off: exactly today's ending, refused twice → the team", async () => {
-    for (const port of [true, false]) {
-      const fixture = run({ ids: ["r1", "r2"], outputs: [safeQuestionLeavingOneOut(), safeQuestionLeavingOneOut()], investigateFirst: false, port });
-      expect(await fixture.go()).toMatchObject({ status: "recorded", outcome: "needs_review" });
-      expect(fixture.records[0].refusalHandoff).toEqual({ reason: "decision_refused", refusals: 2, codes: ["proposal_request_uncovered"] });
-      expect(fixture.records[0].flags).toEqual({ sensitiveFoundByModel: false, learningExcluded: false, sameRefusalRepeated: true });
-    }
-  });
   it("a safety refusal on a first contact still goes to the team", async () => {
-    const fixture = run({ ids: ["r1"], outputs: [askingSecret(), askingSecret()], investigateFirst: true });
+    const fixture = run({ ids: ["r1"], outputs: [askingSecret(), askingSecret()] });
     expect(await fixture.go()).toMatchObject({ status: "recorded", outcome: "needs_review" });
     expect(fixture.records[0].refusalHandoff).toMatchObject({ reason: "decision_refused", codes: expect.arrayContaining(["credential_requested"]) });
     expect(fixture.records[0].flags.firstContactQuestion).toBeUndefined();
   });
   it("after the customer answered us once, a quality refusal keeps today's hand-over", async () => {
     const events = [event("m1", 1, "customer_inbound"), event("o1", 2, "agent_outbound"), event("m2", 3, "customer_inbound")];
-    const fixture = run({ ids: ["r1", "r2"], events, outputs: [safeQuestionLeavingOneOut(4), safeQuestionLeavingOneOut(4)], investigateFirst: true });
+    const fixture = run({ ids: ["r1", "r2"], events, outputs: [safeQuestionLeavingOneOut(4), safeQuestionLeavingOneOut(4)] });
     expect(await fixture.go()).toMatchObject({ status: "recorded", outcome: "needs_review" });
     expect(fixture.records[0].refusalHandoff).toMatchObject({ reason: "decision_refused", refusals: 2 });
-  });
-});
-
-describe("30/11 smartFirstContactQuestion: the fixed question, or null when it would drop something", () => {
-  const base = { snapshot: snapshotOf(["r1"]), events: FIRST, refused: null };
-  it("one question per open request; no capture line when a readable image was received", () => {
-    expect(smartFirstContactQuestion(base)).toMatchObject({ ...STAMP, reply: { text: smartSafeQuestionFallback(false) }, nextAction: { kind: "ask", questions: [{ requestId: "r1", seeks: [{ kind: "other" }] }] } });
-    const image = { files: [{ id: "pj1", message: "latest", name: "capture.png", nameInstructionLike: false, type: "image/png", sizeKb: 180, kind: "image", part: 0, notAttached: null, v1Reading: null }], filesOmitted: 0, missing: [] };
-    const customerContext = { attachments: image } as unknown as NonNullable<Parameters<typeof smartFirstContactQuestion>[0]["customerContext"]>;
-    expect(smartFirstContactQuestion({ ...base, customerContext })?.reply?.text).toBe(smartSafeQuestionFallback(true));
-    expect(smartSafeQuestionFallback(true)).not.toContain("capture");
-  });
-  it("null: a reply already received, a sensitive case, a commercial or transfer part, more than five requests", () => {
-    expect(smartFirstContactQuestion({ ...base, events: [...FIRST, event("o1", 2, "agent_outbound"), event("m2", 3, "customer_inbound")] })).toBeNull();
-    expect(smartFirstContactQuestion({ ...base, snapshot: { ...base.snapshot, sensitivity: "finance" } as CaseSnapshot })).toBeNull();
-    expect(smartFirstContactQuestion({ ...base, refused: { commercialPart: { asks: ["Tarifs ?"] } } })).toBeNull();
-    expect(smartFirstContactQuestion({ ...base, refused: { smartAutonomy: { revision: "sav-smart-autonomy.v2", transfer: { parts: [], note: "x" } } } })).toBeNull();
-    expect(smartFirstContactQuestion({ ...base, snapshot: snapshotOf(["r1", "r2", "r3", "r4", "r5", "r6"]) })).toBeNull();
   });
 });
