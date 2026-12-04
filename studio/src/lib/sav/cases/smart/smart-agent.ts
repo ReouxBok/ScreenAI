@@ -592,11 +592,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   }
   corrected = true;
   const fixed = await call("correct", filesNoted(correctPrompt, SAV_SMART_FILES_FACTS_NOTE), { ...textOnly(lastPayload), ...filesSummary(), tools: [], lastStep: true, previousDecision: decision, problems }, 0.3);
+  const invalidCorrection = () => silentRefusal(["correction illisible"], ["correct:output_invalid", "refused_once"]);
+  if (autonomy && fixed.status === "failed" && fixed.problem.startsWith("output_json_invalid")) return invalidCorrection();
   if (fixed.status === "failed" && fixed.problem !== "deadline" && firstTurn) return end("failed", [...reasons, `correct:${fixed.problem}`, "refused_once"]);
   if (fixed.status === "failed") return fixed.problem === "deadline" ? end("interrupted", [...reasons, "correct:deadline"]) : handoff([...reasons, `correct:${fixed.problem}`, "refused_once"], "panne");
   const output = smartUnwrapOutput(fixed.output) as { decision?: unknown } | null;
   const parsedFix = parseSmartOutput(decisionSchema, output && typeof output === "object" && "decision" in output ? output.decision : output);
-  if (!parsedFix.ok) return handoff([...reasons, "correct:output_invalid", "refused_once"], "panne");
+  if (!parsedFix.ok) return autonomy ? invalidCorrection() : handoff([...reasons, "correct:output_invalid", "refused_once"], "panne");
   decision = gate.mustHandOff && parsedFix.value.outcome !== "handoff" ? forceHandoff(parsedFix.value, "trop_d_echanges") : bind(parsedFix.value);
   const second = await review(decision, "reverify");
   if (refused(second)) await remember(second, decision, 2, "equipe");

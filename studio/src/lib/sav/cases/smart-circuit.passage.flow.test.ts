@@ -2164,6 +2164,31 @@ describe("SAV-212 matrice des effets", () => {
     return { mail, report, plan, settings, transport, effects, send, storeHistoricalEffect, replies, calls: counts.brain, snapshot };
   }
 
+  it("transfère sans avis après une correction au format inutilisable", async () => {
+    const result = await turn(1, SHEET_TEXT, { ...SCRIPT,
+      verify: [{ output: { verdict: "non_conforme", problems: [{ code: "need_forgotten", sentence: SHEET_REPLY }] } }, { output: SMART_CONFORME }],
+      correct: [{ output: "sortie hors contrat" }, { output: { reply: "Une personne de notre équipe reprend votre demande." } }],
+    });
+    expect(result.transport).toEqual([]);
+    expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
+    expect(result.snapshot?.owner).toBe("human");
+    const received = await teamReceives(result.mail.caseId);
+    expect(received.noteTexts.join(" ")).toContain("correction illisible");
+  });
+
+  it("rend le dossier à l’équipe après le verdict thanks_for_transfer", async () => {
+    const text = "Merci pour le transfert.";
+    const script = courtesyScript(text);
+    script.verify = payload => {
+      const { closure } = payload as { closure: { requestId: string }[] };
+      return { output: { verdicts: closure.map(({ requestId }) => ({ requestId, verdict: "thanks_for_transfer" })) } };
+    };
+    const result = await turn(1, text, script);
+    expect(result.transport).toEqual([]);
+    expect(result.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    expect((await listCaseTimers(result.mail.caseId)).filter(timer => timer.state === "scheduled")).toEqual([]);
+  });
+
   it("deux demandes de capture déjà admise : aucun envoi, un Slack et une note de transfert", async () => {
     const reply = "Pouvez-vous nous envoyer une capture du problème ?";
     const draft = smartGoodDecision({ outcome: "ask", reply, facts: [], memory: { question: reply }, coverage: [{ needId: "n1", status: "asked" }] });
