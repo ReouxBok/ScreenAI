@@ -44,7 +44,9 @@ const confirmed = async () => (await f.db.select().from(savIntakeExecutions).whe
 const allPosts = () => p.calls.filter(c => c.method !== "GET" && !c.path.endsWith("/search")).length;
 const markers = async () => (await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.kind, "dispatched"))).length;
 const executionState = async (id: string) => (await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, id)))[0].state;
-type Batch = { selected: number; claimed: number; dispatched: number; confirmed: number; verifications: number; stop: string };
+type Batch = { selected: number; claimed: number; sent: number; confirmed: number; verifications: number; stop: string };
+const gmailSends = () => p.calls.filter(c => c.path === "gmail/messages/send").length;
+const effectMarkers = async (executionId: string) => (await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.executionId, executionId))).filter(j => j.kind === "dispatched").length;
 /** Lets time pass for the executor's own clock (Date.now) without waiting: `skew.ms` is added from now on. */
 const skew = { ms: 0 };
 function skewClock() { const realNow = Date.now.bind(Date); skew.ms = 0; vi.spyOn(Date, "now").mockImplementation(() => realNow() + skew.ms); }
@@ -131,10 +133,10 @@ it("a stock of 50 dossiers drops by up to 5 per pass, each with exactly one tick
     expect(first).toMatchObject({ state: "confirmed", batch: { selected: SAV_INTAKE_EXECUTION_BATCH.maxExecutions, claimed: 5, verifications: 0, stop: "bound" } });
     expect(await confirmed()).toBe(5);
     expect(ticketPosts()).toBe(5);
-    // Exact counts: provider calls started by this pass (one marker each) and effects confirmed, read back from the database.
+    // Exact counts: provider calls of this pass that answered (one marker each) and effects it confirmed, checked against the database.
     const done = await f.db.select().from(savIntakeEffects);
-    expect(first.batch.dispatched).toBe(await markers());
-    expect(first.batch.dispatched).toBe(done.filter(e => e.dispatchedAt).length);
+    expect(first.batch.sent).toBe(await markers());
+    expect(first.batch.sent).toBe(done.filter(e => e.dispatchedAt).length);
     expect(first.batch.confirmed).toBe(done.filter(e => e.state === "confirmed").length);
     expect(first.batch.confirmed).toBeGreaterThanOrEqual(5);
     let left = 45, passes = 1;
@@ -153,7 +155,7 @@ it("a stock of 50 dossiers drops by up to 5 per pass, each with exactly one tick
     const creations = effects.filter(e => e.kind === "ticket_create");
     expect(new Set(creations.map(e => e.executionId)).size).toBe(50);
     expect(creations.every(e => e.state === "confirmed")).toBe(true);
-    expect(await run()).toMatchObject({ skipped: "no_execution", batch: { selected: 0, claimed: 0, dispatched: 0, confirmed: 0, verifications: 0, stop: "empty" } });
+    expect(await run()).toMatchObject({ skipped: "no_execution", batch: { selected: 0, claimed: 0, sent: 0, confirmed: 0, verifications: 0, stop: "empty" } });
 }, 120000);
 
 it("two passes in parallel on the same stock: every execution claimed once, one ticket per dossier", async () => {
@@ -161,8 +163,13 @@ it("two passes in parallel on the same stock: every execution claimed once, one 
     const results = await Promise.all([run(), run()]) as { batch: Batch }[];
     // Each pass may have picked an execution the other one held: the lease refuses it, nothing is sent twice.
     expect(results.every(r => r.batch.selected <= 5)).toBe(true);
-    while (await confirmed() < 8) await run();
+    while (await confirmed() < 8) results.push(await run() as { batch: Batch });
     expect(ticketPosts()).toBe(8);
+    // Review 04/12: each pass counts only its own calls, so the counters of concurrent passes add up exactly (audit T+10/T+60).
+    const effects = await f.db.select().from(savIntakeEffects);
+    expect(results.reduce((n, r) => n + r.batch.sent, 0)).toBe(await markers());
+    expect(results.reduce((n, r) => n + r.batch.sent, 0)).toBe(effects.filter(e => e.dispatchedAt).length);
+    expect(results.reduce((n, r) => n + r.batch.confirmed, 0)).toBe(effects.filter(e => e.state === "confirmed").length);
     const tickets = (await f.db.select().from(savIntakeExecutions)).map(r => r.ticketId);
     expect(new Set(tickets).size).toBe(8);
 }, 120000);
@@ -213,12 +220,13 @@ it("review 03/12: slow 2nd recovery, a send near the deadline is not started (0 
         return verify(...args);
     } };
     expect(55_000 - 40_000).toBeLessThan(SAV_INTAKE_EFFECT_START_MARGIN_MS);
-    const posts = allPosts(), marked = await markers();
+    const tickets = ticketPosts();
     const short = await run() as { state: string; reason: string; executionId: string; batch: Batch };
     expect(short).toMatchObject({ state: "waiting", reason: "SAV_INTAKE_EXECUTION_EFFECT_MARGIN", executionId: rows[2].id });
-    expect(short.batch).toMatchObject({ selected: 1, claimed: 1, dispatched: 0, confirmed: 0, verifications: 2, stop: "deadline" });
-    expect(await markers()).toBe(marked);
-    expect(allPosts()).toBe(posts);
+    expect(short.batch).toMatchObject({ verifications: 2 });
+    // The deferred dossier: no marker and no creation. (The batch went on with the two others, which have their own 55 s.)
+    expect(await effectMarkers(rows[2].id)).toBe(0);
+    expect(ticketPosts()).toBe(tickets);
     const planned = (await getExecutionEffects(rows[2].id)).find(e => e.kind === "ticket_create")!;
     expect(planned).toMatchObject({ state: "planned", dispatchedAt: null, dispatchToken: null });
     // Next pass (5 min later): the same planned creation is sent once.
@@ -299,8 +307,86 @@ it("a pause seen by the batch stops it: nothing more is claimed or sent", async 
     const result = await run() as { batch: Batch };
     // Exact counts: two dossiers selected, the second refused by the pause before its claim; one provider call made and confirmed,
     // the next action of the first dossier withdrawn by the pause after its marker (its marker is gone).
-    expect(result.batch).toMatchObject({ selected: 2, claimed: 1, dispatched: 1, confirmed: 1, stop: "paused" });
+    expect(result.batch).toMatchObject({ selected: 2, claimed: 1, sent: 1, confirmed: 1, stop: "paused" });
     expect(ticketPosts()).toBe(1);
+}, 120000);
+
+it("review 04/12: a dossier deferred for lack of time does not stop the batch; the next one, with its own 55 s in the window, is executed", async () => {
+    const rows = await stock(2);
+    skewClock();
+    // The first dossier spends 40 s before its first marker: 15 s left of its 55 s, it waits. The window (150 s) still holds 55 s for the next.
+    const history = options.adapters.prepareTicketHistory!;
+    let calls = 0;
+    options.adapters = { ...options.adapters, prepareTicketHistory: async (...args) => { if (++calls === 1) skew.ms += 40_000; return history(...args); } };
+    const result = await run() as { state: string; reason: string; batch: Batch };
+    expect(result).toMatchObject({ state: "waiting", reason: "SAV_INTAKE_EXECUTION_EFFECT_MARGIN" });
+    expect(result.batch).toMatchObject({ selected: 2, claimed: 2, stop: "empty" });
+    expect(await effectMarkers(rows[0].id)).toBe(0);
+    expect(await executionState(rows[1].id)).toBe("confirmed");
+    expect(ticketPosts()).toBe(1);
+}, 120000);
+
+it("review 04/12, identity_send: too little time → 0 marker and 0 Gmail POST, then exactly 1 POST on resumption", async () => {
+    const row = await dossier(0);
+    skewClock();
+    // The Gmail permission read just before the send takes 40 s: 15 s left, less than the provider bound.
+    const permissions = options.adapters.gmailPermissions!;
+    options.adapters = { ...options.adapters, gmailPermissions: async (...args) => { if (!skew.ms) skew.ms = 40_000; return permissions(...args); } };
+    const short = await run() as { state: string; reason: string };
+    expect(short).toMatchObject({ state: "waiting", reason: "SAV_INTAKE_EXECUTION_EFFECT_MARGIN" });
+    expect(await effectMarkers(row.id)).toBe(0);
+    expect(gmailSends()).toBe(0);
+    expect((await getExecutionEffects(row.id)).find(e => e.kind === "identity_send")).toMatchObject({ state: "planned", dispatchedAt: null });
+    skew.ms = 0;
+    options.adapters = { ...options.adapters, gmailPermissions: permissions };
+    await f.db.update(savIntakeExecutions).set({ updatedAt: new Date(Date.now() - 120_000) }).where(eq(savIntakeExecutions.id, row.id));
+    await run();
+    expect(gmailSends()).toBe(1);
+    expect((await getExecutionEffects(row.id)).find(e => e.kind === "identity_send")!.state).toBe("confirmed");
+    expect(await effectMarkers(row.id)).toBe(1);
+}, 120000);
+
+it("review 04/12, identity_send: enough time → marker, then the pass signal expires during the Gmail POST; the send completes once and is confirmed", async () => {
+    const row = await dossier(0);
+    // Every AbortSignal.timeout is recorded; the simulated POST makes every timer longer than the provider bound (the pass's 55 s) expire,
+    // then behaves like fetch: an aborted signal fails the request before Gmail accepts anything.
+    const timers: { delay: number; controller: AbortController }[] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(delay => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), delay).unref?.();
+        timers.push({ delay, controller });
+        return controller.signal;
+    });
+    const dispatch = options.adapters.dispatch;
+    let passExpired = 0;
+    options.adapters = { ...options.adapters, dispatch: async (intent, signal) => {
+        if (intent.kind === "identity_send") {
+            for (const t of timers) if (t.delay > SAV_INTAKE_EFFECT_START_MARGIN_MS && !t.controller.signal.aborted) { t.controller.abort(new DOMException("timeout", "TimeoutError")); passExpired++; }
+            if (signal.aborted) throw new DOMException("aborted", "AbortError");
+        }
+        return dispatch(intent, signal);
+    } };
+    const result = await run() as { state: string; batch: Batch };
+    expect(passExpired).toBeGreaterThan(0);
+    expect(gmailSends()).toBe(1);
+    expect(await effectMarkers(row.id)).toBe(1);
+    expect((await getExecutionEffects(row.id)).find(e => e.kind === "identity_send")!.state).toBe("confirmed");
+    expect(result.batch).toMatchObject({ selected: 1, claimed: 1, sent: 1 });
+}, 120000);
+
+it("review 04/12: the pass deadline reached between the marker and the provider call → back to planned (nothing left), sent once later", async () => {
+    const row = await dossier(0);
+    const pass = new AbortController();
+    const short = await executeIntakePass(row.id, { ...options, signal: pass.signal, deadlineMs: Date.now() + 55_000 }, { afterMarker: async () => { pass.abort(); } });
+    expect(short).toMatchObject({ state: "waiting" });
+    expect(gmailSends() + ticketPosts()).toBe(0);
+    const journal = (await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.executionId, row.id))).map(j => j.kind);
+    expect(journal).toContain("dispatch_withdrawn");
+    expect((await getExecutionEffects(row.id)).every(e => e.state === "planned" && e.dispatchedAt === null)).toBe(true);
+    await f.db.update(savIntakeExecutions).set({ updatedAt: new Date(Date.now() - 120_000) }).where(eq(savIntakeExecutions.id, row.id));
+    await run();
+    expect(gmailSends()).toBe(1);
+    expect(await executionState(row.id)).not.toBe("uncertain");
 }, 120000);
 
 it("old stock -> new code: executions left pending, waiting, running with an expired lease or uncertain by the previous code are resumed, never refused", async () => {
