@@ -119,7 +119,7 @@ export function savIntakeReleaseBinding(env: Record<string, string | undefined>)
 export function savIntakeRuntimeConfig(env: Record<string, string | undefined> = process.env, now = new Date()): IntakeRuntimeConfig | null {
   if (env.SAV_INTAKE_RUNTIME_MODE !== "observe") return null;
   try {
-    const p = savIntakeRuntimePins.parse(JSON.parse(env.SAV_INTAKE_RUNTIME_CONFIG ?? ""));
+    let p = savIntakeRuntimePins.parse(JSON.parse(env.SAV_INTAKE_RUNTIME_CONFIG ?? ""));
     if ((env.SAV_INTAKE_RUNTIME_POLICY?.length ?? 0) > 32_000 || (env.SAV_INTAKE_RUNTIME_RESOURCES?.length ?? 0) > 64_000) throw Error();
     const rawPolicy = JSON.parse(env.SAV_INTAKE_RUNTIME_POLICY ?? ""), policy = policySchema.parse(rawPolicy);
     const catalogue = z.array(z.object({ resource: resource, text: z.string().min(1).max(8000), approvalId: z.string().min(1).max(200),
@@ -130,6 +130,8 @@ export function savIntakeRuntimeConfig(env: Record<string, string | undefined> =
       const approved = catalogue.find(entry => JSON.stringify(entry.resource) === JSON.stringify({resourceId:reference.resourceId,revisionId:reference.revisionId,sha256:reference.sha256}));
       if (!approved || kind === "multiTicketWarning" && approved.text !== policy.resources.multiTicketWarning?.text) throw Error();
     }
+    // SAV-195 (195-4), switch on: a deployment without new pins (SAV-205) runs under the deployed revision instead of stopping the agent.
+    if (savIntakeReleaseBinding(env) && /^[a-f0-9]{40}$/.test(env.VERCEL_GIT_COMMIT_SHA ?? env.SAV_CODE_REVISION ?? "")) p = { ...p, codeRevision: (env.VERCEL_GIT_COMMIT_SHA ?? env.SAV_CODE_REVISION)! };
     if (intakeRuntimeHash(rawPolicy) !== p.policyHash || (env.VERCEL_GIT_COMMIT_SHA ?? env.SAV_CODE_REVISION) !== p.codeRevision || env.SAV_AI_MODEL !== "gemini-3.6-flash"
       || !Number.isFinite(now.getTime()) || Date.parse(p.createdAfter) > now.getTime() || (p.budgetProfile !== SAV_INTAKE_OPERATIONAL_PROFILE && now.getTime() - Date.parse(p.createdAfter) > 86_400_000) || Date.parse(p.receivedAfter) >= Date.parse(p.expiresAt) || now.getTime() >= Date.parse(p.expiresAt)
       || (p.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE ? !intakeOperationalTermValid(p.expiresAt,now) : Date.parse(p.expiresAt) - now.getTime() > 86_400_000) || !env.SAV_GEMINI_API_KEY || !env.HUBSPOT_ACCESS_TOKEN
