@@ -92,7 +92,7 @@ export async function readV2Cases(tx: V2ReadTx, raw: Input, untilExclusive = fal
       .orderBy(asc(savCases.createdAt), asc(savCases.id)).limit(input.limit + 1);
     if (!page.length) return { attendus, observedAt, statesFilterApplied: !!input.state, filteredOut: 0, rows: [], nextCursor: null };
     const ids = page.slice(0, input.limit).map(row => row.id);
-    const operational = unifiedCaseEntryOn() ? await readOperationalCases(tx, ids) : null;
+    const operational = unifiedCaseEntryOn() ? await readOperationalCases(tx, ids, Date.parse(observedAt)) : null;
     const idArray = `{${ids.join(",")}}`;
     // One batch per table, with at most 1000 history records per case plus an overflow sentinel.
     const historyLimit = 1000;

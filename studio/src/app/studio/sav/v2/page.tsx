@@ -68,6 +68,7 @@ export default async function SavV2PilotPage({ searchParams }: { searchParams: P
               <strong>Ticket {item.ticketId}</strong>
               <span>{ownerLabel(item.owner)} · {item.operational ? operationalLabels[item.operational.state] : phaseLabel(item.phase)}{item.operational?.paused ? " · en pause" : ""} · version {item.version}{item.admission?.inputNewer ? " · admission à réévaluer" : ""}{item.contractSupported ? "" : " · contrat non lisible par cette version"}</span>
               {item.operational?.reason ? <span>{operationalReasonLabels[item.operational.reason] ?? phaseLabel(item.operational.reason)}</span> : null}
+              {item.operational?.clock?.overdue ? <span>Une heure active sans progrès · {item.operational.clock.action ?? "Vérifier le dernier événement du dossier"}</span> : null}
               {item.sensitivity !== "none" ? <Badge tone="danger">Sensible : équipe</Badge> : null}
             </Link>
           </li>)}</ul>

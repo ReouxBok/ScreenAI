@@ -8,6 +8,7 @@ import { createSavTestDb } from "../../../../test/sav-db";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
 import { savCases, savCaseEvents, savCaseCalls, savCaseEffectExecutions, savIntakeEffects, savIntakeEffectJournal, savIntakeExecutionPolicies, savMailboxes, savMessages, savThreads, savSyncState, staffUsers } from "@/db/schema";
+import { readOperationalCases } from "./case-operational-state";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { emptyCaseBody, SAV_CASE_CONTRACT_REVISION } from "./case-types";
 import { markContinuationStop } from "./continuation-stop";
@@ -21,7 +22,7 @@ async function fixture(options: { id?: string; phase?: string; owner?: string; r
   const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: randomUUID(), customerEmail: "private@example.invalid" }).returning();
   const [message] = await f.db.insert(savMessages).values({ threadId: thread!.id, mailboxId, gmailMessageId: gmailId, direction: "inbound", fromEmail: "private@example.invalid", toEmails: [], subject: "PRIVATE_SUBJECT", bodyCiphertext: encryptSavPayload({ text: "PRIVATE_BODY" }), receivedAt: options.received ?? at }).returning();
   const [row] = await f.db.insert(savCases).values({ id: options.id, createdAt: options.createdAt, ticketId: String(++sequence), threadIds: [thread!.id], owner: options.owner ?? "agent", phase: options.phase ?? "queued", admissionTarget: "agent", contractRevision: SAV_CASE_CONTRACT_REVISION, payloadCiphertext: encryptSavPayload({ ...emptyCaseBody(), handoff: options.handoff ? { reason: options.handoff } : null }) }).returning();
-  await f.db.insert(savCaseEvents).values({ caseId: row!.id, kind: "inbound_confirmed", direction: "customer_inbound", dedupeKey: `inbound:${gmailId}`, caseVersion: 1, occurredAt: options.received ?? at, payloadCiphertext: encryptSavPayload({ sourceRef: { type: "email", id: gmailId }, detail: null }) });
+  await f.db.insert(savCaseEvents).values({ caseId: row!.id, kind: "inbound_confirmed", direction: "customer_inbound", dedupeKey: `inbound:${gmailId}`, caseVersion: 1, createdAt: options.createdAt, occurredAt: options.received ?? at, payloadCiphertext: encryptSavPayload({ sourceRef: { type: "email", id: gmailId }, detail: null }) });
   return { caseId: row!.id, threadId: thread!.id, messageId: message!.id };
 }
 async function effect(c: Awaited<ReturnType<typeof fixture>>, kind: string, status: string, when: Date | null = null, executionId?: string) {
@@ -350,4 +351,19 @@ it("projects separate question counts for MCP inventory without leaking their co
   const page = await run();
   expect(page.rows.find(row => row.caseId === c.caseId)?.questions).toEqual({ asked: 3, answered: 1, open: 2 });
   expect(JSON.stringify(page)).not.toContain("PRIVATE_QUESTION");
+});
+
+it("reads two historical pauses and the active deadline without a worker or a wake", async () => {
+  const c = await fixture({ createdAt: at });
+  const history = [[5, "running", "actions_paused"], [10, "actions_paused", "running"],
+    [20, "running", "fully_paused"], [25, "fully_paused", "running"]] as const;
+  try {
+    for (const [minute, previous, next] of history) await f.db.insert(dbSchema.auditLogs).values({
+      action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: "clock@example.invalid",
+      createdAt: new Date(at.getTime() + minute * 60_000), technicalMetadata: { previousLevel: previous, nextLevel: next },
+    });
+    const read = async (ms: number) => (await readOperationalCases(f.db as never, [c.caseId], at.getTime() + ms)).get(c.caseId);
+    expect(await read(70 * 60_000 - 1000)).toMatchObject({ state: "processing", clock: { activeMs: 3_599_000 } });
+    expect(await read(70 * 60_000)).toMatchObject({ state: "failed", reason: "no_progress", clock: { overdue: true } });
+  } finally { await f.db.delete(dbSchema.auditLogs).where(eq(dbSchema.auditLogs.actorEmail, "clock@example.invalid")); }
 });

@@ -1,3 +1,4 @@
+import { readCaseClocks } from "./case-active-clock";
 import { sql } from "drizzle-orm";
 import type { requireDb } from "@/db";
 import { decryptSavPayload } from "../crypto";
@@ -17,7 +18,7 @@ export const operationalReasonLabels: Record<string, string> = {
   technical_wait: "Nouvelle tentative attendue", deferred_budget: "Budget en attente", reconciling: "Effet en vérification",
   knowledge_missing: "Fiche manquante", decision_refused: "Décision refusée", no_progress: "Aucun progrès enregistré",
 };
-export type OperationalCase = { state: State; paused: boolean; reason: string | null };
+export type OperationalCase = { state: State; paused: boolean; reason: string | null; clock?: { activeMs: number | null; overdue: boolean; action: string | null } };
 const handoffReasons = new Set<string>([...SAV_CASE_ADMISSION_REASONS, "decision_refused", "technical_exhausted", "knowledge_missing",
   "knowledge_conflict", "evidence_inaccessible", "diagnosis_out_of_tools", "repeated_failure", "explicit_human_request", "sensitive_request"]);
 type Facts = { owner: string; phase: string; endedBy?: string; reason?: string; handoffConfirmed: boolean };
@@ -41,11 +42,11 @@ export function operationalCase(facts: Facts): OperationalCase {
   return result("processing", ["technical_wait", "deferred_budget", "reconciling"].includes(phase) ? phase : null);
 }
 
-type Reader = Pick<ReturnType<typeof requireDb>, "execute">;
+type Reader = Pick<ReturnType<typeof requireDb>, "execute" | "select">;
 type ProjectionRow = { id: string; phase: string; owner: string; payload: string; handoffConfirmed: boolean };
 /** Match the exact handoff generation used by the stage writer. An old receipt
  * or a queued execution from the current generation cannot confirm delivery. */
-export async function readOperationalCases(db: Reader, ids: string[]) {
+export async function readOperationalCases(db: Reader, ids: string[], now = Date.now()) {
   const result = new Map<string, OperationalCase>();
   if (!ids.length) return result;
   const query = await db.execute<ProjectionRow>(sql`
@@ -63,5 +64,6 @@ export async function readOperationalCases(db: Reader, ids: string[]) {
     const body = decryptSavPayload<{ handoff?: { reason?: string }; cycle?: { endedBy?: string } }>(row.payload);
     result.set(row.id, operationalCase({ ...row, reason: body.handoff?.reason, endedBy: body.cycle?.endedBy }));
   }
+  await readCaseClocks(db, ids, result, now);
   return result;
 }
