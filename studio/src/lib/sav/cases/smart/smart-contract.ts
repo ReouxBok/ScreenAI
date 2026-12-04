@@ -241,6 +241,7 @@ export const SAV_SMART_VERIFY_CODES = [
   "sensitive_commitment",
   // v21 (25/11): a guarantee, a permanence, a future statement or the answer the customer asked for, not carried by any cited excerpt (or deduced from a nearby one).
   "unsourced_claim", "texte_incomplet", "verdict_invalide", "jugement absent : announcedTransfers", "jugement absent : completeness", "jugement absent : providedInformation", "jugement absent : asksForProvidedInformation", "jugement absent : verdict", "jugement absent : problems",
+  "jugement invalide : verdict", "jugement invalide : problems", "jugement invalide : completeness", "jugement invalide : announcedTransfers", "jugement invalide : asksForProvidedInformation", "jugement invalide : providedInformation",
 ] as const;
 export type SmartVerifyCode = typeof SAV_SMART_VERIFY_CODES[number];
 /**
@@ -257,7 +258,7 @@ const verdictSchemaOf = <C extends readonly [string, ...string[]]>(codes: C) => 
   problems: z.preprocess(value => value === null ? undefined : Array.isArray(value) ? value.slice(0, 10) : value,
     z.array(z.object({ code: looseEnum(codes).catch("unlisted_claim"), sentence: clippedOr(600, "") })).max(10).default([])),
 }).superRefine((value, ctx) => {
-  if (value.verdict === "non_conforme" && !value.problems.length) ctx.addIssue({ code: "custom", message: "NON_CONFORME_WITHOUT_PROBLEM" });
+  if (value.verdict === "non_conforme" && !value.problems.length) ctx.addIssue({ code: "custom", path: ["problems"], message: "NON_CONFORME_WITHOUT_PROBLEM" });
 });
 export const smartVerdictSchema = verdictSchemaOf(SAV_SMART_VERIFY_CODES);
 export const smartCommercialVerdictSchema = verdictSchemaOf(SAV_SMART_COMMERCIAL_VERIFY_CODES);

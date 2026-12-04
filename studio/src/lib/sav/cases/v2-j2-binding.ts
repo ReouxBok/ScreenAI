@@ -87,7 +87,7 @@ export async function produceAutoJ2(timer: Pick<J2Timer,"id"|"caseId">, caseVers
   if (config.mode !== "on") return "j2_auto_off";
   const origin = await readJ2Origin(timer.caseId, j2TriggerEventId(timer.id), await deps.currentPolicyRevision(), new Date(), deps.env());
   if (!origin) return "reminder_origin_unproven";
-  if (!origin.controlVersion && smartAdmission((await readCase(timer.caseId))?.admission)) {
+  if (origin.purpose !== "question" && !origin.controlVersion && smartAdmission((await readCase(timer.caseId))?.admission)) {
     await requireDb().transaction(async tx => {
       await lockCaseForWrite(tx, timer.caseId);
       await finalizeSmartTransfer(tx, origin, { inputKey: origin.triggerEventId, decisionVersion: origin.caseVersion }, false, false, "jugement absent : completeness");

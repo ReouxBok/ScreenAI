@@ -269,6 +269,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const caseRequests = autonomy && ports.caseRequests ? { caseRequests: ports.caseRequests } : {};
 
   const end = (outcome: SmartTurnOutcome, reasons: readonly string[], extra: Readonly<{ sensitiveStop?: "net" | "understand"; replyWithFooter?: string | null; note?: SmartTeamNote | null; noteText?: string | null }> = {}): SmartTurnResult => {
+    if (autonomy && refusalsUsed > 0 && (outcome === "failed" || outcome === "interrupted")) {
+      const cause = reasons.at(-1) ?? outcome;
+      outcome = "handoff";
+      reasons = [...reasons, "refused_after_correction"];
+      extra = { note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }),
+        prochaineVerification: `Réécriture interrompue (${cause}).` } };
+    }
     // The memory: merged on every ending that read the mail (a failure or an interruption leaves it unchanged: the mail will be replayed).
     const merged = outcome === "failed" || outcome === "interrupted" ? { memory: memoryBefore, progressed: false }
       : smartMergeMemory({ memory: memoryBefore, reading, latestCustomerText, recordOwn: Boolean(ports.recordOwn) && outcome !== "team_sensitive",
@@ -296,17 +303,24 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }), prochaineVerification: reason },
     });
   function judgeFinalReply(output: unknown, text: string) {
-    const verdict = parseSmartOutput(smartVerdictSchemaFor({ ...promptSet, noRepeat: Boolean(noRepeat) }), output);
+    const schema = smartVerdictSchemaFor({ ...promptSet, noRepeat: Boolean(noRepeat) });
     const raw = smartUnwrapOutput(output);
     const fields = raw && typeof raw === "object" ? raw : {};
+    const parsed = schema.safeParse(raw);
+    const verdict = parsed.success ? { ok: true as const, value: parsed.data } : { ok: false as const };
     const problems: SmartVerdict["problems"] = [...(verdict.ok ? verdict.value.problems : [])];
     const problem = (code: SmartVerdict["problems"][number]["code"]) => problems.push({ code, sentence: text });
     if (!("verdict" in fields)) problem("jugement absent : verdict");
     if (!("problems" in fields)) problem("jugement absent : problems");
     if (!("completeness" in fields)) problem("jugement absent : completeness");
     else if (fields.completeness === "incomplete") problem("texte_incomplet");
-    if (!verdict.ok && !problems.length) problem("verdict_invalide");
-    return { verdict, problems, problem };
+    if (!parsed.success) {
+      const invalid = new Set(parsed.error.issues.map(issue => issue.path[0] ?? "problems"));
+      for (const field of ["verdict", "problems", "completeness", "announcedTransfers", "asksForProvidedInformation"] as const) {
+        if (field in fields && invalid.has(field)) problem(`jugement invalide : ${field}`);
+      }
+    }
+    return { verdict, problems, problem, fields };
   }
   const handoff = async (reasons: readonly string[], reason: SmartTeamNote["raison"]) => {
     const note = smartFallbackNote({ reason, reading, memory: memoryBefore, modelNote: decision?.teamNote ?? null });
@@ -373,7 +387,11 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     ? await call("understand", fileReadingPrompt, { customer: readingCustomer, ...filesView, ...inventoryView(true), ...alreadySent, ...caseRequests }, 0, true)
     : await call("understand", withInventory(withUnreadParts(understandPrompt)), { customer: readingCustomer, ...inventoryView(false), ...alreadySent, ...caseRequests }, 0);
   if (understood.status === "failed") return understood.problem === "deadline" ? end("interrupted", ["understand:deadline"]) : end("failed", [`understand:${understood.problem}`]);
+  const readingFields = smartUnwrapOutput(understood.output);
+  const hasReadingField = (key: string) => readingFields !== null && typeof readingFields === "object" && Object.hasOwn(readingFields, key);
   const parsedReading = parseSmartOutput(autonomy ? smartAutonomyReadingSchema : smartReadingSchema, understood.output);
+  if (!parsedReading.ok && autonomy && hasReadingField("transferThanks") && typeof (readingFields as Record<string, unknown>).transferThanks !== "boolean")
+    return rejectedWithoutReply("jugement invalide : transferThanks", hints);
   if (!parsedReading.ok) return end("failed", ["understand:output_invalid"]);
   const { closure, ...legacyReading } = parsedReading.value;
   reading = ports.smartClose && closure ? parsedReading.value : legacyReading;
@@ -411,7 +429,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   if (reading.upset) return handoff([...hints, "understand:upset"], "upset");
   if (!reading.needs.length && (!autonomy || customer.mail.trim())) {
     if (autonomy && reading.transferThanks) return end("wait", [...hints, "understand:no_need", "thanks_for_transfer"]);
-    if (autonomy && reading.transferThanks === undefined && !closure)
+    if (autonomy && reading.transferThanks === undefined)
       return rejectedWithoutReply("jugement absent : transferThanks", [...hints, "understand:no_need"]);
     const canClose = ports.smartClose && closure?.kind === "close" && hasCurrentQuote(closure.quote);
     return end(canClose ? "close" : "wait", [...hints, "understand:no_need"]);
@@ -497,6 +515,9 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       // from the decide passes (never above `SAV_SMART_MAX_MODEL_CALLS`, nor the shadow's or the bench's reservation). Not on the last pass.
       if (autonomy && decided.problem.startsWith("output_json_invalid")) {
         refusalsUsed++;
+        await ports.refused?.({ body: "", control: "cerveau", pass: refusalsUsed,
+          next: refusalsUsed >= 2 || pass === SAV_SMART_MAX_DECIDE_PASSES ? "equipe" : "reecriture",
+          problems: [{ code: decided.problem, sentence: "" }], sources: [] });
         if (refusalsUsed >= 2 || pass === SAV_SMART_MAX_DECIDE_PASSES) return rejectedWithoutReply(decided.problem, reasons);
         corrected = true;
         steps.push({ pass, kind: "decide", action: "invalid" });
@@ -520,6 +541,9 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       steps.push({ pass, kind: "decide", action: "invalid" });
       if (autonomy) {
         refusalsUsed++;
+        await ports.refused?.({ body: "", control: "cerveau", pass: refusalsUsed,
+          next: refusalsUsed >= 2 || pass === SAV_SMART_MAX_DECIDE_PASSES ? "equipe" : "reecriture",
+          problems: [{ code: "rédaction illisible", sentence: "" }], sources: [] });
         if (refusalsUsed >= 2 || pass === SAV_SMART_MAX_DECIDE_PASSES) return rejectedWithoutReply("rédaction illisible", reasons);
         corrected = true;
         continue;
@@ -585,22 +609,22 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       ...(reading!.instructionText ? { injectedInstruction: reading!.instructionText } : {}), ...(noRepeat ? { alreadySent: noRepeat.view } : {}),
     }, 0);
     if (read.status === "failed") return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
-    const { verdict, problems, problem } = judgeFinalReply(read.output, current.reply ?? "");
+    const { verdict, problems, problem, fields } = judgeFinalReply(read.output, current.reply ?? "");
     if (autonomy) {
       if (current.outcome !== "handoff") {
         const announced = verdict.ok ? verdict.value.announcedTransfers : undefined;
         const expected = new Set(current.coverage.filter(row => row.status === "handed" && !(ports.commercialForward && commercialIds.has(row.needId))).map(row => row.needId));
         for (const part of ports.requiredTeamParts ?? []) for (const id of part.requestIds) expected.add(id);
-        if (!announced) problem("jugement absent : announcedTransfers");
-        else {
+        if (!("announcedTransfers" in fields) || fields.announcedTransfers === undefined) problem("jugement absent : announcedTransfers");
+        else if (announced) {
           if (announced.some(id => !expected.has(id))) problem("promise");
           if ([...expected].some(id => !announced.includes(id))) problem("need_forgotten");
         }
       }
       if (understandFiles) {
-        if (!reading!.providedInformation) problem("jugement absent : providedInformation");
-        if (!verdict.ok || verdict.value.asksForProvidedInformation === undefined) problem("jugement absent : asksForProvidedInformation");
-        else if (verdict.value.asksForProvidedInformation && !problems.some(row => row.code === "question_repeated")) problem("question_repeated");
+        if (!reading!.providedInformation) problem(hasReadingField("providedInformation") ? "jugement invalide : providedInformation" : "jugement absent : providedInformation");
+        if (!("asksForProvidedInformation" in fields) || fields.asksForProvidedInformation === undefined) problem("jugement absent : asksForProvidedInformation");
+        else if (verdict.ok && verdict.value.asksForProvidedInformation && !problems.some(row => row.code === "question_repeated")) problem("question_repeated");
       }
       if (problems.length) return { codes: [...server.codes], factProblems: server.factProblems,
         verdict: { verdict: "non_conforme", problems }, failed: null };
@@ -625,8 +649,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     });
   };
   const remember = async (result: Awaited<ReturnType<typeof review>>, draft: SmartDecision, pass: number, next: SmartRefusal["next"]) => {
-    if (!ports.refused || draft.reply === null) return;
-    const common = { body: draft.reply, pass, next, sources: sources.map(({ cardId, version }) => ({ cardId, version })) };
+    if (!ports.refused) return;
+    const common = { body: draft.reply ?? "", pass, next, sources: sources.map(({ cardId, version }) => ({ cardId, version })) };
     if (result.codes.length) await ports.refused({ ...common, control: "cerveau", problems: result.codes.flatMap(code => {
       const indicated = result.factProblems.filter(row => row.code === code);
       return indicated.length ? indicated.map(({ sentence }) => ({ code, sentence })) : [{ code, sentence: "" }];

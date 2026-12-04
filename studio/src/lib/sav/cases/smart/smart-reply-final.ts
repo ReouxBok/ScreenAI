@@ -17,6 +17,7 @@ export async function smartReplyOrOriginProblem(db: Pick<CaseTx, "select">, payl
   if (payload.proposal.purpose !== "reminder") return finalTextProblem(payload);
   // J+2 uses a deterministic template. Only the original customer reply was model-reviewed.
   const origin = await confirmedReminderOrigin(db, payload.proposal);
+  if (origin?.proposal.purpose === "question" && origin.proposal.controlVersion === undefined) return null;
   return origin && finalTextProblem(origin);
 }
 

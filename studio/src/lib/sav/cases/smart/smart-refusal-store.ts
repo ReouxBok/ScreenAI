@@ -62,7 +62,9 @@ export async function archiveFinalRefusal(tx: CaseTx, proposal: RecordedReply, c
 }
 
 /** A repeated delivery of the same rejection has the same key and cannot extend retention. */
-export function storeSmartRefusal(refusal: SmartRefusal, now = new Date()) {
+export function storeSmartRefusal(refusal: SmartRefusal, now = new Date(), durable = false) {
+  // R2 consumes the refusal before the next model call. Wait for its durable row.
+  if (durable) return insertSmartRefusal(requireDb(), refusal, now);
   return withinArchiveDeadline(refusal.caseId, () => writeSmartRefusal(refusal, now));
 }
 

@@ -1,4 +1,5 @@
-import { storeSmartRefusal } from "./smart/smart-refusal-store";
+import { readSmartRefusals, storeSmartRefusal } from "./smart/smart-refusal-store";
+import { smartHandoffProposal } from "./smart/smart-case-provider";
 import { markSavCaseCallDispatched, releaseSavCaseCall, reserveSavCaseCall, settleSavCaseCall } from "./case-calls";
 import { caseBudgetedKnowledge, type CaseEmbeddingSpendPort, type CaseEmbeddingTransport, type CaseKnowledgeVectorSearch } from "./investigation-budgeted-retrieval";
 import { caseCallLedgerAdapter, type CaseCallLedgerAdapterOptions, type CaseCallLedgerPort } from "./investigation-call-ledger";
@@ -69,6 +70,8 @@ export async function runCaseInvestigationRuntime(caseId: string, deps: CaseInve
   if (missing.length) return { status: "not_wired", caseId, missing, modelCalls: 0 };
   const ledger = deps.ledger!;
   let readCase: CaseInvestigationPorts["readCase"] | null = null;
+  const callModel = caseCallLedgerAdapter({ ledger, ...(deps.model.preflight ? { preflight: deps.model.preflight } : {}), money: deps.model.money!, ...(deps.model.releaseMoney ? { releaseMoney: deps.model.releaseMoney } : {}), provider: deps.model.provider!, holder: deps.holder,
+      leaseSeconds: deps.leaseSeconds, maxPerSubject: SAV_CASE_INVESTIGATION_MAX_CALLS });
   const ports = caseInvestigationStorePorts({
     holder: deps.holder, scope: deps.scope, now: deps.now, pauseState: deps.pauseState, readTicketOwner: deps.readTicketOwner!,
     ...(deps.ttlSeconds === undefined ? {} : { ttlSeconds: deps.ttlSeconds }), ...(deps.callSignal === undefined ? {} : { callSignal: deps.callSignal }),
@@ -78,8 +81,19 @@ export async function runCaseInvestigationRuntime(caseId: string, deps: CaseInve
       vectors: deps.knowledge.vectors!, embed: deps.knowledge.embed!, spend: deps.knowledge.spend!, ledger,
       pauseState: deps.pauseState, readTicketOwner: deps.readTicketOwner!, readCase: id => readCase!(id),
     })(snapshot, context),
-    callModel: caseCallLedgerAdapter({ ledger, ...(deps.model.preflight ? { preflight: deps.model.preflight } : {}), money: deps.model.money!, ...(deps.model.releaseMoney ? { releaseMoney: deps.model.releaseMoney } : {}), provider: deps.model.provider!, holder: deps.holder,
-      leaseSeconds: deps.leaseSeconds, maxPerSubject: SAV_CASE_INVESTIGATION_MAX_CALLS }),
+    callModel: async request => {
+      const result = await callModel(request);
+      if (result.status !== "failed" || request.purpose !== "decision" || !deps.smartAutonomy?.()) return result;
+      // A crashed provider may never return its counter. Its refusal was committed before dispatching the rewrite.
+      const { drafts } = await readSmartRefusals(request.caseId);
+      const refusal = drafts.findLast(row => row.inputKey === request.inputKey && row.call === request.call && row.next === "reecriture");
+      if (!refusal) return result;
+      const cause = refusal.problems.map(problem => problem.code).join(", ");
+      return { status: "ok", output: {
+        ...smartHandoffProposal(request, { reason: "repeated_failure", note: null, noteText: `Réécriture interrompue après le refus : ${cause}.` }),
+        smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true, refusalsUsed: refusal.pass },
+      } };
+    },
   });
   // The freshness check of the budgeted search reads the case the same way the runner does.
   readCase = ports.readCase;

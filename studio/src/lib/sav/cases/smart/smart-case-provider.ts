@@ -481,8 +481,18 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const live = deps.liveSearch && savV2SmartLiveSearchOn(deps.env())
       ? smartLiveKnowledge({ circuit, circuitCards: request.knowledge, search: noRepeat ? smartLiveSearchWithGuidance(deps.liveSearch(request)) : deps.liveSearch(request) }) : null;
     const knowledge = live?.port ?? circuit;
+    const refusalWriteFailed = new Error("SAV_SMART_REFUSAL_WRITE_FAILED");
+    let refusedPass = 0;
     const result = await runSmartTurn({ ...input, ...(unansweredEarlier.length ? { unansweredEarlier } : {}) }, {
-      ...(deps.refused ? { refused: draft => deps.refused!({ ...draft, caseId: request.caseId, inputKey: request.inputKey, call: request.call }, deps.now()) } : {}),
+      ...(deps.refused ? { refused: async draft => {
+        try {
+          await deps.refused!({ ...draft, caseId: request.caseId, inputKey: request.inputKey, call: request.call }, deps.now(), autonomy && draft.next === "reecriture");
+        } catch (error) {
+          if (!autonomy || draft.next !== "reecriture") throw error;
+          refusedPass = draft.pass;
+          throw refusalWriteFailed;
+        }
+      } } : {}),
       refusalsUsed: autonomy ? request.refusalsUsed ?? Number(request.feedback.length > 0) : 0, model: smartModelWithFeedback(deps.model, request.feedback), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
       today: deps.now().toISOString().slice(0, 10), recordOwn: true, ...(deps.academy ? { academy: deps.academy } : {}), ...(deps.maxExchanges ? { maxExchanges: deps.maxExchanges } : {}),
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
@@ -491,7 +501,15 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       ...(autonomy ? { autonomy: true, requiredTeamParts: caseTeamPartRequests(request.snapshot).map(row => ({ requestIds: [row.id], need: caseRequestSearchText(row) || row.summary })), caseRequests: request.snapshot.body.openRequests.map(row => ({
         id: row.id, summary: caseRequestSearchText(row) || row.summary, family: row.family, status: row.status === "handed_off" && isSensitiveCaseFamily(row.family) ? "open" : row.status,
       })) } : {}),
+    }).catch(error => {
+      if (error !== refusalWriteFailed) throw error;
+      return null;
     });
+    if (!result) {
+      const output = smartHandoffProposal(request, { reason: "repeated_failure", note: null,
+        noteText: "La réécriture n’a pas démarré car le refus n’a pas pu être enregistré." });
+      return { result: { status: "ok", output: { ...output, smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true, refusalsUsed: refusedPass } } }, usage: null };
+    }
     deps.observe?.(result);
     if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") && result.reasons.includes("input:too_long")) {
       const chars = smartMailChars(input.ownMail ?? input.body);
