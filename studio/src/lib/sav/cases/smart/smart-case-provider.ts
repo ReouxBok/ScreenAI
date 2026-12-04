@@ -275,7 +275,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const source = decision.facts.some(fact => fact.sourceKind === "academy") ? "academy" as const
     : decision.facts.some(fact => fact.type === "dit_par_le_client") ? "client" as const
       : decision.facts.some(fact => fact.type === "conseil" && fact.sourceKind === "diagnostic") ? "diagnostic" as const : null;
-  if (autonomy && !cited.length && !source) return null;
+  if (autonomy && !cited.length && !source) return handoff("knowledge_missing", null);
   if (!autonomy && !cited.length) return handoff("knowledge_missing", result.teamNote ?? { raison: "no_source", besoin: cut(text, 600) || "Réponse sans fiche retrouvée", compris: "", verifie: [], essaye: [], hypotheses: [],
     prochaineVerification: "La réponse proposée ne s'appuie sur aucune fiche retrouvée par le circuit : vérifier et répondre.", ditAuClient: null });
   return { caseVersion: request.snapshot.version, understanding, reply, ...commercialPart, ...stamp,

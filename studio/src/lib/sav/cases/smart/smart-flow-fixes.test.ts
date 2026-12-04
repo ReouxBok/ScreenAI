@@ -10,7 +10,7 @@ import { smartSupportProvenance } from "../case-types";
 import { smartDecisionSchema, smartReadingSchema } from "./smart-contract";
 import { smartFallbackNote } from "./smart-handoff-note";
 import { smartEmptyMemory, type SmartCaseMemory } from "./smart-memory";
-import { smartCorrectionPrompt, smartDecidePrompt, smartVerifyPrompt } from "./smart-prompt";
+import { smartDecidePrompt, smartVerifyPrompt } from "./smart-prompt";
 import { SMART_CONFORME, SMART_GOOD_REPLY, SMART_TEST_CARD, smartGoodDecision, smartReading, smartScriptedModel, smartStaticKnowledge, type SmartScript } from "./smart-test-doubles";
 
 /*
@@ -123,17 +123,15 @@ describe("d. un mail de remerciement ou de confirmation finit par une courtoisie
   });
 });
 
-describe("e. refus après correction alors que la fiche était bonne : une correction de resserrement", () => {
+describe("refus après réécriture", () => {
   const unlisted = { verdict: "non_conforme", problems: [{ code: "unlisted_claim", sentence: "Si le code n'arrive pas, regardez dans le dossier des indésirables." }] };
-  it("relecture qui refuse encore sur le fondement (unlisted_claim), une fiche existe : 2e correction (narrow) puis réponse, 7 appels au plus", async () => {
+  it("un second refus de sourcing transmet le motif à l’équipe", async () => {
     const narrowed = smartGoodDecision({ reply: "Bonjour,\n\nUtilisez l'adresse e-mail de votre invitation pour vous connecter.\n\nBelle journée." });
     const { result, calls, kinds } = await run({ understand: { output: smartReading() }, decide: { output: smartGoodDecision() }, verify: { output: unlisted },
       correct: [{ output: smartGoodDecision() }, { output: narrowed }], reverify: [{ output: unlisted }, { output: SMART_CONFORME }] });
-    expect(kinds).toEqual(["understand", "decide", "verify", "correct", "reverify", "correct", "reverify"]);
-    expect(result).toMatchObject({ outcome: "reply", corrected: true });
-    expect(result.reasons).toContain("correction:narrowed");
-    expect(calls[5]!.payload).toMatchObject({ narrow: true, lastStep: true, tools: [] });
-    expect(smartCorrectionPrompt()).toContain("narrow à true");
+    expect(kinds).toEqual(["understand", "decide", "verify", "correct", "reverify"]);
+    expect(result).toMatchObject({ outcome: "handoff", corrected: true, replyWithFooter: null });
+    expect(result.teamNoteText).toContain("unlisted_claim");
   });
   it("un problème de sécurité (lien non autorisé) après correction : équipe tout de suite, pas de 2e correction", async () => {
     const linked = smartGoodDecision({ reply: `${SMART_GOOD_REPLY} Voir https://exemple.invalid/aide.` });
@@ -150,7 +148,6 @@ describe("e. refus après correction alors que la fiche était bonne : une corre
     expect(kinds).toEqual(["understand", "decide", "verify", "correct", "reverify"]);
     expect(result.outcome).toBe("handoff");
     expect(result.reasons).not.toContain("correction:narrowed");
-    // The same refusal with a KNOWN grounding code does open it (the case above, « unlisted_claim »).
   });
   it("le budget d'appels décide : après 2 passes de décision, pas de 2e correction (7 appels au plus)", async () => {
     const tools = { thinking: "", action: "tools", calls: [{ id: "t1", tool: "chercher_fiches", needId: "n1", args: { query: "connexion" } }], decision: null };

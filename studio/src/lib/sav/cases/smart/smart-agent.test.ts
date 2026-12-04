@@ -236,3 +236,17 @@ describe("pannes et temps", () => {
     expect(down.result.replyWithFooter).toBeNull();
   });
 });
+
+it("la mention de transfert manquante est réécrite par le modèle, sans ajout au brouillon contre-lu", async () => {
+  const scripted = smartScriptedModel({
+    understand: { output: smartReading() }, decide: { output: smartGoodDecision() },
+    verify: { output: { verdict: "non_conforme", problems: [{ code: "need_forgotten", sentence: "Transfert à préciser." }] } },
+    correct: { output: smartGoodDecision({ reply: SMART_GOOD_REPLY + "\n\nUne personne de notre équipe reprend votre autre demande." }) },
+    reverify: { output: SMART_CONFORME },
+  });
+  const result = await runSmartTurn(MAIL, { model: scripted.model, knowledge: smartStaticKnowledge(), today: "2026-11-20",
+    autonomy: true, maxInputBytes: 100_000, requiredTeamParts: [{ requestIds: ["r2"], need: "Deuxième demande." }] });
+  expect(scripted.calls.find(call => call.kind === "verify")?.payload).toMatchObject({ reply: SMART_GOOD_REPLY });
+  expect(result.outcome).toBe("reply");
+  expect(result.decision?.reply).toBe(SMART_GOOD_REPLY + "\n\nUne personne de notre équipe reprend votre autre demande.");
+});

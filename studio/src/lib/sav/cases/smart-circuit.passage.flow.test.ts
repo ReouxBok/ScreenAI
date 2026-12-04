@@ -992,7 +992,7 @@ describe("SAV-163 smart autonomy", () => {
       const needs = [support, { ...DIAGNOSTIC_NEED, id: "n2", ask: "Besoin à reprendre", requestIds: [second!.id] }];
       const script: SmartScript = {
         understand: { output: smartReading({ needs }) },
-        decide: { output: { ...clientReply, coverage: [{ needId: "n1", status: "answered" }, { needId: "n2", status: "handed" }] } },
+        decide: { output: { ...clientReply, reply: `${clientFact.sentence}\n\n${SMART_PARTIAL_TRANSFER_MENTION}`, coverage: [{ needId: "n1", status: "answered" }, { needId: "n2", status: "handed" }] } },
         verify: payload => {
           expect(payload).toMatchObject({ reply: expect.stringContaining(SMART_PARTIAL_TRANSFER_MENTION) });
           return { output: SMART_CONFORME };
@@ -1271,18 +1271,20 @@ describe("SAV-163 smart autonomy", () => {
     expect(decryptSavPayload<CaseReplyProposal>(row!.proposalCiphertext)).toMatchObject({ purpose: "question", question: { text: DIAGNOSTIC } });
   });
 
-  it("removes an unsupported sentence, keeps the client fact, and verifies the resulting reply", async () => {
+  it("rewrites an unsupported numbered step once and uses the model’s full replacement", async () => {
     const mail = await smartMail();
     const unsupported = "Limova garantit la synchronisation immédiate.";
     const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED] }) },
-      decide: { output: { ...clientReply, reply: `${clientFact.sentence} ${unsupported}` } },
+      decide: { output: { ...clientReply, reply: `1. ${clientFact.sentence}\n2. ${unsupported}` } },
       verify: { output: { verdict: "non_conforme", problems: [{ code: "unlisted_claim", sentence: unsupported }] } },
+      correct: { output: diagnostic() },
       reverify: { output: SMART_CONFORME } };
-    const { deps } = wiring({ env: AUTONOMY_ENV, text: "LinkedIn est connecté.", script, cards: [] });
+    const { deps, calls } = wiring({ env: AUTONOMY_ENV, text: "LinkedIn est connecté.", script, cards: [] });
     expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ outcome: "accepted" });
     expect(await passCaseInvestigationToReplyPlan(mail.caseId, passage({ env: AUTONOMY_ENV }))).toMatchObject({ status: "queued" });
+    expect(calls.filter(call => call.kind === "correct")).toHaveLength(1);
     const [row] = await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.caseId, mail.caseId));
-    expect(caseReplyEditableBody(decryptSavPayload<CaseReplyProposal>(row!.proposalCiphertext).text)).toBe(clientFact.sentence);
+    expect(caseReplyEditableBody(decryptSavPayload<CaseReplyProposal>(row!.proposalCiphertext).text)).toBe(DIAGNOSTIC);
   });
 
   it("runs the investigation for a real request with a hidden instruction", async () => {
@@ -2041,11 +2043,11 @@ describe("SAV-212 matrice des effets", () => {
   const knownGaps: Partial<Record<Row, Partial<Record<number, Gap>>>> = {
     oversizedMail: { 1: "K-B" },
     reminder: { 2: "K-C" },
-    inadequateCorrection: { 0: "K-B", 1: "K-B", 2: "K-C" },
-    unsafeCorrection: { 0: "K-B", 1: "K-B" },
-    missingBugEvidence: { 0: "K-A", 1: "K-A" },
-    modelHandoff: { 0: "K-A", 2: "K-C" },
-    missingCard: { 0: "K-A", 1: "K-A" },
+    inadequateCorrection: { 1: "K-B", 2: "K-C" },
+    unsafeCorrection: { 1: "K-B" },
+    missingBugEvidence: { 1: "K-B" },
+    modelHandoff: { 2: "K-C" },
+    missingCard: { 1: "K-B" },
     verifiedClosure: { 2: "K-C" },
     noClosure: { 2: "K-C" },
     correctionAccepted: { 2: "K-C" },
@@ -2232,7 +2234,7 @@ describe("SAV-212 matrice des effets", () => {
     cells(row, [0, 1], async situation => {
       const proposed = row === "missingCard" ? smartGoodDecision({ reply: "La feuille peut être ouverte.", facts: [] })
         : handoff(row === "modelHandoff" ? "no_source" : "real_bug");
-      const script: SmartScript = { ...SCRIPT, decide: { output: proposed }, correct: row === "missingBugEvidence" ? { output: proposed } : { output: { reply: notice } },
+      const script: SmartScript = { ...SCRIPT, decide: { output: proposed }, correct: row === "modelHandoff" ? { output: { reply: notice } } : { output: proposed },
         reverify: { output: SMART_CONFORME } };
       const result = await turn(situation, SHEET_TEXT, script, { cards: [] });
       expect(result.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });

@@ -8,7 +8,7 @@ import {
 import { readCaseCustomerAttachments } from "../investigation-customer-attachments-reader";
 import { buildCaseCustomerContext, type CaseCustomerContext } from "../investigation-customer-context";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
-import { SAV_SMART_FIRST_CONTACT_INSTRUCTION, SAV_SMART_QUALITY_REFUSAL_CODES, SAV_SMART_SAFE_QUESTION_PROMPT, SAV_SMART_SAFETY_REFUSAL_CODES, smartSafeQuestionFallback, smartSafetyRefusal } from "./smart-agent";
+import { SAV_SMART_FIRST_CONTACT_INSTRUCTION, SAV_SMART_QUALITY_REFUSAL_CODES, SAV_SMART_SAFETY_REFUSAL_CODES, smartSafeQuestionFallback, smartSafetyRefusal } from "./smart-agent";
 import { grantSmartCaseAttachments, SAV_SMART_INVENTORY_INSTRUCTION, type SmartFilesBudget } from "./smart-attachments";
 import { smartCaseDecisionProvider, smartCustomerReplied } from "./smart-case-provider";
 import { smartServerChecks } from "./smart-checks";
@@ -135,7 +135,7 @@ describe("the case of 30/11, in fiction: signature GIF only, « voir copie écra
   it("flag off (today): refused twice on third_party_named, handed to the team on the first contact", async () => {
     const { output, brain } = await run(OFF, script, firstRequest());
     expect(output?.nextAction.kind).toBe("handoff");
-    expect(brain.calls.map(call => call.kind)).toEqual(["understand", "decide", "verify", "correct", "reverify", "correct", "verify"]);
+    expect(brain.calls.map(call => call.kind)).toEqual(["understand", "decide", "verify", "correct", "reverify"]);
     // Off: the payloads and prompts carry nothing new.
     for (const call of brain.calls) expect(payloadOf(call)).not.toHaveProperty("attachmentInventory");
     expect(payloadOf(brain.calls[1]!)).not.toHaveProperty("firstContact");
@@ -160,14 +160,11 @@ describe("the case of 30/11, in fiction: signature GIF only, « voir copie écra
     expect(brain.media.every(call => call.count === 0)).toBe(true);
   });
 
-  it("flag on, a model that still wants the team on a first contact: the safe question instead, never the team notice", async () => {
-    const question = "Bonjour,\n\nPouvez-vous nous dire sur quel service est votre boîte mail et nous renvoyer la capture annoncée, qui ne nous est pas parvenue ?";
-    const { output, brain } = await run(ON, { understand: { output: READING }, decide: { output: handoffDecision("no_source") },
-      correct: payload => ("previousDecision" in (payload as object) ? { output: handoffDecision("no_source") } : { output: { reply: question } }),
-      verify: { output: SMART_CONFORME }, reverify: { output: SMART_CONFORME } }, firstRequest());
-    expect(output?.nextAction.kind).toBe("ask");
-    expect(output?.reply?.text).toBe(question);
-    expect(brain.calls.map(call => call.kind)).toEqual(["understand", "decide", "correct", "reverify"]);
+  it("preserves a first-contact handoff decided by the model", async () => {
+    const { output, brain } = await run(ON, { understand: { output: READING }, decide: { output: handoffDecision("no_source") } }, firstRequest());
+    expect(output?.nextAction.kind).toBe("handoff");
+    expect(output?.reply).toBeUndefined();
+    expect(brain.calls.map(call => call.kind)).toEqual(["understand", "decide"]);
   });
 });
 
@@ -178,17 +175,11 @@ describe("correction 2: a draft refused twice for quality becomes a safe questio
     correct: payload => ("previousDecision" in (payload as object) ? { output: ask(REPLY) } : { output: { reply: "pas du JSON attendu" } }),
     reverify: { output: { verdict: "non_conforme", problems: [{ code, sentence: "Allez dans Paramètres > Messagerie avancée." }] } } });
 
-  it("quality (unlisted_claim), with a real capture seen: the fallback question, without asking the capture again", async () => {
-    const { output } = await run(ON, refusedTwice("unlisted_claim"), firstRequest([CAPTURE]));
-    expect(output?.nextAction.kind).toBe("ask");
-    expect(output?.reply?.text).toBe(smartSafeQuestionFallback(true));
-    expect(output?.reply?.text).not.toContain("capture");
-  });
-
-  it("quality, with only the signature GIF: the fallback asks for the capture", async () => {
-    const { output } = await run(ON, refusedTwice("unlisted_claim"), firstRequest());
-    expect(output?.reply?.text).toBe(smartSafeQuestionFallback(false));
-    expect(output?.reply?.text).toContain("une capture d'écran du problème");
+  it.each([[CAPTURE], [SIGNATURE_GIF]])("two refusals go to the team without a new question", async file => {
+    const { output, brain } = await run(ON, refusedTwice("unlisted_claim"), firstRequest([file]));
+    expect(output?.nextAction.kind).toBe("handoff");
+    expect(output?.reply).toBeUndefined();
+    expect(brain.calls.filter(call => call.kind === "correct")).toHaveLength(1);
   });
 
   it("a real capture attached: the model sees it on understand and decide, and the inventory says so", async () => {
@@ -267,8 +258,8 @@ describe("Astra 30/11: after the customer answered, no fixed question and no tec
     expect(on.output?.nextAction.kind).not.toBe("ask");
     expect(on.answer.result.status).toBe(off.answer.result.status);
     expect(on.output?.nextAction.kind).toBe(off.output?.nextAction.kind);
-    // The same script on a first contact: the fixed question.
-    expect((await run(ON, script(), firstRequest())).output?.reply?.text).toBe(smartSafeQuestionFallback(false));
+    // The same script on a first contact also keeps the transfer silent.
+    expect((await run(ON, script(), firstRequest())).output?.reply).toBeUndefined();
   });
 
   it("second turn, the counter-read down: today's hand-over, not a technical wait", async () => {
@@ -279,9 +270,7 @@ describe("Astra 30/11: after the customer answered, no fixed question and no tec
     expect(on.output?.nextAction.kind).toBe(off.output?.nextAction.kind);
   });
 
-  it("the safe-question prompt forbids asking again what the customer already gave", () => {
-    expect(SAV_SMART_SAFE_QUESTION_PROMPT).toContain("ne redemande jamais ce que le client a déjà indiqué (écran, message affiché, capture, étapes déjà faites)");
-  });
+
 });
 
 describe("correction 4: the reader marks inline files only with the switch", () => {
