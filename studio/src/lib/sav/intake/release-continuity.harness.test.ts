@@ -48,7 +48,8 @@ const ECHEC_ATTENDU: Record<string, string> = {
 
 const KEY = "synthetic-release-continuity-encryption-key";
 const CUSTOMER = "client@exemple.invalid", SUPPORT = "support@exemple.invalid", ADMIN = "ugo@limova.ai";
-const T0 = Date.now();
+// Essai à deux binaires : chaque phase est un processus ; T0 est fixé par le script pour que N ait la même configuration dans toutes.
+const T0 = Number(process.env.SAV_TWO_BUILDS_T0) || Date.now();
 let f: Awaited<ReturnType<typeof createSavTestDb>>, mailboxId: string, threadId: string;
 
 /** Release n : mêmes réglages, mêmes ressources, même autorité ; seul le code change. Bornes fixées à T0 pour que deux
