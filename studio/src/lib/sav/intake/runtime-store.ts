@@ -13,7 +13,7 @@ import { reconcileIntakeZeroThoughtUsage } from "./model-usage";
 import { SAV_INTAKE_OPERATIONAL_PROFILE, intakeBlockedByUnsettled, intakeBudgetUsage } from "./budget-profile";
 import { IntakeBudgetExhaustedError, intakeExhaustedLimit } from "./budget-limit";
 import { effectiveIntakeBudgetPins } from "./budget-override";
-import { assertSavAgentAnalysisAllowed, readSavAgentPause, SAV_AGENT_ANALYSIS_PAUSE_CODES } from "./agent-pause";
+import { assertSavAgentAnalysisAllowed, readSavAgentPause, readSavAgentPauseWindow, SAV_AGENT_ANALYSIS_PAUSE_CODES } from "./agent-pause";
 import { intakeLaunchMatches } from "./launch-boundary";
 import { intakeConsoleInstalled } from "./console-capability";
 import { intakeRunConfigurationBound, intakeHumanRefused, intakeHasHumanDecision, intakeRunCandidateContactIds } from "./human-binding";
@@ -573,6 +573,15 @@ export async function failSavIntakeRun(lease: IntakeLease, payload: IntakeRuntim
     }
   });
 }
+/** SAV-211 D: mail received since the start of a pause still under way, or lifted less than the recent window ago, counts as
+ * recent: after a weekend pause it passes before the older stock instead of after it. Otherwise the plain recent window. */
+async function intakeRecentSince(now: Date) {
+  const plain = new Date(now.getTime() - SAV_INTAKE_DISPATCH_LANES.recentWindowMs);
+  const window = await readSavAgentPauseWindow(requireDb());
+  if (!window || window.resumedAt && now.getTime() - Date.parse(window.resumedAt) >= SAV_INTAKE_DISPATCH_LANES.recentWindowMs) return plain;
+  const started = new Date(window.startedAt);
+  return started < plain ? started : plain;
+}
 export async function pendingSavIntakeRuns(config: IntakeRuntimeConfig, now = new Date(), schedulingFilter?: ReturnType<typeof sql>, limit: number = SAV_INTAKE_DISPATCH_LANES.normalBatch) {
   limit = Math.max(1, Math.min(SAV_INTAKE_DISPATCH_LANES.catchUpBatch, Math.floor(limit)));
   const completedIds = await listSavExternalCompletionMessageIds(requireDb(), false, config.mailboxId);
@@ -596,7 +605,7 @@ export async function pendingSavIntakeRuns(config: IntakeRuntimeConfig, now = ne
         sql`not ${intakeInFlightCallSql(sql`${savIntakeRuns.messageId}`, now)}`) : undefined));
   // SAV-92 fix 4: recent customer mails first (newest first), then the older stock.
   const receivedAt = sql`(select least(m.received_at, m.created_at) from sav.messages m where m.id = ${savIntakeRuns.messageId})`;
-  const recentSince = sql`${new Date(now.getTime() - SAV_INTAKE_DISPATCH_LANES.recentWindowMs).toISOString()}::timestamptz`;
+  const recentSince = sql`${(await intakeRecentSince(now)).toISOString()}::timestamptz`;
   const columns = { id: savIntakeRuns.id, attempts: savIntakeRuns.attempts, payloadCiphertext: savIntakeRuns.payloadCiphertext };
   const recent = await requireDb().select(columns).from(savIntakeRuns).where(and(eligible, sql`${receivedAt} >= ${recentSince}`))
     .orderBy(sql`${receivedAt} desc`, savIntakeRuns.createdAt, savIntakeRuns.id).limit(limit);

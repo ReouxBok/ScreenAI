@@ -39,6 +39,17 @@ export async function readSavAgentPause(db: Reader, agent: SavAgentKey = "intake
     return { level: setting.level, setting, invalid: false };
   } catch { return { level: "fully_paused", setting: null, invalid: true }; }
 }
+/** SAV-211 D: when the last pause of the agent began and when it was lifted (null while it lasts). A separate row, written
+ * only by the pause administration: the pause row itself keeps its strict schema, so an older binary still reads it. */
+export const savAgentPauseWindowKey = (agent: SavAgentKey) => `sav-agent-pause-window.v1:${agent}`;
+export const savAgentPauseWindowSchema = z.object({ startedAt: z.iso.datetime(), resumedAt: z.iso.datetime().nullable() }).strict();
+export type SavAgentPauseWindow = z.infer<typeof savAgentPauseWindowSchema>;
+/** Unreadable or absent: no window. It only widens an ordering, so failing open to "no window" is the safe side. */
+export async function readSavAgentPauseWindow(db: Reader, agent: SavAgentKey = "intake"): Promise<SavAgentPauseWindow | null> {
+  const [row] = await db.select({ cursor: savSyncState.cursor }).from(savSyncState).where(eq(savSyncState.key, savAgentPauseWindowKey(agent)));
+  if (!row?.cursor) return null;
+  try { return savAgentPauseWindowSchema.parse(decryptSavPayload(row.cursor)); } catch { return null; }
+}
 export function savAgentPauseCode(state: SavAgentPauseState): string | null {
   return state.invalid ? SAV_AGENT_PAUSE_CODES.invalid : state.level === "running" ? null : SAV_AGENT_PAUSE_CODES[state.level];
 }
