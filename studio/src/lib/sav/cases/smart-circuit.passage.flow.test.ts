@@ -32,7 +32,8 @@ import type { SavRetrievalCandidate } from "../request-retrieval";
 import { closeAfterConfirmedJ2 } from "./j2-confirmed-closure";
 import { createCaseEffectDriver, createCaseEffectRecoveryDriver } from "./case-effect-driver";
 import { buildReplySendIntent } from "./case-effect-intents";
-import { buildCaseCustomerContext } from "./investigation-customer-context";
+import { buildCaseCustomerContext, maskCaseCustomerText } from "./investigation-customer-context";
+import { splitSavMessageText } from "../message-context";
 import { caseCustomerContextReader } from "./investigation-customer-context-reader";
 import { caseInvestigationReturnAwareQualify, caseReturnContentRule } from "./investigation-return-qualify";
 import { savAgentPauseKey, SAV_AGENT_PAUSE_REVISION } from "../intake/agent-pause";
@@ -1652,6 +1653,74 @@ describe("SAV-163 smart autonomy", () => {
       const received = await teamReceives(mail.caseId);
       expect(received.replies).toEqual([]);
       expect(received.slackTexts).toEqual([expect.stringContaining("Historiques cités dans les e-mails du client sans réponse trop longs (13,3 mille caractères")]);
+    });
+
+    // Astra r2 (04/12): an earlier Outlook mail's history is measured alone, never with the label and separators the reader adds around it.
+    const OUTLOOK_HEADER = "________________________________\nDe : L'équipe Support <support@exemple.invalid>\nEnvoyé : lundi 30 novembre 2026 14:41\nÀ : Prénom Fictif <client@exemple.invalid>\nObjet : Re: Google Sheet\n\n";
+    const quotedLength = (text: string) => maskCaseCustomerText(splitSavMessageText(text, { preserveInterleaved: true }).quotedText ?? "").length;
+    /** An Outlook mail (attribution uncertain) whose history measures exactly `chars` characters, ending with `last`. */
+    function outlookMail(own: string, chars: number, last = "Fin de l'historique fictif.") {
+      let filler = chars - last.length - OUTLOOK_HEADER.length;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const text = `${own}\n\n${OUTLOOK_HEADER}${"Historique fictif du support. ".repeat(Math.ceil(chars / 29)).slice(0, filler).trimEnd()} ${last}`;
+        const measured = quotedLength(text);
+        if (measured === chars) {
+          expect(splitSavMessageText(text, { preserveInterleaved: true }).uncertainAttribution).toBe(true);
+          return text;
+        }
+        filler += chars - measured;
+      }
+      throw new Error("outlookMail: length not reached");
+    }
+
+    it.each([[[11_990]], [[5_950, 5_950]]] as const)("earlier unanswered Outlook mails quoting %j characters (label and separators not counted) are read and the case is treated", async sizes => {
+      const mail = await smartMail({ verifiedBody: true });
+      await confirmPriorSupportReply(mail, false);
+      for (const [index, chars] of sizes.entries()) {
+        const stored = await ingestGmailReturn(mail, outlookMail(`Mon Google Sheet fictif reste vide (${index + 1}).`, chars, `Fin de l'historique fictif ${index + 1}.`), { requalify: index > 0 });
+        expect(quotedLength(stored)).toBe(chars);
+      }
+      await ingestGmailReturn(mail, precision, { requalify: true });
+      const { counts, calls, planned, snapshot } = await run(mail, precision, sheetQuestion);
+      expect(customerOf(readingOf(calls)).unansweredEarlier).toEqual(sizes.map((_, index) => expect.stringContaining(`Fin de l'historique fictif ${index + 1}.`)));
+      expect(counts.brain).toEqual(["understand", "decide", "verify"]);
+      expect(planned).toMatchObject({ status: "queued" });
+      expect(snapshot.body.handoff).toBeFalsy();
+    });
+
+    it("an earlier unanswered Outlook mail quoting 12 001 characters (a refund at its end): the team before any call, 0 reply queued", async () => {
+      const mail = await smartMail({ verifiedBody: true });
+      await confirmPriorSupportReply(mail, false);
+      const stored = await ingestGmailReturn(mail, outlookMail("Mon Google Sheet fictif reste vide.", 12_001, refund));
+      expect(quotedLength(stored)).toBe(12_001);
+      await ingestGmailReturn(mail, precision, { requalify: true });
+      const { counts, planned, snapshot } = await run(mail, precision, seesRefund(everything));
+      expect(counts.brain).toEqual([]);
+      expect(planned).not.toMatchObject({ status: "queued" });
+      expect(snapshot).toMatchObject({ owner: "human", body: { handoff: { reason: "evidence_inaccessible" } } });
+      const received = await teamReceives(mail.caseId);
+      expect(received.replies).toEqual([]);
+      expect(received.outbound).toHaveLength(1);
+      expect(received.slackTexts).toEqual([expect.stringContaining("Historiques cités dans les e-mails du client sans réponse trop longs (")]);
+    });
+
+    it("outside autonomy the reader still reads main's 9 rows: 8 unreadable mails before the latest hide the older ones (autonomy reads 15)", async () => {
+      const mail = await smartMail({ verifiedBody: true });
+      const [opening] = await f.db.select().from(savMessages).where(eq(savMessages.threadId, mail.threadId));
+      const at = (ms: number) => new Date(opening!.receivedAt.getTime() + ms);
+      for (let index = 1; index <= 4; index++) await f.db.insert(savMessages).values({ id: randomUUID(), threadId: mail.threadId, mailboxId, direction: "inbound", fromEmail: SENDER,
+        toEmails: ["support@exemple.invalid"], subject: "Support fictif", bodyCiphertext: encryptSavPayload({ text: `Ancien message lisible fictif ${index}.`, headers: {} }), receivedAt: at(index * 1_000), gmailMessageId: `gm-old-${randomUUID()}` });
+      for (let index = 1; index <= 8; index++) await f.db.insert(savMessages).values({ id: randomUUID(), threadId: mail.threadId, mailboxId, direction: "inbound", fromEmail: SENDER,
+        toEmails: ["support@exemple.invalid"], subject: "Support fictif", bodyCiphertext: "illisible-fictif", receivedAt: at(10_000 + index * 1_000), gmailMessageId: `gm-unreadable-${randomUUID()}` });
+      const latest = { id: randomUUID(), gmailMessageId: `gm-${randomUUID()}`, receivedAt: at(60_000) };
+      await f.db.insert(savMessages).values({ id: latest.id, threadId: mail.threadId, mailboxId, direction: "inbound", fromEmail: SENDER, toEmails: ["support@exemple.invalid"],
+        subject: "Support fictif", bodyCiphertext: encryptSavPayload({ text: precision, headers: { "message-id": "<synthetic@exemple.invalid>" } }), receivedAt: latest.receivedAt, gmailMessageId: latest.gmailMessageId });
+      await returnMail(mail, precision, undefined, latest);
+      const read = async (env: Record<string, string>) => caseCustomerContextReader({ env: () => env })((await readCase(mail.caseId))!, await listCaseEvents(mail.caseId));
+      const closure = await read(CLOSURE_ENV), autonomy = await read(AUTONOMY_ENV);
+      expect(closure.thread).toEqual([]);
+      expect(closure.missing).toContain("thread_unavailable");
+      expect(autonomy.thread.map(row => row.text)).toEqual(expect.arrayContaining([expect.stringContaining("Ancien message lisible fictif")]));
     });
 
     it("Outlook: 3 000 characters of text and 9 039 of history (each under its bound) are read and the case is treated", async () => {

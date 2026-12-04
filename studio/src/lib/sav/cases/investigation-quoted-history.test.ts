@@ -2,8 +2,9 @@
  * prefixed with « > ») made the latest mail « unreadable » for the smart agent. `readQuotedHistory` gives it whole, history labelled. Fictional data. */
 import { describe, expect, it } from "vitest";
 import {
-  buildCaseCustomerContext, caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory, caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContextInput,
+  buildCaseCustomerContext, caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory, caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, maskCaseCustomerText, type CaseCustomerContextInput,
 } from "./investigation-customer-context";
+import { splitSavMessageText } from "../message-context";
 
 const outlookReply = [
   "Voici le lien de la conversation qui ne génère pas la vidéo : https://exemple.invalid/conversation/1",
@@ -154,5 +155,18 @@ describe("SAV-189: the quoted history and the earlier mails are read whole (auto
     expect(whole.get("g-a")!.quotedChars).toBeGreaterThan(refund.length);
     expect(whole.get("g-b")).toMatchObject({ text: reply, ownChars: reply.length });
     expect(whole.get("g-b")!.quotedChars).toBeGreaterThan(SAV_CASE_QUOTED_HISTORY_MAX_CHARS);
+  });
+
+  it("an earlier Outlook mail (attribution uncertain) counts its history alone: never the label nor the separators the reader adds", () => {
+    const split = splitSavMessageText(outlookReply, { preserveInterleaved: true });
+    expect(split.uncertainAttribution).toBe(true);
+    const context = buildCaseCustomerContext({
+      latestMessageId: "latest", crm: { status: "missing", reason: "crm_unavailable" }, strictLatestMessage: true, fullLatestMessage: true, readQuotedHistory: true,
+      messages: [{ id: "a", direction: "inbound", at: "2026-11-30T10:00:00.000Z", subject: "Vidéo", text: outlookReply, completeBody: true, gmailMessageId: "g-a" },
+        { id: "latest", direction: "inbound", at: "2026-11-30T13:00:00.000Z", subject: "Vidéo", text: reply, completeBody: true, gmailMessageId: "g-latest" }] });
+    const entry = caseCustomerEarlierWholeMails(context.latestMessage)!.get("g-a")!;
+    expect(entry.text).toContain(SAV_CASE_QUOTED_HISTORY_LABEL);
+    expect(entry.quotedChars).toBe(maskCaseCustomerText(split.quotedText).length);
+    expect(entry.ownChars + entry.quotedChars).toBeLessThan(entry.text.length);
   });
 });

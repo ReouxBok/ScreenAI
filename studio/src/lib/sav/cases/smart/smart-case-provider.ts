@@ -378,7 +378,11 @@ const SECOND_REFUSAL_CALL = 3;
 export const SAV_SMART_UNANSWERED_MAX_MAILS = 10;
 export const SAV_SMART_UNANSWERED_MAX_CHARS = SAV_CASE_QUOTED_HISTORY_MAX_CHARS;
 
-/** SAV-189: why a case went to the team without being read (closed codes, in the trace as `unread:<code>`; the note says it in words). */
+/**
+ * SAV-189: why a case went to the team without being read (closed codes, in the trace as `unread:<code>`; the note says it in words).
+ * `quoted_too_long` / `earlier_quoted_too_long` (Astra STOP, 03/12) can stop the agent on a harmless history: kept pending Ugo's written decision
+ * (measure read-only on 335 threads, 04/12: 0 of the 268 latest mails shown whole, quote max 3 453; 234 threads have no earlier mail at all).
+ */
 export type SmartUnreadCause = Readonly<
   | { code: "ticket_unreadable" | "latest_incomplete" | "earlier_incomplete" | "input_too_large" }
   | { code: "earlier_too_many"; count: number }

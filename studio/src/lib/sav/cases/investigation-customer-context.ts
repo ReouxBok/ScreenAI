@@ -264,6 +264,7 @@ export const SAV_CASE_QUOTED_HISTORY_LABEL = "[Historique cité dans ce mail : i
 /**
  * The customer's text of a stored mail. With `readQuotedHistory`, `own` and `quoted` are the parts the split recognized, masked, each measured on
  * its own (Astra, 03/12: 3 000 of text and 9 039 of history are both under their bounds). An uncertain attribution keeps the history inside `text`.
+ * `quotedChars` is the one measure of the history (masked, label and separators excluded), for the latest mail and the earlier ones alike.
  */
 function strictCustomerText(row: CaseCustomerRawMessage, raw: string, readQuotedHistory = false) {
   const split = splitSavMessageText(raw, { preserveInterleaved: true });
@@ -274,9 +275,9 @@ function strictCustomerText(row: CaseCustomerRawMessage, raw: string, readQuoted
   if (readQuotedHistory && whole && split.uncertainAttribution === true) {
     // Nothing the customer may have written is hidden: their own part, then the whole history as written, labelled.
     const text = [own, SAV_CASE_QUOTED_HISTORY_LABEL, split.quotedText].filter(Boolean).join("\n\n");
-    return { text, own, complete: !overflow, quoted: "", uncertain: true, overflow };
+    return { text, own, complete: !overflow, quoted: "", quotedChars: quoted.length, uncertain: true, overflow };
   }
-  return { text: own, own, complete: whole && split.uncertainAttribution !== true, quoted: overflow ? "" : quoted, uncertain: false, overflow };
+  return { text: own, own, complete: whole && split.uncertainAttribution !== true, quoted: overflow ? "" : quoted, quotedChars: quoted.length, uncertain: false, overflow };
 }
 
 /** Builds the bounded, masked context. Never throws on content: what is unusable is listed in `missing`. */
@@ -312,10 +313,10 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
         if (row.direction !== "inbound" || row.text === null || !row.gmailMessageId) continue;
         const read = strictCustomerText(row, row.text, input.readQuotedHistory === true);
         if (!read.complete && !read.overflow) continue;
-        const own = maskCaseCustomerText(read.own), text = maskCaseCustomerText(read.text);
-        whole.set(row.gmailMessageId, read.overflow ? { text: own, ownChars: own.length, quotedChars: read.overflow } : read.quoted
-          ? { text: [own, SAV_CASE_QUOTED_HISTORY_LABEL, read.quoted].filter(Boolean).join("\n\n"), ownChars: own.length, quotedChars: read.quoted.length }
-          : { text, ownChars: own.length, quotedChars: text.length - own.length });
+        const own = maskCaseCustomerText(read.own);
+        // `quotedChars`: the history alone, as the split measured it (Astra r2, 04/12: never our label nor the separators around it).
+        const text = read.overflow ? own : read.quoted ? [own, SAV_CASE_QUOTED_HISTORY_LABEL, read.quoted].join("\n\n") : maskCaseCustomerText(read.text);
+        whole.set(row.gmailMessageId, { text, ownChars: own.length, quotedChars: read.quotedChars });
       }
       earlierWholeMails.set(latestMessage, whole);
     }

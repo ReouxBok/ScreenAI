@@ -31,8 +31,12 @@ import { smartAdmission } from "./smart/smart-send-fence";
  * Bounded reads (a handful of rows), any failure degrades: the case goes on with what could be read and `missing` says the rest.
  */
 
-/** SAV-189: enough rows for the latest mail, the support replies between, and up to `SAV_SMART_UNANSWERED_MAX_MAILS` earlier unanswered mails. */
-const MESSAGE_ROWS = 1 + SAV_CASE_CUSTOMER_CONTEXT_LIMITS.threadMessages + 10;
+const MESSAGE_ROWS = 1 + SAV_CASE_CUSTOMER_CONTEXT_LIMITS.threadMessages + 4;
+/**
+ * SAV-189: with smart autonomy only, enough rows for the latest mail, the support replies between, and up to `SAV_SMART_UNANSWERED_MAX_MAILS`
+ * earlier unanswered mails. Elsewhere the read stays the 9 rows of main (Astra r2, 04/12: the thread given to the model must not change there).
+ */
+const AUTONOMY_MESSAGE_ROWS = 1 + SAV_CASE_CUSTOMER_CONTEXT_LIMITS.threadMessages + 10;
 /** How many of the case's latest customer mails are tried for V1's CRM snapshot (newest first). */
 const CRM_SOURCES = 4;
 
@@ -125,7 +129,7 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       // The latest customer mail of this input and the few before it; never a later mail (it belongs to a later input).
       const rows = await db.select(columns).from(savMessages)
         .where(and(inArray(savMessages.threadId, snapshot.threadIds), ...(latest ? [lte(savMessages.receivedAt, latest.at)] : [])))
-        .orderBy(desc(savMessages.receivedAt), desc(savMessages.createdAt)).limit(MESSAGE_ROWS);
+        .orderBy(desc(savMessages.receivedAt), desc(savMessages.createdAt)).limit(fullLatestMessage ? AUTONOMY_MESSAGE_ROWS : MESSAGE_ROWS);
       const bodies = new Map(rows.map(row => [row.id, decryptBody(row.body)]));
       const messages: CaseCustomerRawMessage[] = rows.map(row => {
         const body = bodies.get(row.id) ?? null;
