@@ -232,16 +232,20 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     const created = effects.find(effect => effect.businessKey === keys.create), associated = effects.find(effect => effect.businessKey === keys.associate);
     const stopped = !caseReplyNoteEnabled(deps.env());
     const newWrite = (effect: Effect | undefined) => !effect || effect.state === "planned";
+    // SAV-190 r7 (review Astra r6, point 3b): the hand-back of an assignment the agent did not take is done only with its note. Its note cannot follow the stage (the
+    // stage clears Setup, and every write of this driver needs Setup on the ticket), so without the note the stage is HELD, never written alone: once the switch or
+    // the right is back, the note then the stage, one PATCH. Any other hand-over keeps `main`'s rule (the stage goes on alone).
+    const withoutNote = (code: string) => payload.ownerHandBack ? fault(code) : null;
     if (!created || created.state !== "confirmed") {
-      if (stopped && newWrite(created)) return null;
+      if (stopped && newWrite(created)) return withoutNote("HOLD_REPLY_NOTE_OFF");
       if (created) return effectIntent(created);
       const { policy } = await readIntakeExecutionAuthority(options.config);
-      if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return null;
+      if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return withoutNote("HOLD_NOTE_NOT_GRANTED");
       return buildCaseNoteIntent({ caseId, interactionId: keys.interactionId, ticketId: payload.intent.ticketId, sourceMessageId: caseId,
         text: payload.smartHandoffNote ?? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason), at: new Date().toISOString() }) as unknown as EffectIntent;
     }
     if (associated?.state === "confirmed") return null;
-    if (stopped && newWrite(associated)) return null;
+    if (stopped && newWrite(associated)) return withoutNote("HOLD_REPLY_NOTE_OFF");
     if (associated) return effectIntent(associated);
     const objectId = ackOf(created)?.id;
     if (!objectId) return fault("NOTE_ACK_MISSING");

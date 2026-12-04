@@ -21,12 +21,14 @@ import { OWNER_HANDOVER_POLL_SEEN_PREFIX } from "./owner-handover-poll";
  * - the finished assignments (`treated`, `team`, `closed`, `gap`), the admitted cases waiting for their V2 owner and the tickets the poll could not read.
  * `withoutIssueOverOneHour` (the production criterion): the TICKETS with `due`, or a gap, a requested hand-back or a stage or note to do for an hour or more.
  * Point 7 (Ugo 04/12, choice 1): a ticket without a case and without the right to open one stays `due` here, and the team takes it back by hand.
+ * LIMIT (review Astra r6, not asked for now): the open assignments are listed from the markers (the webhook and the poll). An assignment both missed is not
+ * listed: a zero here does not prove that no assignment was lost (`coverage`).
  */
 const MARKER_PREFIX = "sav-v2-owner-handover:";
 const WINDOW_MS = 30 * 86_400_000;
 const HOUR_MS = 3_600_000;
 const SCAN = 1_000;
-type Issue = "treated" | "waiting" | "due" | "team" | "team_requested" | "stage_todo" | "note_todo" | "closed" | "in_progress" | "gap";
+type Issue = "treated" | "waiting" | "due" | "team" | "team_requested" | "stage_todo" | "note_todo" | "human_takeover" | "closed" | "in_progress" | "gap";
 type Row = { ticketId: string; source: "assignment" | "handback" | "case" | "poll"; issue: Issue; code: string; ageHours: number };
 
 const TREATED = new Set(["relayed", "awaiting_customer", "started", "queued"]);
@@ -53,6 +55,8 @@ function assignmentIssue(status: string, lastError: string | null, activeMs: num
   return { issue: "gap", code: outcome };
 }
 
+const COVERAGE = "markers_only: an assignment missed by both the webhook and the poll is not listed (no HubSpot search)";
+
 /** The TICKETS (one ticket may be in several sources) with `due`, or a gap, a requested hand-back or a stage or note to do for an hour or more. */
 export function ticketsWithoutIssueOverOneHour(rows: readonly Pick<Row, "ticketId" | "issue" | "ageHours">[]) {
   const late = new Set<Issue>(["gap", "team_requested", "stage_todo", "note_todo"]);
@@ -62,25 +66,30 @@ export function ticketsWithoutIssueOverOneHour(rows: readonly Pick<Row, "ticketI
 type Tally = { total: number; reasons: Record<string, number> };
 /**
  * Model r6 (Ugo 04/12): the hand-backs of the assignments the agent did not take, read from the ledger, in SEPARATE counters with their reasons: `stageTodo`,
- * `noteTodo`, `done`; plus the open assignments `waiting` and `due`. This must stay rare: each reason is a missing right, tool or piece of knowledge to fix.
+ * `noteTodo`, `done`, `humanTakeover` (a person took the ticket before the write: nothing written, never « done »); plus the open assignments `waiting` and
+ * `due`. Review Astra r6 (point 4): a hand-back requested whose stage is not even queued yet (stages switched off) has no ledger row: its assignment counts
+ * in `stageTodo`. This must stay rare: each reason is a missing right, tool or piece of knowledge to fix.
  */
-export function assignmentsNotTaken(rows: readonly Pick<Row, "source" | "issue" | "code">[]) {
+export function assignmentsNotTaken(rows: readonly (Pick<Row, "source" | "issue" | "code"> & { ticketId?: string })[]) {
   const tally = (): Tally => ({ total: 0, reasons: {} });
-  const counters = { waiting: tally(), due: tally(), stageTodo: tally(), noteTodo: tally(), done: tally() };
+  const counters = { waiting: tally(), due: tally(), stageTodo: tally(), noteTodo: tally(), done: tally(), humanTakeover: tally() };
   const add = (counter: Tally, reason: string) => { counter.total++; counter.reasons[reason] = (counter.reasons[reason] ?? 0) + 1; };
+  const inLedger = new Set(rows.filter(row => row.source === "handback").map(row => row.ticketId));
   for (const row of rows) {
     if (row.source === "assignment" && (row.issue === "waiting" || row.issue === "due")) add(counters[row.issue], row.code);
+    if (row.source === "assignment" && row.issue === "team_requested" && !inLedger.has(row.ticketId)) add(counters.stageTodo, row.code.replace(/^handed_back_/, ""));
     if (row.source !== "handback") continue;
     if (row.issue === "stage_todo") add(counters.stageTodo, row.code);
     if (row.issue === "note_todo") add(counters.noteTodo, row.code);
     if (row.issue === "team") add(counters.done, row.code);
+    if (row.issue === "human_takeover") add(counters.humanTakeover, row.code);
   }
   return counters;
 }
 
 /**
  * Model r6 (review Astra r5, point 4): every hand-back of an assignment the agent did not take (`ownerHandBack` in its stage payload) since `since`, from the
- * ledger: its stage and its note, each confirmed or not. A refusal because a person took the ticket is theirs (`team`, `owner_changed`).
+ * ledger: its stage and its note, each confirmed or not. A refusal because a person took the ticket is theirs (`human_takeover`, never « done »).
  */
 async function handBackRows(since: Date, now: Date): Promise<{ rows: Row[]; full: boolean }> {
   const db = requireDb();
@@ -97,7 +106,7 @@ async function handBackRows(since: Date, now: Date): Promise<{ rows: Row[]; full
     const confirmed = (key: string | undefined) => effects.some(effect => effect.executionId === execution.id && effect.businessKey === key && effect.state === "confirmed");
     const noteKey = handoffNoteKeys(execution.payload, execution.caseId, [])?.associate;
     const base = { ticketId: execution.ticketId, source: "handback" as const, ageHours: hours(now.getTime() - execution.createdAt.getTime()) };
-    if (execution.state === "refused") rows.push({ ...base, ...(/OWNER_CHANGED/.test(execution.reason ?? "") ? { issue: "team", code: "owner_changed" } : { issue: "gap", code: "handoff_stage_refused" }) });
+    if (execution.state === "refused") rows.push({ ...base, ...(/OWNER_CHANGED/.test(execution.reason ?? "") ? { issue: "human_takeover", code: "owner_changed" } : { issue: "gap", code: "handoff_stage_refused" }) });
     else if (!confirmed(execution.payload.intent.key)) rows.push({ ...base, issue: "stage_todo", code: reason });
     else rows.push({ ...base, issue: noteKey && !confirmed(noteKey) ? "note_todo" : "team", code: reason });
   }
@@ -136,10 +145,10 @@ export async function readOwnerHandoverReport(input: { limit: number }, now = ne
     rows.push({ ticketId: current.ticketId, source: "case", issue: age > HOUR_MS ? "gap" : "in_progress", code: "awaiting_v2_attribution", ageHours: hours(age) });
   }
   const counts = rows.reduce<Record<string, number>>((all, row) => ({ ...all, [row.issue]: (all[row.issue] ?? 0) + 1 }), {});
-  const order: Record<Issue, number> = { gap: 0, due: 1, stage_todo: 2, note_todo: 3, team_requested: 4, waiting: 5, in_progress: 6, team: 7, closed: 8, treated: 9 };
+  const order: Record<Issue, number> = { gap: 0, due: 1, stage_todo: 2, note_todo: 3, team_requested: 4, waiting: 5, in_progress: 6, human_takeover: 7, team: 8, closed: 9, treated: 10 };
   rows.sort((left, right) => order[left.issue] - order[right.issue] || right.ageHours - left.ageHours || left.ticketId.localeCompare(right.ticketId));
   return {
-    readAt: now.toISOString(), windowDays: WINDOW_MS / 86_400_000, counts, awaitingAttribution,
+    readAt: now.toISOString(), windowDays: WINDOW_MS / 86_400_000, coverage: COVERAGE, counts, awaitingAttribution,
     withoutIssueOverOneHour: ticketsWithoutIssueOverOneHour(rows),
     notTaken: assignmentsNotTaken(rows),
     truncated: markers.length === SCAN || handBacks.full || unread.length === SCAN || waitingCases.length === SCAN,

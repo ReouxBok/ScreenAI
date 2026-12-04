@@ -137,7 +137,7 @@ async function manualQualification(messageId: string, ticketId: string, env: Env
  * requested (`handed_back:<reason>`) waits too, until HubSpot confirms its stage (`settleHandBack`): never lost, never ended on a switch.
  */
 const WAIT_OUTCOMES: ReadonlySet<string> = new Set([
-  "paused", "authority_missing", "permission_missing", "unavailable", "superseded_or_paused", "read_failed",
+  "paused", "authority_missing", "permission_missing", "unavailable", "superseded_or_paused", "read_failed", "new_thread_off",
 ]);
 const HANDED_BACK = "handed_back:";
 export const ownerHandoverWaits = (status: string) => WAIT_OUTCOMES.has(status) || status.startsWith("handback_") || status.startsWith(HANDED_BACK);
@@ -257,7 +257,9 @@ async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, e
     // A mail on the ticket in HubSpot but no thread in contact@: nothing the agent can answer on, and no new thread over an existing exchange.
     if (started.status === "existing_thread") return handBack("thread_unreadable");
     // Model r5 (review Astra 04/12 r4, point 5): a ticket born with the team keeps its entry reason in the outcome (`handed_back_<reason>`).
-    return started.status === "human_wait" ? `handed_back:${started.reason}` : started.status;
+    if (started.status === "human_wait") return `handed_back:${started.reason}`;
+    // Review Astra r6 (point 3a): `SAV_V2_NEW_THREAD` switched off is a cause that passes, like `handback_off`: the assignment waits, tried again once on.
+    return started.status === "off" ? "new_thread_off" : started.status;
   }
 
   const { thread, mailbox } = linked[0]!;
