@@ -9,6 +9,9 @@ import {
 import { POST } from "@/app/api/webhooks/hubspot/route";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { enqueueHandoffStage } from "./case-handoff-stage";
+import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { runCaseTicketStagePass } from "./case-ticket-stage-store";
+import type { EffectIntent } from "../intake/execution-types";
 import { emptyCaseBody, SAV_CASE_CONTRACT_REVISION } from "./case-types";
 import { buildTicketStageIntent, type TicketStagePayload } from "./case-ticket-stage";
 import { processPendingHubspotReceipts } from "../hubspot";
@@ -75,6 +78,7 @@ let database: Awaited<ReturnType<typeof createSavTestDb>>;
 let mailboxId: string, administratorId: string, policyId: string, policyHash: string, restrictedId: string, restrictedHash: string;
 let grantedId: string, grantedHash: string;
 let renewedId: string, renewedHash: string;
+let stageId: string, stageHash: string;
 let nextTicket = Date.now() * 100;
 const testTickets = new Set<string>();
 
@@ -228,6 +232,8 @@ beforeAll(async () => {
   [grantedId, grantedHash] = await policyWith(["start_case_owner_handover", "send_case_reply", "assign_v2_owner"]);
   // SAV-190: an authority renewed after the assignment (a release), with the rights.
   [renewedId, renewedHash] = await policyWith(["start_case_owner_handover", "send_case_reply", "admit_case_hubspot_ticket"], new Date(SETTLED_EVENT_AT + 60_000).toISOString());
+  // Review Astra 04/12: the hand-over stage and its note, WITHOUT start_case_owner_handover (the assignment waits) and WITHOUT assign_v2_owner.
+  [stageId, stageHash] = await policyWith(["send_case_reply", SAV_CASE_EFFECT_PERMISSIONS.stage, SAV_CASE_EFFECT_PERMISSIONS.note]);
 }, 60_000);
 
 beforeEach(() => {
@@ -875,6 +881,8 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     const mail = await storedMail(input.ticketId);
     // The case the relay recorded, waiting for its V2 owner (nobody on the ticket).
     await recordCaseAfterConfirmedIntake(mail.messageId, { ...admission(), readCreatedTicketOwner: async () => null });
+    // Review Astra 04/12: HubSpot is read again before the hand-back (the assignment is still the latest one here).
+    liveTicket(input.ticketId);
     const waiting = (await readCaseByTicket(input.ticketId))!;
     expect(waiting.body.handoff?.reason).toBe("awaiting_v2_attribution");
     vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", restrictedId);
@@ -1084,5 +1092,197 @@ describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
       { ticketId: "3", issue: "gap", ageHours: 1 }, { ticketId: "4", issue: "waiting", ageHours: 9 },
     ])).toBe(2);
     expect(JSON.stringify(report)).not.toMatch(/@|Demande/);
+  });
+});
+
+/**
+ * Review Astra 04/12 (point 2): the hand-back of an assignment, end to end, on the REAL stage executor (`runCaseTicketStagePass` with the HubSpot stage adapter)
+ * against a simulated HubSpot ticket that changes: owner, stage, owner history (newest first), every PATCH recorded. `assign_v2_owner` is absent everywhere.
+ */
+type Crm = { owner: string | null; stage: string; history: { timestamp: string; sourceType: string; value: string }[]; patches: Record<string, string>[] };
+function mutableCrm(ticketId: string, options: { beforePatch?: (assign: (owner: string | null, at: number) => void) => void; patchStatus?: () => number } = {}) {
+  const crm: Crm = { owner: OWNER, stage: SAV_HUBSPOT_SUPPORT.stages.new, patches: [],
+    history: [{ timestamp: new Date(SETTLED_EVENT_AT).toISOString(), sourceType: "CRM_UI", value: OWNER }] };
+  const assign = (owner: string | null, at: number, sourceType = "CRM_UI") => {
+    crm.owner = owner;
+    crm.history.unshift({ timestamp: new Date(at).toISOString(), sourceType, value: owner ?? "" });
+  };
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new globalThis.URL(String(url)).pathname;
+    // Other tests' stages are parked (`runStagePass`); anything else here is a call this flow must not make.
+    expect(path).toBe(`/crm/v3/objects/tickets/${ticketId}`);
+    if (init?.method === "PATCH") {
+      options.beforePatch?.(assign);
+      const status = options.patchStatus?.() ?? 200;
+      if (status !== 200) return Response.json({ message: "synthetic refusal" }, { status });
+      const { properties } = JSON.parse(String(init.body)) as { properties: Record<string, string> };
+      crm.patches.push(properties);
+      if (properties.hs_pipeline_stage) crm.stage = properties.hs_pipeline_stage;
+      if ("hubspot_owner_id" in properties) assign(properties.hubspot_owner_id || null, Date.now(), "INTEGRATION");
+      return Response.json({ id: ticketId, properties: { hubspot_owner_id: crm.owner, hs_pipeline: "0", hs_pipeline_stage: crm.stage } });
+    }
+    expect(init?.method ?? "GET").toBe("GET");
+    return Response.json({ id: ticketId, archived: false,
+      properties: { hubspot_owner_id: crm.owner, hs_pipeline: "0", hs_pipeline_stage: crm.stage, hs_ticket_category: ACCESS },
+      propertiesWithHistory: { hubspot_owner_id: crm.history } });
+  }));
+  return { crm, assign };
+}
+
+const stageSwitches = () => {
+  for (const [key, value] of Object.entries({ SAV_V2_TICKET_STAGES: "on", SAV_V2_STAGE_WAITING_CUSTOMER: "5", SAV_V2_STAGE_CLOSED: "4", SAV_V2_REPLY_NOTE: "on",
+    SAV_V2_HANDOFF_STAGE: "on", SAV_V2_HANDOFF_STAGE_SINCE: new Date(SETTLED_EVENT_AT - 86_400_000).toISOString(),
+    SAV_INTAKE_EXECUTION_POLICY_ID: stageId, SAV_INTAKE_EXECUTION_POLICY_SHA256: stageHash })) vi.stubEnv(key, value);
+};
+
+/** Queues the case's hand-over stage (the existing sweep's step) and runs ONE pass of the real executor on it. Notes go to a recording fake. */
+async function runStagePass(caseId: string, crm: Crm) {
+  stageSwitches();
+  await enqueueHandoffStage({ caseId, policy: { id: stageId, hash: stageHash }, env: () => process.env });
+  // Only this case's stage is due in this pass: the stages earlier tests left queued (never run) are closed, never run against this ticket.
+  await database.db.update(savCaseEffectExecutions).set({ state: "refused", reason: "synthetic-earlier-test" })
+    .where(and(sql`${savCaseEffectExecutions.caseId} <> ${caseId}`, sql`${savCaseEffectExecutions.replyKey} like 'case-stage:%'`,
+      inArray(savCaseEffectExecutions.state, ["pending", "running", "waiting", "uncertain"])));
+  const [row] = await database.db.select().from(savIntakeExecutionPolicies).where(eq(savIntakeExecutionPolicies.id, stageId));
+  const notes: EffectIntent[] = [];
+  const confirmed = async (_intent: EffectIntent, ack: { id?: string } | null) => ({ confirmed: true, attributed: true, ack: ack ?? undefined });
+  await runCaseTicketStagePass({ env: () => process.env, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5, schemaInstalled: async () => true,
+    readTicketOwner: async () => crm.owner === OWNER ? "v2" : crm.owner ? "human" : "none",
+    context: { runtime: {} as never, policy: decryptSavPayload<ExecutionPolicy>(row!.payloadCiphertext) },
+    hubspotNotes: { dispatch: async (intent: EffectIntent) => { notes.push(intent); return { id: String(950_000 + notes.length) }; }, verify: confirmed } });
+  const [stage] = await database.db.select().from(savCaseEffectExecutions)
+    .where(and(eq(savCaseEffectExecutions.caseId, caseId), sql`${savCaseEffectExecutions.replyKey} like 'case-stage:%:handoff:%'`));
+  return { state: stage?.state, notes: notes.filter(note => note.kind === "note_create").map(note => note.text ?? "") };
+}
+
+async function reportRow(ticketId: string, now: Date) {
+  const report = await readOwnerHandoverReport({ limit: 1000 }, now);
+  return { row: report.rows.find(row => row.ticketId === ticketId && row.source === "assignment"), withoutIssue: report.withoutIssueOverOneHour };
+}
+
+/** A ticket assigned to Setup, its mail relayed into a case waiting for its V2 owner, the right to take it missing: it waits, then J+7. */
+async function waitingSevenDays() {
+  const input = await scheduled();
+  const mail = await storedMail(input.ticketId);
+  await recordCaseAfterConfirmedIntake(mail.messageId, { ...admission(), readCreatedTicketOwner: async () => null });
+  stageSwitches();
+  await expect(wake(input)).resolves.toEqual({ status: "permission_missing" });
+  return { input, mail, expired: SETTLED_EVENT_AT + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS };
+}
+
+describe("review Astra 04/12: the hand-back on the real executor, on a CRM that changes (assign_v2_owner absent)", () => {
+  it("J+7 confirmed: one read before, one PATCH « Nouveau » + no owner, the note says « demandée »; the report says requested, then team once confirmed", async () => {
+    const { input, expired } = await waitingSevenDays();
+    const { crm } = mutableCrm(input.ticketId);
+    await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    expect(crm.patches).toEqual([]);
+    expect((await reportRow(input.ticketId, new Date(expired))).row).toMatchObject({ issue: "team_requested", code: "handed_back_waited_permission_missing", ageHours: 0 });
+    const caseId = (await readCaseByTicket(input.ticketId))!.caseId;
+    const pass = await runStagePass(caseId, crm);
+    expect(pass.state).toBe("confirmed");
+    expect(crm.patches).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" }]);
+    expect(crm).toMatchObject({ owner: null, stage: SAV_HUBSPOT_SUPPORT.stages.new });
+    expect(pass.notes).toHaveLength(1);
+    expect(pass.notes[0]).toContain("7 jours");
+    expect(pass.notes[0]).toContain("Remise à l'équipe demandée");
+    expect((await reportRow(input.ticketId, new Date(expired))).row).toMatchObject({ issue: "team", code: "handed_back_waited_permission_missing" });
+    expect(await caseRepliesQueued(caseId)).toBe(0);
+  });
+
+  it("a later assignment with no webhook: before the decision nothing is handed back; after it, the executor's last read refuses the PATCH", async () => {
+    // Before the decision: HubSpot's history has a newer assignment to Setup the markers never saw.
+    const before = await waitingSevenDays();
+    const early = mutableCrm(before.input.ticketId);
+    early.assign(OWNER, SETTLED_EVENT_AT + 500);
+    await expect(wake(before.input, before.expired)).resolves.toEqual({ status: "owner_transition_changed" });
+    expect(await readCaseByTicket(before.input.ticketId)).toMatchObject({ body: { handoff: { reason: "awaiting_v2_attribution" } } });
+    expect(early.crm.patches).toEqual([]);
+
+    // After the decision, before the executor: a person gives the ticket to Setup again (no webhook). No PATCH; Setup keeps the new assignment.
+    const after = await waitingSevenDays();
+    const late = mutableCrm(after.input.ticketId);
+    await expect(wake(after.input, after.expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    late.assign(OWNER, SETTLED_EVENT_AT + 500);
+    const caseId = (await readCaseByTicket(after.input.ticketId))!.caseId;
+    const pass = await runStagePass(caseId, late.crm);
+    expect(pass.state).not.toBe("confirmed");
+    expect(late.crm.patches).toEqual([]);
+    expect(late.crm.owner).toBe(OWNER);
+    // Never reported as given back: requested only, and counted without issue once it is an hour old.
+    const later = new Date(after.expired + 2 * 3_600_000);
+    expect(await reportRow(after.input.ticketId, later)).toMatchObject({ row: { issue: "team_requested", ageHours: 2 }, withoutIssue: expect.any(Number) });
+    expect((await reportRow(after.input.ticketId, later)).withoutIssue).toBeGreaterThanOrEqual(1);
+    expect(ticketsWithoutIssueOverOneHour([{ ticketId: "1", issue: "team_requested", ageHours: 1 }, { ticketId: "2", issue: "team_requested", ageHours: 0 },
+      { ticketId: "3", issue: "team", ageHours: 9 }])).toBe(1);
+  });
+
+  it("a person who takes the ticket before the executor keeps it (0 PATCH, reported team); between its GET and its PATCH is HubSpot's limit, kept and declared", async () => {
+    const taken = await waitingSevenDays();
+    const first = mutableCrm(taken.input.ticketId);
+    await expect(wake(taken.input, taken.expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    first.assign(HUMAN, Date.now());
+    const pass = await runStagePass((await readCaseByTicket(taken.input.ticketId))!.caseId, first.crm);
+    expect(pass.state).toBe("refused");
+    expect(first.crm.patches).toEqual([]);
+    expect(first.crm.owner).toBe(HUMAN);
+    expect((await reportRow(taken.input.ticketId, new Date(taken.expired))).row).toMatchObject({ issue: "team", code: "owner_changed_before_handback" });
+
+    // LIMIT (no conditional write in HubSpot): a person assigning the ticket between the executor's last GET and its PATCH is overwritten, as for every
+    // hand-over of `main`. The window is that one round trip; the ticket still ends in « Nouveau » with no owner, visible to the team.
+    const race = await waitingSevenDays();
+    const second = mutableCrm(race.input.ticketId, { beforePatch: assign => assign(HUMAN, Date.now()) });
+    await expect(wake(race.input, race.expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    await runStagePass((await readCaseByTicket(race.input.ticketId))!.caseId, second.crm);
+    expect(second.crm.patches).toHaveLength(1);
+    expect(second.crm.owner).toBeNull();
+  });
+
+  it("a PATCH HubSpot refuses writes nothing and stays « requested » (never « team »); the next pass confirms it", async () => {
+    const { input, expired } = await waitingSevenDays();
+    let refuse = true;
+    const { crm } = mutableCrm(input.ticketId, { patchStatus: () => refuse ? 403 : 200 });
+    await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    const caseId = (await readCaseByTicket(input.ticketId))!.caseId;
+    expect((await runStagePass(caseId, crm)).state).not.toBe("confirmed");
+    expect(crm).toMatchObject({ owner: OWNER, patches: [] });
+    expect((await reportRow(input.ticketId, new Date(expired))).row).toMatchObject({ issue: "team_requested" });
+    refuse = false;
+    expect((await runStagePass(caseId, crm)).state).toBe("confirmed");
+    expect(crm).toMatchObject({ owner: null, stage: SAV_HUBSPOT_SUPPORT.stages.new });
+    expect(crm.patches).toHaveLength(1);
+    expect((await reportRow(input.ticketId, new Date(expired))).row).toMatchObject({ issue: "team" });
+  });
+
+  it("sensitive -> J+7 -> assigned again: the sensitive reason survives the hand-back, the ticket goes back to the team, 0 send", async () => {
+    const input = await scheduled();
+    await storedMail(input.ticketId);
+    liveTicket(input.ticketId);
+    await expect(wake(input)).resolves.toEqual({ status: "relayed" });
+    const kept = await handedToTeam(input.ticketId, "sensitive_family");
+    // A person gives it to Setup; the right to take it is missing; 7 days later it goes back to the team with the wait's reason.
+    const firstAt = SETTLED_EVENT_AT + 1000;
+    await observeSavOwnerHandoverEvents([ownerEvent(input.ticketId, { at: firstAt })]);
+    const first = fixture.start.mock.lastCall![1][0];
+    stageSwitches();
+    await expect(wake(first, DUE + 1000)).resolves.toEqual({ status: "permission_missing" });
+    const { crm, assign } = mutableCrm(input.ticketId);
+    assign(OWNER, firstAt);
+    await expect(wake(first, firstAt + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    expect(await readCaseByTicket(input.ticketId)).toMatchObject({ caseId: kept.caseId, body: { handoff: { reason: "waited_permission_missing" } } });
+    expect((await runStagePass(kept.caseId, crm)).state).toBe("confirmed");
+    expect(crm.owner).toBeNull();
+    // A person gives it to Setup again, the right now granted: the earlier sensitive hand-over still refuses it.
+    const againAt = SETTLED_EVENT_AT + 2000;
+    await observeSavOwnerHandoverEvents([ownerEvent(input.ticketId, { at: againAt })]);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", policyId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", policyHash);
+    liveTicket(input.ticketId, { at: againAt });
+    fixture.continueCase.mockClear();
+    await expect(wake(fixture.start.mock.lastCall![1][0], DUE + 2000)).resolves.toEqual({ status: "handed_back:reattribution_sensitive" });
+    expect(await readCaseByTicket(input.ticketId)).toMatchObject({ caseId: kept.caseId, owner: "human", phase: "handoff_pending" });
+    expect(await caseRepliesQueued(kept.caseId)).toBe(0);
+    expect(fixture.continueCase).not.toHaveBeenCalled();
+    // Gmail is only read (the thread's end), never written to.
+    expect(fixture.gmail.mock.calls.every(([, path]) => /^threads\/[^/]+\?format=metadata/.test(String(path)))).toBe(true);
   });
 });

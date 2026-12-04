@@ -288,7 +288,7 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
       if (note) return note;
       const owner = v2HubspotOwnerId(deps.env());
       if (!owner) return fault("HOLD_OWNER_ID_MISSING");
-      return buildTicketStageIntent(payload.intent, owner);
+      return buildTicketStageIntent(payload.intent, owner, payload.ownerReturnSince);
     },
     async preflight(lease, options, intent) {
       if (!intent) return;

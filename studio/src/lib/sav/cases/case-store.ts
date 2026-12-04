@@ -6,7 +6,7 @@ import { hasMultiQuestionWait } from "./case-question-followup";
 import "server-only";
 import { readContinuationStop } from "./continuation-stop";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gt, gte, like, lte, max, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, like, lte, max, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations, savCaseTimers, savCases, savIntakeEffects, savIntakeExecutions, savMessages, savSyncState, savThreads } from "@/db/schema";
@@ -346,6 +346,19 @@ async function priorAttributions(tx: Pick<CaseTx, "select">, caseId: string) {
  */
 export const SAV_CASE_MAX_REATTRIBUTIONS = 2;
 const SENSITIVE_HANDOFF_REASON = /sensitive|financ|billing|factur|cancel|resili|subscription|abonnement|refund|rembours/;
+/**
+ * SAV-190 (review Astra 04/12, point 5): a sensitive hand-over reason ever recorded on the case, not only the current one. A later hand-back (7 days of
+ * waiting...) replaces `handoff.reason`; the case's own events keep every earlier reason, so a sensitive case never goes back to the agent.
+ */
+async function everHandedOffSensitive(tx: Pick<CaseTx, "select">, caseId: string) {
+  const rows = await tx.select({ payload: savCaseEvents.payloadCiphertext }).from(savCaseEvents)
+    .where(and(eq(savCaseEvents.caseId, caseId), inArray(savCaseEvents.kind, ["owner_changed", "admission_decided"])));
+  return rows.some(row => {
+    const detail = decryptSavPayload<{ detail?: { reason?: unknown; reasons?: unknown } | null }>(row.payload)?.detail;
+    const reasons = [detail?.reason, ...(Array.isArray(detail?.reasons) ? detail.reasons : [])];
+    return reasons.some(reason => typeof reason === "string" && SENSITIVE_HANDOFF_REASON.test(reason));
+  });
+}
 export type CaseReopening = { caseId: string; previousPhase: CasePhase; previousHandoff: CaseBody["handoff"] };
 export async function reopenReturnedCaseForAgent(input: { caseId: string; commandKey: string; ticketId: string }):
   Promise<{ reopened: CaseReopening } | { refused: "not_returned" | "sensitive" | "reattribution_limit" }> {
@@ -356,7 +369,8 @@ export async function reopenReturnedCaseForAgent(input: { caseId: string; comman
     if (caseAwaitsV2Attribution(current)) return { reopened: { caseId: current.caseId, previousPhase: current.phase, previousHandoff: current.body.handoff } };
     if (current.owner !== "human" || (current.phase !== "handoff_pending" && current.phase !== "human_owned")) return { refused: "not_returned" };
     if (current.sensitivity !== "none" || SENSITIVE_HANDOFF_REASON.test(current.body.handoff?.reason ?? "")
-      || current.body.openRequests.some(request => (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(request.family))) return { refused: "sensitive" };
+      || current.body.openRequests.some(request => (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(request.family))
+      || await everHandedOffSensitive(tx, row.id)) return { refused: "sensitive" };
     if ((await priorAttributions(tx, row.id)).reattributions >= SAV_CASE_MAX_REATTRIBUTIONS) return { refused: "reattribution_limit" };
     const event = validEvent({ kind: "human_command", dedupeKey: caseDedupeKey.command(input.commandKey), sourceRef: { type: "hubspot_object", id: input.ticketId } });
     const body = parseBody({ ...current.body, handoff: { reason: SAV_CASE_AWAITING_V2_ATTRIBUTION } });

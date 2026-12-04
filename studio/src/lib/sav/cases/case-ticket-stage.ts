@@ -20,6 +20,9 @@ export type TicketStagePayload = Readonly<{
   closureFamilies?: readonly string[];
   smartClosure?: { caseVersion: number };
   smartHandoffNote?: string;
+  /** SAV-190 (review Astra 04/12, point 2): the hand-back of a person's assignment to the V2 owner the agent did not take: the date of THAT assignment.
+   * The executor writes only while it is still the ticket's latest owner change (`expectedOwnerSince`). */
+  ownerReturnSince?: string;
 }>;
 
 const fault = (code: string): never => { throw new Error(`SAV_TICKET_STAGE_${code}`); };
@@ -30,11 +33,12 @@ const OWNER = /^[0-9]{1,20}$/;
  * The executor intent: the stage to reach and the V2 owner to keep. `expectedOwnerId` is the ticket's owner the verification must still find (the pole A rule: only the V2
  * owner's ticket is moved, and a person who took it in the meantime makes the write « not applied », never confirmed).
  */
-export function buildTicketStageIntent(plan: CaseTicketStageIntent, v2OwnerId: string): EffectIntent {
+export function buildTicketStageIntent(plan: CaseTicketStageIntent, v2OwnerId: string, ownerReturnSince?: string): EffectIntent {
   if (!TICKET.test(plan.ticketId) || !OWNER.test(v2OwnerId) || !plan.key.startsWith(TICKET_STAGE_KEY_PREFIX) || !/^[A-Za-z0-9_-]{1,40}$/.test(plan.stageId)) return fault("INTENT_INVALID");
   return {
     kind: "ticket_stage", permission: SAV_CASE_EFFECT_PERMISSIONS.stage, key: plan.key, ticketId: plan.ticketId, sourceMessageId: plan.caseId,
     properties: plan.target === "handoff" ? { hs_pipeline_stage: plan.stageId, hubspot_owner_id: "" } : { hs_pipeline_stage: plan.stageId }, expectedOwnerId: v2OwnerId,
+    ...(plan.target === "handoff" && ownerReturnSince ? { expectedOwnerSince: ownerReturnSince } : {}),
   };
 }
 

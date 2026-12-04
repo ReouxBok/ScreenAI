@@ -1,7 +1,7 @@
 import "server-only";
 import { and, eq, gte, inArray, like, or } from "drizzle-orm";
 import { requireDb } from "@/db";
-import { savCases, savSyncState } from "@/db/schema";
+import { savCaseEffectExecutions, savCases, savSyncState } from "@/db/schema";
 import { readCase } from "./case-store";
 import { caseAwaitsV2Attribution } from "./case-types";
 import { OWNER_HANDOVER_WAIT_PREFIX } from "./owner-handover-markers";
@@ -10,14 +10,15 @@ import { OWNER_HANDOVER_POLL_SEEN_PREFIX } from "./owner-handover-poll";
 /**
  * SAV-190 (Ugo 03/12): the regular reconciliation « tickets assigned to the Agent SAV ↔ cases », read only, codes only (a ticket id, a closed code, an age):
  * never a subject, an address or a text. Every assignment the markers hold ends in one issue: `treated` (the agent took it), `waiting` (its cause), `team`
- * (handed back with its reason, or a person took the ticket), `closed`, or `gap`: lost, failed, or with no issue for more than an hour. Admitted cases still
+ * (a person took the ticket, or the hand-back CONFIRMED in HubSpot), `team_requested` (handed back in Studio, the HubSpot stage not confirmed yet: Setup may
+ * still have the ticket; over an hour it counts as without issue), `closed`, or `gap`: lost, failed, or with no issue for more than an hour. Admitted cases still
  * waiting for their V2 owner and the tickets the poll could not read are gaps too. `withoutIssueOverOneHour` is the production criterion of SAV-190.
  */
 const MARKER_PREFIX = "sav-v2-owner-handover:";
 const WINDOW_MS = 30 * 86_400_000;
 const HOUR_MS = 3_600_000;
 const SCAN = 1_000;
-type Issue = "treated" | "waiting" | "team" | "closed" | "in_progress" | "gap";
+type Issue = "treated" | "waiting" | "team" | "team_requested" | "closed" | "in_progress" | "gap";
 type Row = { ticketId: string; source: "assignment" | "case" | "poll"; issue: Issue; code: string; ageHours: number };
 
 const TREATED = new Set(["relayed", "awaiting_customer", "started", "queued"]);
@@ -30,7 +31,9 @@ function assignmentIssue(status: string, lastError: string | null, age: number):
   if (status === "pending" || status === "running") return { issue: age > HOUR_MS ? "gap" : "in_progress", code: status };
   const outcome = lastError?.startsWith("outcome:") ? lastError.slice("outcome:".length) : "outcome_unknown";
   if (TREATED.has(outcome)) return { issue: "treated", code: outcome };
-  if (outcome.startsWith("handed_back_") || TEAM.has(outcome)) return { issue: "team", code: outcome };
+  // SAV-190 (review Astra 04/12, point 2): a hand-back is only requested until its HubSpot stage is confirmed (`confirmHandBacks`).
+  if (outcome.startsWith("handed_back_")) return { issue: "team_requested", code: outcome };
+  if (TEAM.has(outcome)) return { issue: "team", code: outcome };
   if (outcome === "ticket_closed") return { issue: "closed", code: outcome };
   // Ended with no agent and no team notice (a pause or a right before SAV-190 and not resumed yet, a switch off...): visible, never hidden.
   return { issue: "gap", code: outcome };
@@ -41,19 +44,45 @@ function assignmentIssue(status: string, lastError: string | null, age: number):
  * poll could not read a few minutes ago is not counted yet.
  */
 export function ticketsWithoutIssueOverOneHour(rows: readonly Pick<Row, "ticketId" | "issue" | "ageHours">[]) {
-  return new Set(rows.filter(row => row.issue === "gap" && row.ageHours >= 1).map(row => row.ticketId)).size;
+  return new Set(rows.filter(row => (row.issue === "gap" || row.issue === "team_requested") && row.ageHours >= 1).map(row => row.ticketId)).size;
+}
+
+/**
+ * SAV-190 (review Astra 04/12, point 2): a hand-back requested in Studio is `team` only once HubSpot confirms it: the case's hand-over stage queued after the
+ * assignment is `confirmed` (« Nouveau », no owner, read back), or cancelled because Setup no longer had the ticket (a person took it). Otherwise it stays
+ * `team_requested`, its age counted from the request: a stage switched off, held, refused or failing shows here instead of being called « rendu à l'équipe ».
+ */
+async function confirmHandBacks(rows: Row[], dates: Map<Row, { assignedAt: Date; requestedAt: Date }>, now: Date) {
+  const requested = rows.filter(row => row.issue === "team_requested");
+  if (!requested.length) return;
+  const db = requireDb();
+  const cases = await db.select({ id: savCases.id, ticketId: savCases.ticketId }).from(savCases).where(inArray(savCases.ticketId, [...new Set(requested.map(row => row.ticketId))]));
+  const stages = cases.length ? await db.select({ caseId: savCaseEffectExecutions.caseId, state: savCaseEffectExecutions.state, reason: savCaseEffectExecutions.reason,
+    createdAt: savCaseEffectExecutions.createdAt }).from(savCaseEffectExecutions)
+    .where(and(inArray(savCaseEffectExecutions.caseId, cases.map(row => row.id)), like(savCaseEffectExecutions.replyKey, "case-stage:%:handoff:%"))) : [];
+  for (const row of requested) {
+    const caseIds = new Set(cases.filter(one => one.ticketId === row.ticketId).map(one => one.id));
+    const { assignedAt, requestedAt } = dates.get(row)!;
+    const mine = stages.filter(stage => caseIds.has(stage.caseId) && stage.createdAt >= assignedAt).sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime())[0];
+    if (mine?.state === "confirmed") Object.assign(row, { issue: "team" });
+    else if (mine?.state === "refused" && /CANCELLED_OWNER_CHANGED/.test(mine.reason ?? "")) Object.assign(row, { issue: "team", code: "owner_changed_before_handback" });
+    else row.ageHours = Math.floor((now.getTime() - requestedAt.getTime()) / HOUR_MS);
+  }
 }
 
 export async function readOwnerHandoverReport(input: { limit: number }, now = new Date()) {
   const db = requireDb(), since = new Date(now.getTime() - WINDOW_MS);
   const markers = await db.select().from(savSyncState).where(and(like(savSyncState.key, `${MARKER_PREFIX}%`),
     or(gte(savSyncState.startedAt, since), inArray(savSyncState.status, ["pending", "running", "waiting", "failed"])))).limit(SCAN);
-  const rows: Row[] = [];
+  const rows: Row[] = [], handBackDates = new Map<Row, { assignedAt: Date; requestedAt: Date }>();
   for (const marker of markers) {
     if (marker.status === "ignored" || !marker.startedAt) continue;
     const age = now.getTime() - marker.startedAt.getTime();
-    rows.push({ ticketId: marker.key.slice(MARKER_PREFIX.length), source: "assignment", ...assignmentIssue(marker.status, marker.lastError, age), ageHours: Math.floor(age / HOUR_MS) });
+    const row: Row = { ticketId: marker.key.slice(MARKER_PREFIX.length), source: "assignment", ...assignmentIssue(marker.status, marker.lastError, age), ageHours: Math.floor(age / HOUR_MS) };
+    rows.push(row);
+    if (row.issue === "team_requested") handBackDates.set(row, { assignedAt: marker.startedAt, requestedAt: marker.completedAt ?? marker.updatedAt });
   }
+  await confirmHandBacks(rows, handBackDates, now);
   const unread = await db.select().from(savSyncState).where(and(like(savSyncState.key, `${OWNER_HANDOVER_POLL_SEEN_PREFIX}%`), eq(savSyncState.status, "skipped"))).limit(SCAN);
   for (const seen of unread) rows.push({ ticketId: seen.key.slice(OWNER_HANDOVER_POLL_SEEN_PREFIX.length), source: "poll", issue: "gap", code: "owner_history_unreadable",
     ageHours: Math.floor((now.getTime() - seen.updatedAt.getTime()) / HOUR_MS) });
@@ -68,7 +97,7 @@ export async function readOwnerHandoverReport(input: { limit: number }, now = ne
     rows.push({ ticketId: current.ticketId, source: "case", issue: age > HOUR_MS ? "gap" : "in_progress", code: "awaiting_v2_attribution", ageHours: Math.floor(age / HOUR_MS) });
   }
   const counts = rows.reduce<Record<string, number>>((all, row) => ({ ...all, [row.issue]: (all[row.issue] ?? 0) + 1 }), {});
-  const order: Record<Issue, number> = { gap: 0, waiting: 1, in_progress: 2, team: 3, closed: 4, treated: 5 };
+  const order: Record<Issue, number> = { gap: 0, team_requested: 1, waiting: 2, in_progress: 3, team: 4, closed: 5, treated: 6 };
   rows.sort((left, right) => order[left.issue] - order[right.issue] || right.ageHours - left.ageHours || left.ticketId.localeCompare(right.ticketId));
   return {
     readAt: now.toISOString(), windowDays: WINDOW_MS / 86_400_000, counts, awaitingAttribution,

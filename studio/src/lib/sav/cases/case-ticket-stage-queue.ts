@@ -61,9 +61,13 @@ export async function openHandoffVersion(tx: ExecutionTx, snapshot: Pick<CaseSna
   return born?.version;
 }
 
-async function ownerReturnHandoff(tx: ExecutionTx, caseId: string, version: number) {
+/** SAV-190: the hand-over at this version is the return of a person's assignment (`returnCaseTicketToTeam`): the date of that assignment, from its key. */
+async function ownerReturnHandoff(tx: ExecutionTx, caseId: string, version: number): Promise<{ since: string } | null> {
   const [event] = await tx.select({ key: savCaseEvents.dedupeKey }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.caseVersion, version))).limit(1);
-  return !!event?.key.startsWith(caseDedupeKey.command(SAV_CASE_OWNER_RETURN_COMMAND));
+  const prefix = caseDedupeKey.command(SAV_CASE_OWNER_RETURN_COMMAND);
+  if (!event?.key.startsWith(prefix)) return null;
+  const at = Number(/\.(\d{1,16})$/.exec(event.key)?.[1]);
+  return { since: Number.isSafeInteger(at) && at > 0 ? new Date(at).toISOString() : "" };
 }
 
 /** A's rule on the facts read in the caller's transaction, exactly as the queue applies it (also read by the reply's summary note, SAV-92 16/11, so the
@@ -106,11 +110,14 @@ export async function enqueueCaseTicketStage(tx: ExecutionTx, input: Readonly<{
   if (!threadId && (!threadless || !await ticketHandbackSchemaInstalled(tx))) return { ok: false, reason: "no_thread" };
   const key = planned.intent.key;
   // SAV-190 (review Astra 03/12, P1-2): a person's assignment the agent did not take, given back on a case WITH mail, leaves the same short note with its reason.
-  const ownerReturnNote = planned.intent.target === "handoff" && input.trigger.kind === "handoff_recorded" && snapshot.threadIds.length && !snapshot.body.handoff?.smartTransfer?.note
-    && await ownerReturnHandoff(tx, snapshot.caseId, input.trigger.caseVersion) ? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason) : undefined;
+  const ownerReturn = planned.intent.target === "handoff" && input.trigger.kind === "handoff_recorded" ? await ownerReturnHandoff(tx, snapshot.caseId, input.trigger.caseVersion) : null;
+  // A return whose assignment date is unreadable is never written blind: nothing is queued (the report shows it unconfirmed).
+  if (ownerReturn && !ownerReturn.since) return { ok: false, reason: "owner_return_unreadable" };
+  const ownerReturnNote = ownerReturn && snapshot.threadIds.length && !snapshot.body.handoff?.smartTransfer?.note ? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason) : undefined;
   const payload: TicketStagePayload = { contract: TICKET_STAGE_CONTRACT, intent: planned.intent, trigger: input.trigger,
     ...(planned.intent.target === "handoff" && snapshot.body.handoff?.smartTransfer?.note ? { smartHandoffNote: snapshot.body.handoff.smartTransfer.note } : {}),
     ...(ownerReturnNote ? { smartHandoffNote: ownerReturnNote } : {}),
+    ...(ownerReturn ? { ownerReturnSince: ownerReturn.since } : {}),
     ...(planned.intent.target === "closed" && input.smartClosure ? { smartClosure: input.smartClosure } : {}),
     ...(planned.intent.target === "closed" && input.closureFamilies ? { closureFamilies: [...new Set(input.closureFamilies)].slice(0, 20) } : {}) };
   const [created] = await tx.insert(savCaseEffectExecutions).values({

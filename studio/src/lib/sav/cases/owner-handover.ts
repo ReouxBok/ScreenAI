@@ -140,8 +140,15 @@ export const ownerHandoverWaits = (status: string) => WAIT_OUTCOMES.has(status);
 
 // SAV-99 (Ugo 19/11): a ticket the agent does not take goes back to the team, once, with no mail (`handBackOwnerHandoverTicket`).
 // SAV-190 (review Astra 03/12, P1-2): a ticket that already has a case goes back on that case (`returnCaseTicketToTeam`: « Nouveau », no owner, note).
-async function handBackClaimed(input: OwnerHandoverTransition, claim: Claim, reason: string) {
+// SAV-190 (review Astra 04/12, point 2): HubSpot is read again right before any hand-back (at J+7 no read may have happened since the assignment): a
+// person who took the ticket, or a later assignment whose webhook is missing, is never undone by this older one. The executor checks the same
+// transition again at its last read before the PATCH (`expectedOwnerSince`).
+async function handBackClaimed(input: OwnerHandoverTransition, claim: Claim, reason: string, env: Env) {
   if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(requireDb())) return "superseded_or_paused";
+  const ownerId = v2HubspotOwnerId(env);
+  if (!ownerId) return "owner_unconfigured";
+  const live = await openHandoverTicket(input, ownerId, env);
+  if ("skipped" in live) return live.skipped;
   const onCase = await returnCaseTicketToTeam({ ticketId: input.ticketId, reason, commandKey: `${SAV_CASE_OWNER_RETURN_COMMAND}${input.ticketId}.${Date.parse(input.observedAt)}` });
   if (onCase === "returned" || onCase === "replayed") return `handed_back:${reason}`;
   if (onCase === "kept") return "case_preserved";
@@ -165,7 +172,7 @@ async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim
   if (run.reopened && !reattributionTaken(status)) await restoreReturnedCase(run.reopened, `owner-reattribution-undone.${randomUUID()}`);
   if (!WAIT_OUTCOMES.has(status) || now.getTime() - Date.parse(input.observedAt) < OWNER_HANDOVER_MAX_WAIT_MS) return status;
   const cause = status.startsWith("handback_") ? status.slice("handback_".length) : status === "superseded_or_paused" ? "paused" : status;
-  return handBackClaimed(input, claim, `waited_${cause}`);
+  return handBackClaimed(input, claim, `waited_${cause}`, env);
 }
 
 async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options, run: Run): Promise<string> {
@@ -197,7 +204,7 @@ async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, e
   const scope = readSavV2QualificationScope(env);
   if (scope.mode === "closed") return "outside_scope";
 
-  const handBack = (reason: string) => handBackClaimed(input, claim, reason);
+  const handBack = (reason: string) => handBackClaimed(input, claim, reason, env);
   const linked = await linkedThreads(input.ticketId, current, db);
   // Several threads for one ticket, or (below) a thread tied to another ticket: the team sorts it out.
   if (!linked || linked.length > 1) return handBack("thread_ambiguous");

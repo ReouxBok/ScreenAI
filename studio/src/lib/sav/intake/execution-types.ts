@@ -78,6 +78,8 @@ export type EffectIntent = {
     };
     ticketHistory?: import("../ticket-creation-history").TicketCreationHistory;
     expectedOwnerId?: string | null;
+    /** SAV-190: `ticket_stage` hand-back only, the date of the owner change the write answers; anything newer in HubSpot's history refuses the write. */
+    expectedOwnerSince?: string;
     /** `handoff_notify` only: the Slack channel id the notice is posted to (injected configuration, never read by another kind). */
     channel?: string;
     /** SAV-10: what a person validated for a `reply_send` (payload hash, case version, approver). Never read by the adapters. */

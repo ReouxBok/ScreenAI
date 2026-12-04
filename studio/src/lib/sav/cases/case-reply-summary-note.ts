@@ -107,5 +107,6 @@ export function caseNotTakenWhy(reason: string | null | undefined) {
 }
 
 export function caseThreadlessHandoffNoteText(reason: string | null | undefined) {
-  return `Ticket attribué à l'Agent SAV mais non pris en charge : ${caseNotTakenWhy(reason)}. Aucun mail envoyé au client. Ticket remis en « Nouveau », sans propriétaire, pour l'équipe.`;
+  // SAV-190 (review Astra 04/12, point 2): written BEFORE the stage (it needs the V2 owner on the ticket), so it says what is asked, not what is done.
+  return `Ticket attribué à l'Agent SAV mais non pris en charge : ${caseNotTakenWhy(reason)}. Aucun mail envoyé au client. Remise à l'équipe demandée : le ticket repasse en « Nouveau », sans propriétaire, sauf si une personne l'a pris entre-temps.`;
 }

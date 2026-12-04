@@ -44,13 +44,26 @@ export function createCaseTicketStageAdapters(deps: CaseTicketStageDeps): Pick<E
     try { const value = await response.json() as unknown; return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null; } catch { return null; }
   }
   const PROPERTIES = { properties: "hs_pipeline,hs_pipeline_stage,hubspot_owner_id", archived: "false" };
-  async function readTicket(ticketId: string, signal: AbortSignal) {
-    const response = await call("GET", ticketId, signal, undefined, PROPERTIES);
+  async function readTicket(ticketId: string, signal: AbortSignal, withOwnerHistory = false) {
+    const response = await call("GET", ticketId, signal, undefined, withOwnerHistory ? { ...PROPERTIES, propertiesWithHistory: "hubspot_owner_id" } : PROPERTIES);
     const body = response.status === 200 ? await json(response) : null;
     const properties = body?.properties as Record<string, unknown> | undefined;
     if (!body || body.id !== ticketId || !properties) return null;
     const text = (value: unknown) => typeof value === "string" && value ? value : null;
-    return { pipeline: text(properties.hs_pipeline), stage: text(properties.hs_pipeline_stage), ownerId: text(properties.hubspot_owner_id) };
+    return { pipeline: text(properties.hs_pipeline), stage: text(properties.hs_pipeline_stage), ownerId: text(properties.hubspot_owner_id),
+      latestOwnerChange: withOwnerHistory ? latestOwnerChange(body) : null };
+  }
+  /** SAV-190: the ticket's latest owner change (one row at the latest date), or null when the history is absent, unreadable or ambiguous. */
+  function latestOwnerChange(body: Record<string, unknown>): { at: number; value: string | null } | null {
+    const history = (body.propertiesWithHistory as Record<string, unknown> | undefined)?.hubspot_owner_id;
+    if (!Array.isArray(history) || !history.length) return null;
+    const rows = history.map(row => {
+      const item = row as Record<string, unknown> | null;
+      return { at: typeof item?.timestamp === "string" ? Date.parse(item.timestamp) : NaN, value: typeof item?.value === "string" && item.value ? item.value : null };
+    });
+    if (rows.some(row => !Number.isFinite(row.at))) return null;
+    const at = Math.max(...rows.map(row => row.at)), latest = rows.filter(row => row.at === at);
+    return latest.length === 1 ? latest[0]! : null;
   }
   const plan = (intent: EffectIntent): CaseTicketStageIntent | null => {
     const target = ticketStageTarget(intent), stageId = intent.properties?.hs_pipeline_stage;
@@ -71,11 +84,18 @@ export function createCaseTicketStageAdapters(deps: CaseTicketStageDeps): Pick<E
       if (stage.stageId !== expectedStage) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}STAGE_CONFIG_CHANGED`);
       // The last look at the ticket itself, before the only write.
       let current: Awaited<ReturnType<typeof readTicket>>;
-      try { current = await readTicket(stage.ticketId, signal); } catch (error) { if (error instanceof Error && error.message === "SAV_TICKET_STAGE_TOKEN_MISSING") throw error; current = null; }
+      const since = stage.target === "handoff" && typeof intent.expectedOwnerSince === "string" ? Date.parse(intent.expectedOwnerSince) : null;
+      if (since !== null && !Number.isFinite(since)) return fault("SAV_TICKET_STAGE_INTENT_INVALID");
+      try { current = await readTicket(stage.ticketId, signal, since !== null); } catch (error) { if (error instanceof Error && error.message === "SAV_TICKET_STAGE_TOKEN_MISSING") throw error; current = null; }
       if (!current) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_UNREADABLE`);
       // Only a ticket of the Support pipeline is ever moved: a ticket of another pipeline (commercial...) owned by the same V2 owner gets no write.
       if (current.pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}PIPELINE_NOT_SUPPORT`);
       if (current.ownerId !== intent.expectedOwnerId) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}OWNER_CHANGED`);
+      // SAV-190 (review Astra 04/12, point 2): the hand-back of a person's assignment is written only while THAT assignment is still the ticket's latest owner
+      // change: a later one (a person giving the ticket again, its webhook missing) or an unreadable history writes nothing. The residual gap is this GET -> PATCH.
+      if (since !== null && (current.latestOwnerChange?.at !== since || current.latestOwnerChange.value !== intent.expectedOwnerId)) {
+        return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}OWNER_TRANSITION_CHANGED`);
+      }
       if (stage.target === "waiting_customer" && current.stage === config.closed) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
       // SAV-92 (17/11): a closed ticket (stage 4, or the configured closed stage) is never reopened by a hand-over.
       if (stage.target === "handoff" && (current.stage === config.closed || current.stage === SAV_HUBSPOT_SUPPORT.stages.closed)) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
