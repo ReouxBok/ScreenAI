@@ -32,6 +32,11 @@ import { smartAdmission } from "./smart/smart-send-fence";
  */
 
 const MESSAGE_ROWS = 1 + SAV_CASE_CUSTOMER_CONTEXT_LIMITS.threadMessages + 4;
+/**
+ * SAV-189: with smart autonomy only, enough rows for the latest mail, the support replies between, and up to `SAV_SMART_UNANSWERED_MAX_MAILS`
+ * earlier unanswered mails. Elsewhere the read stays the 9 rows of main (Astra r2, 04/12: the thread given to the model must not change there).
+ */
+const AUTONOMY_MESSAGE_ROWS = 1 + SAV_CASE_CUSTOMER_CONTEXT_LIMITS.threadMessages + 10;
 /** How many of the case's latest customer mails are tried for V1's CRM snapshot (newest first). */
 const CRM_SOURCES = 4;
 
@@ -124,7 +129,7 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       // The latest customer mail of this input and the few before it; never a later mail (it belongs to a later input).
       const rows = await db.select(columns).from(savMessages)
         .where(and(inArray(savMessages.threadId, snapshot.threadIds), ...(latest ? [lte(savMessages.receivedAt, latest.at)] : [])))
-        .orderBy(desc(savMessages.receivedAt), desc(savMessages.createdAt)).limit(MESSAGE_ROWS);
+        .orderBy(desc(savMessages.receivedAt), desc(savMessages.createdAt)).limit(fullLatestMessage ? AUTONOMY_MESSAGE_ROWS : MESSAGE_ROWS);
       const bodies = new Map(rows.map(row => [row.id, decryptBody(row.body)]));
       const messages: CaseCustomerRawMessage[] = rows.map(row => {
         const body = bodies.get(row.id) ?? null;
@@ -134,7 +139,8 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       let crm: CaseCustomerRawCrm;
       try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
       const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage, fullLatestMessage,
-        ...(fullLatestMessage && env.SAV_V2_SMART_READ_QUOTED_HISTORY === "on" ? { readQuotedHistory: true } : {}) });
+        // SAV-189 (Ugo, 03/12): autonomy always reads the quoted history (labelled data), whatever SAV_V2_SMART_READ_QUOTED_HISTORY says.
+        ...(fullLatestMessage ? { readQuotedHistory: true } : {}) });
       // SAV-92 review P2-2 (Ugo 14/11): the whole attachments feature (file view, evidence, its instruction with the "screenshot or link" rule) rides on
       // SAV_V2_ATTACHMENT_MEDIA. Off (the default, any unknown value): the context and the prompt stay exactly the v4 ones.
       const mode = caseAttachmentMediaMode(env);
