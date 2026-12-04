@@ -28,8 +28,17 @@ import { analyseSavIntakeRuntime } from "./runtime";
 import { recordIntakeHumanCommand } from "./human-commands";
 import { consumeIntakeHumanEvent } from "./human-worker";
 import { requestIntakeReinvestigation } from "./operator-recovery";
-import { readIntakeRoutingKey } from "./run-binding";
 import { dispatchPendingReadRecoveryWakes } from "./read-recovery-wake";
+import { readFile, writeFile } from "node:fs/promises";
+import { PGlite } from "@electric-sql/pglite";
+import { vector } from "@electric-sql/pglite-pgvector";
+import { drizzle } from "drizzle-orm/pglite";
+import * as schema from "@/db/schema";
+// Le harnais doit aussi tourner tel quel dans un arbre plus ancien (essai à deux versions de code) : les modules de SAV-195
+// sont chargés à l'usage, jamais à l'import.
+const readIntakeRoutingKey = async (...a: Parameters<typeof import("./run-binding").readIntakeRoutingKey>) => (await import("./run-binding")).readIntakeRoutingKey(...a);
+/** Essai à deux versions de code (scripts/sav-release-two-builds.sh) : chaque phase tourne dans l'arbre d'un des deux binaires. */
+const TWO_BUILDS = process.env.SAV_TWO_BUILDS_DIR;
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
 import { SAV_INTAKE_OPERATIONAL_PROFILE } from "./budget-profile";
 
@@ -68,8 +77,10 @@ function provider() {
   const crm = executionProvider(CUSTOMER); crm.seedTicket({ ownerId: "301" });
   crm.objects.notes["401"] = { id: "401", properties: { hs_note_body: "Historique fictif", hs_timestamp: new Date(T0 - 86_400_000).toISOString() } };
   crm.links.set("tickets:201:notes", ["401"]);
-  const s = { failHistory: false, failModel: 0, modelCalls: 0, messageId: "" };
+  const s = { partial: false, failHistory: false, failModel: 0, modelCalls: 0, messageId: "" };
   const network: typeof fetch = async (url, init) => {
+    if (s.partial && new URL(String(url)).pathname.endsWith("tickets/201/associations/notes"))
+      return Response.json({ results: [{ toObjectId: "401", associationTypes: [{ typeId: 1, category: "HUBSPOT_DEFINED" }] }], paging: { next: { after: "page-2" } } });
     if (String(url).startsWith("https://generativelanguage.googleapis.com/")) {
       s.modelCalls++;
       // Réponse perdue en cours de lecture : le fournisseur a pu facturer, le coût reste incertain.
@@ -119,15 +130,32 @@ async function pass(r: Release, p: Provider) {
 /** Ce que le dossier a fait, sans identifiants aléatoires ni empreinte de configuration. */
 async function trace(messageId: string, p: Provider) {
   const runs = await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.messageId, messageId)).orderBy(asc(savIntakeRuns.version));
-  const journal = await Promise.all(runs.map(async r => (await f.db.select({ kind: savIntakeJournal.kind }).from(savIntakeJournal)
-    .where(eq(savIntakeJournal.runId, r.id))).map(j => j.kind).sort()));
+  const entries = await Promise.all(runs.map(async r => await f.db.select({ kind: savIntakeJournal.kind, payload: savIntakeJournal.payloadCiphertext }).from(savIntakeJournal)
+    .where(eq(savIntakeJournal.runId, r.id))));
+  const journal = entries.map(list => list.map(j => j.kind).sort());
+  // Astra r1 : les empreintes écrites au journal (configHash, sourceHash, anchorConfigHash…) doivent aussi rester les mêmes.
+  const journalHashes = entries.map(list => list.map(j => {
+    const value = j.payload ? decryptSavPayload<Record<string, unknown>>(j.payload) : {};
+    return [j.kind, Object.entries(value).filter(([name]) => name.toLowerCase().includes("hash")).sort()] as const;
+  }).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+  // Le bail (présence et échéance, le jeton est aléatoire), la preuve de reprise et la reprise de lecture de chaque version.
+  const durable = runs.map(r => { const payload = decryptSavPayload<IntakeRuntimePayload>(r.payloadCiphertext);
+    return { lease: Boolean(r.leaseToken), leaseUntil: r.leaseUntil?.toISOString() ?? null, configHash: r.configHash, resumeProof: payload.resumeProof ?? null, readRecovery: payload.readRecovery ?? null }; });
   const human = await f.db.select().from(savIntakeHumanEvents).where(eq(savIntakeHumanEvents.messageId, messageId)).orderBy(asc(savIntakeHumanEvents.createdAt));
   const calls = await f.db.select({ state: savIntakeModelCalls.state }).from(savIntakeModelCalls);
   const current = runs.find(r => r.isCurrent);
   const plan = current ? decryptSavPayload<IntakeRuntimePayload>(current.payloadCiphertext).plan : undefined;
-  return { versions: runs.map((r, i) => ({ version: r.version, attempts: r.attempts, state: r.state, current: r.isCurrent, journal: journal[i] })),
+  return labelled({ versions: runs.map((r, i) => ({ version: r.version, attempts: r.attempts, state: r.state, current: r.isCurrent, journal: journal[i], journalHashes: journalHashes[i], durable: durable[i] })),
     human: human.map(h => ({ state: h.state, readAttempts: h.readAttempts })), ledger: calls.map(c => c.state).sort(), modelCalls: p.s.modelCalls,
-    decision: plan?.decision.disposition.kind ?? null };
+    decision: plan?.decision.disposition.kind ?? null });
+}
+/** Identifiants et empreintes dépendent des identifiants aléatoires de la boîte et des mails : chaque valeur distincte devient
+ * une étiquette dans l'ordre de première apparition. Deux passages identiques donnent les mêmes étiquettes ; une empreinte qui
+ * change (nouvelle configuration, autre source) donne une autre étiquette. */
+function labelled<T>(value: T): T {
+  const labels = new Map<string, string>();
+  return JSON.parse(JSON.stringify(value).replace(/\b(?:[a-f0-9]{64}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\b/g,
+    found => labels.get(found) ?? (labels.set(found, `#${labels.size + 1}`), `#${labels.size}`)));
 }
 
 /** Les types de stock : chacun est écrit sous la release N (`old`) et rend le mail à suivre. */
@@ -193,6 +221,19 @@ const STOCK: Stock[] = [
     await requestIntakeReinvestigation({ commandKey: randomUUID(), threadId, messageId: m.id, reason: "Réanalyse fictive demandée par l'opérateur." });
     return { messageId: m.id };
   } },
+  // Astra r1 : une vraie preuve de reprise (lecture CRM paginée sans fin), puis la lecture complète 5 min plus tard.
+  { name: "preuve de reprise réelle", build: async (old, p) => {
+    p.s.partial = true;
+    const m = await analysed(old, p);
+    expect((await readSavIntakeCurrent(threadId, old.config))?.payload.resumeProof).toMatchObject({ configHash: old.config.configHash });
+    return { messageId: m.id, before: () => { vi.setSystemTime(Date.now() + 300_000); p.s.partial = false; } };
+  } },
+  // Astra r1 : un bail encore actif au moment de la release ; personne ne doit le prendre ni le remplacer.
+  { name: "bail actif pendant la release", build: async (old) => {
+    const m = await stored("Connexion fictive"), id = (await enqueueSavIntakeMessage(m.id, old.config))!;
+    expect(await claimSavIntakeRun(id, old.config)).toBeTruthy();
+    return { messageId: m.id };
+  } },
 ];
 
 /** Enchaînements de releases après l'écriture du stock sous N = 0 : numéro de release, et « on » quand le nouveau binaire tourne
@@ -235,7 +276,7 @@ beforeEach(() => { vi.stubEnv("SAV_ENCRYPTION_KEY_V1", KEY); vi.spyOn(console, "
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 vi.setConfig({ testTimeout: 60_000 });
 
-describe.each(SCENARIOS)("ancien stock → nouveau code : $name", ({ releases, control: today }) => {
+describe.skipIf(TWO_BUILDS).each(SCENARIOS)("ancien stock → nouveau code : $name", ({ releases, control: today }) => {
   it.each(STOCK.map(s => [s.name, s] as const))("%s : même déroulé qu'un passage sans release", async (name, stock) => {
     const control = today ? await play(stock, today) : await play(stock, releases, true);
     const candidate = await play(stock, releases);
@@ -250,7 +291,7 @@ describe.each(SCENARIOS)("ancien stock → nouveau code : $name", ({ releases, c
   });
 });
 
-describe("harnais : le témoin lui-même", () => {
+describe.skipIf(TWO_BUILDS)("harnais : le témoin lui-même", () => {
   it("un stock décidé, sans release, n'appelle plus le modèle ni ne crée de version", async () => {
     const { written, after } = await play(STOCK[0]!, [0, 0], true);
     expect(after.versions).toEqual(written.versions);
@@ -274,7 +315,7 @@ describe("harnais : le témoin lui-même", () => {
 });
 
 /** Revue Astra r1 (point 4) : deux chemins qui échappaient à la reprise, interrupteur allumé. Reproduits tels quels. */
-describe("corrections r1 : version courante et réveil de lecture", () => {
+describe.skipIf(TWO_BUILDS)("corrections r1 : version courante et réveil de lecture", () => {
   it("routage A, puis B, puis retour à A dans une nouvelle release : la version courante B aboutit à une décision", async () => {
     await play(STOCK[2]!, [], false);
     const [{ id: messageId }] = await f.db.select().from(savMessages);
@@ -293,4 +334,50 @@ describe("corrections r1 : version courante et réveil de lecture", () => {
     const opts = { now: new Date(T0 + 150_000), start: async () => ({}) };
     expect(await dispatchPendingReadRecoveryWakes({ env: release(1, { binding: "on" }).env, ...opts })).toEqual({ started: 1 });
   });
+});
+
+/**
+ * Essai à deux versions de code (Astra r1) : le stock est écrit par un binaire, puis chaque passage tourne dans l'arbre du binaire
+ * de l'étape. Entre deux phases, la base (PGlite), l'horloge simulée et l'état du faux fournisseur sont sauvegardés dans
+ * SAV_TWO_BUILDS_DIR. Phases : `write` (stock i écrit sous N = 0, interrupteur allumé) ; `pass` (charge SAV_TWO_BUILDS_FROM,
+ * un passage sous SAV_TWO_BUILDS_STEP = « 0 », « 1 » ou « 1on », sauvegarde SAV_TWO_BUILDS_TO et sa trace). Le script compare.
+ */
+describe.runIf(TWO_BUILDS)("deux vraies versions de code", () => {
+  const dir = TWO_BUILDS!, phase = process.env.SAV_TWO_BUILDS_PHASE;
+  async function save(name: string, meta: Record<string, unknown>) {
+    await writeFile(`${dir}/${name}.json`, JSON.stringify({ ...meta, mailboxId, threadId, now: Date.now() }));
+    await writeFile(`${dir}/${name}.tar`, new Uint8Array(await (await f.client.dumpDataDir("none")).arrayBuffer()));
+  }
+  async function load(name: string) {
+    await f.client.close();
+    const client = new PGlite({ extensions: { vector }, loadDataDir: new Blob([await readFile(`${dir}/${name}.tar`)]) });
+    f = { client, db: drizzle(client, { schema }) } as typeof f; state.db = f.db;
+    const meta = JSON.parse(await readFile(`${dir}/${name}.json`, "utf8"));
+    mailboxId = meta.mailboxId; threadId = meta.threadId;
+    vi.useFakeTimers({ toFake: ["Date"], now: meta.now });
+    const p = provider(); Object.assign(p.s, meta.provider); lastProvider = p;
+    return { p, meta };
+  }
+  it.each(STOCK.map((s, i) => [i, s] as const))("stock %i", async (i, stock) => {
+    const pins = { maxCalls: stock.maxCalls };
+    try {
+      if (phase === "write") {
+        await f.client.exec("TRUNCATE sav.intake_model_calls, sav.mailboxes CASCADE; TRUNCATE public.audit_logs; DELETE FROM public.staff_users; DELETE FROM sav.sync_state WHERE key NOT LIKE '%schema%'");
+        await f.db.insert(savSyncState).values({ key: "sav-intake-console-schema-v1", status: "installed" }).onConflictDoNothing();
+        mailboxId = (await f.db.insert(savMailboxes).values({ email: SUPPORT }).returning())[0].id;
+        threadId = (await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: randomUUID(), customerEmail: CUSTOMER }).returning())[0].id;
+        vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+        const p = provider(); lastProvider = p;
+        const { messageId, before } = await stock.build(release(0, { ...pins, binding: "on" }), p);
+        const written = await trace(messageId, p);
+        before?.();
+        await save(`stock${i}`, { messageId, provider: p.s, name: stock.name, written });
+      } else if (phase === "pass") {
+        const { p, meta } = await load(`${process.env.SAV_TWO_BUILDS_FROM}${i}`);
+        const step = process.env.SAV_TWO_BUILDS_STEP!, n = Number.parseInt(step, 10);
+        await pass(release(n, { ...pins, ...(step.endsWith("on") ? { binding: "on" as const } : {}) }), p);
+        await save(`${process.env.SAV_TWO_BUILDS_TO}${i}`, { messageId: meta.messageId, provider: p.s, name: meta.name, written: meta.written, after: await trace(meta.messageId, p) });
+      }
+    } finally { vi.useRealTimers(); vi.unstubAllEnvs(); vi.stubEnv("SAV_ENCRYPTION_KEY_V1", KEY); state.user = null; }
+  }, 90_000);
 });
