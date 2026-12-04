@@ -208,7 +208,8 @@ describe("relay without a new CRM effect (SAV-11, contract v4)", () => {
 });
 
 describe("durable catch-up after a crash between V1 confirmation and the wake", () => {
-  it("relays confirmed intakes and acknowledgements found in V1 records once, with no network call", async () => {
+  it.each(["off", "on"])("catches up confirmed intakes and acknowledgements once with no network (unified entry %s)", async mode => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", mode);
     const fetchSpy = vi.fn(() => { throw Error("NETWORK_NOT_ALLOWED"); });
     vi.stubGlobal("fetch", fetchSpy);
     try {

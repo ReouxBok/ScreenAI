@@ -1,3 +1,4 @@
+import { enterCase, type IntakeProgress } from "./case-entry";
 import { smartAutonomyEnabled, smartQualifiedSensitivePart } from "./smart/smart-autonomy";
 import "server-only";
 import { savV2QualificationMessageAllowed } from "./qualification-scope";
@@ -27,9 +28,6 @@ import {
   type CaseSubjectAbsence,
 } from "./case-types";
 
-/** Subset of readIntakeExecutionProgress: `confirmed` already requires every required
- * intake effect to be confirmed, not merely a plan or a succeeded run. */
-type IntakeProgress = { state: string; ticketId: string | null; confirmed: boolean; effects?: unknown[] } | null;
 /** A current V1 analysis that classified the message as an acknowledgement needing no CRM effect. */
 export type IntakeAcknowledgement = { runId: string; runVersion: number; sourceHash: string; decision: Pick<SavIntakeDecision, "classification" | "requests">; acknowledgementV2?: IntakeAcknowledgementCase };
 export type CaseBoundaryDeps = {
@@ -340,23 +338,11 @@ export async function recordCaseAfterConfirmedIntake(messageId: string, deps: Ca
   if (deps.ownerHandover && !savV2OwnerHandoverEnabled(deps.env)) return { skipped: "owner_handover_off" };
   const readProgress = deps.readProgress ?? (await import("../intake/executor")).readIntakeExecutionProgress;
   const progress = await readProgress(messageId);
-  if (deps.ownerHandover) {
-    if (progress?.ticketId === deps.ownerHandover.ticketId) return relayConfirmedEffects(messageId, progress, deps);
-    // SAV-99 (Ugo 19/11): V1 put this mail on ANOTHER ticket: two tickets for one thread is the team's to sort out.
-    if (progress?.ticketId) return { skipped: "owner_handover_ticket_mismatch" };
-    // V1 is still on it (an execution without its ticket yet): asked again later.
-    if (progress) return { skipped: "intake_not_confirmed" };
-    // No V1 execution at all (the team made the ticket outside the Studio, V1 never acted): the manual assignment is the proof (`relayOwnerHandoverMail`).
-    return { skipped: "owner_handover_no_v1_execution" };
-  }
-  // An execution with effects is the only proof for this message: confirmed or nothing.
-  const engaged = progress && (progress.ticketId || progress.effects === undefined || progress.effects.length > 0);
-  if (deps.routeReturn && (!engaged || (progress.confirmed && progress.state === "confirmed" && progress.ticketId))) {
-    const routed = await deps.routeReturn(messageId);
-    if (routed) return routed;
-  }
-  if (engaged) return relayConfirmedEffects(messageId, progress, deps);
-  return relayAcknowledgement(messageId, deps);
+  return enterCase({ kind: "relay", messageId, progress, ownerTicket: deps.ownerHandover?.ticketId }, {
+    routeReturn: deps.routeReturn,
+    confirmed: receipt => relayConfirmedEffects(messageId, receipt, deps),
+    acknowledge: () => relayAcknowledgement(messageId, deps),
+  });
 }
 
 async function relayConfirmedEffects(messageId: string, progress: NonNullable<IntakeProgress>, deps: CaseBoundaryDeps): Promise<CaseRelayResult> {
