@@ -11,9 +11,11 @@ import { savMailboxes, savMessages, savThreads, savIntakeRuns } from "@/db/schem
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
 import { encryptSavPayload } from "../crypto";
-import { intakeRuntimeConfigurationHash, intakeRuntimeHash, intakeRuntimeRoutingKey, savIntakeRuntimeConfig, savIntakeRuntimePins, type IntakeRuntimeConfig } from "./runtime-contract";
+import { intakeRuntimeConfigurationHash, intakeRuntimeHash, intakeRuntimeRoutingKey, savIntakeRuntimeConfig, savIntakeRuntimePins, SAV_INTAKE_NON_ROUTING_SETTINGS, SAV_INTAKE_ROUTING_SETTINGS, type IntakeRuntimeConfig } from "./runtime-contract";
 import { intakeRunBound, intakeRunBoundSql, readIntakeRoutingKey, recordIntakeRoutingKey } from "./run-binding";
 import { readSavFlags } from "@/lib/mcp/sav-flags";
+import { continuitySourceRuntime } from "./execution-continuity";
+import { savIntakeToValidatePolicy } from "./to-validate-rules";
 
 const KEY = "synthetic-run-binding-encryption-key-32-chars";
 const MAILBOX = "11111111-1111-4111-8111-111111111111", T = Date.parse("2026-11-30T18:00:00.000Z");
@@ -61,7 +63,36 @@ describe("clé de routage", () => {
     ["la lecture des PDF", { env: { SAV_INTAKE_PDF_READING: "on" } }],
     ["la clôture des accusés", { env: { SAV_ACK_CLOSE: "on" } }],
     ["les règles « Autre »", { env: { SAV_INTAKE_OTHER_RULES_JSON: "[]" } }],
+    // Astra r1 : réglages qui changent la destination sans changer l'empreinte historique.
+    ["l'identification et le routage par le modèle (ticket → mail d'identification)", { env: { SAV_INTAKE_IDENTIFY_AND_ROUTE: "on" } }],
+    ["les réponses automatiques strictes", { env: { SAV_INTAKE_AUTO_REPLY_STRICT: "on" } }],
+    ["le ticket de la demande d'origine", { env: { SAV_INTAKE_ORIGINAL_REQUEST_TICKET: "on" } }],
   ])("changes with %s", (_, change) => { expect(key(change)).not.toBe(key()); });
+  it("identify-and-route does not change the historical configuration hash: only the routing key sees it", () => {
+    const a = environment(), b = environment({ env: { SAV_INTAKE_IDENTIFY_AND_ROUTE: "on" } });
+    expect(savIntakeToValidatePolicy(b)?.identifyAndRoute).toBe(true);
+    expect(intakeRuntimeConfigurationHash(pins(b), b)).toBe(intakeRuntimeConfigurationHash(pins(a), a));
+    expect(key({ env: { SAV_INTAKE_IDENTIFY_AND_ROUTE: "on" } })).not.toBe(key());
+  });
+  it("every « Agent de tri » setting of get_sav_flags is classified routing or not (a new setting must be classified)", () => {
+    const sorting = readSavFlags({}, "production").filter(f => f.lot === "Agent de tri").map(f => f.name);
+    expect(sorting.length).toBeGreaterThan(20);
+    expect(sorting.filter(name => !SAV_INTAKE_ROUTING_SETTINGS.includes(name) && !SAV_INTAKE_NON_ROUTING_SETTINGS.includes(name))).toEqual([]);
+    expect(SAV_INTAKE_ROUTING_SETTINGS.filter(name => SAV_INTAKE_NON_ROUTING_SETTINGS.includes(name))).toEqual([]);
+  });
+  it("a setting that only carries work (event dispatch, safety net, the switch itself) keeps the key", () => {
+    expect(key({ env: { SAV_INTAKE_EVENT_DISPATCH: "on", SAV_INTAKE_TICKET_SAFETY_NET: "observe" } })).toBe(key());
+  });
+});
+
+describe("continuité des exécutions, interrupteur allumé (Astra r1)", () => {
+  it("rebuilds the previous runtime without the binding field: same old hash, strict pins accepted", () => {
+    const before = config(), today = config({ code: "b".repeat(40), env: { SAV_INTAKE_RELEASE_BINDING: "on" } });
+    expect(today.releaseBinding).toBeDefined();
+    const rebuilt = continuitySourceRuntime(today, before.codeRevision, before.configHash, environment({ code: "b".repeat(40), env: { SAV_INTAKE_RELEASE_BINDING: "on" } }));
+    expect(rebuilt).toMatchObject({ configHash: before.configHash, codeRevision: before.codeRevision });
+    expect(rebuilt).not.toHaveProperty("releaseBinding");
+  });
 });
 
 describe("interrupteur SAV_INTAKE_RELEASE_BINDING", () => {

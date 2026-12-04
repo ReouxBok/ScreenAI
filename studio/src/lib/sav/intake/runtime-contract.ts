@@ -66,12 +66,25 @@ export function intakeRuntimeConfigurationHash(p: z.infer<typeof savIntakeRuntim
  * (renewed at every release) and the access keys (decision 5). Everything else, including any part added later, is routing. */
 const SAV_INTAKE_NON_ROUTING_PARTS = new Set(["codeRevision", "expiresAt", "createdAfter", "receivedAfter", "maxNanoUsd", "maxCalls", "readRecovery",
   "budgetProfile", "maxRollingNanoUsd", "revision", "prompts", "readers", "context", "accessBinding"]);
-/** SAV-195 routing key: the configuration hash's own parts minus the non-routing ones, so the two can never drift. Equal keys
- * mean the same mailbox, rules, approved resources, model and routing settings: only the code, the authority or a key changed. */
+/** SAV-195: the settings that can change where a mail goes but are absent from the historical configuration hash (Astra r1:
+ * SAV_INTAKE_IDENTIFY_AND_ROUTE turns a ticket into an identification email). Every « Agent de tri » setting of get_sav_flags,
+ * except the three that only carry or observe work (release binding, event dispatch, ticket safety net), plus the two read
+ * by the engine outside the catalogue. Their raw value counts: any change, even to an equivalent value, means a new decision.
+ * A test fails when the catalogue gains a setting that is in neither list. */
+export const SAV_INTAKE_ROUTING_SETTINGS = ["SAV_INTAKE_SAFE_ARCHIVE", "SAV_INTAKE_THREAD_ACK", "SAV_INTAKE_SUPPORT_DEFAULT",
+  "SAV_INTAKE_THREAD_TICKET_LINK", "SAV_INTAKE_TICKET_DECIDE", "SAV_INTAKE_CITATION_REPAIR", "SAV_INTAKE_BOUNDED_CONVERSATION",
+  "SAV_INTAKE_BODYLESS_HISTORY", "SAV_INTAKE_ROUTING_MODE", "SAV_ACK_CLOSE", "SAV_INTAKE_ORIGINAL_REQUEST_TICKET", "SAV_INTAKE_NOISE_FILTER",
+  "SAV_INTAKE_PDF_READING", "SAV_INTAKE_PIPELINE", "SAV_INTAKE_EXECUTION_MODE", "SAV_INTAKE_GMAIL_MARK_READ", "SAV_INTAKE_THREAD_ALWAYS_LINK",
+  "SAV_INTAKE_ZERO_TO_VALIDATE", "SAV_INTAKE_EMAIL_VERIFY_RECEIPT", "SAV_INTAKE_IDENTIFY_AND_ROUTE", "SAV_INTAKE_AUTO_REPLY_STRICT"];
+export const SAV_INTAKE_NON_ROUTING_SETTINGS = ["SAV_INTAKE_RELEASE_BINDING", "SAV_INTAKE_EVENT_DISPATCH", "SAV_INTAKE_TICKET_SAFETY_NET"];
+/** SAV-195 routing key: the configuration hash's own parts minus the non-routing ones (so the two can never drift), plus the
+ * routing settings above. Equal keys mean the same mailbox, rules, approved resources, model and routing settings: only the
+ * code, the authority or a key changed. */
 export function intakeRuntimeRoutingKey(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>) {
   const parts = intakeRuntimeConfigurationParts(p, env);
-  return intakeRuntimeHash({ routingKey: "sav-intake-routing-key.v1", model: env.SAV_AI_MODEL ?? null,
-    parts: Object.fromEntries(Object.entries(parts).filter(([name]) => !SAV_INTAKE_NON_ROUTING_PARTS.has(name))) });
+  return intakeRuntimeHash({ routingKey: "sav-intake-routing-key.v2", model: env.SAV_AI_MODEL ?? null,
+    parts: Object.fromEntries(Object.entries(parts).filter(([name]) => !SAV_INTAKE_NON_ROUTING_PARTS.has(name))),
+    settings: Object.fromEntries(SAV_INTAKE_ROUTING_SETTINGS.map(name => [name, env[name] ?? null])) });
 }
 function intakeRuntimeConfigurationParts(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION) {
   p = savIntakeRuntimePins.parse(p);

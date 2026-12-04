@@ -43,8 +43,10 @@ const receipt = (e: typeof savIntakeEffects.$inferSelect) => e.state === "confir
  * can supply an execution-only witness for the old observation. */
 export function continuitySourceRuntime(runtime: IntakeRuntimeConfig, codeRevision: string, oldHash: string, env: ReturnType<ExecutionOptions["env"]>) {
   // 02/12: noiseFilter and routing (23/11) are runtime fields outside the strict pins, like pdfReading; left in, the parse threw and every continuity was refused.
-  const { mode, policy, configHash, model, pipeline, pdfReading, noiseFilter, routing, ...rest } = runtime;
-  void mode; void policy; void configHash; void model; void pipeline; void pdfReading; void noiseFilter; void routing;
+  // SAV-195 (Astra r1): releaseBinding is outside the pins too, and the reconstructed runtime is the old exact one (no binding).
+  const { releaseBinding, ...exact } = runtime;
+  const { mode, policy, configHash, model, pipeline, pdfReading, noiseFilter, routing, ...rest } = exact;
+  void releaseBinding; void mode; void policy; void configHash; void model; void pipeline; void pdfReading; void noiseFilter; void routing;
   const pins = savIntakeRuntimePins.parse({ ...rest, codeRevision });
   const prompts = [undefined, "sav-intake-semantic-2026-10-23.v5", "sav-intake-semantic-2026-10-24.v6", "sav-intake-semantic-2026-10-25.v8"];
   const matches = (maxCalls: number) => prompts.some(revision => intakeRuntimeConfigurationHash({ ...pins, maxCalls }, env, revision) === oldHash);
@@ -52,7 +54,7 @@ export function continuitySourceRuntime(runtime: IntakeRuntimeConfig, codeRevisi
   // within the profile's current bound; every other pin must be identical. Tried only when the exact hash does not match.
   const bound = pins.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE ? SAV_INTAKE_BUDGET_BOUNDS.operational.maxCalls : SAV_INTAKE_BUDGET_BOUNDS.qualification.maxCalls;
   if (!matches(pins.maxCalls) && !Array.from({ length: bound }, (_, i) => i + 1).some(n => n !== pins.maxCalls && matches(n))) return fault();
-  return { ...runtime, codeRevision, configHash: oldHash };
+  return { ...exact, codeRevision, configHash: oldHash };
 }
 
 async function localBinding(db: Db, execution: Execution, payload: ExecutionPayload, runtime: IntakeRuntimeConfig) {
