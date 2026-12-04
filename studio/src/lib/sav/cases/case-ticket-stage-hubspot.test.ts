@@ -145,6 +145,37 @@ describe("SAV-92 (17/11): the hand-over stage, « Nouveau » and no owner", () =
     expect(waiting.patches().map(call => call.body)).toEqual([{ properties: { hs_pipeline_stage: "2" } }]);
   });
 
+  it("Ugo 04/12: the hand-back of a person's assignment (`ownerReturnSince`) writes « Nouveau » alone, never the owner; confirmed by the stage whoever owns the ticket", async () => {
+    const since = "2026-12-04T08:00:00.000Z";
+    const intent = buildTicketStageIntent({ key: caseTicketStageKey(CASE, "handoff", "handoff-v7"), target: "handoff", stageId: "1", ticketId: TICKET, caseId: CASE }, PILOT, since);
+    expect(intent.properties).toEqual({ hs_pipeline_stage: "1" });
+    const h = hubspot({ pipeline: "0", stage: "2", owner: PILOT });
+    const network = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await h.network(input, init);
+      if ((init?.method ?? "GET") !== "GET") return response;
+      const body = await response.json() as Record<string, unknown>;
+      return Response.json({ ...body, propertiesWithHistory: { hubspot_owner_id: [{ timestamp: since, value: PILOT }] } });
+    }) as typeof fetch;
+    const owned = createCaseTicketStageAdapters({ network, env: () => HANDOFF_ENV });
+    const ack = await owned.dispatch(intent, signal());
+    expect(h.patches().map(call => call.body)).toEqual([{ properties: { hs_pipeline_stage: "1" } }]);
+    expect(h.state).toMatchObject({ stage: "1", owner: PILOT });
+    // A person took it just after the PATCH: still confirmed (the stage is written; the person keeps the ticket).
+    h.state.owner = TEAM;
+    await expect(owned.verify(intent, ack, new Date(), signal())).resolves.toMatchObject({ confirmed: true });
+    await expect(createCaseTicketStageAdapters({ network: hubspot({ pipeline: "0", stage: "2", owner: TEAM }).network, env: () => HANDOFF_ENV })
+      .verify(intent, null, new Date(), signal())).resolves.toMatchObject({ confirmed: false });
+    // With the HIGH priority switch: the priority, still never the owner.
+    const high = hubspot({ pipeline: "0", stage: "2", owner: PILOT });
+    const highNetwork = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await high.network(input, init);
+      if ((init?.method ?? "GET") !== "GET") return response;
+      return Response.json({ ...await response.json() as Record<string, unknown>, propertiesWithHistory: { hubspot_owner_id: [{ timestamp: since, value: PILOT }] } });
+    }) as typeof fetch;
+    await createCaseTicketStageAdapters({ network: highNetwork, env: () => ({ ...HANDOFF_ENV, SAV_V2_HANDOFF_PRIORITY: "high" }) }).dispatch(intent, signal());
+    expect(high.patches().map(call => call.body)).toEqual([{ properties: { hs_pipeline_stage: "1", hs_ticket_priority: "HIGH" } }]);
+  });
+
   it("the other targets never touch the owner", () => {
     expect(intentOf("waiting_customer").properties).toEqual({ hs_pipeline_stage: "2" });
     expect(intentOf("closed").properties).toEqual({ hs_pipeline_stage: "4" });

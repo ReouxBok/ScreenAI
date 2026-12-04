@@ -28,6 +28,7 @@ import { THREADLESS_MAILBOX } from "./threadless-transport";
 
 const CUSTOMER = "customer@example.invalid";
 const OWNER = "810102";
+const HUMAN_OWNER = "810199";
 const CONTACT = "610103";
 const REVISION = "threadless-handback-fixture";
 const RULE = { ruleId: "access-fixture", revision: "synthetic-v1" };
@@ -261,6 +262,31 @@ describe("SAV-99: an assigned ticket without mail, the category never decides", 
     expect(await f.db.select().from(savIntakeEffects).where(eq(savIntakeEffects.kind, "new_thread_send"))).toEqual([]);
     expect(await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.caseId, row!.id))).toEqual([]);
     expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
+  });
+
+  it("Ugo 04/12: a PERSON's assignment without mail the agent does not take: « Nouveau » and the note only, the owner never written; a person who takes it just before the PATCH keeps their name", async () => {
+    for (const race of [false, true]) {
+      const s = ticket({ subject: "Export de mes contacts", content: "Comment exporter la liste de mes contacts au format CSV ?" }, SAV_HUBSPOT_SUPPORT.categories.access);
+      const at = Date.parse(s.input.observedAt);
+      const input = { ...s.input, ownerTransitionKey: `hubspot-owner:${s.input.ticketId}:${at}:${OWNER}` };
+      // HubSpot's owner history: that assignment is the latest owner change (the executor's last read checks it).
+      const history = [{ timestamp: s.input.observedAt, sourceType: "CRM_UI", value: OWNER }];
+      Object.assign(s.record, { propertiesWithHistory: { hubspot_owner_id: history } });
+      expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait", reason: "no_block_match" });
+      const realFetch = fetch;
+      if (race) vi.stubGlobal("fetch", (async (url, init) => {
+        // A person takes the ticket between the executor's last GET and its PATCH.
+        if (init?.method === "PATCH") s.record.properties.hubspot_owner_id = HUMAN_OWNER;
+        return realFetch(url, init);
+      }) as typeof fetch);
+      const done = await runHandBack(() => "v2", s.input.ticketId);
+      expect(s.counts.stageWrites).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new }]);
+      expect(s.record.properties.hubspot_owner_id).toBe(race ? HUMAN_OWNER : OWNER);
+      expect(JSON.stringify(done.notes[0])).toContain("son propriétaire n'est pas modifié");
+      const row = await caseOf(s.input.ticketId);
+      expect((await executionsOf(row!.id)).find(execution => execution.replyKey.startsWith("case-stage:"))).toMatchObject({ state: "confirmed" });
+      expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
+    }
   });
 
   it("a SAV-99 handover before the stage bound does not queue its note or stage", async () => {

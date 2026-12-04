@@ -100,9 +100,12 @@ export function createCaseTicketStageAdapters(deps: CaseTicketStageDeps): Pick<E
       // SAV-92 (17/11): a closed ticket (stage 4, or the configured closed stage) is never reopened by a hand-over.
       if (stage.target === "handoff" && (current.stage === config.closed || current.stage === SAV_HUBSPOT_SUPPORT.stages.closed)) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
       // The hand-over is the only write that also clears the owner (empty value = no owner in HubSpot); every other target writes the stage alone.
+      // Ugo (04/12, SAV-190): the hand-back of a person's assignment (`expectedOwnerSince`) NEVER touches the owner: HubSpot has no conditional write, so
+      // clearing it could undo a person who takes the ticket between the read above and this PATCH. « Nouveau » (and the note) only.
       // Ugo (25/11): under `SAV_V2_HANDOFF_PRIORITY=high`, the hand-over also sets the ticket's priority to HIGH (V1's value at ticket creation). Off: unchanged.
       const properties = stage.target === "handoff"
-        ? { hs_pipeline_stage: stage.stageId, hubspot_owner_id: "", ...(handoffPriorityHigh(deps.env()) ? { hs_ticket_priority: "HIGH" } : {}) } : { hs_pipeline_stage: stage.stageId };
+        ? { hs_pipeline_stage: stage.stageId, ...(since === null ? { hubspot_owner_id: "" } : {}), ...(handoffPriorityHigh(deps.env()) ? { hs_ticket_priority: "HIGH" } : {}) }
+        : { hs_pipeline_stage: stage.stageId };
       let response: Response;
       try {
         response = await call("PATCH", stage.ticketId, signal, { properties });
@@ -122,7 +125,9 @@ export function createCaseTicketStageAdapters(deps: CaseTicketStageDeps): Pick<E
       const row = await readTicket(stage.ticketId, signal);
       if (!row) return fault("SAV_TICKET_STAGE_VERIFY_UNAVAILABLE");
       // The stage asked AND the V2 owner kept: the rule of pole A. The state itself is the proof (a stage is not a unique mark), so « attributed » follows « confirmed ».
-      const verdict = verifyCaseTicketStage(stage, { stage: row.stage, ownerId: row.ownerId }, intent.expectedOwnerId);
+      // Ugo (04/12): a hand-back that kept the owner is confirmed by « Nouveau » alone (whoever owns the ticket now).
+      const keptOwner = stage.target === "handoff" && typeof intent.expectedOwnerSince === "string";
+      const verdict = verifyCaseTicketStage(stage, { stage: row.stage, ownerId: keptOwner ? null : row.ownerId }, intent.expectedOwnerId);
       if (verdict === "unreadable") return fault("SAV_TICKET_STAGE_VERIFY_UNAVAILABLE");
       const confirmed = verdict === "confirmed" && row.pipeline === SAV_HUBSPOT_SUPPORT.pipelineId;
       return { confirmed, attributed: confirmed, ...(confirmed ? { ack: { id: stage.ticketId } } : {}) };

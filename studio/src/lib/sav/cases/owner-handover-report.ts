@@ -4,14 +4,14 @@ import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCases, savSyncState } from "@/db/schema";
 import { readCase } from "./case-store";
 import { caseAwaitsV2Attribution } from "./case-types";
-import { OWNER_HANDOVER_WAIT_PREFIX } from "./owner-handover-markers";
+import { readOwnerHandoverWait } from "./owner-handover-markers";
 import { OWNER_HANDOVER_POLL_SEEN_PREFIX } from "./owner-handover-poll";
 
 /**
  * SAV-190 (Ugo 03/12): the regular reconciliation « tickets assigned to the Agent SAV ↔ cases », read only, codes only (a ticket id, a closed code, an age):
  * never a subject, an address or a text. Every assignment the markers hold ends in one issue: `treated` (the agent took it), `waiting` (its cause), `team`
- * (a person took the ticket, or the hand-back CONFIRMED in HubSpot), `team_requested` (handed back in Studio, the HubSpot stage not confirmed yet: Setup may
- * still have the ticket; over an hour it counts as without issue), `closed`, or `gap`: lost, failed, or with no issue for more than an hour. Admitted cases still
+ * (a person took the ticket, or the hand-back CONFIRMED in HubSpot: « Nouveau », the owner untouched), `team_requested` (handed back in Studio, the HubSpot
+ * stage not confirmed yet; over an hour it counts as without issue), `closed`, or `gap`: lost, failed, or with no issue for more than an hour. Admitted cases still
  * waiting for their V2 owner and the tickets the poll could not read are gaps too. `withoutIssueOverOneHour` is the production criterion of SAV-190.
  */
 const MARKER_PREFIX = "sav-v2-owner-handover:";
@@ -28,7 +28,7 @@ const TREATED = new Set(["relayed", "awaiting_customer", "started", "queued"]);
 const TEAM = new Set(["owner_changed", "case_preserved"]);
 
 function assignmentIssue(status: string, lastError: string | null, age: number): { issue: Issue; code: string } {
-  if (status === "waiting") return { issue: "waiting", code: (lastError ?? "").slice(OWNER_HANDOVER_WAIT_PREFIX.length) || "unknown" };
+  if (status === "waiting") return { issue: "waiting", code: readOwnerHandoverWait(lastError)?.cause || "unknown" };
   if (status === "failed") return { issue: "gap", code: "read_or_relay_failed" };
   if (status === "pending" || status === "running") return { issue: age > HOUR_MS ? "gap" : "in_progress", code: status };
   const outcome = lastError?.startsWith("outcome:") ? lastError.slice("outcome:".length) : "outcome_unknown";
@@ -51,8 +51,22 @@ export function ticketsWithoutIssueOverOneHour(rows: readonly Pick<Row, "ticketI
 }
 
 /**
+ * Ugo (04/12): the assignments passed to the team because the agent could not take them (`handed_back_<reason>`, or a ticket without mail born with the
+ * team, `human_wait`), requested or confirmed, with their reasons. This must stay rare: each reason is a missing right, tool or piece of knowledge to fix.
+ */
+export function handedToTeamForLackOfTake(rows: readonly Pick<Row, "source" | "issue" | "code">[]) {
+  const reasons: Record<string, number> = {};
+  for (const row of rows) {
+    if (row.source !== "assignment" || (row.issue !== "team" && row.issue !== "team_requested")) continue;
+    const reason = row.code.startsWith("handed_back_") ? row.code.slice("handed_back_".length) : row.code === "human_wait" ? "threadless_not_taken" : null;
+    if (reason) reasons[reason] = (reasons[reason] ?? 0) + 1;
+  }
+  return { total: Object.values(reasons).reduce((sum, count) => sum + count, 0), reasons };
+}
+
+/**
  * SAV-190 (review Astra 04/12, point 2): a hand-back requested in Studio is `team` only once HubSpot confirms it: the case's hand-over stage queued after the
- * assignment is `confirmed` (« Nouveau », no owner, read back), or cancelled because Setup no longer had the ticket (a person took it). Otherwise it stays
+ * assignment is `confirmed` (« Nouveau » read back; the owner of a returned assignment is never touched, Ugo 04/12), or cancelled because Setup no longer had the ticket (a person took it). Otherwise it stays
  * `team_requested`, its age counted from the request: a stage switched off, held, refused or failing shows here instead of being called « rendu à l'équipe ».
  */
 async function confirmHandBacks(rows: Row[], dates: Map<Row, { assignedAt: Date; requestedAt: Date }>, now: Date) {
@@ -107,6 +121,7 @@ export async function readOwnerHandoverReport(input: { limit: number }, now = ne
   return {
     readAt: now.toISOString(), windowDays: WINDOW_MS / 86_400_000, counts, awaitingAttribution,
     withoutIssueOverOneHour: ticketsWithoutIssueOverOneHour(rows),
+    handedToTeamForLackOfTake: handedToTeamForLackOfTake(rows),
     truncated: markers.length === SCAN || unread.length === SCAN || waitingCases.length === SCAN,
     rows: rows.slice(0, input.limit),
   };

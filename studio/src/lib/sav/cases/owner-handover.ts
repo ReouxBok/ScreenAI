@@ -16,7 +16,8 @@ import { ownerHandoverMailRequest, recordCaseAfterConfirmedIntake, relayOwnerHan
 import { SAV_V2_OWNER_HANDOVER_PERMISSION, savV2OwnerHandoverEnabled } from "./owner-handover-config";
 import {
   claimOwnerHandover, finishOwnerHandover, isHumanOwnerChange, listDueOwnerHandovers, ownerHandoverClaimIsCurrent,
-  OWNER_HANDOVER_MAX_WAIT_MS, ownerHandoverFromMarker, reopenPreOutcomeOwnerHandovers, reopenTemporaryOwnerHandovers, type OwnerHandoverTransition,
+  OWNER_HANDOVER_MAX_WAIT_MS, ownerHandoverFromMarker, readOwnerHandoverWait, reopenPreOutcomeOwnerHandovers, reopenTemporaryOwnerHandovers,
+  type OwnerHandoverTransition, type OwnerHandoverWait,
 } from "./owner-handover-markers";
 import { ownerHandoverPollFloor } from "./owner-handover-poll";
 import { readSavV2QualificationScope } from "./qualification-scope";
@@ -132,17 +133,29 @@ async function manualQualification(messageId: string, ticketId: string, env: Env
  * SAV-190 (Ugo 03/12): the outcomes of a cause that passes (pause, missing right or authority, threadless entry or hand-back unavailable). The handover
  * waits (`finishOwnerHandover(..., wait)`), its attempt given back, and is tried again; after OWNER_HANDOVER_MAX_WAIT_MS it goes back to the team with
  * that cause (`waited_<cause>`). A hand-back that cannot be done yet (paused, authority) keeps waiting: an assignment is never lost.
+ * Ugo (04/12): 1 h of waiting, the time paused not counted (PAUSE_OUTCOMES), retried as soon as possible meanwhile.
  */
 const WAIT_OUTCOMES: ReadonlySet<string> = new Set([
   "paused", "authority_missing", "permission_missing", "unavailable", "superseded_or_paused", "handback_paused", "handback_unavailable",
 ]);
+const PAUSE_OUTCOMES: ReadonlySet<string> = new Set(["paused", "superseded_or_paused", "handback_paused"]);
 export const ownerHandoverWaits = (status: string) => WAIT_OUTCOMES.has(status);
+
+/**
+ * Ugo (04/12): the waiting time after this check. Only the time between two checks that both found a cause other than a pause is counted: a pause seen at
+ * either end stops the counter for that interval (the moment it started is unknown, so it is never counted against the agent).
+ */
+function ownerHandoverWaitedMs(previous: OwnerHandoverWait | null, status: string, now: Date) {
+  const waited = previous?.waitedMs ?? 0;
+  if (!previous || previous.atMs === null || PAUSE_OUTCOMES.has(status) || PAUSE_OUTCOMES.has(previous.cause)) return waited;
+  return waited + Math.max(0, now.getTime() - previous.atMs);
+}
 
 // SAV-99 (Ugo 19/11): a ticket the agent does not take goes back to the team, once, with no mail (`handBackOwnerHandoverTicket`).
 // SAV-190 (review Astra 03/12, P1-2): a ticket that already has a case goes back on that case (`returnCaseTicketToTeam`: « Nouveau », no owner, note).
-// SAV-190 (review Astra 04/12, point 2): HubSpot is read again right before any hand-back (at J+7 no read may have happened since the assignment): a
+// SAV-190 (review Astra 04/12, point 2): HubSpot is read again right before any hand-back (after the wait no read may have happened since the assignment): a
 // person who took the ticket, or a later assignment whose webhook is missing, is never undone by this older one. The executor checks the same
-// transition again at its last read before the PATCH (`expectedOwnerSince`).
+// transition again at its last read before the PATCH (`expectedOwnerSince`), and (Ugo 04/12) writes « Nouveau » and the note only: never the owner.
 async function handBackClaimed(input: OwnerHandoverTransition, claim: Claim, reason: string, env: Env) {
   if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(requireDb())) return "superseded_or_paused";
   const ownerId = v2HubspotOwnerId(env);
@@ -160,7 +173,7 @@ async function handBackClaimed(input: OwnerHandoverTransition, claim: Claim, rea
 type Run = { reopened?: CaseReopening };
 const reattributionTaken = (status: string) => status === "relayed" || status === "awaiting_customer";
 
-async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options, now: Date): Promise<string> {
+async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options, now: Date): Promise<{ status: string; waitedMs: number }> {
   const run: Run = {};
   let status: string;
   try {
@@ -170,9 +183,13 @@ async function processOwnerHandover(input: OwnerHandoverTransition, claim: Claim
     throw error;
   }
   if (run.reopened && !reattributionTaken(status)) await restoreReturnedCase(run.reopened, `owner-reattribution-undone.${randomUUID()}`);
-  if (!WAIT_OUTCOMES.has(status) || now.getTime() - Date.parse(input.observedAt) < OWNER_HANDOVER_MAX_WAIT_MS) return status;
+  if (!WAIT_OUTCOMES.has(status)) return { status, waitedMs: 0 };
+  const waitedMs = ownerHandoverWaitedMs(readOwnerHandoverWait(claim.lastError), status, now);
+  // A pause never ends the wait: its counter is stopped (above), and `handBackClaimed` gives nothing back while paused (`superseded_or_paused`, still waiting).
+  if (waitedMs < OWNER_HANDOVER_MAX_WAIT_MS) return { status, waitedMs };
   const cause = status.startsWith("handback_") ? status.slice("handback_".length) : status === "superseded_or_paused" ? "paused" : status;
-  return handBackClaimed(input, claim, `waited_${cause}`, env);
+  const handedBack = await handBackClaimed(input, claim, `waited_${cause}`, env);
+  return { status: handedBack, waitedMs };
 }
 
 async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options, run: Run): Promise<string> {
@@ -280,15 +297,15 @@ export async function runSavOwnerHandover(input: OwnerHandoverTransition, option
   if (!savV2OwnerHandoverEnabled(env)) return { status: "off" };
   const claim = await claimOwnerHandover(input, now());
   if (!claim) return { status: "not_due_or_claimed" };
-  let status: string;
+  let status: string, waitedMs: number;
   try {
-    status = await processOwnerHandover(input, claim, env, options, now());
+    ({ status, waitedMs } = await processOwnerHandover(input, claim, env, options, now()));
   } catch {
     await finishOwnerHandover(claim, true, now());
     console.warn("sav_v2_owner_handover", { status: "read_or_relay_failed" });
     return { status: "read_or_relay_failed" };
   }
-  await finishOwnerHandover(claim, false, now(), status, WAIT_OUTCOMES.has(status));
+  await finishOwnerHandover(claim, false, now(), status, WAIT_OUTCOMES.has(status), waitedMs);
   console.info("sav_v2_owner_handover", { status });
   return { status };
 }

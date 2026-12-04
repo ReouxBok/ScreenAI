@@ -91,12 +91,12 @@ const NOT_TAKEN: Readonly<Record<string, string>> = {
   identity_mismatch: "l'expéditeur du mail ne correspond pas au contact du ticket dans HubSpot",
   smart_no_thread: "aucun fil de mail n'est lié à ce ticket ; l'agent ne commence pas seul l'échange avec le client",
   smart_requalified: "le premier mail préparé n'est pas parti : la demande relève désormais du nouvel agent, qui ne commence pas seul l'échange avec le client",
-  // SAV-190 (review Astra 03/12, P1-2): a ticket a person gave the agent again, or one that waited 7 days.
+  // SAV-190 (review Astra 03/12, P1-2): a ticket a person gave the agent again, or one that waited 1 h (Ugo 04/12, pauses excluded).
   reattribution_sensitive: "dossier sensible (facturation, résiliation ou autre sujet réservé à l'équipe) ; il reste à l'équipe",
   reattribution_limit: "ce dossier a déjà été rendu plusieurs fois à l'agent ; l'équipe le garde pour éviter les allers-retours",
   reattribution_no_thread: "aucun fil de mail n'est lié à ce dossier ; l'agent ne commence pas seul l'échange avec le client",
 };
-const WAITED = "l'agent n'a pas pu le prendre en charge pendant 7 jours (pause, droit ou autorisation manquante)";
+const WAITED = "l'agent n'a pas pu le prendre en charge pendant 1 h, hors pause (droit, autorisation ou service manquant)";
 /** Unknown, absent or technical reasons: the generic label, never the code itself. */
 const NOT_TAKEN_GENERIC = "la demande sort du périmètre actuel de l'agent";
 
@@ -106,7 +106,9 @@ export function caseNotTakenWhy(reason: string | null | undefined) {
     : reason.startsWith("access_skill_") ? "l'agent n'a pas pu lire la demande de façon fiable" : reason.startsWith("waited_") ? WAITED : NOT_TAKEN[reason] ?? NOT_TAKEN_GENERIC;
 }
 
-export function caseThreadlessHandoffNoteText(reason: string | null | undefined) {
+export function caseThreadlessHandoffNoteText(reason: string | null | undefined, ownerKept = false) {
   // SAV-190 (review Astra 04/12, point 2): written BEFORE the stage (it needs the V2 owner on the ticket), so it says what is asked, not what is done.
-  return `Ticket attribué à l'Agent SAV mais non pris en charge : ${caseNotTakenWhy(reason)}. Aucun mail envoyé au client. Remise à l'équipe demandée : le ticket repasse en « Nouveau », sans propriétaire, sauf si une personne l'a pris entre-temps.`;
+  // Ugo (04/12): the hand-back of a person's assignment never touches the owner (`ownerKept`).
+  return `Ticket attribué à l'Agent SAV mais non pris en charge : ${caseNotTakenWhy(reason)}. Aucun mail envoyé au client. Remise à l'équipe demandée : le ticket repasse en « Nouveau », ${
+    ownerKept ? "son propriétaire n'est pas modifié" : "sans propriétaire, sauf si une personne l'a pris entre-temps"}.`;
 }

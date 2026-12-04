@@ -238,7 +238,7 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
       const { policy } = await readIntakeExecutionAuthority(options.config);
       if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return null;
       return buildCaseNoteIntent({ caseId, interactionId: keys.interactionId, ticketId: payload.intent.ticketId, sourceMessageId: caseId,
-        text: payload.smartHandoffNote ?? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason), at: new Date().toISOString() }) as unknown as EffectIntent;
+        text: payload.smartHandoffNote ?? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason, !!payload.ownerReturnSince), at: new Date().toISOString() }) as unknown as EffectIntent;
     }
     if (associated?.state === "confirmed") return null;
     if (stopped && newWrite(associated)) return null;

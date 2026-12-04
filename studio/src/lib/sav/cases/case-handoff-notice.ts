@@ -326,7 +326,8 @@ function technicalHandoffTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ticket
 }
 
 /** SAV-99: the fixed next human action of a ticket the agent did not take. */
-export const HANDOFF_NOT_TAKEN_INTERVENTION = "Reprendre le ticket : il est remis en « Nouveau », sans propriétaire. Aucun mail n'a été envoyé au client par l'agent.";
+// Ugo (04/12, SAV-190): a person's assignment given back keeps its owner, so the action does not promise « sans propriétaire ».
+export const HANDOFF_NOT_TAKEN_INTERVENTION = "Reprendre le ticket : il est remis en « Nouveau ». Aucun mail n'a été envoyé au client par l'agent.";
 
 /**
  * SAV-99 (Ugo 19/11): the notice of a ticket a person gave the agent and the agent did not take. Such a case is BORN with the team (`openCaseFromHubspotTicket`

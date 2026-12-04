@@ -22,7 +22,7 @@ import { intakeRuntimeHash } from "../intake/runtime-contract";
 import { listCaseEvents, readCaseByTicket, SAV_CASE_MAX_REATTRIBUTIONS, transitionCaseOwner } from "./case-store";
 import { readThreadlessAuthority } from "./threadless-guard";
 import { claimUnownedTicket } from "./unowned-ticket-claim";
-import { readOwnerHandoverReport, ticketsWithoutIssueOverOneHour } from "./owner-handover-report";
+import { handedToTeamForLackOfTake, readOwnerHandoverReport, ticketsWithoutIssueOverOneHour } from "./owner-handover-report";
 import { markContinuationStop, readContinuationStop } from "./continuation-stop";
 import { OWNER_HANDOVER_POLL_KEY } from "./owner-handover-poll";
 import { recordCaseAfterConfirmedIntake, sweepCaseRelays, type CaseBoundaryDeps } from "./intake-boundary";
@@ -799,7 +799,7 @@ async function handoffStageOf(caseId: string) {
   if (!queued.ok) throw Error(`stage not queued: ${queued.reason}`);
   const [row] = await database.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.replyKey, queued.key));
   const payload = decryptSavPayload<TicketStagePayload>(row!.payloadCiphertext);
-  const intent = buildTicketStageIntent(payload.intent, OWNER);
+  const intent = buildTicketStageIntent(payload.intent, OWNER, payload.ownerReturnSince);
   return { properties: intent.properties, expectedOwnerId: intent.expectedOwnerId, note: payload.smartHandoffNote ?? "" };
 }
 
@@ -823,7 +823,7 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
       await expect(wake(input)).resolves.toEqual({ status: "paused" });
       await expect(wake(input, DUE + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "paused" });
     });
-    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0, lastError: "waiting:paused", completedAt: null });
+    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0, lastError: expect.stringMatching(/^waiting:paused;waited=0;at=\d+$/), completedAt: null });
     expect(fetch).not.toHaveBeenCalled();
     // Not before the recheck delay, then taken: one case, the agent's.
     await expect(wake(input, DUE + OWNER_HANDOVER_WAIT_RECHECK_MS + 1)).resolves.toEqual({ status: "not_due_or_claimed" });
@@ -843,11 +843,11 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     // A release: the code revision changed, the authority is not renewed yet. Before SAV-190 a failed attempt (5 = lost).
     vi.stubEnv("VERCEL_GIT_COMMIT_SHA", "b".repeat(40));
     for (let pass = 1; pass <= 6; pass++) await expect(wake(input, DUE + pass * OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "authority_missing" });
-    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0, lastError: "waiting:authority_missing" });
+    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0, lastError: expect.stringMatching(/^waiting:authority_missing;/) });
     // Review Astra point 4: an authority not configured at all in `execute` (id or hash missing) waits too, its 5 attempts kept.
     vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", undefined);
     for (let pass = 7; pass <= 13; pass++) await expect(wake(input, DUE + pass * OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "authority_missing" });
-    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0, lastError: "waiting:authority_missing" });
+    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0, lastError: expect.stringMatching(/^waiting:authority_missing;/) });
     expect(fetch).not.toHaveBeenCalled();
     vi.stubEnv("VERCEL_GIT_COMMIT_SHA", CODE_REVISION);
     vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", policyId);
@@ -856,27 +856,39 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     expect(await readCaseByTicket(input.ticketId)).toMatchObject({ owner: "agent" });
   });
 
-  it("after 7 days of waiting, goes back to the team with its real cause; still paused, it keeps waiting (never lost)", async () => {
+  it("Ugo 04/12: after 1 h of waiting (the time paused NOT counted) goes back to the team with its real cause; paused, it keeps waiting (never lost)", async () => {
+    expect(OWNER_HANDOVER_MAX_WAIT_MS).toBe(3_600_000);
     const input = await scheduled();
     liveTicket(input.ticketId);
     vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", restrictedId);
     vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", restrictedHash);
     await expect(wake(input)).resolves.toEqual({ status: "permission_missing" });
-    await expect(wake(input, SETTLED_EVENT_AT + OWNER_HANDOVER_MAX_WAIT_MS - 1)).resolves.toEqual({ status: "permission_missing" });
+    // Retried as soon as possible: every recheck (2 min) the counter grows by the time since the last check.
+    await expect(wake(input, DUE + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "permission_missing" });
+    expect(await marker(input.ticketId)).toMatchObject({ lastError: `waiting:permission_missing;waited=${OWNER_HANDOVER_WAIT_RECHECK_MS};at=${DUE + OWNER_HANDOVER_WAIT_RECHECK_MS}` });
+    const almost = DUE + OWNER_HANDOVER_MAX_WAIT_MS - 1;
+    await expect(wake(input, almost)).resolves.toEqual({ status: "permission_missing" });
     expect(fixture.handBack).not.toHaveBeenCalled();
-    const expired = SETTLED_EVENT_AT + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS;
+    // A pause of 3 hours: the counter stops (59 min 59 s), nothing is handed back, the handover keeps waiting.
     await withPause(async () => {
-      await expect(wake(input, expired)).resolves.toEqual({ status: "superseded_or_paused" });
+      await expect(wake(input, almost + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "paused" });
+      await expect(wake(input, almost + 3 * OWNER_HANDOVER_MAX_WAIT_MS)).resolves.toEqual({ status: "paused" });
     });
     expect(fixture.handBack).not.toHaveBeenCalled();
-    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0 });
-    await expect(wake(input, expired + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", processedCount: 0,
+      lastError: `waiting:paused;waited=${OWNER_HANDOVER_MAX_WAIT_MS - 1};at=${almost + 3 * OWNER_HANDOVER_MAX_WAIT_MS}` });
+    // The pause lifted: the interval that ended in a pause is not counted, so one more check first, then the hour is over.
+    const resumed = almost + 3 * OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS;
+    await expect(wake(input, resumed)).resolves.toEqual({ status: "permission_missing" });
+    expect(fixture.handBack).not.toHaveBeenCalled();
+    const expired = resumed + OWNER_HANDOVER_WAIT_RECHECK_MS;
+    await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
     expect(fixture.handBack).toHaveBeenCalledExactlyOnceWith(input, "waited_permission_missing");
     expect(await marker(input.ticketId)).toMatchObject({ status: "complete", lastError: "outcome:handed_back_waited_permission_missing" });
     expect(fixture.threadless).not.toHaveBeenCalled();
   });
 
-  it("after 7 days, a ticket that already has its case (with mail) goes back to the team for real: « Nouveau », no owner, note with the cause; once", async () => {
+  it("after 1 h, a ticket that already has its case (with mail) goes back to the team for real: « Nouveau », the owner untouched, note with the cause; once", async () => {
     const input = await scheduled();
     const mail = await storedMail(input.ticketId);
     // The case the relay recorded, waiting for its V2 owner (nobody on the ticket).
@@ -888,7 +900,8 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", restrictedId);
     vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", restrictedHash);
     await expect(wake(input)).resolves.toEqual({ status: "permission_missing" });
-    const expired = SETTLED_EVENT_AT + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS;
+    const expired = DUE + OWNER_HANDOVER_MAX_WAIT_MS;
+    await expect(wake(input, expired - OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "permission_missing" });
     await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
     // The real return, not the ticket-without-case hand-back.
     expect(fixture.handBack).not.toHaveBeenCalled();
@@ -899,8 +912,11 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     expect(events.filter(event => event.detail?.transition === "owner_handover_return").map(event => event.dedupeKey))
       .toEqual([`cmd:owner-handover-return.${input.ticketId}.${SETTLED_EVENT_AT}`]);
     const stage = await handoffStageOf(returned.caseId);
-    expect(stage).toMatchObject({ expectedOwnerId: OWNER, properties: { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" } });
-    expect(stage.note).toContain("7 jours");
+    // Ugo 04/12: the stage alone, never the owner.
+    expect(stage).toMatchObject({ expectedOwnerId: OWNER });
+    expect(stage.properties).toEqual({ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new });
+    expect(stage.note).toContain("pendant 1 h, hors pause");
+    expect(stage.note).toContain("son propriétaire n'est pas modifié");
     expect(await caseRepliesQueued(returned.caseId)).toBe(0);
     expect(await marker(input.ticketId)).toMatchObject({ status: "complete", lastError: "outcome:handed_back_waited_permission_missing" });
     await expect(wake(input, expired + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "not_due_or_claimed" });
@@ -938,6 +954,23 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     // Once: a second sweep reopens nothing, relays nothing.
     expect(await sweepDueOwnerHandovers(deadline)).toEqual({});
     expect(fixture.continueCase).toHaveBeenCalledTimes(0);
+  });
+
+  it("old stock (Ugo 04/12): a marker waiting since the old code (`waiting:<cause>`, days old) is not given back at once: its hour starts at its first check", async () => {
+    const input = await scheduled();
+    liveTicket(input.ticketId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", restrictedId);
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", restrictedHash);
+    // Written by the old code three days ago: the cause only, no counter.
+    await database.db.update(savSyncState).set({ status: "waiting", processedCount: 0, lastError: "waiting:permission_missing", updatedAt: new Date(DUE) })
+      .where(eq(savSyncState.key, ownerHandoverMarkerKey(input.ticketId)));
+    const later = DUE + 3 * 86_400_000;
+    await expect(wake(input, later)).resolves.toEqual({ status: "permission_missing" });
+    expect(await marker(input.ticketId)).toMatchObject({ status: "waiting", lastError: `waiting:permission_missing;waited=0;at=${later}` });
+    await expect(wake(input, later + OWNER_HANDOVER_MAX_WAIT_MS - OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "permission_missing" });
+    expect(fixture.handBack).not.toHaveBeenCalled();
+    await expect(wake(input, later + OWNER_HANDOVER_MAX_WAIT_MS)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    expect(fixture.handBack).toHaveBeenCalledExactlyOnceWith(input, "waited_permission_missing");
   });
 
   it("relaxes the date bound for an owner assignment only (the poll's floor), the right still read today", async () => {
@@ -995,7 +1028,7 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     expect(returned).toMatchObject({ caseId: kept.caseId, owner: "human", phase: "handoff_pending", body: { handoff: { reason: "reattribution_sensitive" } } });
     expect(returned.body.handoff?.humanSince).toBeUndefined();
     const stage = await handoffStageOf(returned.caseId);
-    expect(stage.properties).toEqual({ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" });
+    expect(stage.properties).toEqual({ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new });
     expect(stage.note).toContain("sensible");
     expect(await caseRepliesQueued(returned.caseId)).toBe(0);
 
@@ -1032,7 +1065,7 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     expect(after).toMatchObject({ caseId: team.caseId, owner: "human", phase: "handoff_pending", body: { handoff: { reason: "out_of_scope" } } });
     expect((await listCaseEvents(after.caseId)).map(event => event.detail?.transition).filter(Boolean).slice(-2))
       .toEqual(["owner_reattribution", "owner_handover_return"]);
-    expect((await handoffStageOf(after.caseId)).properties).toEqual({ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" });
+    expect((await handoffStageOf(after.caseId)).properties).toEqual({ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new });
   });
 });
 
@@ -1069,7 +1102,7 @@ describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
     const row = (ticketId: string, status: string, lastError: string | null, at: number) =>
       ({ key: ownerHandoverMarkerKey(ticketId), cursor: `hubspot-owner:${ticketId}:${at}:${OWNER}`, status, lastError, startedAt: new Date(at), updatedAt: new Date(at) });
     await database.db.insert(savSyncState).values([
-      row(tickets[0]!, "complete", "outcome:relayed", SETTLED_EVENT_AT), row(tickets[1]!, "waiting", "waiting:permission_missing", SETTLED_EVENT_AT),
+      row(tickets[0]!, "complete", "outcome:relayed", SETTLED_EVENT_AT), row(tickets[1]!, "waiting", `waiting:permission_missing;waited=60000;at=${SETTLED_EVENT_AT}`, SETTLED_EVENT_AT),
       row(tickets[2]!, "complete", "outcome:paused", SETTLED_EVENT_AT), row(tickets[3]!, "pending", null, now.getTime() - 60_000),
       row(tickets[4]!, "complete", "outcome:human_wait", SETTLED_EVENT_AT),
       // Review Astra r3 (point 3): a later assignment to Setup never observed; Setup still has the ticket.
@@ -1096,6 +1129,14 @@ describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
       { ticketId: "3", issue: "gap", ageHours: 1 }, { ticketId: "4", issue: "waiting", ageHours: 9 },
     ])).toBe(2);
     expect(JSON.stringify(report)).not.toMatch(/@|Demande/);
+    // Ugo 04/12: the assignments passed to the team for lack of take, with their reasons (requested or confirmed); never the others.
+    expect(handedToTeamForLackOfTake(mine)).toEqual({ total: 1, reasons: { threadless_not_taken: 1 } });
+    expect(all.handedToTeamForLackOfTake).toEqual(handedToTeamForLackOfTake(all.rows));
+    expect(handedToTeamForLackOfTake([
+      { source: "assignment", issue: "team", code: "handed_back_waited_permission_missing" }, { source: "assignment", issue: "team_requested", code: "handed_back_thread_unreadable" },
+      { source: "assignment", issue: "team", code: "handed_back_waited_permission_missing" }, { source: "assignment", issue: "team", code: "owner_changed" },
+      { source: "assignment", issue: "gap", code: "handed_back_x" }, { source: "case", issue: "team", code: "handed_back_y" },
+    ])).toEqual({ total: 3, reasons: { waited_permission_missing: 2, thread_unreadable: 1 } });
   });
 });
 
@@ -1164,19 +1205,20 @@ async function reportRow(ticketId: string, now: Date) {
   return { row: report.rows.find(row => row.ticketId === ticketId && row.source === "assignment"), withoutIssue: report.withoutIssueOverOneHour };
 }
 
-/** A ticket assigned to Setup, its mail relayed into a case waiting for its V2 owner, the right to take it missing: it waits, then J+7. */
-async function waitingSevenDays() {
+/** A ticket assigned to Setup, its mail relayed into a case waiting for its V2 owner, the right to take it missing: it waits, then 1 h of waiting is over. */
+async function waitingOneHour() {
   const input = await scheduled();
   const mail = await storedMail(input.ticketId);
   await recordCaseAfterConfirmedIntake(mail.messageId, { ...admission(), readCreatedTicketOwner: async () => null });
   stageSwitches();
   await expect(wake(input)).resolves.toEqual({ status: "permission_missing" });
-  return { input, mail, expired: SETTLED_EVENT_AT + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS };
+  await expect(wake(input, DUE + OWNER_HANDOVER_MAX_WAIT_MS - 1)).resolves.toEqual({ status: "permission_missing" });
+  return { input, mail, expired: DUE + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS };
 }
 
 describe("review Astra 04/12: the hand-back on the real executor, on a CRM that changes (assign_v2_owner absent)", () => {
-  it("J+7 confirmed: one read before, one PATCH « Nouveau » + no owner, the note says « demandée »; the report says requested, then team once confirmed", async () => {
-    const { input, expired } = await waitingSevenDays();
+  it("after 1 h, confirmed: one read before, one PATCH of « Nouveau » alone (owner untouched), the note says « demandée »; the report says requested, then team", async () => {
+    const { input, expired } = await waitingOneHour();
     const { crm } = mutableCrm(input.ticketId);
     await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
     expect(crm.patches).toEqual([]);
@@ -1184,10 +1226,11 @@ describe("review Astra 04/12: the hand-back on the real executor, on a CRM that 
     const caseId = (await readCaseByTicket(input.ticketId))!.caseId;
     const pass = await runStagePass(caseId, crm);
     expect(pass.state).toBe("confirmed");
-    expect(crm.patches).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" }]);
-    expect(crm).toMatchObject({ owner: null, stage: SAV_HUBSPOT_SUPPORT.stages.new });
+    expect(crm.patches).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new }]);
+    expect(crm).toMatchObject({ owner: OWNER, stage: SAV_HUBSPOT_SUPPORT.stages.new });
     expect(pass.notes).toHaveLength(1);
-    expect(pass.notes[0]).toContain("7 jours");
+    expect(pass.notes[0]).toContain("pendant 1 h, hors pause");
+    expect(pass.notes[0]).toContain("son propriétaire n'est pas modifié");
     expect(pass.notes[0]).toContain("Remise à l'équipe demandée");
     expect((await reportRow(input.ticketId, new Date(expired))).row).toMatchObject({ issue: "team", code: "handed_back_waited_permission_missing" });
     expect(await caseRepliesQueued(caseId)).toBe(0);
@@ -1195,7 +1238,7 @@ describe("review Astra 04/12: the hand-back on the real executor, on a CRM that 
 
   it("a later assignment with no webhook: before the decision nothing is handed back; after it, the executor's last read refuses the PATCH", async () => {
     // Before the decision: HubSpot's history has a newer assignment to Setup the markers never saw.
-    const before = await waitingSevenDays();
+    const before = await waitingOneHour();
     const early = mutableCrm(before.input.ticketId);
     early.assign(OWNER, SETTLED_EVENT_AT + 500);
     await expect(wake(before.input, before.expired)).resolves.toEqual({ status: "owner_transition_changed" });
@@ -1205,7 +1248,7 @@ describe("review Astra 04/12: the hand-back on the real executor, on a CRM that 
     expect((await reportRow(before.input.ticketId, new Date(before.expired + 2 * 3_600_000))).row).toMatchObject({ issue: "gap", code: "owner_transition_changed", ageHours: 2 });
 
     // After the decision, before the executor: a person gives the ticket to Setup again (no webhook). No PATCH; Setup keeps the new assignment.
-    const after = await waitingSevenDays();
+    const after = await waitingOneHour();
     const late = mutableCrm(after.input.ticketId);
     await expect(wake(after.input, after.expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
     late.assign(OWNER, SETTLED_EVENT_AT + 500);
@@ -1222,8 +1265,8 @@ describe("review Astra 04/12: the hand-back on the real executor, on a CRM that 
       { ticketId: "3", issue: "team", ageHours: 9 }])).toBe(1);
   });
 
-  it("a person who takes the ticket before the executor keeps it (0 PATCH, reported team); between its GET and its PATCH is HubSpot's limit, kept and declared", async () => {
-    const taken = await waitingSevenDays();
+  it("a person who takes the ticket before the executor keeps it (0 PATCH, reported team); just before the PATCH too: the owner is never written (Ugo 04/12)", async () => {
+    const taken = await waitingOneHour();
     const first = mutableCrm(taken.input.ticketId);
     await expect(wake(taken.input, taken.expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
     first.assign(HUMAN, Date.now());
@@ -1233,18 +1276,19 @@ describe("review Astra 04/12: the hand-back on the real executor, on a CRM that 
     expect(first.crm.owner).toBe(HUMAN);
     expect((await reportRow(taken.input.ticketId, new Date(taken.expired))).row).toMatchObject({ issue: "team", code: "owner_changed_before_handback" });
 
-    // LIMIT (no conditional write in HubSpot): a person assigning the ticket between the executor's last GET and its PATCH is overwritten, as for every
-    // hand-over of `main`. The window is that one round trip; the ticket still ends in « Nouveau » with no owner, visible to the team.
-    const race = await waitingSevenDays();
+    // Ugo 04/12 (replaces the LIMIT the old test expected): a person assigning the ticket between the executor's last GET and its PATCH KEEPS their
+    // name: the PATCH writes « Nouveau » alone, never the owner. HubSpot has no conditional write; with no owner in the PATCH there is nothing to overwrite.
+    const race = await waitingOneHour();
     const second = mutableCrm(race.input.ticketId, { beforePatch: assign => assign(HUMAN, Date.now()) });
     await expect(wake(race.input, race.expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
     await runStagePass((await readCaseByTicket(race.input.ticketId))!.caseId, second.crm);
-    expect(second.crm.patches).toHaveLength(1);
-    expect(second.crm.owner).toBeNull();
+    expect(second.crm.patches).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new }]);
+    expect(second.crm.owner).toBe(HUMAN);
+    expect(second.crm.history[0]).toMatchObject({ value: HUMAN, sourceType: "CRM_UI" });
   });
 
   it("a PATCH HubSpot refuses writes nothing and stays « requested » (never « team »); the next pass confirms it", async () => {
-    const { input, expired } = await waitingSevenDays();
+    const { input, expired } = await waitingOneHour();
     let refuse = true;
     const { crm } = mutableCrm(input.ticketId, { patchStatus: () => refuse ? 403 : 200 });
     await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
@@ -1254,18 +1298,18 @@ describe("review Astra 04/12: the hand-back on the real executor, on a CRM that 
     expect((await reportRow(input.ticketId, new Date(expired))).row).toMatchObject({ issue: "team_requested" });
     refuse = false;
     expect((await runStagePass(caseId, crm)).state).toBe("confirmed");
-    expect(crm).toMatchObject({ owner: null, stage: SAV_HUBSPOT_SUPPORT.stages.new });
-    expect(crm.patches).toHaveLength(1);
+    expect(crm).toMatchObject({ owner: OWNER, stage: SAV_HUBSPOT_SUPPORT.stages.new });
+    expect(crm.patches).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new }]);
     expect((await reportRow(input.ticketId, new Date(expired))).row).toMatchObject({ issue: "team" });
   });
 
-  it("sensitive -> J+7 -> assigned again: the sensitive reason survives the hand-back, the ticket goes back to the team, 0 send", async () => {
+  it("sensitive -> 1 h -> assigned again: the sensitive reason survives the hand-back, the ticket goes back to the team, 0 send", async () => {
     const input = await scheduled();
     await storedMail(input.ticketId);
     liveTicket(input.ticketId);
     await expect(wake(input)).resolves.toEqual({ status: "relayed" });
     const kept = await handedToTeam(input.ticketId, "sensitive_family");
-    // A person gives it to Setup; the right to take it is missing; 7 days later it goes back to the team with the wait's reason.
+    // A person gives it to Setup; the right to take it is missing; 1 h of waiting later it goes back to the team with the wait's reason.
     const firstAt = SETTLED_EVENT_AT + 1000;
     await observeSavOwnerHandoverEvents([ownerEvent(input.ticketId, { at: firstAt })]);
     const first = fixture.start.mock.lastCall![1][0];
@@ -1273,10 +1317,11 @@ describe("review Astra 04/12: the hand-back on the real executor, on a CRM that 
     await expect(wake(first, DUE + 1000)).resolves.toEqual({ status: "permission_missing" });
     const { crm, assign } = mutableCrm(input.ticketId);
     assign(OWNER, firstAt);
-    await expect(wake(first, firstAt + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    await expect(wake(first, DUE + 1000 + OWNER_HANDOVER_MAX_WAIT_MS - 1)).resolves.toEqual({ status: "permission_missing" });
+    await expect(wake(first, DUE + 1000 + OWNER_HANDOVER_MAX_WAIT_MS + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
     expect(await readCaseByTicket(input.ticketId)).toMatchObject({ caseId: kept.caseId, body: { handoff: { reason: "waited_permission_missing" } } });
     expect((await runStagePass(kept.caseId, crm)).state).toBe("confirmed");
-    expect(crm.owner).toBeNull();
+    expect(crm.owner).toBe(OWNER);
     // A person gives it to Setup again, the right now granted: the earlier sensitive hand-over still refuses it.
     const againAt = SETTLED_EVENT_AT + 2000;
     await observeSavOwnerHandoverEvents([ownerEvent(input.ticketId, { at: againAt })]);

@@ -16,11 +16,27 @@ const MAX_ATTEMPTS = 5;
 /**
  * SAV-190 (Ugo 03/12): a handover that cannot start for a cause that will pass (a pause, a missing right, a renewed authority) is never `complete`:
  * it WAITS (`waiting`, the cause in `lastError`), without consuming an attempt, and is tried again every WAIT_RECHECK_MS after the due ones.
- * After OWNER_HANDOVER_MAX_WAIT_MS it goes back to the team with its real cause (`owner-handover.ts`). Never a lost assignment.
+ * Ugo (04/12): after OWNER_HANDOVER_MAX_WAIT_MS of waiting (1 h, the time paused NOT counted) it goes back to the team with its real cause
+ * (`owner-handover.ts`), retried as soon as possible meanwhile. Never a lost assignment.
  */
-export const OWNER_HANDOVER_WAIT_RECHECK_MS = 600_000;
-export const OWNER_HANDOVER_MAX_WAIT_MS = 7 * 86_400_000;
+export const OWNER_HANDOVER_WAIT_RECHECK_MS = 120_000;
+export const OWNER_HANDOVER_MAX_WAIT_MS = 3_600_000;
 export const OWNER_HANDOVER_WAIT_PREFIX = "waiting:";
+
+/**
+ * Ugo (04/12): the waiting time counted so far, kept with the cause in `lastError` (`waiting:<cause>;waited=<ms>;at=<ms>`, no schema change): `at` is the
+ * last check. A marker the old code wrote (`waiting:<cause>`) starts at 0. Codes only.
+ */
+export type OwnerHandoverWait = { cause: string; waitedMs: number; atMs: number | null };
+export function readOwnerHandoverWait(lastError: string | null | undefined): OwnerHandoverWait | null {
+  if (!lastError?.startsWith(OWNER_HANDOVER_WAIT_PREFIX)) return null;
+  const [cause = "", ...fields] = lastError.slice(OWNER_HANDOVER_WAIT_PREFIX.length).split(";");
+  const field = (name: string) => {
+    const value = Number(fields.find(item => item.startsWith(`${name}=`))?.slice(name.length + 1));
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  };
+  return { cause, waitedMs: field("waited") ?? 0, atMs: field("at") };
+}
 const CRM_ID = /^\d{1,30}$/;
 
 export type OwnerEvent = {
@@ -112,7 +128,8 @@ export function listDueOwnerHandovers(now: Date) {
   return requireDb().select().from(savSyncState)
     .where(and(sql`${savSyncState.key} like ${PREFIX + "%"}`, dueMarkers(now)))
     // A waiting handover never takes the place of a new one.
-    .orderBy(sql`${savSyncState.status} = 'waiting'`, asc(savSyncState.startedAt), asc(savSyncState.key)).limit(5);
+    // Ugo (04/12): waiting ones retried as soon as possible, the least recently checked first, so none is starved by the others.
+    .orderBy(sql`${savSyncState.status} = 'waiting'`, asc(savSyncState.updatedAt), asc(savSyncState.startedAt), asc(savSyncState.key)).limit(5);
 }
 
 export function ownerHandoverFromMarker(row: Marker): OwnerHandoverTransition {
@@ -140,11 +157,12 @@ export async function ownerHandoverClaimIsCurrent(row: Marker, tx?: CaseTx) {
 /** SAV-99 (19/11): a finished handover now keeps WHY it ended (`outcome:<status>`), so a later reading never has to guess it. */
 export const ownerHandoverOutcome = (status: string) => `outcome:${status.replace(/[^a-z0-9_]/gi, "_").slice(0, 60)}`;
 
-export async function finishOwnerHandover(row: Marker, retry: boolean, now: Date, outcome?: string, wait?: boolean) {
+export async function finishOwnerHandover(row: Marker, retry: boolean, now: Date, outcome?: string, wait?: boolean, waitedMs = 0) {
   if (wait && !retry && outcome) {
-    // SAV-190: the claim's attempt is given back; the cause stays readable.
+    // SAV-190: the claim's attempt is given back; the cause stays readable, with the waiting time counted so far (Ugo 04/12).
     await requireDb().update(savSyncState).set({
-      status: "waiting", lastError: OWNER_HANDOVER_WAIT_PREFIX + ownerHandoverOutcome(outcome).slice("outcome:".length), updatedAt: now, completedAt: null,
+      status: "waiting", lastError: `${OWNER_HANDOVER_WAIT_PREFIX}${ownerHandoverOutcome(outcome).slice("outcome:".length)};waited=${Math.max(0, Math.round(waitedMs))};at=${now.getTime()}`,
+      updatedAt: now, completedAt: null,
       processedCount: sql`greatest(${savSyncState.processedCount} - 1, 0)`,
     }).where(sameClaim(row));
     return;

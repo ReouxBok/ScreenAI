@@ -3,7 +3,7 @@
 //   « closed »                    after a PROVEN resolution          key `case-stage:<case>:closed:cycle-<n>`
 //   « handoff »                   after the V2 hand-over (SAV-92)    key `case-stage:<case>:handoff:handoff-v<n>`
 // Nothing here reads, writes or sends. The write is the ticket's pipeline stage and nothing else (never a property of the customer's data); the owner is never set, and
-// only the hand-over clears it (Ugo 17/11: « Nouveau », no owner, so the team picks the ticket up).
+// only the hand-over clears it (Ugo 17/11: « Nouveau », no owner, so the team picks the ticket up), except the hand-back of a person's assignment (Ugo 04/12: owner untouched).
 import type { EffectIntent } from "../intake/execution-types";
 import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
 import type { CaseTicketStageIntent, CaseTicketStageTarget, CaseTicketStageTrigger } from "./customer-return";
@@ -21,7 +21,8 @@ export type TicketStagePayload = Readonly<{
   smartClosure?: { caseVersion: number };
   smartHandoffNote?: string;
   /** SAV-190 (review Astra 04/12, point 2): the hand-back of a person's assignment to the V2 owner the agent did not take: the date of THAT assignment.
-   * The executor writes only while it is still the ticket's latest owner change (`expectedOwnerSince`). */
+   * The executor writes only while it is still the ticket's latest owner change (`expectedOwnerSince`), and (Ugo 04/12) writes the stage alone: the owner
+   * is never touched, so a person who takes the ticket between the executor's last read and its PATCH keeps it. */
   ownerReturnSince?: string;
 }>;
 
@@ -37,7 +38,8 @@ export function buildTicketStageIntent(plan: CaseTicketStageIntent, v2OwnerId: s
   if (!TICKET.test(plan.ticketId) || !OWNER.test(v2OwnerId) || !plan.key.startsWith(TICKET_STAGE_KEY_PREFIX) || !/^[A-Za-z0-9_-]{1,40}$/.test(plan.stageId)) return fault("INTENT_INVALID");
   return {
     kind: "ticket_stage", permission: SAV_CASE_EFFECT_PERMISSIONS.stage, key: plan.key, ticketId: plan.ticketId, sourceMessageId: plan.caseId,
-    properties: plan.target === "handoff" ? { hs_pipeline_stage: plan.stageId, hubspot_owner_id: "" } : { hs_pipeline_stage: plan.stageId }, expectedOwnerId: v2OwnerId,
+    // Ugo (04/12, SAV-190): the hand-back of a person's assignment the agent did not take never touches the owner (« Nouveau » and the note only).
+    properties: plan.target === "handoff" && !ownerReturnSince ? { hs_pipeline_stage: plan.stageId, hubspot_owner_id: "" } : { hs_pipeline_stage: plan.stageId }, expectedOwnerId: v2OwnerId,
     ...(plan.target === "handoff" && ownerReturnSince ? { expectedOwnerSince: ownerReturnSince } : {}),
   };
 }
