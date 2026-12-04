@@ -341,7 +341,9 @@ export async function sweepDueOwnerHandovers(deadlineMs: number, env: Env = proc
   const now = at();
   const reopened = await reopenPreOutcomeOwnerHandovers(now, await ownerHandoverPollFloor(env, now));
   if (reopened) counts.reopened = reopened;
-  const resumed = await reopenTemporaryOwnerHandovers(now, await ownerHandoverPollFloor(env, now), [...WAIT_OUTCOMES, "handback_off", "handback_paused", "handback_unavailable"]);
+  // Review Astra r7 (point 1): `off` is what `main` wrote when the threadless entry was switched off (`complete/outcome:off`): old stock taken back like
+  // `new_thread_off`, within the same floor and guards.
+  const resumed = await reopenTemporaryOwnerHandovers(now, await ownerHandoverPollFloor(env, now), [...WAIT_OUTCOMES, "handback_off", "handback_paused", "handback_unavailable", "off"]);
   if (resumed) counts.resumed = resumed;
   for (const row of await listDueOwnerHandovers(now)) {
     if (Date.now() + 100_000 > deadlineMs) break;

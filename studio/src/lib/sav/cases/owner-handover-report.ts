@@ -6,6 +6,7 @@ import { decryptSavPayload } from "../crypto";
 import { readCase } from "./case-store";
 import type { TicketStagePayload } from "./case-ticket-stage";
 import { handoffNoteKeys } from "./case-ticket-stage-store";
+import { stageIsOwnerHandBack } from "./case-ticket-stage-queue";
 import { caseAwaitsV2Attribution } from "./case-types";
 import { activeMsBetween, readPauseTimeline, type PauseTimeline } from "./owner-handover-active-time";
 import { ownerHandoverWaitCause } from "./owner-handover-markers";
@@ -97,17 +98,24 @@ async function handBackRows(since: Date, now: Date): Promise<{ rows: Row[]; full
     reason: savCaseEffectExecutions.reason, createdAt: savCaseEffectExecutions.createdAt, payload: savCaseEffectExecutions.payloadCiphertext })
     .from(savCaseEffectExecutions).innerJoin(savCases, eq(savCases.id, savCaseEffectExecutions.caseId))
     .where(and(like(savCaseEffectExecutions.replyKey, "case-stage:%:handoff:%"), gte(savCaseEffectExecutions.createdAt, since))).limit(SCAN);
-  const mine = executions.map(execution => ({ ...execution, payload: decryptSavPayload<TicketStagePayload>(execution.payload) })).filter(execution => execution.payload?.ownerHandBack);
+  // SAV-190 r8 (review Astra r7, point 2): a stage queued by `main` has no flag; its provenance is read on the case, as the executor does.
+  const decrypted = executions.map(execution => ({ ...execution, payload: decryptSavPayload<TicketStagePayload>(execution.payload) })).filter(execution => execution.payload);
+  const mine: (typeof decrypted[number] & { handoffReason: string })[] = [];
+  for (const execution of decrypted) {
+    const snapshot = await readCase(execution.caseId).catch(() => null);
+    if (await stageIsOwnerHandBack(db, execution.caseId, snapshot?.threadIds ?? [], execution.payload)) mine.push({ ...execution, handoffReason: snapshot?.body.handoff?.reason ?? "unknown" });
+  }
   const effects = mine.length ? await db.select({ executionId: savIntakeEffects.executionId, businessKey: savIntakeEffects.businessKey, state: savIntakeEffects.state })
     .from(savIntakeEffects).where(inArray(savIntakeEffects.executionId, mine.map(execution => execution.id))) : [];
   const rows: Row[] = [];
   for (const execution of mine) {
-    const reason = (await readCase(execution.caseId).catch(() => null))?.body.handoff?.reason ?? "unknown";
+    const reason = execution.handoffReason;
     const confirmed = (key: string | undefined) => effects.some(effect => effect.executionId === execution.id && effect.businessKey === key && effect.state === "confirmed");
     const noteKey = handoffNoteKeys(execution.payload, execution.caseId, [])?.associate;
     const base = { ticketId: execution.ticketId, source: "handback" as const, ageHours: hours(now.getTime() - execution.createdAt.getTime()) };
     if (execution.state === "refused") rows.push({ ...base, ...(/OWNER_CHANGED/.test(execution.reason ?? "") ? { issue: "human_takeover", code: "owner_changed" } : { issue: "gap", code: "handoff_stage_refused" }) });
-    else if (!confirmed(execution.payload.intent.key)) rows.push({ ...base, issue: "stage_todo", code: reason });
+    // Review Astra r7 (point 4): a stage HELD says why (`HOLD_NOTE_NOT_GRANTED`, `HOLD_REPLY_NOTE_OFF`...), rather than the hand-back's first reason.
+    else if (!confirmed(execution.payload.intent.key)) rows.push({ ...base, issue: "stage_todo", code: /HOLD_[A-Z0-9_]+/.exec(execution.reason ?? "")?.[0] ?? reason });
     else rows.push({ ...base, issue: noteKey && !confirmed(noteKey) ? "note_todo" : "team", code: reason });
   }
   return { rows, full: executions.length === SCAN };

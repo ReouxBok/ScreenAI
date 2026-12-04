@@ -9,12 +9,14 @@ vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_AL
 vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }));
 
 import { savCases, savCaseEffectExecutions, savCaseReplyValidations, savIntakeEffects, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
-import { encryptSavPayload } from "../crypto";
+import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import type { EffectIntent } from "../intake/execution-types";
 import { enqueueHandoffNotices, runHandoffNoticePass } from "./case-handoff-notice-store";
 import { enqueueHandoffStage, enqueueHandoffStages } from "./case-handoff-stage";
 import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
 import { runCaseTicketStagePass } from "./case-ticket-stage-store";
+import type { TicketStagePayload } from "./case-ticket-stage";
+import { readOwnerHandoverReport } from "./owner-handover-report";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/execution-policy";
 import { listCaseEvents, readCase } from "./case-store";
@@ -312,6 +314,32 @@ describe("SAV-99: an assigned ticket without mail, the category never decides", 
     const again = await runHandBack(() => owner, s.input.ticketId);
     expect([again.notes, again.slack, s.counts.stageWrites.length]).toEqual([[], [], 1]);
     expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
+  });
+
+  it("SAV-190 r8 (review Astra r7, point 2) old stock of `main`: a hand-back queued in main's format (no `ownerHandBack`) is recognised by the case's provenance: note off → held, 0 PATCH, Setup kept, counted; note on → note then « Nouveau », no priority", async () => {
+    vi.stubEnv("SAV_V2_HANDOFF_PRIORITY", "high");
+    const s = ticket({ subject: "Export de mes contacts", content: "Comment exporter la liste de mes contacts au format CSV ?" }, SAV_HUBSPOT_SUPPORT.categories.access);
+    const at = Date.parse(s.input.observedAt);
+    expect(await startV2FromThreadlessTicket({ ...s.input, ownerTransitionKey: `hubspot-owner:${s.input.ticketId}:${at}:${OWNER}` })).toMatchObject({ status: "human_wait" });
+    const row = (await caseOf(s.input.ticketId))!;
+    // The stage as `main` (74aa794f) queues it: its queue writes this very payload WITHOUT the r6 flag (the same function, before r6: no other field differs
+    // for a ticket without mail; Astra's probe ran main's own queue, `/private/tmp/astra190r7.SRTiNU/stage-legacy.log`).
+    expect((await enqueueHandoffStages({ policy: { id: grant.id, hash: grant.policyHash }, env: () => process.env, since: new Date(Date.now() - 3_600_000) }))).toBeDefined();
+    const [queued] = await executionsOf(row.id);
+    const { ownerHandBack, ...mainPayload } = decryptSavPayload<TicketStagePayload>(queued!.payloadCiphertext);
+    expect(ownerHandBack).toBe(true);
+    await f.db.update(savCaseEffectExecutions).set({ payloadCiphertext: encryptSavPayload(mainPayload) }).where(eq(savCaseEffectExecutions.id, queued!.id));
+    vi.stubEnv("SAV_V2_REPLY_NOTE", "off");
+    const held = await runHandBack(() => "v2", s.input.ticketId);
+    expect([held.notes.length, s.counts.stageWrites.length, s.record.properties.hubspot_owner_id]).toEqual([0, 0, OWNER]);
+    const report = await readOwnerHandoverReport({ limit: 200 });
+    expect(report.rows.filter(line => line.ticketId === s.input.ticketId && line.source === "handback")).toEqual([expect.objectContaining({ issue: "stage_todo", code: "HOLD_REPLY_NOTE_OFF" })]);
+    vi.stubEnv("SAV_V2_REPLY_NOTE", "on");
+    const done = await runHandBack(() => "v2", s.input.ticketId);
+    expect(done.notes.map(intent => intent.kind)).toEqual(["note_create", "note_associate"]);
+    expect(s.counts.stageWrites).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" }]);
+    const after = await readOwnerHandoverReport({ limit: 200 });
+    expect(after.rows.filter(line => line.ticketId === s.input.ticketId && line.source === "handback")).toEqual([expect.objectContaining({ issue: "team" })]);
   });
 
   it("SAV-190 r6 (review Astra r5, point 1): under SAV_V2_HANDOFF_PRIORITY=high, a person's assignment handed back writes « Nouveau » and its note, never the priority; an app ticket keeps main's HIGH", async () => {

@@ -62,16 +62,26 @@ export async function openHandoffVersion(tx: ExecutionTx, snapshot: Pick<CaseSna
 }
 
 /** SAV-190: the hand-over at this version is the return of a person's assignment the agent did not take (`returnCaseTicketToTeam`, its command key). */
-async function ownerReturnHandoff(tx: ExecutionTx, caseId: string, version: number): Promise<boolean> {
+async function ownerReturnHandoff(tx: Pick<ExecutionTx, "select">, caseId: string, version: number): Promise<boolean> {
   const [event] = await tx.select({ key: savCaseEvents.dedupeKey }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.caseVersion, version))).limit(1);
   return !!event?.key.startsWith(caseDedupeKey.command(SAV_CASE_OWNER_RETURN_COMMAND));
 }
 
 /** SAV-190 r6: the case without mail was opened by a person's assignment to Setup (its stored transition key), not by an app ticket. */
-async function threadlessFromOwnerAssignment(tx: ExecutionTx, caseId: string): Promise<boolean> {
+async function threadlessFromOwnerAssignment(tx: Pick<ExecutionTx, "select">, caseId: string): Promise<boolean> {
   const [{ readCaseThreadlessSource }, { isOwnerAssignmentKey }] = await Promise.all([import("./case-store"), import("./threadless-guard")]);
   const source = await readCaseThreadlessSource(tx, caseId);
   return !!source && isOwnerAssignmentKey(source.ownerTransitionKey);
+}
+
+/**
+ * SAV-190 r8 (review Astra r7, point 2): whether a queued hand-over stage hands back a person's assignment the agent did not take. The flag the queue writes
+ * since r6, or, for a stage queued by `main` (no flag), the same provenance read again on the case: the executor and the report never rely on the flag alone.
+ */
+export async function stageIsOwnerHandBack(db: Pick<ExecutionTx, "select">, caseId: string, threadIds: readonly string[], payload: TicketStagePayload): Promise<boolean> {
+  if (payload.ownerHandBack) return true;
+  if (payload.trigger.kind !== "handoff_recorded" || payload.intent.target !== "handoff") return false;
+  return await ownerReturnHandoff(db, caseId, payload.trigger.caseVersion) || (!threadIds.length && await threadlessFromOwnerAssignment(db, caseId));
 }
 
 /** A's rule on the facts read in the caller's transaction, exactly as the queue applies it (also read by the reply's summary note, SAV-92 16/11, so the

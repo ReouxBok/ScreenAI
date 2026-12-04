@@ -1626,5 +1626,38 @@ describe("review Astra r6: a switch off only postpones, the note is never left b
     const pass = await runStagePass(await caseOfTicket(input.ticketId), crm, { SAV_INTAKE_EXECUTION_POLICY_ID: noNoteId, SAV_INTAKE_EXECUTION_POLICY_SHA256: noNoteHash });
     expect(pass.state).not.toBe("confirmed");
     expect([pass.notes, crm.patches, crm.owner]).toEqual([[], [], OWNER]);
+    // Review Astra r7 (point 4): the report says why it is held, not the hand-back's first reason.
+    expect((await reportRow(input.ticketId, new Date(expired + 5 * MINUTE))).handBacks).toEqual([expect.objectContaining({ issue: "stage_todo", code: "HOLD_NOTE_NOT_GRANTED" })]);
+  });
+
+  it("r8 (review Astra r7, point 3): a person takes the ticket while the stage waits for its note: theirs (0 PATCH, 0 note), counted humanTakeover, never « stage to do » nor late", async () => {
+    const { input, expired } = await waitingOneHour();
+    const { crm, assign } = mutableCrm(input.ticketId);
+    await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    const caseId = await caseOfTicket(input.ticketId);
+    expect((await runStagePass(caseId, crm, { SAV_V2_REPLY_NOTE: "off" })).state).not.toBe("confirmed");
+    assign(HUMAN, Date.now());
+    await observeSavOwnerHandoverEvents([ownerEvent(input.ticketId, { at: Date.now(), owner: HUMAN })]);
+    const pass = await runStagePass(caseId, crm, { SAV_V2_REPLY_NOTE: "off" });
+    expect([pass.state, crm.owner, crm.patches.length, pass.notes.length]).toEqual(["refused", HUMAN, 0, 0]);
+    const read = await reportRow(input.ticketId, new Date(expired + 72 * MINUTE));
+    expect(assignmentsNotTaken(read.handBacks)).toMatchObject({ stageTodo: { total: 0 }, done: { total: 0 }, humanTakeover: { total: 1, reasons: { owner_changed: 1 } } });
+    expect(read.withoutIssue).toBe(0);
+  });
+
+  it("r8 (review Astra r7, point 1) old stock of `main`: SAV_V2_NEW_THREAD off, main ended the assignment `complete/outcome:off` after one attempt; switched on, the sweep tries the real entry again", async () => {
+    const input = await scheduled();
+    liveTicket(input.ticketId);
+    // Exactly what `main` (74aa794f) writes for an entry switched off: its run returns `off` and finishes the marker (Astra's probe on main's code:
+    // `/private/tmp/astra190r7.SRTiNU/main.log`).
+    await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: "outcome:off", completedAt: new Date(DUE), updatedAt: new Date(DUE) })
+      .where(eq(savSyncState.key, ownerHandoverMarkerKey(input.ticketId)));
+    await parkOtherMarkers([input.ticketId]);
+    vi.stubEnv("SAV_V2_NEW_THREAD", "on");
+    fixture.threadless.mockClear();
+    const pass = await sweepDueOwnerHandovers(Date.now() + 600_000, process.env, () => new Date(DUE + 70 * MINUTE));
+    expect(pass).toMatchObject({ resumed: 1 });
+    expect(fixture.threadless).toHaveBeenCalledExactlyOnceWith(input);
+    expect((await marker(input.ticketId)).lastError).not.toBe("outcome:off");
   });
 });
