@@ -45,7 +45,7 @@ let f: Awaited<ReturnType<typeof createSavTestDb>>, mailboxId: string, threadId:
 
 /** Release n : mêmes réglages, mêmes ressources, même autorité ; seul le code change. Bornes fixées à T0 pour que deux
  * passages du même scénario donnent exactement la même configuration. `options.maxCalls` sert au seul cas « budget ». */
-function release(n: number, options: { maxCalls?: number } = {}) {
+function release(n: number, options: { maxCalls?: number; binding?: "on" } = {}) {
   const text = "Modèle fictif d'identification.";
   const identification = { resourceId: "identification-fictive", revisionId: "v1", sha256: createHash("sha256").update(text).digest("hex") };
   const resources = [{ resource: identification, text, approvalId: "accord-fictif", approvedBy: "relecteur-fictif", approvedAt: new Date(T0 - 600_000).toISOString(), status: "approved" }];
@@ -53,6 +53,7 @@ function release(n: number, options: { maxCalls?: number } = {}) {
   const codeRevision = String(n % 10).repeat(39) + "e";
   const env: Record<string, string | undefined> = { SAV_INTAKE_RUNTIME_MODE: "observe", SAV_CODE_REVISION: codeRevision, SAV_AI_MODEL: "gemini-3.6-flash",
     SAV_GEMINI_API_KEY: "fake-model", HUBSPOT_ACCESS_TOKEN: "fake-crm", SAV_ENCRYPTION_KEY_V1: KEY, SAV_INTAKE_EVENT_DISPATCH: "on",
+    ...(options.binding ? { SAV_INTAKE_RELEASE_BINDING: options.binding } : {}),
     SAV_INTAKE_RUNTIME_POLICY: JSON.stringify(policy), SAV_INTAKE_RUNTIME_RESOURCES: JSON.stringify(resources),
     SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ mailboxId, receivedAfter: new Date(T0 - 3_600_000).toISOString(), createdAfter: new Date(T0 - 600_000).toISOString(),
       expiresAt: new Date(T0 + 3 * 86_400_000).toISOString(), codeRevision, policyHash: intakeRuntimeHash(policy), resourcesHash: intakeRuntimeHash(resources),
@@ -194,14 +195,20 @@ const STOCK: Stock[] = [
   } },
 ];
 
-/** Enchaînements de releases après l'écriture du stock sous N = 0. Le témoin joue le même nombre de passages sous N. */
-const SCENARIOS = [
-  { name: "release N+1", releases: [1] },
-  { name: "deux versions qui alternent (N+1 puis l'ancien binaire N, retour R2)", releases: [1, 0] },
-  { name: "deux releases successives (N+1 puis N+2)", releases: [1, 2] },
+/** Enchaînements de releases après l'écriture du stock sous N = 0 : numéro de release, et « on » quand le nouveau binaire tourne
+ * avec l'interrupteur SAV_INTAKE_RELEASE_BINDING allumé. L'ancien binaire N ne connaît pas l'interrupteur. Le témoin joue le même
+ * nombre de passages sous N, avec les mêmes réglages. */
+type Step = number | [number, "on"];
+const SCENARIOS: { name: string; releases: Step[] }[] = [
+  { name: "release N+1", releases: [[1, "on"]] },
+  { name: "deux versions qui alternent (N+1 puis l'ancien binaire N, retour R2)", releases: [[1, "on"], 0] },
+  { name: "deux releases successives (N+1 puis N+2)", releases: [[1, "on"], [2, "on"]] },
+  { name: "interrupteur allumé puis coupé (retour R1)", releases: [[1, "on"], 1] },
 ];
+const stepRelease = (step: Step, pins: { maxCalls?: number }, asControl = false) =>
+  typeof step === "number" ? release(asControl ? 0 : step, pins) : release(asControl ? 0 : step[0], { ...pins, binding: step[1] });
 
-async function play(stock: Stock, releases: number[]) {
+async function play(stock: Stock, releases: Step[], asControl = false) {
   await f.client.exec("TRUNCATE sav.intake_model_calls, sav.mailboxes CASCADE; TRUNCATE public.audit_logs; DELETE FROM public.staff_users; DELETE FROM sav.sync_state WHERE key NOT LIKE '%schema%'");
   // La console est installée en production : les décisions humaines en dépendent.
   await f.db.insert(savSyncState).values({ key: "sav-intake-console-schema-v1", status: "installed" }).onConflictDoUpdate({ target: savSyncState.key, set: { status: "installed" } });
@@ -214,7 +221,7 @@ async function play(stock: Stock, releases: number[]) {
     const { messageId, before } = await stock.build(release(0, pins), p);
     const written = await trace(messageId, p);
     before?.();
-    for (const n of releases) await pass(release(n, pins), p);
+    for (const step of releases) await pass(stepRelease(step, pins, asControl), p);
     return { written, after: await trace(messageId, p) };
   } finally { vi.useRealTimers(); vi.unstubAllEnvs(); vi.stubEnv("SAV_ENCRYPTION_KEY_V1", KEY); state.user = null; }
 }
@@ -227,7 +234,7 @@ vi.setConfig({ testTimeout: 60_000 });
 
 describe.each(SCENARIOS)("ancien stock → nouveau code : $name", ({ releases }) => {
   it.each(STOCK.map(s => [s.name, s] as const))("%s : même déroulé qu'un passage sans release", async (name, stock) => {
-    const control = await play(stock, releases.map(() => 0));
+    const control = await play(stock, releases, true);
     const candidate = await play(stock, releases);
     // Le stock est bien le même avant la release, et le témoin a fait quelque chose de vérifiable.
     expect(candidate.written).toEqual(control.written);
@@ -242,7 +249,7 @@ describe.each(SCENARIOS)("ancien stock → nouveau code : $name", ({ releases })
 
 describe("harnais : le témoin lui-même", () => {
   it("un stock décidé, sans release, n'appelle plus le modèle ni ne crée de version", async () => {
-    const { written, after } = await play(STOCK[0]!, [0, 0]);
+    const { written, after } = await play(STOCK[0]!, [0, 0], true);
     expect(after.versions).toEqual(written.versions);
     expect(after.modelCalls).toBe(written.modelCalls);
   });
