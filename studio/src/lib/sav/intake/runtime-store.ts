@@ -294,7 +294,10 @@ export async function enqueueSavIntakeMessage(messageId: string, config: IntakeR
     if (!uncommitted) return null;
     // SAV-195: with the switch on, a configuration that creates runs records its routing key, so the next release can bind them.
     if (config.releaseBinding) await recordIntakeRoutingKey(tx, config.configHash, config.releaseBinding.routingKey);
-    const [same] = await tx.select().from(savIntakeRuns).where(and(eq(savIntakeRuns.messageId, message.id), intakeRunBoundSql(sql`${savIntakeRuns.configHash}`, config)));
+    // Switch on (Astra r1): only the current version answers « already queued »; a superseded version bound again by a
+    // return to an earlier routing (A → B → A) must not hide the current one, which then gets a new version and a decision.
+    const [same] = await tx.select().from(savIntakeRuns).where(and(eq(savIntakeRuns.messageId, message.id), intakeRunBoundSql(sql`${savIntakeRuns.configHash}`, config),
+      config.releaseBinding ? eq(savIntakeRuns.isCurrent, true) : undefined));
     if (same) return same.id;
     if (await intakeHasHumanDecision(messageId, tx)) return null;
     const anchor = await releaseReanalysisAnchor(tx, message);
@@ -325,7 +328,7 @@ export async function catchupSavIntake(config: IntakeRuntimeConfig, limit = 4) {
   const messages = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.mailboxId, config.mailboxId), eq(savMessages.direction, "inbound"),
     gt(savMessages.receivedAt, new Date(config.receivedAfter)), gt(savMessages.createdAt, new Date(config.createdAfter)),
     or(unclaimedMessage, sql`${savMessages.analysisStatus} like 'intake_%'`), noHuman, noCommittedExecution, notCompleted,
-    sql`not exists (select 1 from sav.intake_runs r where r.message_id = ${savMessages.id} and ${intakeRunBoundSql(sql`r.config_hash`, config)})`,
+    sql`not exists (select 1 from sav.intake_runs r where r.message_id = ${savMessages.id} and ${intakeRunBoundSql(sql`r.config_hash`, config)}${config.releaseBinding ? sql` and r.is_current` : sql``})`,
     sql`not exists (select 1 from sav.messages m where m.thread_id = ${savMessages.threadId} and m.direction = 'inbound' and (least(m.received_at,m.created_at),m.created_at,m.id) > (${savEffectiveReceivedAt},${savMessages.createdAt},${savMessages.id}))`))
     .orderBy(savMessages.createdAt).limit(Math.min(4, Math.max(1, limit)));
   for (const message of messages) await enqueueSavIntakeMessage(message.id, config);

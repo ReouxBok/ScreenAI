@@ -29,6 +29,7 @@ import { recordIntakeHumanCommand } from "./human-commands";
 import { consumeIntakeHumanEvent } from "./human-worker";
 import { requestIntakeReinvestigation } from "./operator-recovery";
 import { readIntakeRoutingKey } from "./run-binding";
+import { dispatchPendingReadRecoveryWakes } from "./read-recovery-wake";
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
 import { SAV_INTAKE_OPERATIONAL_PROFILE } from "./budget-profile";
 
@@ -269,5 +270,27 @@ describe("harnais : le témoin lui-même", () => {
     expect(on.after).toEqual(today.after);
     expect(on.after.versions.length).toBe(on.written.versions.length + 1);
     expect(on.after.versions.at(-1)!.state).toBe("observed");
+  });
+});
+
+/** Revue Astra r1 (point 4) : deux chemins qui échappaient à la reprise, interrupteur allumé. Reproduits tels quels. */
+describe("corrections r1 : version courante et réveil de lecture", () => {
+  it("routage A, puis B, puis retour à A dans une nouvelle release : la version courante B aboutit à une décision", async () => {
+    await play(STOCK[2]!, [], false);
+    const [{ id: messageId }] = await f.db.select().from(savMessages);
+    const p = provider(); p.s.messageId = messageId;
+    // B : la lecture des PDF change la clé de routage, la mise en file crée une version B.
+    const b = release(1, { binding: "on" });
+    b.env.SAV_INTAKE_PDF_READING = "on"; b.config = savIntakeRuntimeConfig(b.env)! as IntakeRuntimeConfig;
+    await enqueueSavIntakeMessage(messageId, b.config);
+    // Retour à A (même routage que la version 1, déjà remplacée) : la version courante B doit être reprise.
+    await pass(release(2, { binding: "on" }), p);
+    const [current] = await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.isCurrent, true));
+    expect(current!.state).toBe("observed");
+  });
+  it("une reprise de lecture due sous N est réveillée après la release N+1, comme sous N", async () => {
+    await play(STOCK[3]!, [], false);
+    const opts = { now: new Date(T0 + 150_000), start: async () => ({}) };
+    expect(await dispatchPendingReadRecoveryWakes({ env: release(1, { binding: "on" }).env, ...opts })).toEqual({ started: 1 });
   });
 });
