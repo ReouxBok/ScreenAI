@@ -22,7 +22,7 @@ import { savIntakeRuntimeConfig } from "../intake/runtime-contract";
 import { ownedExecution, settleVerification } from "./case-effect-driver";
 import { caseEffectSchemaInstalled } from "./case-effect-recovery";
 import { buildTicketStageIntent, TICKET_STAGE_KEY_PREFIX, type TicketStagePayload } from "./case-ticket-stage";
-import { caseTeamPartPending, lastCustomerInboundAt, openHandoffVersion, stageIsOwnerHandBack } from "./case-ticket-stage-queue";
+import { caseTeamPartPending, lastCustomerInboundAt, legacyHandBackStage, openHandoffVersion, stageIsOwnerHandBack } from "./case-ticket-stage-queue";
 import { createCaseTicketStageAdapters, TICKET_STAGE_NOT_APPLIED_PREFIX } from "./case-ticket-stage-hubspot";
 import { v2HubspotOwnerId } from "./intake-boundary";
 import { lockCaseForWrite, readCase } from "./case-store";
@@ -300,6 +300,11 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     async adopt() { /* a stage is never re-planned against a newer run */ },
     async nextIntent(lease, effects, options) {
       const payload = payloads.get(lease)!;
+      // SAV-190 r9 (review Astra r8): a hand-back of a person's assignment `main` queued, nothing sent yet: never run as queued, held here before any call
+      // (0 note, 0 PATCH, never its priority) until the re-evaluation of its assignment cancels it and plans the hand-back again (`owner-handover.ts`,
+      // `cancelLegacyHandBackStages`); one effect already engaged: only verified and finished, as today.
+      if (await legacyHandBackStage(requireDb(), caseIds.get(lease)!, (await readCase(caseIds.get(lease)!))?.threadIds ?? [], payload, effects.map(effect => effect.state)) === "cancel")
+        return fault("HOLD_LEGACY_REEVALUATION");
       const existing = effects.find(effect => effect.businessKey === payload.intent.key);
       // A ledger row that exists is what was planned: its stored intent is returned, never a rebuilt one.
       if (existing) return existing.state === "confirmed" ? nextClosureNoteIntent(lease, effects, existing, options) : effectIntent(existing);

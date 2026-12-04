@@ -1,6 +1,6 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gte, inArray, like, or } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, like, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCases, savIntakeExecutions, savMailboxes, savMessages, savThreads } from "@/db/schema";
@@ -15,9 +15,8 @@ import { readCaseTicketStageConfig } from "./customer-return";
 import { ownerHandoverMailRequest, recordCaseAfterConfirmedIntake, relayOwnerHandoverMail, relayPaused, v2HubspotOwnerId } from "./intake-boundary";
 import { SAV_V2_OWNER_HANDOVER_PERMISSION, savV2OwnerHandoverEnabled } from "./owner-handover-config";
 import {
-  claimOwnerHandover, finishOwnerHandover, isHumanOwnerChange, listDueOwnerHandovers, ownerHandoverClaimIsCurrent,
-  OWNER_HANDOVER_MAX_WAIT_MS, ownerHandoverFromMarker, ownerHandoverWaitCause, reopenPreOutcomeOwnerHandovers, reopenTemporaryOwnerHandovers,
-  type OwnerHandoverTransition,
+  adoptLegacyOwnerHandovers, claimOwnerHandover, finishOwnerHandover, isHumanOwnerChange, listDueOwnerHandovers, ownerHandoverClaimIsCurrent,
+  OWNER_HANDOVER_LEGACY_CAUSE, OWNER_HANDOVER_MAX_WAIT_MS, ownerHandoverFromMarker, ownerHandoverWaitCause, type OwnerHandoverTransition,
 } from "./owner-handover-markers";
 import { ownerHandoverActiveMs } from "./owner-handover-active-time";
 import { ownerHandoverPollFloor } from "./owner-handover-poll";
@@ -30,6 +29,8 @@ import { SAV_CASE_BLOCK_REGISTRY } from "./case-block-registry";
 import { savCaseSensitiveWording } from "./investigation-return-qualify";
 import { readAccessSkillMode } from "./access-skill/access-skill-rule";
 import { decryptSavPayload } from "../crypto";
+import { TICKET_STAGE_LEGACY_CANCELLED } from "./case-ticket-stage";
+import { cancelLegacyHandBackStages } from "./case-ticket-stage-queue";
 
 const MAILBOX = "contact@limova.ai";
 type Env = Record<string, string | undefined>;
@@ -137,7 +138,7 @@ async function manualQualification(messageId: string, ticketId: string, env: Env
  * requested (`handed_back:<reason>`) waits too, until HubSpot confirms its stage (`settleHandBack`): never lost, never ended on a switch.
  */
 const WAIT_OUTCOMES: ReadonlySet<string> = new Set([
-  "paused", "authority_missing", "permission_missing", "unavailable", "superseded_or_paused", "read_failed", "new_thread_off",
+  "paused", "authority_missing", "permission_missing", "unavailable", "superseded_or_paused", "read_failed", "new_thread_off", OWNER_HANDOVER_LEGACY_CAUSE,
 ]);
 const HANDED_BACK = "handed_back:";
 export const ownerHandoverWaits = (status: string) => WAIT_OUTCOMES.has(status) || status.startsWith("handback_") || status.startsWith(HANDED_BACK);
@@ -147,13 +148,13 @@ export const ownerHandoverWaits = (status: string) => WAIT_OUTCOMES.has(status) 
 // SAV-190 (review Astra 04/12, point 2): HubSpot is read again right before any hand-back (after the wait no read may have happened since the assignment): a
 // person who took the ticket, or a later assignment whose webhook is missing, is never undone by this older one. The stage executor reads the owner again
 // just before its PATCH: still Setup, « Nouveau » and no owner; a person, nothing (`caseTicketStageWrites`, `main`'s behaviour until Ugo answers).
-async function handBackClaimed(input: OwnerHandoverTransition, claim: Claim, reason: string, env: Env) {
+async function handBackClaimed(input: OwnerHandoverTransition, claim: Claim, reason: string, env: Env, commandSuffix = "") {
   if (!await ownerHandoverClaimIsCurrent(claim) || await relayPaused(requireDb())) return "superseded_or_paused";
   const ownerId = v2HubspotOwnerId(env);
   if (!ownerId) return "owner_unconfigured";
   const live = await openHandoverTicket(input, ownerId, env);
   if ("skipped" in live) return live.skipped;
-  const onCase = await returnCaseTicketToTeam({ ticketId: input.ticketId, reason, commandKey: `${SAV_CASE_OWNER_RETURN_COMMAND}${input.ticketId}.${Date.parse(input.observedAt)}` });
+  const onCase = await returnCaseTicketToTeam({ ticketId: input.ticketId, reason, commandKey: `${SAV_CASE_OWNER_RETURN_COMMAND}${input.ticketId}.${Date.parse(input.observedAt)}${commandSuffix}` });
   if (onCase === "returned" || onCase === "replayed") return `handed_back:${reason}`;
   if (onCase === "kept") return "case_preserved";
   const back = await handBackOwnerHandoverTicket(input, reason);
@@ -189,7 +190,9 @@ const waitedCause = (status: string) => status.startsWith("handback_") ? status.
 async function settleHandBack(input: OwnerHandoverTransition, reason: string, env: Env): Promise<string> {
   const [stage] = await requireDb().select({ state: savCaseEffectExecutions.state, reason: savCaseEffectExecutions.reason }).from(savCaseEffectExecutions)
     .innerJoin(savCases, eq(savCases.id, savCaseEffectExecutions.caseId))
-    .where(and(eq(savCases.ticketId, input.ticketId), like(savCaseEffectExecutions.replyKey, "case-stage:%:handoff:%"), gte(savCaseEffectExecutions.createdAt, new Date(input.observedAt))))
+    .where(and(eq(savCases.ticketId, input.ticketId), like(savCaseEffectExecutions.replyKey, "case-stage:%:handoff:%"), gte(savCaseEffectExecutions.createdAt, new Date(input.observedAt)),
+      // r9: a stage of `main` cancelled before its re-evaluation is no answer.
+      or(ne(savCaseEffectExecutions.state, "refused"), ne(savCaseEffectExecutions.reason, TICKET_STAGE_LEGACY_CANCELLED))))
     .orderBy(desc(savCaseEffectExecutions.createdAt)).limit(1);
   const requested = `${HANDED_BACK}${reason}`;
   if (stage?.state === "confirmed") return `handback_confirmed:${reason}`;
@@ -207,12 +210,34 @@ async function settleHandBack(input: OwnerHandoverTransition, reason: string, en
  */
 async function checkOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options, now: Date): Promise<string> {
   const cause = ownerHandoverWaitCause(claim.lastError);
+  if (cause === OWNER_HANDOVER_LEGACY_CAUSE) {
+    // Not decided yet (a read failed, paused, switched off): it stays a re-evaluation, never read again as an ordinary reassignment of a team case.
+    const legacy = await reevaluateLegacyTeamCase(input, claim, env).catch(() => OWNER_HANDOVER_LEGACY_CAUSE);
+    if (legacy) return ownerHandoverWaits(legacy) && !legacy.startsWith(HANDED_BACK) ? OWNER_HANDOVER_LEGACY_CAUSE : legacy;
+  }
   if (cause?.startsWith("handed_back_")) return orReadFailed(() => settleHandBack(input, cause.slice("handed_back_".length), env)).then(status => status === "read_failed" ? `${HANDED_BACK}${cause.slice("handed_back_".length)}` : status);
   const status = await orReadFailed(() => processOwnerHandover(input, claim, env, options));
   if (!ownerHandoverWaits(status) || status.startsWith(HANDED_BACK)) return status;
   if (await ownerHandoverActiveMs(Date.parse(input.observedAt), now.getTime()) < OWNER_HANDOVER_MAX_WAIT_MS) return status;
   // `handBackClaimed` gives nothing back while paused (`superseded_or_paused`), switched off or without its right (`handback_*`): it waits, retried next check.
   return orReadFailed(() => handBackClaimed(input, claim, `waited_${waitedCause(status)}`, env));
+}
+
+/**
+ * SAV-190 r9 (review Astra r8, stopping rule): the re-evaluation of an assignment `main` left unfinished (`adoptLegacyOwnerHandovers`). A case `main` gave
+ * the team for it (born with the team, or handed over) is never trusted as queued: its hand-back stages from `main` that sent nothing are cancelled (no
+ * HubSpot call) and the hand-back is planned again by the r8 rules (`handBackClaimed`: owner read again, same reason, note before « Nouveau », never the
+ * priority). One already sent or confirmed since the assignment: only verified (`handed_back:<reason>`, settled on its confirmation), never twice. Null:
+ * no such case, the ordinary check runs (owner read, active time since the assignment).
+ */
+async function reevaluateLegacyTeamCase(input: OwnerHandoverTransition, claim: Claim, env: Env): Promise<string | null> {
+  const current = await readCaseByTicket(input.ticketId);
+  if (!current || current.owner !== "human" || caseAwaitsV2Attribution(current)) return null;
+  const reason = current.body.handoff?.reason ?? "legacy_team_case";
+  const { engaged } = await cancelLegacyHandBackStages(current.caseId, current.threadIds, new Date(input.observedAt));
+  if (engaged) return `${HANDED_BACK}${reason}`;
+  // Its own command (`main`'s return, if any, is already on the case): a new hand-back version, so a new stage of this code, note first, no priority.
+  return handBackClaimed(input, claim, reason, env, ".reevaluated");
 }
 
 async function takeOwnerHandover(input: OwnerHandoverTransition, claim: Claim, env: Env, options: Options, run: Run): Promise<string> {
@@ -337,14 +362,11 @@ export async function runSavOwnerHandover(input: OwnerHandoverTransition, option
 export async function sweepDueOwnerHandovers(deadlineMs: number, env: Env = process.env, at: () => Date = () => new Date()) {
   const counts: Record<string, number> = {};
   if (!savV2OwnerHandoverEnabled(env)) return counts;
-  // SAV-99: the handovers dropped before this fix (category) are evaluated once more, bounded by the poll's floor (`reopenPreOutcomeOwnerHandovers`).
+  // SAV-190 r9 (review Astra r8, stopping rule): every assignment `main` left unfinished is adopted once and evaluated from zero (one path, bounded by the
+  // poll's floor), whatever it carries: no format of `main` is read for its meaning.
   const now = at();
-  const reopened = await reopenPreOutcomeOwnerHandovers(now, await ownerHandoverPollFloor(env, now));
-  if (reopened) counts.reopened = reopened;
-  // Review Astra r7 (point 1): `off` is what `main` wrote when the threadless entry was switched off (`complete/outcome:off`): old stock taken back like
-  // `new_thread_off`, within the same floor and guards.
-  const resumed = await reopenTemporaryOwnerHandovers(now, await ownerHandoverPollFloor(env, now), [...WAIT_OUTCOMES, "handback_off", "handback_paused", "handback_unavailable", "off"]);
-  if (resumed) counts.resumed = resumed;
+  const adopted = await adoptLegacyOwnerHandovers(now, await ownerHandoverPollFloor(env, now));
+  if (adopted) counts.adopted = adopted;
   for (const row of await listDueOwnerHandovers(now)) {
     if (Date.now() + 100_000 > deadlineMs) break;
     const { status } = await runSavOwnerHandover(ownerHandoverFromMarker(row), { env, deadlineMs, catchUp: true, now: at });

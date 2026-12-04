@@ -6,7 +6,7 @@ import { v2HubspotOwnerId } from "./intake-boundary";
 /**
  * SAV-190 (Ugo 03/12, decided route): a mail the Agent de tri transmits to the Agent SAV on an EXISTING ticket (linked or reopened) whose ticket has NO
  * owner. V1 never writes an owner on an existing ticket (`intake/executor.ts`, R1), so the case admitted for the agent waited for ever
- * (`awaiting_v2_attribution`: 23 of the 37 waiting cases of the 7 days to 03/12 were linked or reopened tickets). The route: no owner -> Setup (the
+ * (`awaiting_v2_attribution`, most of them linked or reopened tickets). The route: no owner -> Setup (the
  * V2 owner); a person's ticket stays theirs. Here, at the transmission (the relay of V1's confirmed mail, admission just decided): read the owner again,
  * write the V2 owner only if it is still empty, read it again; the relay attributes on that last reading, as for any ticket already in Setup's name.
  * A person seen at any read is never overwritten. HubSpot has no conditional write (no compare-and-set on `hubspot_owner_id`): a person who takes the

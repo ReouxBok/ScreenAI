@@ -28,8 +28,8 @@ import { OWNER_HANDOVER_POLL_KEY } from "./owner-handover-poll";
 import { recordCaseAfterConfirmedIntake, sweepCaseRelays, type CaseBoundaryDeps } from "./intake-boundary";
 import { runSavOwnerHandover, sweepDueOwnerHandovers } from "./owner-handover";
 import {
-  OWNER_HANDOVER_DELAY_MS, OWNER_HANDOVER_MAX_WAIT_MS, OWNER_HANDOVER_WAIT_RECHECK_MS, observeSavOwnerHandoverEvents, ownerHandoverMarkerKey,
-  type OwnerHandoverTransition,
+  OWNER_HANDOVER_DELAY_MS, OWNER_HANDOVER_MAX_WAIT_MS, OWNER_HANDOVER_WAIT_RECHECK_MS, observeSavOwnerHandoverEvents, ownerHandoverGenerationKey,
+  ownerHandoverMarkerKey, stampOwnerHandover, type OwnerHandoverTransition,
 } from "./owner-handover-markers";
 
 const fixture = vi.hoisted(() => ({
@@ -443,14 +443,15 @@ describe("owner handover from HubSpot's existing webhook", () => {
     // The production state before the fix: wake claimed once, ended `complete` (outside_access), no outcome stored.
     await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: null, completedAt: new Date(DUE), updatedAt: new Date(DUE) })
       .where(eq(savSyncState.key, key));
+    await asMainStock(input.ticketId);
     liveTicket(input.ticketId, { category: SAV_HUBSPOT_SUPPORT.categories.billing });
-    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toMatchObject({ reopened: 1, relayed: 1 });
+    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toMatchObject({ adopted: 1, relayed: 1 });
     expect(await readCaseByTicket(input.ticketId)).toMatchObject({ owner: "agent", phase: "queued" });
     const [marker] = await database.db.select().from(savSyncState).where(eq(savSyncState.key, key));
     expect(marker).toMatchObject({ status: "complete", processedCount: 2, lastError: "outcome:relayed", cursor: input.ownerTransitionKey });
     // Replays: never reopened again, no second case, no second relay.
     const again = await sweepDueOwnerHandovers(Date.now() + 240_000);
-    expect(again).not.toHaveProperty("reopened");
+    expect(again).not.toHaveProperty("adopted");
     expect(again).not.toHaveProperty("relayed");
     expect(fixture.continueCase).not.toHaveBeenCalled(); // the reconcile pass continues the queued case itself (catch-up)
     const events = await listCaseEvents((await readCaseByTicket(input.ticketId))!.caseId);
@@ -462,10 +463,11 @@ describe("owner handover from HubSpot's existing webhook", () => {
     for (const input of [moved, old]) {
       await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: null, completedAt: new Date(DUE) })
         .where(eq(savSyncState.key, `sav-v2-owner-handover:${input.ticketId}`));
+      await asMainStock(input.ticketId);
     }
     await database.db.update(savSyncState).set({ startedAt: new Date(Date.now() - 25 * 3_600_000) }).where(eq(savSyncState.key, `sav-v2-owner-handover:${old.ticketId}`));
     liveTicket(moved.ticketId, { owner: HUMAN });
-    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toMatchObject({ reopened: 1, owner_changed: 1 });
+    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toMatchObject({ adopted: 1, owner_changed: 1 });
     expect(await readCaseByTicket(moved.ticketId)).toBeNull();
     const [oldMarker] = await database.db.select().from(savSyncState).where(eq(savSyncState.key, `sav-v2-owner-handover:${old.ticketId}`));
     expect(oldMarker).toMatchObject({ status: "complete", lastError: null, processedCount: 1 });
@@ -813,10 +815,20 @@ const restrict = () => {
 
 /** The sweep is global: the owner-handover markers other tests left due are finished, so only these tickets are swept. */
 async function parkOtherMarkers(ticketIds: readonly string[]) {
+  const others = and(sql`${savSyncState.key} like 'sav-v2-owner-handover:%'`,
+    sql`${savSyncState.key} not in (${sql.join(ticketIds.map(id => sql`${ownerHandoverMarkerKey(id)}`), sql`, `)})`);
   await database.db.update(savSyncState).set({ status: "complete", lastError: "outcome:synthetic_parked" })
-    .where(and(sql`${savSyncState.key} like 'sav-v2-owner-handover:%'`, inArray(savSyncState.status, ["pending", "running", "waiting", "failed"]),
-      sql`${savSyncState.key} not in (${sql.join(ticketIds.map(id => sql`${ownerHandoverMarkerKey(id)}`), sql`, `)})`));
+    .where(and(others, inArray(savSyncState.status, ["pending", "running", "waiting", "failed"])));
+  // r9: parked rows of other tests are this code's (stamped), never `main`'s stock to adopt.
+  const rows = await database.db.select({ key: savSyncState.key, cursor: savSyncState.cursor }).from(savSyncState).where(others);
+  for (const row of rows) await stampOwnerHandover(database.db, row.key);
 }
+
+/** SAV-190 r9: a marker as `main` (74aa794f) left it: `main` writes no generation stamp. */
+async function asMainStock(ticketId: string) {
+  await database.db.delete(savSyncState).where(eq(savSyncState.key, ownerHandoverGenerationKey(ticketId)));
+}
+
 
 /** The hand-over stage the existing sweep would queue for this case: what the executor writes, and its note. */
 async function handoffStageOf(caseId: string) {
@@ -959,16 +971,18 @@ describe("SAV-190 (Ugo 03/12): an assignment to the Agent SAV is never lost", ()
     const lost = await scheduled();
     await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: "outcome:paused", completedAt: new Date(DUE) })
       .where(eq(savSyncState.key, ownerHandoverMarkerKey(lost.ticketId)));
+    await asMainStock(lost.ticketId);
     // Finished for good by the old code (a person took the ticket, a relay done): never reopened.
     const done = await scheduled();
     await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: "outcome:owner_changed", completedAt: new Date(DUE) })
       .where(eq(savSyncState.key, ownerHandoverMarkerKey(done.ticketId)));
+    await asMainStock(done.ticketId);
     const mail = await storedMail(lost.ticketId);
     liveTicket(lost.ticketId);
     // Not by a wake (the claim needs a due marker): only the sweep reopens it.
     await expect(wake(lost, DUE + OWNER_HANDOVER_WAIT_RECHECK_MS)).resolves.toEqual({ status: "not_due_or_claimed" });
     const deadline = Date.now() + 600_000;
-    expect(await sweepDueOwnerHandovers(deadline)).toMatchObject({ resumed: 1, relayed: 1 });
+    expect(await sweepDueOwnerHandovers(deadline)).toMatchObject({ adopted: 1, relayed: 1 });
     expect(await readCaseByTicket(lost.ticketId)).toMatchObject({ owner: "agent", threadIds: [mail.threadId] });
     // Same counter, one more attempt (1 -> 2), nothing reset; the other marker as it was.
     expect(await marker(lost.ticketId)).toMatchObject({ status: "complete", processedCount: 2, lastError: "outcome:relayed" });
@@ -1124,6 +1138,8 @@ describe("SAV-190 2/2: no endless loop and the reconciliation", () => {
       // Review Astra r3 (point 3): a later assignment to Setup never observed; Setup still has the ticket.
       row(tickets[5]!, "complete", "outcome:owner_transition_changed", SETTLED_EVENT_AT),
     ]);
+    // Markers of this code (r9 stamp): their issue is read; `main`'s are a gap until re-evaluated (test « r9 »).
+    for (const ticketId of tickets) await stampOwnerHandover(database.db, ownerHandoverMarkerKey(ticketId));
     const report = await readOwnerHandoverReport({ limit: 200 }, now);
     const mine = report.rows.filter(line => tickets.includes(line.ticketId));
     expect(mine).toEqual([
@@ -1430,9 +1446,10 @@ describe("model r6 (review Astra r4 and r5): the active time is computed, never 
     const old = await scheduled();
     await database.db.update(savSyncState).set({ status: "failed", processedCount: 5, lastError: "owner_handover_read_or_relay_failed", completedAt: new Date(DUE) })
       .where(eq(savSyncState.key, ownerHandoverMarkerKey(old.ticketId)));
+    await asMainStock(old.ticketId);
     await parkOtherMarkers([old.ticketId]);
     liveTickets([old.ticketId]);
-    expect(await sweepDueOwnerHandovers(Date.now() + 600_000, process.env, () => new Date(DUE))).toMatchObject({ resumed: 1, permission_missing: 1 });
+    expect(await sweepDueOwnerHandovers(Date.now() + 600_000, process.env, () => new Date(DUE))).toMatchObject({ adopted: 1, permission_missing: 1 });
     expect(await marker(old.ticketId)).toMatchObject({ status: "waiting", processedCount: 5, lastError: "waiting:permission_missing" });
   });
 
@@ -1652,12 +1669,141 @@ describe("review Astra r6: a switch off only postpones, the note is never left b
     // `/private/tmp/astra190r7.SRTiNU/main.log`).
     await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: "outcome:off", completedAt: new Date(DUE), updatedAt: new Date(DUE) })
       .where(eq(savSyncState.key, ownerHandoverMarkerKey(input.ticketId)));
+    await asMainStock(input.ticketId);
     await parkOtherMarkers([input.ticketId]);
     vi.stubEnv("SAV_V2_NEW_THREAD", "on");
     fixture.threadless.mockClear();
     const pass = await sweepDueOwnerHandovers(Date.now() + 600_000, process.env, () => new Date(DUE + 70 * MINUTE));
-    expect(pass).toMatchObject({ resumed: 1 });
+    expect(pass).toMatchObject({ adopted: 1 });
     expect(fixture.threadless).toHaveBeenCalledExactlyOnceWith(input);
     expect((await marker(input.ticketId)).lastError).not.toBe("outcome:off");
+  });
+});
+
+/**
+ * SAV-190 r9 (review Astra r8, stopping rule): the new code never trusts a state `main` (74aa794f) left unfinished. Each state below is one `main` writes
+ * (its own markers: claimed, retried, failed, finished on a cause that passes, on `off`, on `human_wait`, its lease lost). Written by `main` = a state this
+ * code did not stamp: here, the row rewritten after this code's last write, exactly as `main` overwrites it.
+ */
+describe("r9: everything `main` left unfinished is re-evaluated once, from zero", () => {
+  const MAIN_STATES = [
+    { status: "pending", processedCount: 0, lastError: null }, { status: "pending", processedCount: 3, lastError: "owner_handover_read_or_relay_failed" },
+    { status: "running", processedCount: 2, lastError: null }, { status: "failed", processedCount: 5, lastError: "owner_handover_read_or_relay_failed" },
+    { status: "complete", processedCount: 1, lastError: null }, { status: "complete", processedCount: 1, lastError: "outcome:paused" },
+    { status: "complete", processedCount: 5, lastError: "outcome:off" }, { status: "complete", processedCount: 1, lastError: "outcome:human_wait" },
+    { status: "complete", processedCount: 2, lastError: "outcome:authority_missing" },
+  ] as const;
+
+  it("generic: every unfinished state of 74aa794f is adopted ONCE, its counter kept, evaluated by the r8 rules; a second sweep adopts nothing", async () => {
+    const tickets: { input: OwnerHandoverTransition; state: (typeof MAIN_STATES)[number] }[] = [];
+    for (const state of MAIN_STATES) {
+      const input = await scheduled();
+      await database.db.update(savSyncState).set({ ...state, completedAt: state.status === "complete" ? new Date(DUE) : null, updatedAt: new Date(DUE) })
+        .where(eq(savSyncState.key, ownerHandoverMarkerKey(input.ticketId)));
+      tickets.push({ input, state });
+    }
+    // Finished for good by `main` (a person took it, the agent took it): never adopted.
+    const finished = await scheduled();
+    await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: "outcome:owner_changed", completedAt: new Date(DUE), updatedAt: new Date(DUE) })
+      .where(eq(savSyncState.key, ownerHandoverMarkerKey(finished.ticketId)));
+    await parkOtherMarkers([...tickets.map(ticket => ticket.input.ticketId), finished.ticketId]);
+    liveTickets(tickets.map(ticket => ticket.input.ticketId));
+    const before = (await readOwnerHandoverReport({ limit: 1000 }, new Date(DUE + 70 * MINUTE))).rows.filter(row => tickets.some(ticket => ticket.input.ticketId === row.ticketId));
+    // Before its re-evaluation, a state of `main` is never read for its meaning: a gap (never « team », never « treated »).
+    expect(new Set(before.map(row => `${row.issue}:${row.code}`))).toEqual(new Set(["gap:legacy_not_reevaluated"]));
+    const adopted: number[] = [];
+    for (let pass = 0; pass < 4; pass++) {
+      const counts = await sweepDueOwnerHandovers(Date.now() + 600_000, process.env, () => new Date(DUE + (70 + pass) * MINUTE));
+      adopted.push(counts.adopted ?? 0);
+    }
+    expect(adopted.reduce((sum, count) => sum + count, 0)).toBe(MAIN_STATES.length);
+    expect(adopted.at(-1)).toBe(0);
+    for (const { input, state } of tickets) {
+      const row = await marker(input.ticketId);
+      // Re-evaluated by the r8 rules (the real entry tried, here switched off; past the active hour, handed back to the team), never left on `main`'s
+      // state; its counter never reset; at most one hand-back.
+      expect(row.lastError).toMatch(/^waiting:(new_thread_off|handed_back_waited_new_thread_off)$/);
+      expect(row.processedCount).toBeGreaterThanOrEqual(state.processedCount);
+      expect(fixture.threadless.mock.calls.filter(([call]) => call.ticketId === input.ticketId).length).toBeGreaterThanOrEqual(1);
+      expect(fixture.handBack.mock.calls.filter(([call]) => call.ticketId === input.ticketId).length).toBeLessThanOrEqual(1);
+    }
+    expect(await marker(finished.ticketId)).toMatchObject({ status: "complete", lastError: "outcome:owner_changed", processedCount: 1 });
+  }, 60_000);
+
+  it("generic, hand-back of `main` planned and never sent (HIGH, note off): 0 call as queued; the re-evaluation cancels it and hands back by the r8 rules (note first, one PATCH, never HIGH), once", async () => {
+    vi.stubEnv("SAV_V2_HANDOFF_PRIORITY", "high");
+    const { input, expired } = await waitingOneHour();
+    const { crm } = mutableCrm(input.ticketId);
+    await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    const caseId = await caseOfTicket(input.ticketId);
+    // What `main` leaves: its stage queued in its format (no generation, no `ownerHandBack`), its effect planned with main's intent (HIGH at dispatch,
+    // as Astra's probe on main's own driver, `/private/tmp/astra190r8.5Cvgvh/advanced.log`), the assignment `complete/outcome:human_wait`.
+    stageSwitches();
+    vi.stubEnv("SAV_V2_HANDOFF_PRIORITY", "high");
+    await enqueueHandoffStage({ caseId, policy: { id: stageId, hash: stageHash }, env: () => process.env });
+    const [queued] = await database.db.select().from(savCaseEffectExecutions)
+      .where(and(eq(savCaseEffectExecutions.caseId, caseId), sql`${savCaseEffectExecutions.replyKey} like 'case-stage:%:handoff:%'`));
+    const { ownerHandBack, generation, ...mainPayload } = decryptSavPayload<TicketStagePayload>(queued!.payloadCiphertext);
+    expect([ownerHandBack, generation]).toEqual([true, 9]);
+    await database.db.update(savCaseEffectExecutions).set({ payloadCiphertext: encryptSavPayload(mainPayload) }).where(eq(savCaseEffectExecutions.id, queued!.id));
+    const mainIntent = buildTicketStageIntent(mainPayload.intent, OWNER);
+    expect(mainIntent).not.toHaveProperty("keepPriority");
+    await database.db.insert(savIntakeEffects).values({ businessKey: mainIntent.key, executionId: queued!.id, kind: "ticket_stage", permission: SAV_CASE_EFFECT_PERMISSIONS.stage,
+      state: "planned", intentHash: intakeRuntimeHash(mainIntent), intentCiphertext: encryptSavPayload(mainIntent) });
+    await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: "outcome:human_wait", completedAt: new Date(DUE), updatedAt: new Date(DUE) })
+      .where(eq(savSyncState.key, ownerHandoverMarkerKey(input.ticketId)));
+    // 1. The executor never runs it as queued, note on or off: 0 note, 0 PATCH, Setup kept.
+    for (const note of ["off", "on"]) {
+      const held = await runStagePass(caseId, crm, { SAV_V2_REPLY_NOTE: note });
+      expect([held.notes, crm.patches, crm.owner]).toEqual([[], [], OWNER]);
+    }
+    // 2. The sweep adopts the assignment once: `main`'s stage cancelled (its effect never dispatched), the ticket handed back again on the case.
+    await parkOtherMarkers([input.ticketId]);
+    const pass = await sweepDueOwnerHandovers(Date.now() + 600_000, process.env, () => new Date(expired + 5 * MINUTE));
+    expect(pass).toMatchObject({ adopted: 1, "handed_back:waited_permission_missing": 1 });
+    const [cancelled] = await database.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, queued!.id));
+    expect([cancelled!.state, cancelled!.reason]).toEqual(["refused", "SAV_TICKET_STAGE_CANCELLED_LEGACY_REEVALUATED"]);
+    const [effect] = await database.db.select().from(savIntakeEffects).where(eq(savIntakeEffects.executionId, queued!.id));
+    expect([effect!.state, effect!.dispatchedAt]).toEqual(["planned", null]);
+    // 3. The hand-back of this code: the note first, then « Nouveau » with no owner, ONE PATCH, never the priority.
+    const done = await runStagePass(caseId, crm);
+    expect(done.notes).toHaveLength(1);
+    expect(crm.patches).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" }]);
+    // 4. Once: the next sweeps adopt nothing and write nothing more; the report counts the hand-back done, from the re-evaluation.
+    await expect(wake(input, expired + 10 * MINUTE)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    expect(await sweepDueOwnerHandovers(Date.now() + 600_000, process.env, () => new Date(expired + 20 * MINUTE))).not.toHaveProperty("adopted");
+    await runStagePass(caseId, crm);
+    expect(crm.patches).toHaveLength(1);
+    const read = await reportRow(input.ticketId, new Date(expired + 70 * MINUTE));
+    expect(read.row).toMatchObject({ issue: "team" });
+    expect(assignmentsNotTaken(read.handBacks)).toMatchObject({ done: { total: 1 }, stageTodo: { total: 0 } });
+  });
+
+  it("a hand-back stage `main` already SENT (its effect dispatched) is only verified: never cancelled, never planned a second time", async () => {
+    const { input, expired } = await waitingOneHour();
+    mutableCrm(input.ticketId);
+    await expect(wake(input, expired)).resolves.toEqual({ status: "handed_back:waited_permission_missing" });
+    const caseId = await caseOfTicket(input.ticketId);
+    stageSwitches();
+    await enqueueHandoffStage({ caseId, policy: { id: stageId, hash: stageHash }, env: () => process.env });
+    const [queued] = await database.db.select().from(savCaseEffectExecutions)
+      .where(and(eq(savCaseEffectExecutions.caseId, caseId), sql`${savCaseEffectExecutions.replyKey} like 'case-stage:%:handoff:%'`));
+    const { ownerHandBack, generation, ...mainPayload } = decryptSavPayload<TicketStagePayload>(queued!.payloadCiphertext);
+    expect([ownerHandBack, generation]).toEqual([true, 9]);
+    await database.db.update(savCaseEffectExecutions).set({ state: "uncertain", payloadCiphertext: encryptSavPayload(mainPayload) }).where(eq(savCaseEffectExecutions.id, queued!.id));
+    const mainIntent = buildTicketStageIntent(mainPayload.intent, OWNER);
+    await database.db.insert(savIntakeEffects).values({ businessKey: mainIntent.key, executionId: queued!.id, kind: "ticket_stage", permission: SAV_CASE_EFFECT_PERMISSIONS.stage,
+      state: "uncertain", intentHash: intakeRuntimeHash(mainIntent), intentCiphertext: encryptSavPayload(mainIntent), dispatchedAt: new Date() });
+    await database.db.update(savSyncState).set({ status: "complete", processedCount: 1, lastError: "outcome:human_wait", updatedAt: new Date(DUE) })
+      .where(eq(savSyncState.key, ownerHandoverMarkerKey(input.ticketId)));
+    await parkOtherMarkers([input.ticketId]);
+    const pass = await sweepDueOwnerHandovers(Date.now() + 600_000, process.env, () => new Date(expired + 5 * MINUTE));
+    expect(pass).toMatchObject({ adopted: 1, "handed_back:waited_permission_missing": 1 });
+    // The ordinary sweep's queue step finds no new hand-back version: no second stage, no second return of the ticket.
+    await enqueueHandoffStage({ caseId, policy: { id: stageId, hash: stageHash }, env: () => process.env });
+    expect((await listCaseEvents(caseId)).filter(event => event.dedupeKey.endsWith(".reevaluated"))).toEqual([]);
+    const stages = await database.db.select().from(savCaseEffectExecutions)
+      .where(and(eq(savCaseEffectExecutions.caseId, caseId), sql`${savCaseEffectExecutions.replyKey} like 'case-stage:%:handoff:%'`));
+    expect(stages.map(stage => stage.state)).toEqual(["uncertain"]);
   });
 });

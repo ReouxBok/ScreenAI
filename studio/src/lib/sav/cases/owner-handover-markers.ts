@@ -1,5 +1,5 @@
 import "server-only";
-import { and, asc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
@@ -85,12 +85,14 @@ export async function observeSavOwnerHandoverEvents(events: readonly OwnerEvent[
       if (currentAt === latestAt) {
         if (!due || current?.cursor !== transition.ownerTransitionKey) {
           await tx.update(savSyncState).set({ status: "ignored", updatedAt: now }).where(eq(savSyncState.key, key));
+          await stampOwnerHandover(tx, key);
         }
         return false;
       }
       const values = { cursor: transition.ownerTransitionKey, status: due ? "pending" : "ignored", startedAt: new Date(latestAt),
         updatedAt: now, processedCount: 0, lastError: null, completedAt: null };
       await tx.insert(savSyncState).values({ key, ...values }).onConflictDoUpdate({ target: savSyncState.key, set: values });
+      await stampOwnerHandover(tx, key);
       return due;
     });
     if (reserved) {
@@ -129,11 +131,14 @@ export function ownerHandoverFromMarker(row: Marker): OwnerHandoverTransition {
 }
 
 export async function claimOwnerHandover(input: OwnerHandoverTransition, now: Date) {
-  const [claimed] = await requireDb().update(savSyncState).set({
-    status: "running", processedCount: sql`${savSyncState.processedCount} + 1`, updatedAt: now,
-  }).where(and(eq(savSyncState.key, PREFIX + input.ticketId), eq(savSyncState.cursor, input.ownerTransitionKey),
-    eq(savSyncState.startedAt, new Date(input.observedAt)), dueMarkers(now))).returning();
-  return claimed ?? null;
+  return await requireDb().transaction(async tx => {
+    const [claimed] = await tx.update(savSyncState).set({
+      status: "running", processedCount: sql`${savSyncState.processedCount} + 1`, updatedAt: now,
+    }).where(and(eq(savSyncState.key, PREFIX + input.ticketId), eq(savSyncState.cursor, input.ownerTransitionKey),
+      eq(savSyncState.startedAt, new Date(input.observedAt)), dueMarkers(now))).returning();
+    if (claimed) await stampOwnerHandover(tx, claimed.key);
+    return claimed ?? null;
+  });
 }
 
 function sameClaim(row: Marker) {
@@ -150,72 +155,77 @@ export async function ownerHandoverClaimIsCurrent(row: Marker, tx?: CaseTx) {
 export const ownerHandoverOutcome = (status: string) => `outcome:${status.replace(/[^a-z0-9_]/gi, "_").slice(0, 60)}`;
 
 export async function finishOwnerHandover(row: Marker, now: Date, outcome: string, waits = false) {
-  if (waits) {
-    // SAV-190: the claim's attempt is given back; the cause stays readable (model r6: nothing else is kept, the active time is computed at every check).
-    await requireDb().update(savSyncState).set({
+  await requireDb().transaction(async tx => {
+    // SAV-190: a wait gives the claim's attempt back; the cause stays readable (model r6: nothing else is kept, the active time is computed at every check).
+    const [done] = await tx.update(savSyncState).set(waits ? {
       status: "waiting", lastError: OWNER_HANDOVER_WAIT_PREFIX + ownerHandoverOutcome(outcome).slice("outcome:".length),
       updatedAt: now, completedAt: null,
       processedCount: sql`greatest(${savSyncState.processedCount} - 1, 0)`,
-    }).where(sameClaim(row));
-    return;
-  }
-  await requireDb().update(savSyncState).set({ status: "complete", lastError: ownerHandoverOutcome(outcome), updatedAt: now, completedAt: now }).where(sameClaim(row));
+    } : { status: "complete", lastError: ownerHandoverOutcome(outcome), updatedAt: now, completedAt: now }).where(sameClaim(row)).returning({ key: savSyncState.key });
+    if (done) await stampOwnerHandover(tx, done.key);
+  });
 }
 
 /**
- * SAV-99 (Ugo 19/11): until this fix, a ticket a person gave the agent was dropped when its HubSpot category was not « Acces » (`outside_access`), and
- * the marker ended `complete` without its outcome. Such a handover is evaluated ONCE more with the current rules: only a marker that ended `complete`
- * BEFORE outcomes were recorded (`lastError` null), whose transition is not older than the poll's floor, whose ticket has no case, with attempts left.
- * Nothing is reset: same transition, same claim, same attempt counter, same guards in `runSavOwnerHandover` (owner still the agent, the same human
- * transition, ticket open, pause, case, permission). The reopened row carries `sav99_category_recheck` until it ends with its outcome, so it is never
- * reopened twice. At most `limit` per pass. Never a global replay: a marker finished after this fix always carries its outcome.
+ * SAV-190 r9 (review Astra r8, stopping rule on the old stock): the new code never trusts an assignment state `main` (74aa794f) left unfinished. Every
+ * write of a marker by this code stamps it, in the same transaction (`sav-v2-owner-handover-gen:<ticket>`: the fingerprint of the state it wrote); a
+ * marker whose state is not the stamped one was written last by `main` (created there, or touched there after: a rollback). At its first
+ * encounter (`adoptLegacyOwnerHandovers`, the sweep), an unfinished one, whatever its status, outcome or attempt counter, is stamped and made a waiting
+ * check (`waiting:legacy_reevaluation`, its counter untouched, never reset): the ticket is then evaluated from zero by the r8 rules (`checkOwnerHandover`:
+ * owner read again, active time since the assignment, hand-back re-planned if due). One path, once per marker. Finished for good, never reopened: taken
+ * by the agent, the case kept, the thread paused by a person, the ticket closed or another owner. Only from the poll's floor, at most `limit` per sweep.
  */
-export const OWNER_HANDOVER_CATEGORY_RECHECK = "sav99_category_recheck";
-export async function reopenPreOutcomeOwnerHandovers(now: Date, floor: Date, limit = 5) {
-  const db = requireDb();
-  const rows = await db.select({ key: savSyncState.key }).from(savSyncState).where(and(sql`${savSyncState.key} like ${PREFIX + "%"}`,
-    eq(savSyncState.status, "complete"), isNull(savSyncState.lastError), gte(savSyncState.startedAt, floor), lt(savSyncState.processedCount, MAX_ATTEMPTS),
-    sql`not exists (select 1 from sav.cases c where c.ticket_id = substring(${savSyncState.key} from ${PREFIX.length + 1}))`))
-    .orderBy(asc(savSyncState.startedAt), asc(savSyncState.key)).limit(limit);
-  let reopened = 0;
-  for (const { key } of rows) {
-    // Due at once for the sweep that follows (a pending retry is due RETRY_MS after its last update), and only if nobody touched the row since.
-    const [row] = await db.update(savSyncState).set({ status: "pending", lastError: OWNER_HANDOVER_CATEGORY_RECHECK, completedAt: null,
-      updatedAt: new Date(now.getTime() - RETRY_MS) })
-      .where(and(eq(savSyncState.key, key), eq(savSyncState.status, "complete"), isNull(savSyncState.lastError))).returning({ key: savSyncState.key });
-    if (row) reopened++;
-  }
-  return reopened;
+const GENERATION_PREFIX = "sav-v2-owner-handover-gen:";
+export const ownerHandoverGenerationKey = (ticketId: string) => GENERATION_PREFIX + ticketId;
+export const OWNER_HANDOVER_LEGACY_CAUSE = "legacy_reevaluation";
+export const OWNER_HANDOVER_LEGACY_FINISHED = ["relayed", "awaiting_customer", "started", "queued", "case_preserved", "thread_paused", "owner_changed",
+  "ticket_closed", "owner_transition_changed"] as const;
+
+const KEY_START = sql.raw(String(PREFIX.length + 1));
+/** The state of a marker row as this code wrote it (`row`: the SQL name of the row); the time as microseconds, whatever the session's time zone. */
+const fingerprint = (row: string) => sql.raw(`md5(concat_ws('|', ${row}.cursor, ${row}.status, coalesce(${row}.last_error, ''), ${row}.processed_count, (extract(epoch from ${row}.updated_at) * 1000000)::bigint))`);
+
+/** Stamps the marker `key` as this code just wrote it (same transaction as the write). */
+export async function stampOwnerHandover(tx: Pick<CaseTx, "execute">, key: string) {
+  await tx.execute(sql`insert into sav.sync_state (key, cursor, status, updated_at)
+    select ${GENERATION_PREFIX} || substr(m.key, ${KEY_START}), ${fingerprint("m")}, 'r9', now() from sav.sync_state m where m.key = ${key}
+    on conflict (key) do update set cursor = excluded.cursor, updated_at = excluded.updated_at`);
 }
 
-/** The `failed` marker the code before model r5 left after five read errors (never written any more). */
-const LEGACY_FAILED = "owner_handover_read_or_relay_failed";
+/** The markers `main` left (no stamp for their transition), unfinished, from `floor`: SQL condition. */
+function legacyUnfinished(now: Date, floor: Date) {
+  const finished = OWNER_HANDOVER_LEGACY_FINISHED.map(ownerHandoverOutcome);
+  return and(sql`${savSyncState.key} like ${PREFIX + "%"}`, gte(savSyncState.startedAt, floor), sql`${savSyncState.status} <> 'ignored'`,
+    // The outer row named in full: inside the subquery an unqualified column would be the stamp's own.
+    sql`not exists (select 1 from sav.sync_state g where g.key = ${GENERATION_PREFIX} || substr(sav.sync_state.key, ${KEY_START}) and g.cursor = ${fingerprint("sav.sync_state")})`,
+    // A claim of `main` still running is left to its lease.
+    or(sql`${savSyncState.status} <> 'running'`, lte(savSyncState.updatedAt, new Date(now.getTime() - LEASE_MS))),
+    or(sql`${savSyncState.status} <> 'complete'`, isNull(savSyncState.lastError), sql`${savSyncState.lastError} not in (${sql.join(finished.map(outcome => sql`${outcome}`), sql`, `)})`));
+}
 
-/**
- * SAV-190 (review Astra 03/12, P1-3): before SAV-190, a handover stopped by a cause that passes (a pause, a missing right or authority...) ended
- * `complete` with that outcome, and was lost. Such a marker is taken ONCE more, as a waiting one: same transition, same attempt counter (nothing reset),
- * the same guards in `runSavOwnerHandover` (owner still Setup by the same human transition, ticket open, pause, right, case). Only from the poll's floor,
- * at most `limit` per pass. Its `lastError` becomes `waiting:<cause>`, and the new code never ends such a cause `complete`: never reopened twice.
- * Model r5 (review Astra 04/12 r4, point 2): a marker left `failed` after five read errors is taken back the same way, as `waiting:read_failed` (its
- * counter untouched: a waiting handover is not bounded by it); the new code never writes `failed`.
- */
-export async function reopenTemporaryOwnerHandovers(now: Date, floor: Date, causes: readonly string[], limit = 5) {
-  const outcomes = causes.map(ownerHandoverOutcome);
-  if (!outcomes.length) return 0;
+/** Whether this marker is one `main` left unfinished and not adopted yet (the report counts it as a gap until its re-evaluation). */
+export async function legacyUnfinishedMarkerKeys(now: Date, floor: Date) {
+  const rows = await requireDb().select({ key: savSyncState.key }).from(savSyncState).where(legacyUnfinished(now, floor)).limit(1_000);
+  return new Set(rows.map(row => row.key));
+}
+
+export async function adoptLegacyOwnerHandovers(now: Date, floor: Date, limit = 5) {
   const db = requireDb();
-  const rows = await db.select({ key: savSyncState.key, status: savSyncState.status, lastError: savSyncState.lastError }).from(savSyncState)
-    .where(and(sql`${savSyncState.key} like ${PREFIX + "%"}`, gte(savSyncState.startedAt, floor), or(
-      and(eq(savSyncState.status, "complete"), inArray(savSyncState.lastError, outcomes), lt(savSyncState.processedCount, MAX_ATTEMPTS)),
-      and(eq(savSyncState.status, "failed"), eq(savSyncState.lastError, LEGACY_FAILED)))))
-    .orderBy(asc(savSyncState.startedAt), asc(savSyncState.key)).limit(limit);
-  let reopened = 0;
-  for (const { key, status, lastError } of rows) {
-    const cause = status === "failed" ? "read_failed" : lastError!.slice("outcome:".length);
-    // Due at once for the sweep that follows, and only if nobody touched the row since.
-    const [row] = await db.update(savSyncState).set({ status: "waiting", lastError: OWNER_HANDOVER_WAIT_PREFIX + cause, completedAt: null,
-      updatedAt: new Date(now.getTime() - OWNER_HANDOVER_WAIT_RECHECK_MS) })
-      .where(and(eq(savSyncState.key, key), eq(savSyncState.status, status), eq(savSyncState.lastError, lastError!))).returning({ key: savSyncState.key });
-    if (row) reopened++;
+  const rows = await db.select().from(savSyncState).where(legacyUnfinished(now, floor)).orderBy(asc(savSyncState.startedAt), asc(savSyncState.key)).limit(limit);
+  let adopted = 0;
+  for (const row of rows) {
+    const done = await db.transaction(async tx => {
+      // Only if nobody touched the row since it was read; due at once for the sweep that follows.
+      const [moved] = await tx.update(savSyncState).set({ status: "waiting", lastError: OWNER_HANDOVER_WAIT_PREFIX + OWNER_HANDOVER_LEGACY_CAUSE, completedAt: null,
+        updatedAt: new Date(now.getTime() - OWNER_HANDOVER_WAIT_RECHECK_MS) })
+        .where(and(eq(savSyncState.key, row.key), eq(savSyncState.cursor, row.cursor!), eq(savSyncState.status, row.status), eq(savSyncState.processedCount, row.processedCount),
+          row.lastError === null ? isNull(savSyncState.lastError) : eq(savSyncState.lastError, row.lastError)))
+        .returning({ key: savSyncState.key });
+      if (!moved) return false;
+      await stampOwnerHandover(tx, row.key);
+      return true;
+    });
+    if (done) adopted++;
   }
-  return reopened;
+  return adopted;
 }

@@ -9,7 +9,8 @@ import { handoffNoteKeys } from "./case-ticket-stage-store";
 import { stageIsOwnerHandBack } from "./case-ticket-stage-queue";
 import { caseAwaitsV2Attribution } from "./case-types";
 import { activeMsBetween, readPauseTimeline, type PauseTimeline } from "./owner-handover-active-time";
-import { ownerHandoverWaitCause } from "./owner-handover-markers";
+import { legacyUnfinishedMarkerKeys, ownerHandoverWaitCause } from "./owner-handover-markers";
+import { TICKET_STAGE_LEGACY_CANCELLED } from "./case-ticket-stage";
 import { OWNER_HANDOVER_POLL_SEEN_PREFIX } from "./owner-handover-poll";
 
 /**
@@ -99,7 +100,8 @@ async function handBackRows(since: Date, now: Date): Promise<{ rows: Row[]; full
     .from(savCaseEffectExecutions).innerJoin(savCases, eq(savCases.id, savCaseEffectExecutions.caseId))
     .where(and(like(savCaseEffectExecutions.replyKey, "case-stage:%:handoff:%"), gte(savCaseEffectExecutions.createdAt, since))).limit(SCAN);
   // SAV-190 r8 (review Astra r7, point 2): a stage queued by `main` has no flag; its provenance is read on the case, as the executor does.
-  const decrypted = executions.map(execution => ({ ...execution, payload: decryptSavPayload<TicketStagePayload>(execution.payload) })).filter(execution => execution.payload);
+  // r9: a stage of `main` cancelled before its re-evaluation is no hand-back (the re-evaluation's own stage, or its assignment, is what counts).
+  const decrypted = executions.filter(execution => execution.reason !== TICKET_STAGE_LEGACY_CANCELLED).map(execution => ({ ...execution, payload: decryptSavPayload<TicketStagePayload>(execution.payload) })).filter(execution => execution.payload);
   const mine: (typeof decrypted[number] & { handoffReason: string })[] = [];
   for (const execution of decrypted) {
     const snapshot = await readCase(execution.caseId).catch(() => null);
@@ -129,9 +131,12 @@ export async function readOwnerHandoverReport(input: { limit: number }, now = ne
   const earliest = Math.min(since.getTime(), ...open.map(marker => marker.startedAt!.getTime()));
   const pauses: PauseTimeline = await readPauseTimeline(earliest, now.getTime());
   const rows: Row[] = [];
+  // SAV-190 r9 (review Astra r8): what `main` left unfinished is never read for its meaning: a gap until its re-evaluation (`adoptLegacyOwnerHandovers`).
+  const legacy = await legacyUnfinishedMarkerKeys(now, new Date(0));
   for (const marker of open) {
     const activeMs = activeMsBetween(pauses, marker.startedAt!.getTime(), now.getTime());
-    const issue = assignmentIssue(marker.status, marker.lastError, activeMs);
+    const issue = legacy.has(marker.key) ? { issue: "gap" as const, code: "legacy_not_reevaluated" }
+      : assignmentIssue(marker.status, marker.lastError, activeMs);
     // An open assignment's age is its ACTIVE time; a finished one's, the time since its outcome.
     const finishedAt = marker.completedAt ?? marker.updatedAt;
     rows.push({ ticketId: marker.key.slice(MARKER_PREFIX.length), source: "assignment", ...issue,

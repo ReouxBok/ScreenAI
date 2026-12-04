@@ -10,6 +10,9 @@ import type { CaseTicketStageIntent, CaseTicketStageTarget, CaseTicketStageTrigg
 
 export const TICKET_STAGE_KEY_PREFIX = "case-stage:";
 export const TICKET_STAGE_CONTRACT = "sav-v2-ticket-stage.v1";
+export const TICKET_STAGE_GENERATION = 9;
+/** SAV-190 r9 (review Astra r8): the reason a hand-back stage `main` queued is cancelled before any HubSpot call; the ticket is then evaluated again. */
+export const TICKET_STAGE_LEGACY_CANCELLED = "SAV_TICKET_STAGE_CANCELLED_LEGACY_REEVALUATED";
 
 /** What an execution of this kind seals: the plan A's rule produced and what triggered it. The owner id is NOT in it (it is read from the injected configuration when acting). */
 export type TicketStagePayload = Readonly<{
@@ -22,6 +25,8 @@ export type TicketStagePayload = Readonly<{
   smartHandoffNote?: string;
   /** SAV-190 r6 (Ugo 04/12): the hand-back of an assignment the agent did not take (a person's assignment to Setup): « Nouveau » and its note, never the priority. */
   ownerHandBack?: true;
+  /** SAV-190 r9: queued by this code (`TICKET_STAGE_GENERATION`); absent, `main` queued it: a hand-back of an assignment from `main` is never run as queued. */
+  generation?: number;
 }>;
 
 const fault = (code: string): never => { throw new Error(`SAV_TICKET_STAGE_${code}`); };
