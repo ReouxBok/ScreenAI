@@ -471,10 +471,16 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
                 await hooks.afterMarker?.(current);
                 // Last pause check before the provider call. A pause seen here proves nothing
                 // left: the action returns to planned. Past this line an admitted action finishes.
-                try { await driver.live(lease, options, intent.permission); }
+                // SAV-188 review 4: live() checks the pass signal before its own SQL reads; checked again on its return, so a call started
+                // here always ends inside the 80 s lease (pass end + its 20 s bound).
+                const passOver = () => options.deadlineMs !== undefined && (options.signal.aborted || Date.now() >= options.deadlineMs);
+                try {
+                    await driver.live(lease, options, intent.permission);
+                    if (passOver()) fault("PASS_EXPIRED");
+                }
                 catch (error) {
                     // SAV-188 review 2: the pass deadline reached here also proves nothing left (no provider call yet): back to planned.
-                    if ((pauseCodes.has(code(error)) || options.deadlineMs !== undefined && options.signal.aborted)
+                    if ((pauseCodes.has(code(error)) || passOver())
                         && await withdrawUndispatchedEffect(lease, current, code(error))) current = undefined;
                     throw error;
                 }

@@ -371,6 +371,37 @@ it("review 04/12: the pass deadline reached between the marker and the provider 
     expect(await executionState(row.id)).not.toBe("uncertain");
 }, 120000);
 
+it("review 04/12 r4: live() passes its signal check at 54 s but its SQL ends at 62 s → 0 POST on this pass (marker withdrawn), exactly 1 on resumption", async () => {
+    const row = await dossier(0);
+    const start = Date.now(), pass = new AbortController();
+    let entered = false;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+        vi.setSystemTime(start);
+        const short = await executeIntakePass(row.id, { ...options, signal: pass.signal, deadlineMs: start + 55_000 }, { afterMarker: async () => {
+            // live() reads the signal at 54 s (not aborted yet); its transaction then takes 8 s and the pass expires meanwhile.
+            vi.setSystemTime(start + 54_000);
+            const transaction = f.db.transaction.bind(f.db);
+            vi.spyOn(f.db, "transaction").mockImplementationOnce(async (...args) => {
+                entered = true;
+                vi.setSystemTime(start + 62_000);
+                pass.abort();
+                return transaction(...args);
+            });
+        } });
+        expect(entered).toBe(true);
+        expect(short).toMatchObject({ state: "waiting", reason: "SAV_INTAKE_EXECUTION_PASS_EXPIRED" });
+        expect(gmailSends() + ticketPosts()).toBe(0);
+        const journal = (await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.executionId, row.id))).map(j => j.kind);
+        expect(journal).toContain("dispatch_withdrawn");
+        expect((await getExecutionEffects(row.id)).every(e => e.state === "planned" && e.dispatchedAt === null)).toBe(true);
+    } finally { vi.useRealTimers(); }
+    await f.db.update(savIntakeExecutions).set({ updatedAt: new Date(Date.now() - 120_000), leaseUntil: null }).where(eq(savIntakeExecutions.id, row.id));
+    await run();
+    expect(gmailSends()).toBe(1);
+    expect((await getExecutionEffects(row.id)).find(e => e.kind === "identity_send")!.state).toBe("confirmed");
+}, 120000);
+
 it("old stock -> new code: executions left pending, waiting, running with an expired lease or uncertain by the previous code are resumed, never refused", async () => {
     const rows = await stock(4);
     // State written by the code before this change (one execution per pass): a pass interrupted mid-dossier, a CRM wait, a lost lease.
