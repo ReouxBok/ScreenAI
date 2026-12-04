@@ -240,7 +240,7 @@ export const SAV_SMART_VERIFY_CODES = [
   // N2 (20/11): the reply commits to a sensitive action on the account (cancel, refund, change the holder, delete data, give a credential).
   "sensitive_commitment",
   // v21 (25/11): a guarantee, a permanence, a future statement or the answer the customer asked for, not carried by any cited excerpt (or deduced from a nearby one).
-  "unsourced_claim", "texte_incomplet",
+  "unsourced_claim", "texte_incomplet", "verdict_invalide", "jugement absent : announcedTransfers", "jugement absent : completeness", "jugement absent : providedInformation", "jugement absent : asksForProvidedInformation", "jugement absent : verdict", "jugement absent : problems",
 ] as const;
 export type SmartVerifyCode = typeof SAV_SMART_VERIFY_CODES[number];
 /**
@@ -250,6 +250,8 @@ export type SmartVerifyCode = typeof SAV_SMART_VERIFY_CODES[number];
 export const SAV_SMART_COMMERCIAL_VERIFY_CODES = [...SAV_SMART_VERIFY_CODES, "commercial_in_reply"] as const;
 const verdictSchemaOf = <C extends readonly [string, ...string[]]>(codes: C) => z.object({
   verdict: looseEnum(["conforme", "non_conforme"]),
+  completeness: z.enum(["complete", "incomplete"]).optional(),
+  asksForProvidedInformation: z.boolean().optional(),
   announcedTransfers: z.array(z.string().max(200)).max(12).optional(),
   /** A problem with a code outside the list still refuses (read as `unlisted_claim`): a counter-read never fails the turn for a word. */
   problems: z.preprocess(value => value === null ? undefined : Array.isArray(value) ? value.slice(0, 10) : value,

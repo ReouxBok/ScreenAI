@@ -41,7 +41,7 @@ import { accessSkillSendProblem } from "./access-skill/access-skill-send-fence";
 import { smartAdmission, smartSendProblem } from "./smart/smart-send-fence";
 import { smartSwitchProblem } from "./smart-support-scope";
 import { caseReplyEditableBody, reviewedReplyBody } from "./case-reply-outbound";
-import { caseReplyStoredTextProblem, caseReplyTextProblemForBasis } from "./case-reply-mode";
+import { caseReplyModeForBasis, caseReplyStoredTextProblem, caseReplyTextProblemForBasis } from "./case-reply-mode";
 import { handoffLegacyExecution } from "./legacy-reply-handoff";
 import { judgeCurrentTicketOwner, readCaseTicketId, type CaseOwnerRefusal, type CaseTicketOwnerPort } from "./case-ticket-owner";
 import { findCaseReplySituationTakerForExecution } from "./case-reply-situation";
@@ -229,7 +229,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
     if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "legacy_questionnaire") return fault("CANCELLED_LEGACY_REPLY");
     if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "no_need") return fault("CANCELLED_NO_NEED");
-    if (phase === "reply" && smartAdmission(facts.admissionRecord as Parameters<typeof smartAdmission>[0])) {
+    if (phase === "reply" && (payload.smartReply || smartAutonomyEnabled(deps.env())) && smartAdmission(facts.admissionRecord as Parameters<typeof smartAdmission>[0])) {
       const problem = await smartReplyOrOriginProblem(tx, payload);
       if (problem) return fault(problem);
     }
@@ -248,6 +248,11 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     const scoped = await savV2QualificationCaseAllowed(deps.env(), proposal.caseId, new Date(), tx);
     if (!scoped.allowed) return fault(QUALIFICATION_HOLD.has(scoped.reason) ? "HOLD_QUALIFICATION_SCOPE" : "CANCELLED_QUALIFICATION_SCOPE");
     const { check, approval } = await durableApproval(tx, lease, payload);
+    if (phase === "reply" && smartAutonomyEnabled(deps.env()) && caseReplyModeForBasis(approval?.basis) === "automated" &&
+        !smartAdmission(facts.admissionRecord as Parameters<typeof smartAdmission>[0])) {
+      const problem = await smartReplyOrOriginProblem(tx, payload);
+      if (problem) return fault(problem);
+    }
     // Under the same lock as the marker: the mention of the text must be the one the PERSISTED basis allows (a falsified or swapped basis, or a text under the wrong authority, never reaches a marker).
     if (phase === "reply" && check === "ok" && caseReplyTextProblemForBasis(proposal.text, approval?.basis)) return fault("CANCELLED_AI_NOTICE");
     // SAV-97: a case the Access skill admitted is answered only under the same switch, revision and pinned prompt; with the switch `on`, our own text never
@@ -391,7 +396,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
         if (reading === "no_need")
           return refuseNewWork(lease, "CANCELLED_NO_NEED");
         const problem = await smartReplyOrOriginProblem(requireDb(), payload);
-        if (problem && smartAdmission((await readCase(payload.proposal.caseId))?.admission)) return refuseNewWork(lease, problem);
+        if (problem && (payload.smartReply || smartAutonomyEnabled(deps.env())) && smartAdmission((await readCase(payload.proposal.caseId))?.admission)) return refuseNewWork(lease, problem);
         return refuseNewWork(lease, "HOLD_PROVENANCE_UNPROVEN");
       }
     }
@@ -543,7 +548,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
         }).where(and(eq(savCaseEffectExecutions.id, lease.row.id), eq(savCaseEffectExecutions.leaseToken, lease.token))).returning({ id: savCaseEffectExecutions.id });
         if (row && cancelled) {
           const payload = payloads.get(lease);
-          const code = reason.slice("SAV_CASE_EFFECT_CANCELLED_".length).toLowerCase();
+          const code = reason === "SAV_CASE_EFFECT_CANCELLED_JUGEMENT_ABSENT_COMPLETENESS" ? "jugement absent : completeness" : reason.slice("SAV_CASE_EFFECT_CANCELLED_".length).toLowerCase();
           if (payload && code !== "no_need") {
             const { proposal } = payload;
             await handoffRefusedReply(tx, proposal, payload.smartReply ?? { inputKey: proposal.triggerEventId, decisionVersion: proposal.caseVersion },

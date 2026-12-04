@@ -939,6 +939,28 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
       reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche. Notre service technique prend en charge votre deuxième demande et vous recontactera.`, transferVerdict: "matches", citations: [cited], impossibilityClaims: [], accountAdvice: "none" } } };
   };
 
+  it("compte deux refus différents pour le même mail", async () => {
+    const ticketId = String(++ticketSeq), threadId = randomUUID();
+    await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `gmail-${threadId}`, customerEmail: CUSTOMER });
+    crmReading = () => goodCrm(ticketId);
+    kb.cards = [LOGIN];
+    const c = await twoPartMail(ticketId, threadId, "syn-distinct");
+    const mismatch: Answer = request => {
+      const row = answerAll(request);
+      if (row.status !== "ok") throw Error("Décision de fixture manquante");
+      const draft = row.output as import("./decision-contract").CaseDecisionProposal;
+      draft.reply!.transferVerdict = "mismatch";
+      if (request.call === 2) draft.caseVersion++;
+      return row;
+    };
+    const report = await investigate(c.caseId, [mismatch, mismatch, answerAll], { keepAdmission: true });
+    expect(report).toMatchObject({ status: "recorded", modelCalls: 2, refusal: { codes: ["case_version_stale"] } });
+    expect(await readCase(c.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    await pass();
+    expect(posts()).toHaveLength(1);
+    expect(JSON.stringify(posts())).not.toContain("team_part_transfer_mismatch");
+  });
+
   it.each(["verdict absent", "correction indisponible"])("transfère le mail après une seule correction : %s", async variant => {
     const ticketId = String(++ticketSeq), threadId = randomUUID();
     await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `gmail-${threadId}`, customerEmail: CUSTOMER });
@@ -957,7 +979,7 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
     expect(await readCase(c.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
     await pass(); await pass();
     expect(posts()).toHaveLength(1);
-    expect(messageOf()).toContain("la concordance entre les transferts annoncés et les transferts prévus");
+    expect(messageOf()).toContain(variant === "verdict absent" ? "la concordance entre les transferts annoncés et les transferts prévus" : "réécriture demandée est indisponible");
     expect((await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, c.caseId)))
       .map(row => row.replyKey.split(":")[0])).toEqual(["handoff-notice"]);
   });

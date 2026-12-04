@@ -177,8 +177,8 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const autonomy = closureOptions?.autonomy === true;
   const autonomyStamp = autonomy ? { smartAutonomy: { revision: "sav-smart-autonomy.v2" as const,
     ...(result.reasons.includes("thanks_for_transfer") ? { transferThanks: true as const } : {}),
-    ...(result.reviewedTextHash ? { reviewedTextHash: result.reviewedTextHash } : {}),
-    ...(result.corrected ? { rewritten: true as const } : {}),
+    ...(result.reviewedTextHash ? { completeness: "complete" as const, reviewedTextHash: result.reviewedTextHash } : {}),
+    ...(result.refusalsUsed ? { refusalsUsed: result.refusalsUsed } : {}),
     ...(result.reasons.includes("refused_after_correction") ? { silentHandoff: true as const } : {}),
     ...(result.reasons.includes("understand:no_need") ? { noNeed: true as const } : {}) } } : {};
   const handoff = (reason: Extract<CaseDecisionProposal["nextAction"], { kind: "handoff" }>["reason"], note = result.teamNote) =>
@@ -483,7 +483,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const knowledge = live?.port ?? circuit;
     const result = await runSmartTurn({ ...input, ...(unansweredEarlier.length ? { unansweredEarlier } : {}) }, {
       ...(deps.refused ? { refused: draft => deps.refused!({ ...draft, caseId: request.caseId, inputKey: request.inputKey, call: request.call }, deps.now()) } : {}),
-      rewriteAlreadyUsed: autonomy && request.feedback.length > 0, model: smartModelWithFeedback(deps.model, request.feedback), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
+      refusalsUsed: autonomy ? request.refusalsUsed ?? Number(request.feedback.length > 0) : 0, model: smartModelWithFeedback(deps.model, request.feedback), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
       today: deps.now().toISOString().slice(0, 10), recordOwn: true, ...(deps.academy ? { academy: deps.academy } : {}), ...(deps.maxExchanges ? { maxExchanges: deps.maxExchanges } : {}),
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
       ...(smartCommercialForwardOn(deps.env()) ? { commercialForward: true } : {}),

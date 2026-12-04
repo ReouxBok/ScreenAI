@@ -1,5 +1,5 @@
 import { prepareCaseReplyText, caseReplyFinalTextProblem } from "./case-reply-outbound";
-import { createHash as replyHash } from "node:crypto";
+import { replyJudgmentProblem } from "./smart/smart-reply-form";
 import { loginCustomerStatement, reportsOngoingLoginFailure, reportsRestoredAccess } from "./restored-access";
 import { splitSavMessageText } from "../message-context";
 import { assessSavKnowledgeValidity, type SavRetrievalCandidate } from "../request-retrieval";
@@ -431,7 +431,7 @@ function checkTeamPartMention(result: CaseDecisionValidation, context: CaseDecis
   if (!reply || (decision.nextAction.kind !== "answer" && decision.nextAction.kind !== "ask") || reply.transferVerdict === "matches") return result;
   const code = reply.transferVerdict ? "proposal_schema_invalid" : "transfer_verdict_missing";
   return { outcome: "needs_review", contractRevision: result.contractRevision, unverified: result.unverified, signals: result.signals,
-    rejections: [{ code, label: caseDecisionRejectionLabels[code], path: "reply.transferVerdict", ...(reply.transferVerdict ? { detail: "team_part_transfer_mismatch" } : {}) }] };
+    rejections: [{ code, label: caseDecisionRejectionLabels[code], path: "reply.transferVerdict", detail: reply.transferVerdict ? "team_part_transfer_mismatch" : "jugement absent : transferVerdict" }] };
 }
 
 /** `composed`: the proposal is this validator's own next step on the login, checked like any other but not composed again. */
@@ -461,15 +461,16 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
   const autonomy = context.smartAutonomy === true && proposal.smartAutonomy?.revision === "sav-smart-autonomy.v2";
   const transfer = autonomy ? proposal.smartAutonomy?.transfer : undefined;
   if (proposal.smartAutonomy && !autonomy) reject("proposal_schema_invalid", "smartAutonomy", "autonomy_off");
-  if (autonomy && proposal.smartAutonomy?.reviewedTextHash && proposal.reply) {
-    // Use the store's disclosure contract while the durable rewrite and refusal archive are still available.
+  if (context.smartAutonomy && proposal.reply) {
     const rendered = prepareCaseReplyText(proposal.reply.text, "fr", "automated", undefined, { reviewed: true });
-    const issue = caseReplyFinalTextProblem(rendered, "automated");
+    const issue = caseReplyFinalTextProblem(rendered, "automated") ?? replyJudgmentProblem(rendered, proposal.smartAutonomy);
     if (issue) reject("proposal_schema_invalid", "reply.text", issue);
-  }
-  if (autonomy && proposal.reply) {
-    if (proposal.smartAutonomy?.reviewedTextHash && replyHash("sha256").update(proposal.reply.text).digest("hex") !== proposal.smartAutonomy.reviewedTextHash)
-      reject("proposal_schema_invalid", "reply.text", "texte_modifie");
+  } else if (context.reviewBlockReply && proposal.reply) {
+    const review = proposal.reply.finalReview;
+    if (!review) reject("proposal_schema_invalid", "reply.finalReview", "jugement absent : completeness");
+    else if (review.completeness !== "complete") reject("proposal_schema_invalid", "reply.finalReview", "texte_incomplet");
+    else if (review.text !== prepareCaseReplyText(proposal.reply.text, "fr", "automated", undefined, { reviewed: true }))
+      reject("proposal_schema_invalid", "reply.finalReview", "texte_modifie");
   }
   if (transfer && action.kind !== "ask" && action.kind !== "answer") reject("proposal_schema_invalid", "smartAutonomy.transfer", "reply_required");
   if (action.kind === "answer" && !action.steps.length && (!autonomy || !proposal.smartAutonomy?.source))

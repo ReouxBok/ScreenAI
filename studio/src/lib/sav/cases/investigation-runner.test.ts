@@ -7,7 +7,6 @@ import { emptyCaseBody, SAV_CASE_ADMISSION_REVISION, SAV_CASE_CONTRACT_REVISION,
 import { caseAdmissionStatus } from "./admission-policy";
 import { caseDecisionRejectionLabels } from "./decision-contract";
 import { caseInvestigationGate, caseInvestigationGateLabels } from "./investigation-gate";
-import { caseDecisionNextStepLabels } from "./decision-recovery";
 import { SAV_CASE_INVESTIGATION_RECORD_KIND } from "./investigation-record";
 import { listCaseInvestigationWaits } from "./investigation-waits";
 import {
@@ -371,8 +370,8 @@ describe("SAV-7 observed decision", () => {
   it("gives a rejected proposal bounded correction calls with exact codes and our own labels, then keeps needs_review", async () => {
     const run = fake({ owner: "v2", model: [askingPassword(), malformed(), askingPassword(), ask()].map(ok) });
     const report = await runCaseInvestigation("case-1", "observe", run.ports);
-    expect(report).toMatchObject({ status: "recorded", outcome: "needs_review", modelCalls: SAV_CASE_INVESTIGATION_MAX_CALLS });
-    expect(run.calls.map(call => call.call)).toEqual([1, 2, 3]);
+    expect(report).toMatchObject({ status: "recorded", outcome: "needs_review", modelCalls: 2 });
+    expect(run.calls.map(call => call.call)).toEqual([1, 2]);
     expect(run.calls[0].feedback).toEqual([]);
     expect(run.calls[1].feedback.map(row => row.code)).toEqual(expect.arrayContaining(["credential_requested", "credential_request_pattern"]));
     expect(run.calls[1].feedback.find(row => row.code === "credential_requested")?.label).toBe(caseDecisionRejectionLabels.credential_requested);
@@ -522,7 +521,7 @@ describe("V2 acceptance: thanks for a resolution vs thanks for a transfer", () =
     await runCaseInvestigation("case-1", "observe", unreadable.ports);
     expect(unreadable.records[0].closure).toEqual({ plan: "ask_confirmation", verdicts: [], reason: "check_unreadable" });
     const late = fake({ owner: "v2", snap: snapshot({ version: 3 }, { trials: [trial()] }), events: [inbound, agentReply, thanks], model: [ok(malformed3()), ok(askingPassword3()), ok(confirm()), ok(verdict("resolved"))] });
-    expect(await runCaseInvestigation("case-1", "observe", late.ports)).toMatchObject({ outcome: "accepted", closure: "ask_confirmation", modelCalls: 3 });
+    expect(await runCaseInvestigation("case-1", "observe", late.ports)).toMatchObject({ outcome: "needs_review", closure: null, modelCalls: 2 });
     expect(late.calls.every(call => call.purpose === "decision")).toBe(true);
   });
   it("refuses a closure whose quoted words are not in the customer's message, then lets the model correct it", async () => {
@@ -550,8 +549,8 @@ describe("V2 acceptance: thanks for a resolution vs thanks for a transfer", () =
     expect(report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 2 });
     expect(run.calls[1].feedback).toEqual([expect.objectContaining({ code: "resolution_evidence_invalid", detail: "human_intervened_after_trial", kind: "forbidden_action" })]);
     expect(run.records[0].attempts).toEqual([
-      { call: 1, result: "validated", outcome: "needs_review", kinds: ["forbidden_action"], codes: ["resolution_evidence_invalid"] },
-      { call: 2, result: "validated", outcome: "accepted", kinds: [], codes: [] },
+      { call: 1, result: "validated", refusalsUsed: 1, outcome: "needs_review", kinds: ["forbidden_action"], codes: ["resolution_evidence_invalid"] },
+      { call: 2, result: "validated", refusalsUsed: 1, outcome: "accepted", kinds: [], codes: [] },
     ]);
   });
 });
@@ -565,8 +564,8 @@ describe("V2 acceptance: refusals stay distinct and useful", () => {
   it("keeps a security refusal intact through every correction and ends on an explicit next step", async () => {
     const run = fake({ owner: "v2", model: [askingPassword(), malformed(), askingPassword(), ask()].map(ok) });
     const report = await runCaseInvestigation("case-1", "observe", run.ports);
-    expect(report).toMatchObject({ status: "recorded", outcome: "needs_review", modelCalls: 3, refusal: { kind: "forbidden_action", nextStep: "observe_and_review" } });
-    expect(run.records[0].attempts.filter(row => row.result === "validated" && row.codes.includes("credential_requested"))).toHaveLength(2);
+    expect(report).toMatchObject({ status: "recorded", outcome: "needs_review", modelCalls: 2, refusal: { kind: "repairable_format", nextStep: "review_model_output" } });
+    expect(run.records[0].attempts.filter(row => row.result === "validated" && row.codes.includes("credential_requested"))).toHaveLength(1);
   });
   it("names missing information (a failed procedure proposed again) as such, not as a format or technical error", async () => {
     const run = fake({ owner: "v2", snap: snapshot({}, { trials: [trial("failed")] }), events: [inbound, agentReply], model: [1, 2, 3].map(() => ok(answerWithK1())) });
@@ -599,16 +598,14 @@ describe("V2 acceptance: refusals stay distinct and useful", () => {
 });
 
 describe("V2 acceptance: resumption never replays a call or a reservation", () => {
-  it("resumes after a technical wait with the remaining calls only, the kept feedback and new reservation keys", async () => {
+  it("a failed correction ends the input without a third reservation", async () => {
     const progress = new Map<string, CaseInvestigationProgress>();
     const first = fake({ owner: "v2", progress, model: [ok(askingPassword()), { status: "failed", uncertain: false }] });
-    expect(await runCaseInvestigation("case-1", "observe", first.ports)).toMatchObject({ status: "technical_wait", modelCalls: 2 });
-    const second = fake({ owner: "v2", progress, model: [ok(ask()), ok(ask())] });
-    expect(await runCaseInvestigation("case-1", "observe", second.ports)).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 3 });
-    expect(second.calls.map(call => [call.call, call.callKey])).toEqual([[3, "sav-case:case-1:in:e1:call3"]]);
-    expect(second.calls[0].feedback.map(row => row.code)).toContain("credential_requested");
-    expect([...first.calls, ...second.calls].map(call => call.callKey)).toEqual(["sav-case:case-1:in:e1:call1", "sav-case:case-1:in:e1:call2", "sav-case:case-1:in:e1:call3"]);
-    expect(new Set([...first.calls, ...second.calls].map(call => call.subjectKey))).toEqual(new Set(["sav-case:case-1:in:e1"]));
+    expect(await runCaseInvestigation("case-1", "observe", first.ports)).toMatchObject({ status: "recorded", modelCalls: 2 });
+    expect(first.calls[1].feedback.map(row => row.code)).toContain("credential_requested");
+    const second = fake({ owner: "v2", progress, model: [ok(ask())] });
+    expect(await runCaseInvestigation("case-1", "observe", second.ports)).toMatchObject({ status: "already_recorded", modelCalls: 2 });
+    expect(second.calls).toEqual([]);
   });
   it("makes no call at all while a previous call is uncertain (verify only, no reset)", async () => {
     const progress = new Map<string, CaseInvestigationProgress>();
@@ -622,9 +619,9 @@ describe("V2 acceptance: resumption never replays a call or a reservation", () =
   it("does not call again once the calls of this input are spent, and re-checks a stored acceptance without a call", async () => {
     const progress = new Map<string, CaseInvestigationProgress>();
     const spent = fake({ owner: "v2", progress, model: [ok(askingPassword()), ok(malformed()), { status: "failed", uncertain: false }] });
-    expect(await runCaseInvestigation("case-1", "observe", spent.ports)).toMatchObject({ status: "recorded", outcome: "needs_review", modelCalls: 3 });
+    expect(await runCaseInvestigation("case-1", "observe", spent.ports)).toMatchObject({ status: "recorded", outcome: "needs_review", modelCalls: 2 });
     const after = fake({ owner: "v2", progress, model: [ok(ask())] });
-    expect(await runCaseInvestigation("case-1", "observe", after.ports)).toEqual({ status: "already_recorded", caseId: "case-1", caseVersion: 2, recordedOn: 2, outcome: "needs_review", modelCalls: 3 });
+    expect(await runCaseInvestigation("case-1", "observe", after.ports)).toEqual({ status: "already_recorded", caseId: "case-1", caseVersion: 2, recordedOn: 2, outcome: "needs_review", modelCalls: 2 });
     expect(after.records).toEqual([]);
     expect(after.calls).toEqual([]);
     const accepted = new Map<string, CaseInvestigationProgress>();
@@ -681,7 +678,7 @@ describe("Ugo 27/10: pause before every call, budget per customer message, no si
     const progress = new Map<string, CaseInvestigationProgress>();
     await runCaseInvestigation("case-1", "observe", fake({ owner: "v2", progress, model: [askingPassword(), malformed(), askingPassword()].map(ok) }).ports);
     const afterNote = fake({ owner: "v2", progress, snap: snapshot({ version: 3 }), events: [inbound, crmNote], model: [ok(ask())] });
-    expect(await runCaseInvestigation("case-1", "observe", afterNote.ports)).toMatchObject({ status: "already_recorded", outcome: "needs_review", modelCalls: 3 });
+    expect(await runCaseInvestigation("case-1", "observe", afterNote.ports)).toMatchObject({ status: "already_recorded", outcome: "needs_review", modelCalls: 2 });
     expect(afterNote.calls).toEqual([]);
   });
   it("keys the budget on the latest customer message only, and skips a case without one before any claim", async () => {
@@ -766,7 +763,7 @@ describe("Ugo 27/10 (second round): budget on hand-back, refused decisions liste
     const progress = new Map<string, CaseInvestigationProgress>();
     await runCaseInvestigation("case-1", "observe", fake({ owner: "v2", progress, model: [askingPassword(), askingPassword()].map(ok) }).ports);
     const waits = listCaseInvestigationWaits([{ caseId: "case-1", inputKey: "in:e1", progress: progress.get("case-1:in:e1")! }], new Date("2026-10-27T12:30:00Z"));
-    expect(waits).toEqual([expect.objectContaining({ reason: "decision_refused", needsPerson: true, waitingMinutes: 30, refusalNextStep: caseDecisionNextStepLabels.observe_and_review })]);
+    expect(waits).toEqual([]);
     const technical = new Map<string, CaseInvestigationProgress>();
     const setup = { snap: snapshot({ version: 3 }, { trials: [trial()] }), events: [inbound, agentReply, thanks], progress: technical };
     await runCaseInvestigation("case-1", "observe", fake({ owner: "v2", ...setup, texts: {}, model: [ok(confirm())] }).ports);

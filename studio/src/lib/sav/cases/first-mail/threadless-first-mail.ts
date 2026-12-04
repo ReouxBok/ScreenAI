@@ -7,7 +7,7 @@ import { readAccessSkillMode } from "../access-skill/access-skill-mode";
 import type { AccessSkillReading } from "../access-skill/access-skill-judge";
 import { caseAdmissionStatus } from "../admission-policy";
 import { caseEffectHash, caseReplyPayloadHash, type CaseReplyProposal } from "../case-effects";
-import { caseReplyEditableBody, finalizeCaseReplyProposal } from "../case-reply-outbound";
+import { caseReplyEditableBody, prepareCaseReplyText, finalizeCaseReplyProposal } from "../case-reply-outbound";
 import { decideCaseReply, submitCaseReplyProposal, type CaseReplyStoreDeps } from "../case-reply-store";
 import { queueValidatedCaseReply } from "../case-runtime-effects";
 import { judgeCurrentTicketOwner, type CaseTicketOwnerPort } from "../case-ticket-owner";
@@ -184,7 +184,9 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
   // 4. Automated only on every proof, read now; otherwise a person validates the same text under the human mention.
   const store: CaseReplyStoreDeps = { env: deps.env, currentPolicyRevision: deps.provenance.currentPolicyRevision, readTicketOwner: deps.readTicketOwner,
     pilotProvenance: pilotProvenanceGate(deps.provenance) };
-  const automated = finalizeCaseReplyProposal({ ...shape, text: reply.text }, { language: "unknown", validation: "automated" });
+  const automated = draft.reviewedBlockReply || draft.smartAutonomy?.reviewedTextHash
+    ? { ...shape, text: prepareCaseReplyText(reply.text, "unknown", "automated", reply.purpose, { reviewed: true }) }
+    : finalizeCaseReplyProposal({ ...shape, text: reply.text }, { language: "unknown", validation: "automated" });
   const reasons = await autoReasons(snapshot, automated, deps, smart, stored.ownerTransitionKey);
   const proposal = reasons.length ? finalizeCaseReplyProposal({ ...shape, text: reply.text }, { language: "unknown", validation: "human" }) : automated;
   const refuse = async (reason: string): Promise<ThreadlessFirstMailResult> => {

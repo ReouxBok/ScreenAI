@@ -1,3 +1,5 @@
+import { replyTextHash } from "./smart/smart-reply-form";
+import { prepareCaseReplyText } from "./case-reply-outbound";
 import { describe, expect, it } from "vitest";
 import type { SavRetrievalCandidate } from "../request-retrieval";
 import {
@@ -24,9 +26,9 @@ const event = (id: string, version: number, direction: CaseEvent["direction"]): 
   createdAt: `2026-11-30T09:${String(40 + version).padStart(2, "0")}:01Z` }) as CaseEvent;
 const FIRST = [event("m1", 1, "customer_inbound")];
 
-const STAMP = { smartAutonomy: { revision: "sav-smart-autonomy.v2" } };
 const understanding = (ids: string[]) => ({ requests: ids.map(id => ({ id, summary: `Demande fictive ${id}.`, family: "other", status: "open" })), newFacts: [] });
 const SAFE_TEXT = "Bonjour,\n\nPouvez-vous nous dire sur quel écran le problème apparaît ?";
+const STAMP = { smartAutonomy: { revision: "sav-smart-autonomy.v2", completeness: "complete", reviewedTextHash: replyTextHash(prepareCaseReplyText(SAFE_TEXT, "fr", "automated", undefined, { reviewed: true })) } };
 /** The brain's safe question, refused by the validator for a QUALITY reason: it leaves the second request uncovered. */
 const safeQuestionLeavingOneOut = (version = 2) => ({ caseVersion: version, understanding: understanding(["r1", "r2"]), ...STAMP,
   reply: { text: SAFE_TEXT, citations: [], impossibilityClaims: [], accountAdvice: "none" },

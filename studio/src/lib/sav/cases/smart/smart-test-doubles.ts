@@ -50,4 +50,4 @@ export const smartGoodDecision = (extra: Record<string, unknown> = {}) => ({
     excerpt: "utilisez l'adresse e-mail de votre invitation" }],
   ...extra,
 });
-export const SMART_CONFORME = { verdict: "conforme", problems: [], announcedTransfers: [] };
+export const SMART_CONFORME = { verdict: "conforme", problems: [], announcedTransfers: [], completeness: "complete", asksForProvidedInformation: false };

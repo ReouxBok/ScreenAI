@@ -1,25 +1,21 @@
-import { createHash } from "node:crypto";
+import { replyJudgmentProblem } from "./smart-reply-form";
 import { and, eq, sql } from "drizzle-orm";
 import { savCaseEffectExecutions, savCaseTimers, savIntakeEffects } from "@/db/schema";
 import { decryptSavPayload } from "../../crypto";
 import type { CaseTx } from "../case-store";
 import type { CaseEffectPayload } from "../case-reply-store";
-import { reviewedReplyBody } from "../case-reply-outbound";
-import { incompleteSmartReply } from "./smart-reply-form";
 
 export function finalTextProblem(payload: Pick<CaseEffectPayload, "proposal" | "smartReply">) {
-  const body = reviewedReplyBody(payload.proposal.text);
-  if (!payload.smartReply?.reviewedTextHash && incompleteSmartReply(body)) return "CANCELLED_TEXTE_INCOMPLET";
-  if (payload.smartReply?.reviewedTextHash && createHash("sha256").update(body).digest("hex") !== payload.smartReply.reviewedTextHash)
-    return "CANCELLED_TEXTE_MODIFIE";
+  const reason = replyJudgmentProblem(payload.proposal.text, payload.smartReply);
+  if (reason === "jugement absent : completeness") return "CANCELLED_JUGEMENT_ABSENT_COMPLETENESS";
+  if (reason === "texte_modifie") return "CANCELLED_TEXTE_MODIFIE";
+  if (reason === "texte_incomplet") return "CANCELLED_TEXTE_INCOMPLET";
   return null;
 }
 
 export async function smartReplyOrOriginProblem(db: Pick<CaseTx, "select">, payload: CaseEffectPayload) {
-  const current = finalTextProblem(payload);
-  if (current) return current;
   const origin = await confirmedReminderOrigin(db, payload.proposal);
-  return origin ? finalTextProblem(origin) : null;
+  return (origin && finalTextProblem(origin)) ?? finalTextProblem(payload);
 }
 
 export async function confirmedReminderOrigin(db: Pick<CaseTx, "select">, proposal: Pick<CaseEffectPayload["proposal"], "caseId" | "triggerEventId" | "purpose">) {

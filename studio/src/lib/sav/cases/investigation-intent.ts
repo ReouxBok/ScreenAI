@@ -50,6 +50,7 @@ export type CaseDecisionDraft = {
   /** 26/11 (smart brain, `SAV_V2_SMART_COMMERCIAL_FORWARD`): the commercial asks an answer or a question leaves out, to forward to sales before it is proposed. */
   hasTeamParts?: boolean;
   commercialPart?: Readonly<{ asks: readonly string[] }>;
+  reviewedBlockReply?: true;
   smartAutonomy?: CaseDecisionProposal["smartAutonomy"];
 };
 
@@ -144,6 +145,7 @@ export function caseDecisionDraft(caseId: string, stored: CaseInvestigationStore
     citations: reply && (reply.purpose === "closing" || reply.purpose === "handoff") ? [] : proposal.reply ? [...proposal.reply.citations] : [], shownSources: reply && (reply.purpose === "closing" || reply.purpose === "handoff") ? [] : caseShownSources(proposal), decidedWhileActionsPaused: decision.actionsPaused, ...(stamp ? { accessScope: stamp } : {}),
     ...(decision.teamParts?.length ? { hasTeamParts: true } : {}),
     ...(blockStamps ? { blockScopes: blockStamps } : {}),
+    ...(proposal.reply?.finalReview ? { reviewedBlockReply: true as const } : {}),
     ...(autonomy ? { smartAutonomy: proposal.smartAutonomy } : {}),
     ...(proposal.commercialPart && reply && (reply.purpose === "answer" || reply.purpose === "question") ? { commercialPart: { asks: [...proposal.commercialPart.asks] } } : {}) };
 }

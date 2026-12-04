@@ -2070,7 +2070,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(rows.flat().filter(cell => cell !== null)).toHaveLength(59);
   });
 
-  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; currentApproval?: boolean; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; beforePassage?: boolean; validator?: "quality" | "safety" } = {}) {
+  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; currentApproval?: boolean; completeness?: "complete"; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; beforePassage?: boolean; validator?: "quality" | "safety" } = {}) {
     const mail = await smartMail({ text: situation === 1 || options.previousUnreadable ? SHEET_TEXT : text, verifiedBody: true });
     if (options.previousUnreadable) {
       await f.db.update(savMessages).set({ bodyCiphertext: "illisible-fictif" }).where(eq(savMessages.threadId, mail.threadId));
@@ -2130,7 +2130,7 @@ describe("SAV-212 matrice des effets", () => {
         purpose: closing ? "closing" : "question", triggerEventId, recipient: SENDER, subject: message!.subject ?? "",
         text: prepareCaseReplyText(options.historicalBody, "fr", "automated", closing ? "closing" : "question", { layout: false }),
         ...(closing ? {} : { question: { id: `in:${inbound.id}:q1`, text: DIAGNOSTIC, factKeys: [] } }) };
-      await storeHistoricalEffect(proposal, options.reviewedTextHash ? { inputKey: `in:${inbound.id}`, decisionVersion: current.version, reviewedTextHash: options.reviewedTextHash } : undefined);
+      await storeHistoricalEffect(proposal, options.reviewedTextHash ? { inputKey: `in:${inbound.id}`, decisionVersion: current.version, completeness: options.completeness, reviewedTextHash: options.reviewedTextHash } : undefined);
     } else if (!options.beforePassage) await passCaseInvestigationToReplyPlan(mail.caseId, plan);
     const effects = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
     const replies = effects.map(row => decryptSavPayload<CaseEffectPayload>(row.payloadCiphertext))
@@ -2186,6 +2186,34 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
     expect(result.snapshot?.owner).toBe("human");
     expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("correction illisible (empty response)");
+  });
+
+  it.each(["completeness", "announcedTransfers"] as const)("transmet le dernier jugement absent : %s", async field => {
+    const reply = "Voici la méthode : 1. 2. 3.";
+    const missing = field === "completeness" ? { verdict: "conforme", problems: [], announcedTransfers: [] } : { verdict: "conforme", problems: [] };
+    const draft = field === "completeness" ? { ...diagnostic(), reply } : diagnostic();
+    const result = await turn(1, SHEET_TEXT, { ...SCRIPT,
+      decide: { output: diagnostic() },
+      verify: { output: field === "completeness" ? { verdict: "non_conforme", problems: [{ code: "need_forgotten", sentence: SHEET_REPLY }] } : missing },
+      correct: { output: draft }, reverify: { output: missing },
+    }, { stored: true });
+    await result.send();
+    await result.send();
+    expect(result.calls.filter(call => call === "decide" || call === "correct")).toEqual(["decide", "correct"]);
+    expect(result.transport).toEqual([]);
+    const received = await teamReceives(result.mail.caseId);
+    expect(received.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    expect(received.noteTexts.join(" ")).toContain(`jugement absent : ${field}`);
+    expect(received.noteTexts.join(" ")).not.toContain("promise");
+  });
+
+  it("transmet un mail sans besoin ni qualification du merci", async () => {
+    const result = await turn(1, "Merci pour le transfert.", { understand: { output: smartReading({ needs: [] }) } });
+    expect(result.transport).toEqual([]);
+    expect(result.calls).toEqual(["understand"]);
+    const received = await teamReceives(result.mail.caseId);
+    expect(received.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    expect(received.noteTexts.join(" ")).toContain("jugement absent : transferThanks");
   });
 
   cells("transferThanks", [2], async () => {
@@ -2332,6 +2360,17 @@ describe("SAV-212 matrice des effets", () => {
     expect(received.noteTexts.join(" ")).toContain("information déjà fournie redemandée");
   });
 
+  it.each(["providedInformation", "asksForProvidedInformation"] as const)("transmet lorsque le jugement sur la pièce manque : %s", async field => {
+    const file = { id: "pj1", information: "Capture de l’erreur" };
+    const reading = smartReading(field === "providedInformation" ? {} : { providedInformation: [file] });
+    const review = { ...SMART_CONFORME, asksForProvidedInformation: field === "asksForProvidedInformation" ? undefined : false };
+    const result = await turn(0, SHEET_TEXT, { understand: { output: reading }, decide: { output: diagnostic() },
+      correct: { output: diagnostic() }, verify: { output: review }, reverify: { output: review } }, { attachment: true });
+    expect(result.transport).toEqual([]);
+    expect(result.calls.filter(call => call === "decide" || call === "correct")).toHaveLength(2);
+    expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain(`jugement absent : ${field}`);
+  });
+
   cells("humanRequested", [0, 1], async situation => {
     const notice = "Une personne de notre équipe reprend votre demande.";
     const result = await turn(situation, "Je souhaite parler à une personne.", {
@@ -2395,7 +2434,7 @@ describe("SAV-212 matrice des effets", () => {
 
   for (const row of ["verifiedClosure", "noClosure", "refusedClosure", "deferred"] as const) cells(row, [2], async () => {
     const script = courtesyScript(THANKS, row === "deferred" ? "wait" : "close");
-    if (row === "noClosure") script.understand = { output: smartReading({ needs: [] }) };
+    if (row === "noClosure") script.understand = { output: smartReading({ needs: [], transferThanks: false }) };
     if (row === "refusedClosure") script.verify = payload => {
       const items = (payload as { closure?: { requestId: string }[] }).closure;
       return { output: items ? { verdicts: items.map(({ requestId }) => ({ requestId, verdict: "unclear" })) } : SMART_CONFORME };
@@ -2426,7 +2465,7 @@ describe("SAV-212 matrice des effets", () => {
   }
 
   for (const row of ["modelHandoff", "inadequateCorrection", "correctionAccepted", "validatorQuality", "incompleteStep"] as const) cells(row, [2], async () => {
-      const script: SmartScript = { ...SCRIPT, understand: { output: smartReading({ needs: [] }) },
+      const script: SmartScript = { ...SCRIPT, understand: { output: smartReading({ needs: [], transferThanks: false }) },
         decide: { output: row === "modelHandoff" ? handoff("no_source") : smartGoodDecision({ reply: "1. 2. 3.", facts: [], coverage: [] }) },
         verify: refused("need_forgotten"), correct: correction, reverify: row === "correctionAccepted" ? { output: SMART_CONFORME } : refused("need_forgotten") };
       const result = await turn(1, THANKS, script);
@@ -2597,9 +2636,10 @@ describe("SAV-212 matrice des effets", () => {
     let reviewed = "";
     const result = await turn(0, SHEET_TEXT, { ...SCRIPT, decide: { output: { ...diagnostic(), reply } },
       verify: payload => { reviewed = (payload as { reply: string }).reply; return { output: SMART_CONFORME }; } }, { stored: true });
-    expect(reviewed).toBe(reply);
+    expect(reviewed).toBe(prepareCaseReplyText(reply, "fr", "automated", undefined, { reviewed: true }));
+    expect(decryptSavPayload<CaseEffectPayload>(result.effects[0]!.payloadCiphertext).proposal.text).toBe(reviewed);
     await result.send();
-    expect(result.transport).toEqual([reviewed]);
+    expect(result.transport).toEqual([reply]);
   });
 
   it("remet à l’équipe une ancienne relance armée sur un texte incomplet", async () => {
@@ -2608,8 +2648,8 @@ describe("SAV-212 matrice des effets", () => {
     const [timer] = await listCaseTimers(result.mail.caseId);
     vi.setSystemTime(new Date(timer!.dueAt));
     expect(await fireCaseTimer({ timerId: timer!.id })).toMatchObject({ fired: true });
-    expect(await produceAutoJ2(timer!, (await readCase(result.mail.caseId))!.version, result.plan.store)).toBe("texte_incomplet");
-    expect(await readCase(result.mail.caseId)).toMatchObject({ owner: "human", body: { handoff: { smartTransfer: { note: expect.stringContaining("texte_incomplet") } } } });
+    expect(await produceAutoJ2(timer!, (await readCase(result.mail.caseId))!.version, result.plan.store)).toBe("jugement absent : completeness");
+    expect(await readCase(result.mail.caseId)).toMatchObject({ owner: "human", body: { handoff: { smartTransfer: { note: expect.stringContaining("jugement absent : completeness") } } } });
     expect(result.transport).toEqual([]);
   });
 
@@ -2640,18 +2680,18 @@ describe("SAV-212 matrice des effets", () => {
     await result.send("v2", [{ id: reminder }], grant);
     expect(result.transport).toEqual([]);
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, reminder));
-    expect(after).toMatchObject({ state: "refused", reason: reason === "no_need" ? "SAV_CASE_EFFECT_CANCELLED_LEGACY_REPLY" : "SAV_CASE_EFFECT_CANCELLED_TEXTE_INCOMPLET" });
+    expect(after).toMatchObject({ state: "refused", reason: reason === "no_need" ? "SAV_CASE_EFFECT_CANCELLED_LEGACY_REPLY" : "SAV_CASE_EFFECT_CANCELLED_JUGEMENT_ABSENT_COMPLETENESS" });
     if (reason === "no_need") expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("Relance J+2 préparée par l’ancienne version");
     else {
-      expect(await readCase(result.mail.caseId)).toMatchObject({ phase: "handoff_pending", body: { handoff: { smartTransfer: { note: expect.stringContaining("texte_incomplet") } } } });
+      expect(await readCase(result.mail.caseId)).toMatchObject({ phase: "handoff_pending", body: { handoff: { smartTransfer: { note: expect.stringContaining("jugement absent : completeness") } } } });
       expect((await readSmartRefusals(result.mail.caseId)).drafts).toEqual(expect.arrayContaining([
-        expect.objectContaining({ body: "1. 2. 3.", problems: [{ code: "texte_incomplet", sentence: "1. 2. 3." }] }),
-        expect.objectContaining({ body: "Avez-vous pu lire notre réponse ?", problems: [{ code: "origine_texte_incomplet", sentence: "1. 2. 3." }] })]));
+        expect.objectContaining({ body: "1. 2. 3.", problems: [{ code: "jugement absent : completeness", sentence: "1. 2. 3." }] }),
+        expect.objectContaining({ body: "Avez-vous pu lire notre réponse ?", problems: [{ code: "origine_jugement absent : completeness", sentence: "1. 2. 3." }] })]));
     }
   });
 
   it("arrête un corps changé depuis la contre-lecture malgré son approbation valide", async () => {
-    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, currentApproval: true, historicalBody: DIAGNOSTIC, reviewedTextHash: "0".repeat(64) });
+    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, currentApproval: true, historicalBody: DIAGNOSTIC, completeness: "complete", reviewedTextHash: "0".repeat(64) });
     await result.send();
     expect(result.transport).toEqual([]);
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, result.effects[0]!.id));
@@ -2660,12 +2700,12 @@ describe("SAV-212 matrice des effets", () => {
   });
 
   it("K-D — incompleteStep, effet approuvé avec une empreinte valide", async () => {
-    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, currentApproval: true, historicalBody: "1. 2. 3." });
+    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, currentApproval: true, historicalBody: "1. 2. 3.", reviewedTextHash: createHash("sha256").update(prepareCaseReplyText("1. 2. 3.", "fr", "automated", "question", { layout: false })).digest("hex") });
     const [effect] = result.effects;
     await result.send();
     expect(result.transport).toEqual([]);
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, effect!.id));
-    expect(after).toMatchObject({ state: "refused", reason: expect.stringMatching(/texte_incomplet/i) });
+    expect(after).toMatchObject({ state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_JUGEMENT_ABSENT_COMPLETENESS" });
     expect((await readSmartRefusals(result.mail.caseId)).drafts).toContainEqual(expect.objectContaining({ control: "derniere_porte", body: "1. 2. 3.", next: "equipe" }));
     expect(await readCase(result.mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
   });

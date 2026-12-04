@@ -1,3 +1,4 @@
+import { replyTextHash } from "./smart/smart-reply-form";
 import "server-only";
 import { and, eq, ne } from "drizzle-orm";
 import { savIntakeEffects } from "@/db/schema";
@@ -14,6 +15,7 @@ import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER, SMART_PARTIAL_TRANSFER_ME
 export type SmartReplyObligation = Readonly<{
   inputKey: string;
   decisionVersion: number;
+  completeness?: "complete";
   reviewedTextHash?: string;
   transfer?: NonNullable<NonNullable<CaseDecisionProposal["smartAutonomy"]>["transfer"]>;
 }>;
@@ -38,9 +40,14 @@ export async function sealSmartReplyObligation(tx: CaseTx, proposal: CaseReplyPr
   const record = read.record.decision;
   if (!record || record.caseVersion > proposal.caseVersion || record.actionsPaused || record.validation.outcome !== "accepted") return;
   const accepted = record.validation.decision;
-  if (!accepted.smartAutonomy) return;
+  if (!accepted.smartAutonomy) {
+    const review = accepted.reply?.finalReview;
+    if (!humanCorrection && review?.completeness === "complete") return { inputKey, decisionVersion: read.caseVersion,
+      completeness: review.completeness, reviewedTextHash: replyTextHash(review.text) };
+    return;
+  }
   const { transfer } = accepted.smartAutonomy;
-  return { inputKey, decisionVersion: read.caseVersion, ...(!humanCorrection && accepted.smartAutonomy.reviewedTextHash ? { reviewedTextHash: accepted.smartAutonomy.reviewedTextHash } : {}), ...(transfer ? { transfer } : {}) };
+  return { inputKey, decisionVersion: read.caseVersion, ...(!humanCorrection && accepted.smartAutonomy.reviewedTextHash ? { completeness: accepted.smartAutonomy.completeness, reviewedTextHash: accepted.smartAutonomy.reviewedTextHash } : {}), ...(transfer ? { transfer } : {}) };
 }
 
 export async function handoffRefusedSubmission(proposal: RecordedReply, inputKey: string, reason: string, ownerPort: CaseTicketOwnerPort | undefined) {

@@ -1,7 +1,5 @@
 import { handoffLegacyDraft } from "./legacy-reply-handoff";
 import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
-import { incompleteSmartReply } from "./smart/smart-reply-form";
-import { reviewedReplyBody } from "./case-reply-outbound";
 import { finalizeSmartTransfer } from "./case-smart-transfer-store";
 import { lockCaseForWrite } from "./case-store";
 import { savSharedSpendAvailable } from "../shared-spend";
@@ -95,13 +93,13 @@ export async function produceAutoJ2(timer: Pick<J2Timer,"id"|"caseId">, caseVers
   if (config.mode !== "on") return "j2_auto_off";
   const origin = await readJ2Origin(timer.caseId, j2TriggerEventId(timer.id), await deps.currentPolicyRevision(), new Date(), deps.env());
   if (!origin) return "reminder_origin_unproven";
-  if (!origin.controlVersion && smartAdmission((await readCase(timer.caseId))?.admission) && incompleteSmartReply(reviewedReplyBody(origin.text))) {
+  if (!origin.controlVersion && smartAdmission((await readCase(timer.caseId))?.admission)) {
     await requireDb().transaction(async tx => {
       await lockCaseForWrite(tx, timer.caseId);
-      await finalizeSmartTransfer(tx, origin, { inputKey: origin.triggerEventId, decisionVersion: origin.caseVersion }, false, false, "texte_incomplet");
+      await finalizeSmartTransfer(tx, origin, { inputKey: origin.triggerEventId, decisionVersion: origin.caseVersion }, false, false, "jugement absent : completeness");
     });
-    await storeFinalReplyRefusal(origin, "texte_incomplet", "equipe");
-    return "texte_incomplet";
+    await storeFinalReplyRefusal(origin, "jugement absent : completeness", "equipe");
+    return "jugement absent : completeness";
   }
   const text = await readJ2ReminderText(timer.caseId, j2TriggerEventId(timer.id), deps.env(), origin);
   if (!text) return "reminder_origin_unproven";

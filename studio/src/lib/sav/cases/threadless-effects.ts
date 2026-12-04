@@ -348,7 +348,7 @@ async function passOne(parent: Parent, deps: PassDeps) {
       const rights = automated ? await (appSmart ? smartFirstMailAutoProblem : threadlessAutoSendProblem)(tx, deps.env(), sendFacts)
         : caseReplyModeForBasis(approval?.authorizationBasis) !== "manual_reviewed" ? "approval_invalid" : null;
       const reason = (check !== "ok" ? check : null) ?? caseReplyTextProblemForBasis(proposal.text, approval?.authorizationBasis) ?? rights
-        ?? (smartReply?.reviewedTextHash ? finalTextProblem({ proposal, smartReply }) : null);
+        ?? ((smartReply || automated && smartAutonomyEnabled(deps.env())) ? finalTextProblem({ proposal, smartReply }) : null);
       if (reason) {
         if (proposal.ticketSource?.origin === "model") await refuseRecordedFirstMail(tx, parent, { proposal, smartReply, validationId }, reason);
         return null;

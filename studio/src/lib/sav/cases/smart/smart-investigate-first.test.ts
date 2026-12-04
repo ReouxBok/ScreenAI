@@ -191,7 +191,7 @@ describe("correction 2: a draft refused twice for quality becomes a safe questio
   });
 
   it("a real capture attached: the model sees it on understand and decide, and the inventory says so", async () => {
-    const { brain } = await run(ON, { understand: { output: READING }, decide: { output: ask("Quel est votre fournisseur de messagerie ?") }, verify: { output: SMART_CONFORME } }, firstRequest([CAPTURE]));
+    const { brain } = await run(ON, { understand: { output: { ...READING, providedInformation: [{ id: "pj1", information: "Une erreur de connexion apparaît." }] } }, decide: { output: ask("Quel est votre fournisseur de messagerie ?") }, verify: { output: SMART_CONFORME } }, firstRequest([CAPTURE]));
     expect(brain.media.map(call => [call.kind, call.count])).toEqual([["understand", 1], ["decide", 1], ["verify", 0]]);
     expect(payloadOf(brain.calls[1]!).attachmentInventory).toEqual({ files: [expect.objectContaining({ name: "capture-erreur.png", inline: false, seenByYou: true, notSeenReason: null })] });
   });

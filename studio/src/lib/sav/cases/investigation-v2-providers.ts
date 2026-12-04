@@ -1,3 +1,4 @@
+import { savReplyFooter } from "../reply-format";
 import { temporaryKnowledgeEnabled } from "@/lib/knowledge/temporary-knowledge";
 import { caseAskBeforeHandoffEnabled, SAV_CASE_ASK_BEFORE_HANDOFF_INSTRUCTION } from "./ask-before-handoff";
 import { firstMailSkillInstruction } from "./first-mail/first-mail-skill";
@@ -223,6 +224,7 @@ export function caseInvestigationPrompt(request: CaseInvestigationModelRequest, 
     ...(request.customerContext ? [SAV_CASE_CUSTOMER_CONTEXT_INSTRUCTION] : []),
     ...(body.openRequests.filter(row => row.status === "open").length >= 2 ? [SAV_CASE_COVER_EVERY_REQUEST_INSTRUCTION] : []),
     ...(requestWords.length ? [SAV_CASE_REQUEST_WORDS_INSTRUCTION] : []),
+    ...(request.reviewBlockReply ? [`Pour toute réponse, relis le texte final composé de reply.text suivi de deux retours à la ligne et de la mention suivante : ${savReplyFooter("fr", "automated")}. Rends reply.finalReview.text identique au texte final relu et reply.finalReview.completeness égal à complete ou incomplete. Vérifie que chaque étape est complète et utilisable.`] : []),
     ...(handedToTeam.length ? [SAV_CASE_TEAM_PARTS_INSTRUCTION] : []),
     ...(request.requestBlocks ? [SAV_CASE_REQUEST_BLOCKS_INSTRUCTION] : []),
     ...(request.customerContext?.evidence ? [SAV_CASE_ATTACHMENTS_INSTRUCTION] : []),
@@ -243,6 +245,7 @@ export function caseInvestigationPrompt(request: CaseInvestigationModelRequest, 
     knowledge: cards, coverage: request.coverage, previousRejections: request.feedback, closure: request.closure,
     ...(request.customerContext ? { customerContext: requestWords.length ? { ...request.customerContext, requestWords } : request.customerContext } : {}),
     ...(requestWords.length && !request.customerContext ? { customerRequestWords: requestWords } : {}),
+    ...(request.reviewBlockReply ? [`Pour toute réponse, relis le texte final composé de reply.text suivi de deux retours à la ligne et de la mention suivante : ${savReplyFooter("fr", "automated")}. Rends reply.finalReview.text identique au texte final relu et reply.finalReview.completeness égal à complete ou incomplete. Vérifie que chaque étape est complète et utilisable.`] : []),
     ...(handedToTeam.length ? { handedToTeam: handedToTeam.map(row => ({ id: row.id, ...(quoted(row) ? { wordsIn: wordsKey } : { subject: caseRequestSearchText(row) }) })) } : {}),
     ...(request.requestBlocks ? { requestBlocks: body.openRequests.filter(row => row.status === "open").map(row => ({ requestId: row.id, blockId: request.requestBlocks![row.id] ?? null,
       knowledge: (request.coverage ?? []).find(cover => cover.requestId === row.id)?.knowledge ?? [] })) } : {}) };

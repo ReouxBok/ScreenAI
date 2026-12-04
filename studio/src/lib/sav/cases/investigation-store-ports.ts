@@ -1,5 +1,4 @@
 import { handoffLegacyDraft } from "./legacy-reply-handoff";
-import { incompleteSmartReply } from "./smart/smart-reply-form";
 import { isSmartSupportStamp } from "./smart-support-scope";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
@@ -106,8 +105,8 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
       if (!isSmartSupportStamp(decision?.accessScope) || decision?.validation.outcome !== "accepted") return false;
       const draft = decision.validation.decision;
       const note = decision.flags.firstContactQuestion ? "Questionnaire préparé par l’ancienne version : à reprendre."
-        : draft.reply && !draft.smartAutonomy?.reviewedTextHash && incompleteSmartReply(draft.reply.text)
-          ? "Réponse incomplète préparée par l’ancienne version : à reprendre." : undefined;
+        : draft.reply && !draft.smartAutonomy?.reviewedTextHash
+          ? "Réponse de l’ancienne version à reprendre (jugement absent : completeness)." : undefined;
       const trigger = note && caseReplyTriggerOf(events, inputKey);
       return trigger ? handoffLegacyDraft(snapshot.caseId, trigger, decision.caseVersion, true, note) : false;
     },

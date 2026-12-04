@@ -100,7 +100,7 @@ export async function readPilotReplyProvenance(proposal: Pick<CaseReplyProposal,
   if (!draft.reply) return unproven("reply_not_from_decision");
   // A decision about an older input does not answer the latest one; another text or purpose is not this decision's reply.
   if (draft.triggerEventId !== proposal.triggerEventId) return unproven("decision_not_latest");
-  if (draft.reply.purpose !== proposal.purpose || (!options.humanCorrection && (draft.smartAutonomy?.reviewedTextHash ? reviewedReplyBody(proposal.text) !== draft.reply.text : !sameFinalText(draft.reply.text, proposal.text, draft.reply.purpose)))) return unproven("reply_not_from_decision");
+  if (draft.reply.purpose !== proposal.purpose || (!options.humanCorrection && ((draft.reviewedBlockReply || draft.smartAutonomy?.reviewedTextHash) ? reviewedReplyBody(proposal.text) !== draft.reply.text : !sameFinalText(draft.reply.text, proposal.text, draft.reply.purpose)))) return unproven("reply_not_from_decision");
   const rawIncidents = read.record.decision?.temporaryIncidents;
   if (rawIncidents !== undefined) {
     const incidents = parseIncidentContext(rawIncidents);
