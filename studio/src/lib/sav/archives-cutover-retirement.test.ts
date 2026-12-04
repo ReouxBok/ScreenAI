@@ -90,8 +90,9 @@ describe("retiring the V0 commands and pausing the agents do not change the cuto
     expect(await listed()).toEqual(before.list);
     expect(await counts()).toEqual(before.counts);
     // The pause wrote its own key and its own audit line, nothing else in the synchronisation table.
+    // SAV-211-D: the pause administration also records its own resume window (`savAgentPauseWindowKey`), a separate row by design (Astra r3).
     const keys = (await f.client.query<{ key: string }>("select key from sav.sync_state order by key")).rows.map(entry => entry.key);
-    expect(keys).toEqual([CUTOVER_KEY, "sav-agent-pause.v1:intake"].sort());
+    expect(keys).toEqual([CUTOVER_KEY, "sav-agent-pause.v1:intake", "sav-agent-pause-window.v1:intake"].sort());
     expect((await f.db.select().from(auditLogs)).map(entry => entry.action).sort()).toEqual(["sav_agent_pause_set", "sav_agent_pause_set", "sav_agent_pause_set"]);
     expect(await isSavMessageEligible((await f.db.select().from(savMessages))[0]!.id)).toBeTypeOf("boolean");
   });
