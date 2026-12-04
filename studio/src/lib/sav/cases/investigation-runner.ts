@@ -756,6 +756,14 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     // A rejected validated proposal, including one read on wake, consumes the same allowance as the brain's rewrite.
     const rejectionsUsed = () => attempts.filter(attempt => attempt.result === "validated" && attempt.outcome === "needs_review").length;
     const brainRewrote = () => (proposal?.output as CaseDecisionProposal | null)?.smartAutonomy?.rewritten === true;
+    const previousDraft = proposal?.output as CaseDecisionProposal | undefined;
+    const damagedDraft = prior?.last?.outcome === "accepted" && validation?.outcome === "needs_review"
+      && validation.rejections.some(row => row.detail === "texte_incomplet") ? previousDraft?.reply?.text : undefined;
+    const archiveDamaged = async (next: "reecriture" | "equipe") => {
+      if (damagedDraft && ports.refused) await ports.refused({ caseId, inputKey, call: prior!.modelCalls, pass: 1,
+        body: damagedDraft, control: "derniere_porte", problems: [{ code: "texte_incomplet", sentence: damagedDraft }],
+        sources: knowledge.map(card => ({ cardId: card.id, version: card.contentVersionId })), next });
+    };
     // A correctable refusal gets a bounded correction call with its exact codes; a case-level stop gets none.
     while (modelCalls < SAV_CASE_INVESTIGATION_MAX_CALLS && validation?.outcome !== "accepted" &&
       (validation === undefined || refusal()?.correctable || decisionContext.smartAutonomy && refusal()?.kind !== "technical") &&
@@ -765,6 +773,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       const sent = await dispatch("decision", feedback, []);
       if ("stop" in sent) return sent.stop;
       if ("lastCallFailed" in sent) break;
+      if (damagedDraft && modelCalls === prior!.modelCalls + 1) await archiveDamaged("reecriture");
       proposal = { output: sent.output, proposedOn: caseVersion, ...(incidentFingerprint ? { temporaryIncidentFingerprint: incidentFingerprint } : {}) };
       validation = validate(proposal);
       closure = null;
@@ -826,6 +835,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       (decisionContext.smartAutonomy && refused && refused.kind !== "stale" && (brainRewrote() || rejectionsUsed() >= 2 || modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS)
         ? { reason: SAV_CASE_REFUSAL_HANDOFF_REASON, refusals: rejectionsUsed() + Number(brainRewrote()),
           codes: [...refused.codes] } : undefined);
+    if (refusalHandoff && modelCalls === prior?.modelCalls) await archiveDamaged("equipe");
     await ports.record({
       caseId, caseVersion, inputKey, leaseToken: lease.token, mode: "observe", validation: decided, refusal: refused, closure,
       flags: { sensitiveFoundByModel, learningExcluded: sensitiveFoundByModel, sameRefusalRepeated }, attempts, modelCalls,

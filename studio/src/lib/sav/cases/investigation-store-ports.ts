@@ -1,3 +1,5 @@
+import { incompleteSmartReply } from "./smart/smart-reply-form";
+import { isSmartSupportStamp } from "./smart-support-scope";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { caseReplyTriggerOf } from "./investigation-intent";
@@ -136,7 +138,18 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         const read = readCaseInvestigationProgress(await readJournal(caseId), inputKey);
         // Never a fresh start over an unreadable record: the run fails and stays visible.
         if (read.state === "unreadable") throw Error("SAV_CASE_INVESTIGATION_PROGRESS_UNREADABLE");
-        return read.state === "found" ? read.record.progress : null;
+        if (read.state !== "found") return null;
+        const { progress, decision } = read.record;
+        if (decision?.flags.firstContactQuestion && decision.validation.outcome === "accepted") {
+          return { ...progress, recordedOn: null, proposal: null, last: null, closure: null };
+        }
+        if (isSmartSupportStamp(decision?.accessScope) && decision?.validation.outcome === "accepted") {
+          const draft = decision.validation.decision;
+          if (draft.reply && incompleteSmartReply(draft.reply.text)) {
+            return { ...progress, recordedOn: null, proposal: { output: draft, proposedOn: draft.caseVersion }, closure: null };
+          }
+        }
+        return progress;
       },
       save: async (_caseId, inputKey, progress) => { pending = { inputKey, progress: structuredClone(progress) }; },
     },

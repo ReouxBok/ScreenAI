@@ -63,7 +63,6 @@ export type SmartCheckInput = Readonly<{
    * with V1's earlier reading when stored. A customer fact marked with one of these ids (`toolCallId`) is read on that file: its excerpt must be in
    * the stored reading when there is one; without a reading the marker of an admitted file is accepted. Absent: the exact previous checks.
    */
-  admittedScreenshot?: boolean;
   files?: readonly Readonly<{ id: string; reading: string | null }>[];
   /**
    * 26/11 (`SAV_V2_SMART_COMMERCIAL_SPLIT=on` only, absent otherwise): the needs the reading marked commercial. The reply must say nothing of them: a fact
@@ -345,14 +344,6 @@ export function smartInstructionEchoes(reply: string, instruction: string | null
   });
 }
 
-/** An explicit request for the screenshot itself. A further view, or a question about its contents, is a different request. */
-export function requestsSameScreenshot(text: string): boolean {
-  const request = fold(text);
-  if (/\b(?:autre|nouveau|nouvel|nouvelle) (?:ecran|etape|fenetre|capture)|apres (?:avoir|la manipulation)/.test(request)) return false;
-  return /\b(?:r?envoy(?:er|ez)|transmett(?:re|ez)|joind(?:re|rez)|joignez|partag(?:er|ez)|fourn(?:ir|issez))\s+(?:(?:moi|nous)\s+)?(?:une?|la|votre|cette)\s+(?:capture|copie d'ecran|screenshot)\b/.test(request)
-    || /\b(?:capture|screenshot)\b[^!?]{0,150}\b(?:la renvoyer|renvoyez-la)\b/.test(request);
-}
-
 /** The server's checks on one decision. Empty `codes`: nothing refused (the counter-read may still refuse). */
 export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
   const { decision, reading } = input, codes = new Set<SmartCheckCode>();
@@ -360,7 +351,6 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
   const needIds = new Set(reading.needs.map(need => need.id));
 
   if (input.autonomy && (reply || decision.outcome !== "handoff") && incompleteSmartReply(reply)) codes.add("texte_incomplet");
-  if (input.admittedScreenshot && decision.outcome === "ask" && requestsSameScreenshot(reply)) codes.add("question_repeated");
 
   // Coverage.
   if (decision.outcome !== "handoff" && !reply) codes.add("reply_missing");

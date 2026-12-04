@@ -1,4 +1,4 @@
-import { smartNoNeedForTrigger } from "./smart-no-need";
+import { smartReadingForTrigger } from "./smart-no-need";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
 import { smartAdmission } from "./smart/smart-send-fence";
@@ -878,7 +878,7 @@ export async function fireCaseTimer(input: { timerId: string; now?: Date }) {
     const [timer] = await tx.select().from(savCaseTimers).where(eq(savCaseTimers.id, input.timerId)).for("update");
     if (timer!.state !== "scheduled" || timer!.dueAt > now) return { fired: false, timer: toTimer(timer!), version: row.version };
     if (row.owner === "system_hold") return { fired: false, reason: "case_on_hold" as const, timer: toTimer(timer!), version: row.version };
-    if (await smartNoNeedForTrigger(tx, head.caseId, `timer:${timer!.id}`)) {
+    if (await smartReadingForTrigger(tx, head.caseId, `timer:${timer!.id}`)) {
       const [cancelled] = await tx.update(savCaseTimers).set({ state: "cancelled", cancelReason: "customer_inbound", cancelledAt: now })
         .where(eq(savCaseTimers.id, timer!.id)).returning();
       return { fired: false, timer: toTimer(cancelled!), version: row.version };

@@ -1,7 +1,7 @@
 // SAV-10 (pole C): the facts that make a prepared reply stale, read the same way by the submission, the decision and the executor's gate (one rule, one reader).
 import "server-only";
 import { smartAdmission, type Admission } from "./smart/smart-send-fence";
-import { smartNoNeedForTrigger } from "./smart-no-need";
+import { smartReadingForTrigger } from "./smart-no-need";
 import { pendingHandoffReply, provenClosingReply, isTerminalReply, SMART_CLOSING_REPLY } from "./case-terminal-reply";
 import { caseReplyEditableBody } from "./case-reply-outbound";
 import { caseTeamPartPending } from "./case-ticket-stage-queue";
@@ -64,8 +64,10 @@ export async function readCaseReplyFacts(tx: ExecutionTx, proposal: CaseReplyPro
     }) : null;
     if (result?.status !== "timer_conditions_met") admission = { admitted: false, reason: "j2_obsolete_or_deferred" };
   }
-  if (row && smartAdmission(admissionRecord as Admission) && await smartNoNeedForTrigger(tx, row.id, proposal.triggerEventId))
-    admission = { admitted: false, reason: "no_need" };
+  if (row && smartAdmission(admissionRecord as Admission)) {
+    const reading = await smartReadingForTrigger(tx, row.id, proposal.triggerEventId);
+    if (reading) admission = { admitted: false, reason: reading };
+  }
   if (proposal.ticketSource || proposal.inboundMessageId === null) {
     const source = threadlessReplyShape(proposal) && row && !row.threadIds.length
       ? await readCaseThreadlessSource(tx, row.id, proposal.triggerEventId) : null;

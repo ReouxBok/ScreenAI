@@ -1,4 +1,4 @@
-import { smartNoNeedForTrigger } from "./smart-no-need";
+import { smartReadingForTrigger } from "./smart-no-need";
 import "server-only";
 import { smartCloseEnabled } from "./case-terminal-reply";
 import { and, eq } from "drizzle-orm";
@@ -143,7 +143,7 @@ export async function readJ2Origin(caseId: string, triggerEventId: string, revis
   if (!parent) return null;
   const payload = decryptSavPayload<CaseEffectPayload>(parent.payloadCiphertext);
   const origin = payload.proposal;
-  if (await smartNoNeedForTrigger(db, caseId, origin.triggerEventId)) return null;
+  if (await smartReadingForTrigger(db, caseId, origin.triggerEventId)) return null;
   if (env.SAV_V2_J2_CONTEXTUAL !== "on") return origin.caseId === caseId && (origin.purpose === "question" || (origin.purpose === "answer" && !!origin.procedures?.length)) ? origin : null;
   if (origin.caseId !== caseId || !["question", "answer"].includes(origin.purpose) ||
       effect.businessKey !== caseReplyKey(caseId, origin.triggerEventId) || parent.replyKey !== effect.businessKey) return null;

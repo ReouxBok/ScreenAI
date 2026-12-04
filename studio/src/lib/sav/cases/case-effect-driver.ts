@@ -1,6 +1,6 @@
 import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
 import { smartReplyOrOriginProblem } from "./smart/smart-reply-final";
-import { smartNoNeedForTrigger } from "./smart-no-need";
+import { smartReadingForTrigger } from "./smart-no-need";
 // SAV-10 (pole C), INTEGRATION PATCH: the driver that lets the EXISTING executor (`intake/executor.ts::executeIntakePass`) run the effects of a case.
 // There is one executor and one ledger (`sav.intake_effects`): this file only says what is different for a case execution —
 // where the parent row lives, what is checked before every marker, what is recorded once the reply is confirmed — and never sends, marks,
@@ -121,7 +121,7 @@ async function commitReceipt(
       const verified = typeof ack.sentAt === "string" ? new Date(ack.sentAt) : null;
       const sentAt = verified && Number.isFinite(verified.getTime()) && verified.getTime() >= reply.dispatchedAt.getTime() - 60_000 && verified.getTime() <= reply.dispatchedAt.getTime() + 600_000 ? verified : reply.dispatchedAt;
       const receipt = { proposal, effectId: reply.id, gmailMessageId: ack.id, gmailThreadId: ack.threadId, sentAt, currentPolicyRevision };
-      if (!smartReply?.transfer && !isTerminalReply(proposal.purpose) && await smartNoNeedForTrigger(tx, proposal.caseId, proposal.triggerEventId)) {
+      if (!smartReply?.transfer && !isTerminalReply(proposal.purpose) && await smartReadingForTrigger(tx, proposal.caseId, proposal.triggerEventId)) {
         // An old Gmail receipt proves the mail left. It creates no customer wait or reminder for a mail already read as resolved.
         await recordConfirmedCaseReply(receipt, { tx, outboundOnly: true });
         if (owned.leaseUntil <= new Date()) return fault("LEASE_LOST");
@@ -227,6 +227,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     if (phase === "reply" && smartReplySensitiveTransfer(payload.smartReply)) return fault("CANCELLED_SENSITIVE_REQUEST");
     if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
     const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
+    if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "reread") return fault("HOLD_READING_REQUIRED");
     if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "no_need") return fault("CANCELLED_NO_NEED");
     if (phase === "reply" && smartAdmission(facts.admissionRecord as Parameters<typeof smartAdmission>[0])) {
       const problem = await smartReplyOrOriginProblem(tx, payload);
@@ -385,7 +386,9 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
       // SAV-92: the PERSISTED basis of the approval, read again here (the correction basis is the only one that lets a person's text differ from the decision's).
       const [stored] = await requireDb().select({ basis: savCaseReplyValidations.authorizationBasis }).from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, payload.validationId));
       if (await deps.pilotProvenance(payload.proposal, { basis: stored?.basis ?? null })) {
-        if (await smartNoNeedForTrigger(requireDb(), payload.proposal.caseId, payload.proposal.triggerEventId))
+        const reading = await smartReadingForTrigger(requireDb(), payload.proposal.caseId, payload.proposal.triggerEventId);
+        if (reading === "reread") return refuseNewWork(lease, "HOLD_READING_REQUIRED");
+        if (reading === "no_need")
           return refuseNewWork(lease, "CANCELLED_NO_NEED");
         const problem = await smartReplyOrOriginProblem(requireDb(), payload);
         if (problem && smartAdmission((await readCase(payload.proposal.caseId))?.admission)) return refuseNewWork(lease, problem);

@@ -979,13 +979,13 @@ describe("SAV-163 smart autonomy", () => {
       const [first, second] = snapshot.body.openRequests;
       const support = { ...DIAGNOSTIC_NEED, requestIds: [first!.id], ask: "LinkedIn" };
       const needs = [support, { ...DIAGNOSTIC_NEED, id: "n2", ask: "Besoin à reprendre", requestIds: [second!.id] }];
-      const mention = "Notre équipe reprend la deuxième demande.";
+      const mention = "J’ai fait suivre votre deuxième demande au service technique.";
       const script: SmartScript = {
         understand: { output: smartReading({ needs }) },
         decide: { output: { ...clientReply, reply: `${clientFact.sentence}\n\n${mention}`, coverage: [{ needId: "n1", status: "answered" }, { needId: "n2", status: "handed" }] } },
         verify: payload => {
           expect(payload).toMatchObject({ reply: expect.stringContaining(mention) });
-          return { output: SMART_CONFORME };
+          return { output: { ...SMART_CONFORME, announcedTransfers: ["n2"] } };
         },
       };
       const { deps } = wiring({ env: AUTONOMY_ENV, text, script, cards: [] });
@@ -2055,7 +2055,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(rows.flat().filter(cell => cell !== null)).toHaveLength(55);
   });
 
-  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; validator?: "quality" | "safety" } = {}) {
+  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; beforePassage?: boolean; validator?: "quality" | "safety" } = {}) {
     const mail = await smartMail({ text: situation === 1 || options.previousUnreadable ? SHEET_TEXT : text, verifiedBody: true });
     if (options.previousUnreadable) {
       await f.db.update(savMessages).set({ bodyCiphertext: "illisible-fictif" }).where(eq(savMessages.threadId, mail.threadId));
@@ -2081,7 +2081,7 @@ describe("SAV-212 matrice des effets", () => {
     const report = await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: async (snapshot, events) => {
       const context = await reader(snapshot, events);
       return options.attachment ? grantSmartCaseAttachments(withCaseCustomerAttachments(context, buildCaseCustomerAttachments([{
-        message: "latest", filename: "capture-erreur.png", mimeType: "image/png", size: 20200, reading: null,
+        message: "latest", filename: "IMG_0123.png", mimeType: "image/png", size: 20200, reading: null,
         media: { ok: true, value: { hash: "synthetic", bytes: Buffer.from("fixture"), mimeType: "image/png", pages: null } },
       }])), true) : context;
     } });
@@ -2116,7 +2116,7 @@ describe("SAV-212 matrice des effets", () => {
         text: prepareCaseReplyText(options.historicalBody, "fr", "automated", closing ? "closing" : "question", { layout: false }),
         ...(closing ? {} : { question: { id: `in:${inbound.id}:q1`, text: DIAGNOSTIC, factKeys: [] } }) };
       await storeHistoricalEffect(proposal, options.reviewedTextHash ? { inputKey: `in:${inbound.id}`, decisionVersion: current.version, reviewedTextHash: options.reviewedTextHash } : undefined);
-    } else await passCaseInvestigationToReplyPlan(mail.caseId, plan);
+    } else if (!options.beforePassage) await passCaseInvestigationToReplyPlan(mail.caseId, plan);
     const effects = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
     const replies = effects.map(row => decryptSavPayload<CaseEffectPayload>(row.payloadCiphertext))
       .flatMap(payload => payload.proposal ? [caseReplyEditableBody(payload.proposal.text)] : []);
@@ -2189,15 +2189,52 @@ describe("SAV-212 matrice des effets", () => {
     expect((await listCaseTimers(result.mail.caseId)).filter(timer => timer.state === "scheduled")).toEqual([]);
   });
 
+  it("une question qui promet un transfert sans action ne part pas", async () => {
+    const reply = "Quel message s’affiche ? Notre équipe reprend la deuxième demande.";
+    const draft = { ...diagnostic(), reply };
+    const review = { output: { ...SMART_CONFORME, announcedTransfers: ["unknown"] } };
+    const result = await turn(0, SHEET_TEXT, { ...SCRIPT, decide: { output: draft }, verify: review, correct: { output: draft }, reverify: review });
+    expect(result.snapshot?.owner).toBe("human");
+    expect(result.transport).not.toContain(reply);
+  });
+
+  it("reprend une décision historique incomplète avant approbation", async () => {
+    const result = await turn(0, SHEET_TEXT, oldQuestion, { stored: true, beforePassage: true });
+    const [row] = await f.db.select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, result.mail.caseId),
+      eq(savCaseEvents.kind, "observation_recorded"))).orderBy(desc(savCaseEvents.caseVersion)).limit(1);
+    const { detail } = decryptSavPayload<{ detail: { record: import("./investigation-record").CaseInvestigationStoredRecord } }>(row!.payloadCiphertext);
+    const valid = detail.record.decision!.validation;
+    if (valid.outcome !== "accepted" || !valid.decision.reply) throw Error("Décision de fixture manquante");
+    delete valid.decision.smartAutonomy!.reviewedTextHash;
+    valid.decision.reply.text = "1. 2. 3.";
+    const id = randomUUID();
+    await appendCaseEvent({ caseId: result.mail.caseId, kind: "observation_recorded", dedupeKey: "observation:" + id,
+      sourceRef: { type: "studio_command", id }, detail });
+    const { deps, counts } = wiring({ env, text: SHEET_TEXT, script: oldQuestion });
+    const investigation = await runCaseInvestigationRuntime(result.mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) });
+    expect(investigation).toMatchObject({ status: "recorded", outcome: "accepted" });
+    expect(counts.brain.filter(kind => kind === "decide")).toHaveLength(1);
+    expect(await passCaseInvestigationToReplyPlan(result.mail.caseId, result.plan)).toMatchObject({ status: "queued" });
+    expect((await readSmartRefusals(result.mail.caseId)).drafts).toContainEqual(expect.objectContaining({ next: "reecriture", body: "1. 2. 3." }));
+  });
+
   it("deux demandes de capture déjà admise : aucun envoi, un Slack et une note de transfert", async () => {
     const reply = "Pouvez-vous nous envoyer une capture du problème ?";
     const draft = smartGoodDecision({ outcome: "ask", reply, facts: [], memory: { question: reply }, coverage: [{ needId: "n1", status: "asked" }] });
-    const result = await turn(0, SHEET_TEXT, { ...SCRIPT, decide: { output: draft }, correct: { output: draft },
-      reverify: { output: SMART_CONFORME } }, { attachment: true });
+    const file = { id: "pj1", information: "Capture de l’erreur de synchronisation" };
+    const mail = SHEET_TEXT + " J’ai joint la capture de l’erreur.";
+    const verify = (payload: unknown) => {
+      const evidence = payload as { customer: { mail: string }; providedInformation?: typeof file[] };
+      const provided = evidence.customer.mail.includes("joint la capture") && evidence.providedInformation?.some(row => row.id === file.id && row.information === file.information);
+      return { output: provided ? { verdict: "non_conforme", problems: [{ code: "question_repeated", sentence: reply }] } : SMART_CONFORME };
+    };
+    const result = await turn(0, mail, { ...SCRIPT,
+      understand: { output: smartReading({ providedInformation: [file] }) },
+      decide: { output: draft }, correct: { output: draft }, verify, reverify: verify }, { attachment: true });
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
     expect(result.transport).toEqual([]);
     const recorded = await readSmartRefusals(result.mail.caseId);
-    expect(recorded.drafts.filter(row => row.control === "cerveau")).toEqual(expect.arrayContaining([
+    expect(recorded.drafts.filter(row => row.control === "contre_lecture")).toEqual(expect.arrayContaining([
       expect.objectContaining({ body: reply, pass: 1, next: "reecriture" }), expect.objectContaining({ body: reply, pass: 2, next: "equipe" })]));
     const received = await teamReceives(result.mail.caseId);
     expect(received.slack).toBe(1);
@@ -2376,8 +2413,9 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
   });
 
-  it.each(["acknowledge", "questionnaire", "minuterie", "reçu différé"] as const)("ancien stock %s : annule l’effet approuvé, puis traite un nouveau mail", async legacy => {
-    const result = await turn(1, THANKS, oldQuestion, { stored: true, historicalBody: legacy === "acknowledge" ? SMART_CLOSING_REPLY : DIAGNOSTIC });
+  it.each(["acknowledge", "questionnaire", "questionnaire sans trace", "questionnaire avec besoin", "minuterie", "reçu différé"] as const)("ancien stock %s : annule l’effet approuvé, puis traite un nouveau mail", async legacy => {
+    const inboundText = legacy === "questionnaire avec besoin" ? SHEET_TEXT : THANKS;
+    const result = await turn(1, inboundText, oldQuestion, { stored: true, historicalBody: legacy === "acknowledge" ? SMART_CLOSING_REPLY : DIAGNOSTIC });
     const [effect] = result.effects;
     expect(effect).toBeDefined();
     const [row] = await f.db.select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, result.mail.caseId), eq(savCaseEvents.kind, "observation_recorded"))).orderBy(desc(savCaseEvents.caseVersion)).limit(1);
@@ -2398,7 +2436,7 @@ describe("SAV-212 matrice des effets", () => {
     else {
       record.decision!.flags.firstContactQuestion = true;
       const trace = { v: 1, caseId: result.mail.caseId, inputKey: record.inputKey, call: 1, kind: "turn", needs: [], reasons: ["understand:no_need"] };
-      await f.db.insert(savSyncState).values({ key: smartTraceKey(trace), cursor: encryptSavPayload(trace) });
+      if (legacy !== "questionnaire sans trace" && legacy !== "questionnaire avec besoin") await f.db.insert(savSyncState).values({ key: smartTraceKey(trace), cursor: encryptSavPayload(trace) });
     }
     if (legacy === "minuterie") await projectReplyReceipt(effect!, result.settings);
     const token = randomUUID();
@@ -2420,6 +2458,21 @@ describe("SAV-212 matrice des effets", () => {
       expect(await fireCaseTimer({ timerId: timer!.id, now: due })).toMatchObject({ fired: false, timer: { state: "cancelled" } });
       expect(await produceAutoJ2(timer!, (await readCase(result.mail.caseId))!.version, result.plan.store)).toBe("reminder_origin_unproven");
       return;
+    }
+    if (legacy.startsWith("questionnaire")) {
+      await result.send();
+      expect(result.transport).toEqual([]);
+      const { deps, counts } = wiring({ env, text: inboundText, script: legacy === "questionnaire avec besoin" ? SCRIPT : courtesyScript(THANKS, "wait") });
+      await runCaseInvestigationRuntime(result.mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) });
+      expect(counts.brain).toContain("understand");
+      if (legacy === "questionnaire avec besoin") {
+        const passage = await passCaseInvestigationToReplyPlan(result.mail.caseId, result.plan);
+        expect(passage).toMatchObject({ status: "queued" });
+        if (passage.status !== "queued") throw Error("Réponse relue attendue");
+        await result.send("v2", [{ id: passage.executionId }]);
+        expect(result.transport).toEqual([SHEET_REPLY]);
+        return;
+      }
     }
     await result.send();
     expect(result.transport).toEqual([]);

@@ -1,9 +1,8 @@
-import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
 import { incompleteSmartReply } from "./smart/smart-reply-form";
 import { smartAdmission, type Admission } from "./smart/smart-send-fence";
 import { reviewedReplyBody, caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
 import { sealSmartReplyObligation, type SmartReplyObligation } from "./case-smart-transfer-store";
-import { smartAutonomyEnabled, mentionsTeamTransfer, SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 // SAV-10 (pole C): the DURABLE human validation of a prepared reply, and its idempotent hand-off to the executor's queue.
 //   submit  -> `proposed`   what the agent prepared, stored exactly as the person will read it (B produces the proposal, this stores it, it never sends it)
 //   decide  -> `approved` | `declined`   a person, authorized by an INJECTED port that refuses by default, for THIS payload, case version and recipient
@@ -204,7 +203,6 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
     }).returning({ id: savCaseReplyValidations.id });
     return { ok: true, id: created!.id, created: true, state: "proposed" };
   });
-  if (!result.ok && result.detail === "texte_incomplet") await storeFinalReplyRefusal(requested, result.detail, "reecriture");
   return result;
 }
 
@@ -281,7 +279,6 @@ export async function decideCaseReply(input: Readonly<{
         .where(and(eq(savCaseReplyValidations.id, validationId), eq(savCaseReplyValidations.state, "proposed")));
       return { ok: true, id: validationId, state: target, changed: true };
     });
-    if (!result.ok && result.detail === "texte_incomplet") await storeFinalReplyRefusal(proposal, result.detail, "reecriture");
     return result;
   } catch (error) {
     // Two approvals of two payloads of the same trigger: the partial unique index lets exactly one through.
@@ -373,8 +370,6 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
     if (await findCaseReplySituationTaker(tx, { caseId: row.caseId, replyKey: row.replyKey, triggerEventId: proposal.triggerEventId, scope: "queue" })) return refuse("situation_already_answered");
     const smartReply = await sealSmartReplyObligation(tx, proposal, deps.env(), row.authorizationBasis === CASE_REPLY_STUDIO_CORRECTION_BASIS);
     if (smartReply?.transfer && !smartAutonomyEnabled(deps.env())) return refuse("effects_off");
-    if (smartAutonomyEnabled(deps.env()) && (smartReply?.transfer ? !mentionsTeamTransfer(proposal.text) : proposal.text.includes(SMART_PARTIAL_TRANSFER_MENTION)))
-      return refuse("provenance_unproven", "smart_transfer_mention_unproven");
     if (proposal.ticketSource) {
       if (!savV2NewThreadEnabled(deps.env()) || note) return refuse("effects_off");
       const facts = await readCaseReplyFacts(tx, proposal, await deps.currentPolicyRevision(), { lockCase: false, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });

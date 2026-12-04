@@ -333,11 +333,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   // 1. Understand.
   // Smart images: the files go with the reading only when the turn's reservation covers it and the view and the instruction keep the text body
   // under the call's cap; else text only, with the reason.
+  const fileReadingPrompt = withFilesInstruction(withInventory(withUnreadParts(understandPrompt))) + (autonomy
+    ? "\nLis les pièces jointes avec le mail. Dans providedInformation, décris ce que chacune fournit pour la demande, sous la forme {id, information}. Juge sur le contenu, jamais sur le nom du fichier." : "");
   const understandBudget = filesFitBudget();
-  const understandFiles = understandBudget && smartWireBytes(withFilesInstruction(withInventory(withUnreadParts(understandPrompt))), { customer: readingCustomer, ...filesView, ...inventoryView(true), ...alreadySent, ...caseRequests }) <= ports.maxInputBytes;
+  const understandFiles = understandBudget && smartWireBytes(fileReadingPrompt, { customer: readingCustomer, ...filesView, ...inventoryView(true), ...alreadySent, ...caseRequests }) <= ports.maxInputBytes;
   if (files && !understandFiles) filesDropped.push(understandBudget ? "understand:input_budget" : "understand:turn_budget");
   const understood = understandFiles
-    ? await call("understand", withFilesInstruction(withInventory(withUnreadParts(understandPrompt))), { customer: readingCustomer, ...filesView, ...inventoryView(true), ...alreadySent, ...caseRequests }, 0, true)
+    ? await call("understand", fileReadingPrompt, { customer: readingCustomer, ...filesView, ...inventoryView(true), ...alreadySent, ...caseRequests }, 0, true)
     : await call("understand", withInventory(withUnreadParts(understandPrompt)), { customer: readingCustomer, ...inventoryView(false), ...alreadySent, ...caseRequests }, 0);
   if (understood.status === "failed") return understood.problem === "deadline" ? end("interrupted", ["understand:deadline"]) : end("failed", [`understand:${understood.problem}`]);
   const parsedReading = parseSmartOutput(autonomy ? smartAutonomyReadingSchema : smartReadingSchema, understood.output);
@@ -518,21 +520,17 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const review = async (current: SmartDecision, kind: "verify" | "reverify"): Promise<{ codes: SmartCheckCode[]; factProblems: SmartCheckResult["factProblems"]; verdict: SmartVerdict | null; failed: string | null }> => {
     const checked = smartServerChecks({ decision: current, reading: reading!, customerText, sources, academy, memory: memoryBefore, ...(filesSent() ? { files: files!.files } : {}), ...(autonomy ? { autonomy: true } : {}),
       ...(investigate ? { investigateFirst: true } : {}),
-      admittedScreenshot: Boolean(autonomy && filesSent() && files?.context.attachments.files.some(file =>
-        file.message === "latest" && file.part !== null && file.kind === "image" && !file.nameInstructionLike &&
-        /(?:^|[^a-z])(?:capture|screenshot|screen[ _-]?shot)(?:[^a-z]|$)/i.test(file.name))),
       ...(commercialIds.size ? { commercial: reading!.needs.filter(need => commercialIds.has(need.id)).map(need => ({ id: need.id, ask: need.ask })) } : {}) });
     const server = noRepeat ? smartWithRepeatCheck(checked, current, noRepeat.sentTexts) : checked;
     if (current.outcome === "handoff" && !current.reply?.trim()) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: null };
-    const requiredTransfer = autonomy && current.outcome !== "handoff" &&
-      (ports.requiredTeamParts?.length || current.coverage.some(row => row.status === "handed" && !commercialIds.has(row.needId)));
-    const transferInstruction = requiredTransfer
-      ? "\n\nVérifie la mention de transfert et que le texte ne répond à aucune des parts transmises (requiredTeamParts et coverage=handed)."
+    const transferInstruction = autonomy
+      ? "\nCompare le transfert annoncé par le texte à l’action prévue pour chaque besoin (outcome, coverage et requiredTeamParts). Signale promise si le texte annonce un transfert sans action correspondante, ou need_forgotten si un transfert prévu est absent du texte. Toute formulation claire convient. Cite la phrase en cause. Pour les réponses et questions, liste dans announcedTransfers les id des besoins dont le TEXTE annonce le transfert. Liste vide si aucun, unknown si la part est impossible à identifier."
       : "";
-    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + transferInstruction, {
+    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + transferInstruction + (autonomy && understandFiles ? "\nCompare le renseignement demandé au mail et aux observations providedInformation. Si le client a déjà donné cette information, signale question_repeated avec la phrase concernée. Une vue différente peut être nécessaire." : ""), {
       customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
       ...filesSummary(), ...inventoryView(false), ...caseRequests,
-      ...(requiredTransfer ? { requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
+      ...(autonomy && understandFiles ? { providedInformation: (reading!.providedInformation ?? []).filter(row => files!.files.some(file => file.id === row.id)) } : {}),
+      ...(autonomy ? { outcome: current.outcome, requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
       needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
       // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.
       reply: current.reply, facts: current.facts.map(fact => ({ type: fact.type, source: fact.cardId ?? fact.toolCallId ?? fact.sourceKind, excerpt: fact.excerpt,
@@ -541,6 +539,14 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     }, 0);
     if (read.status === "failed") return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
     const verdict = parseSmartOutput(smartVerdictSchemaFor({ ...promptSet, noRepeat: Boolean(noRepeat) }), read.output);
+    if (autonomy && verdict.ok && current.outcome !== "handoff" && verdict.value.verdict === "conforme") {
+      const expected = new Set(current.coverage.filter(row => row.status === "handed").map(row => row.needId));
+      const announced = verdict.value.announcedTransfers;
+      if (!announced || announced.some(id => !expected.has(id)) || [...expected].some(id => !announced.includes(id))) {
+        return { codes: [...server.codes], factProblems: server.factProblems, failed: null,
+          verdict: { verdict: "non_conforme", problems: [{ code: "promise", sentence: current.reply ?? "" }] } };
+      }
+    }
     return { codes: [...server.codes], factProblems: server.factProblems, verdict: verdict.ok ? verdict.value : null, failed: verdict.ok ? null : `${kind}:output_invalid` };
   };
   // A counter-read that lists a problem refuses the reply, whatever its verdict says ("conforme" with problems is a reservation, not an approval).

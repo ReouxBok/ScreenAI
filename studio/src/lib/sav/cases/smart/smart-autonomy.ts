@@ -3,9 +3,6 @@ import { caseAdmissionQualificationSchema, caseDedupeKey, SAV_CASE_SENSITIVE_FAM
 export const SMART_PARTIAL_TRANSFER = "smart_partial_transfer";
 export const SMART_UNSENT_TRANSFER = "smart_reply_cancelled";
 export const SMART_PARTIAL_TRANSFER_MENTION = "La partie restante de votre demande a été transmise à notre équipe.";
-export const mentionsTeamTransfer = (body: string) => body.includes(SMART_PARTIAL_TRANSFER_MENTION) ||
-  /(?:transmi(?:s|se)|transmet(?:tons)?|transfér(?:é|ée|ons)|confi(?:é|ée|ons))[^.!?\n]{0,80}(?:équipe|collègues)|(?:équipe|collègues)[^.!?\n]{0,48}(?:reprend|prend(?:ra)? en charge|s.occupera)/iu.test(body);
-
 
 export const smartAutonomyEnabled = (env: Readonly<Record<string, string | undefined>>) => env.SAV_V2_SMART_AUTONOMY === "on";
 
