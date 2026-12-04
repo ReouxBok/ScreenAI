@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, like } from "drizzle-orm";
+import { SAV_CASE_TEAM_PART_MENTION } from "./decision-contract";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
 import { fakeSlack } from "../../../../test/sav-handoff-fakes";
@@ -936,7 +937,7 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
     const u = understood(request.snapshot), cited = refOf(LOGIN);
     return { status: "ok", output: { caseVersion: request.snapshot.version, understanding: u,
       nextAction: { kind: "answer", requestIds: u.requests.map(row => row.id), steps: [{ text: "Suivre la fiche citée.", knowledge: cited }], expectedResult: "La connexion fonctionne." },
-      reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche.`, citations: [cited], impossibilityClaims: [], accountAdvice: "none" } } };
+      reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche. ${SAV_CASE_TEAM_PART_MENTION}`, citations: [cited], impossibilityClaims: [], accountAdvice: "none" } } };
   };
 
   it("counter-review n°2: mail 1 answered with its partial notice queued, then mail 2 reaches the bound: mail 1's partial notice leaves as is, ONE whole-mail notice for mail 2", async () => {
@@ -985,7 +986,7 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
     expect(c.body.openRequests.map(row => row.status)).toEqual(["open", "handed_off"]);
     crmReading = () => goodCrm(ticketId); kb.cards = [LOGIN];
     // The agent answers its part; the hook queues the partial "team part" notice.
-    expect(await investigate(c.caseId, [answer], { keepAdmission: true })).toMatchObject({ status: "recorded", outcome: "accepted" });
+    expect(await investigate(c.caseId, [answerAll], { keepAdmission: true })).toMatchObject({ status: "recorded", outcome: "accepted" });
     const queued = (await noticeRows()).filter(row => row.caseId === c.caseId);
     expect(queued).toHaveLength(1);
     // The team part could not be noticed until the bound: the whole mail goes to the team.

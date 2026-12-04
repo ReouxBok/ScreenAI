@@ -174,13 +174,18 @@ describe("correction 2: a draft refused twice for quality becomes a safe questio
 
   it("la question imposée par le modèle redemande une capture admise et reste absente de la proposition", async () => {
     const draft = ask("Pouvez-vous nous envoyer une capture du problème ?");
-    const script = { understand: { output: READING }, decide: { output: draft }, correct: { output: draft },
-      verify: { output: SMART_CONFORME }, reverify: { output: SMART_CONFORME } };
+    const file = { id: "pj1", information: "Capture de l’erreur de connexion" };
+    const review = (payload: unknown) => ({
+      output: (payload as { providedInformation?: typeof file[] }).providedInformation?.some(row => row.information === file.information)
+        ? { verdict: "non_conforme", problems: [{ code: "question_repeated", sentence: draft.reply }] } : SMART_CONFORME,
+    });
+    const script: SmartScript = { understand: { output: { ...READING, providedInformation: [file] } },
+      decide: { output: draft }, correct: { output: draft }, verify: review, reverify: review };
     const repeated = await run(ON, script, firstRequest([CAPTURE]));
     expect(repeated.output?.nextAction.kind).toBe("handoff");
     expect(repeated.output?.reply).toBeUndefined();
     expect(repeated.brain.calls.filter(call => call.kind === "correct")).toHaveLength(1);
-    const missing = await run(ON, script, firstRequest([SIGNATURE_GIF]));
+    const missing = await run(ON, { ...script, understand: { output: READING } }, firstRequest([SIGNATURE_GIF]));
     expect(missing.output?.reply?.text).toBe(draft.reply);
   });
 

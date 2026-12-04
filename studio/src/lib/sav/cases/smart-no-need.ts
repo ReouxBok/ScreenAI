@@ -6,7 +6,7 @@ import type { CaseEffectPayload } from "./case-reply-store";
 import { SAV_CASE_INVESTIGATION_RECORD_KIND, type CaseInvestigationStoredRecord } from "./investigation-record";
 
 /** A persisted reading belongs to one mail. A later request in the same case starts a separate decision. */
-export async function smartReadingForTrigger(db: Pick<CaseTx, "select">, caseId: string, trigger: string): Promise<"no_need" | "reread" | null> {
+export async function smartReadingForTrigger(db: Pick<CaseTx, "select">, caseId: string, trigger: string): Promise<"no_need" | "legacy_questionnaire" | null> {
   if (trigger.startsWith("timer:")) {
     if (!/^timer:[a-f0-9-]{36}$/i.test(trigger)) return null;
     const [parent] = await db.select({ ciphertext: savCaseEffectExecutions.payloadCiphertext }).from(savCaseTimers)
@@ -31,7 +31,7 @@ export async function smartReadingForTrigger(db: Pick<CaseTx, "select">, caseId:
     if (decision?.validation.outcome !== "accepted") continue;
     const proposal = decision.validation.decision;
     if (proposal.smartWait || proposal.smartClosure || proposal.smartAutonomy?.noNeed) return "no_need";
-    return decision.flags?.firstContactQuestion ? "reread" : null;
+    return decision.flags?.firstContactQuestion ? "legacy_questionnaire" : null;
   }
   return null;
 }

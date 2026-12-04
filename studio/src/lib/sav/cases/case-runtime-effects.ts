@@ -297,7 +297,7 @@ export async function runCaseEffectsPass(deps: CaseRuntimeDeps): Promise<CaseRun
     if (Date.now() >= deps.deadlineMs) break; // no NEW send is started past the budget; a marker already written is only verified by the next pass
     // Before the claim (which decrypts the sealed payload): the ticket's current owner, from minimal identifiers. A refusal skips this execution; a person owning the ticket ends it.
     const owner = await ownerBeforeClaim(executionId, deps.readTicketOwner);
-    if (!owner.ok) { supervised.push({ executionId, state: owner.ended ? "refused" : "skipped", reason: owner.ended ? "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN" : `SAV_CASE_EFFECT_HOLD_${owner.code.toUpperCase()}` }); continue; }
+    if (!owner.ok) { supervised.push({ executionId, state: owner.ended ? "refused" : "skipped", reason: owner.ended ? (owner.code === "legacy_reply" ? "SAV_CASE_EFFECT_CANCELLED_LEGACY_REPLY" : "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN") : `SAV_CASE_EFFECT_HOLD_${owner.code.toUpperCase()}` }); continue; }
     const options: ExecutionOptions = { config, ...context, env: deps.env, adapters: deps.adapters, signal: AbortSignal.timeout(Math.max(1, deps.deadlineMs - Date.now())) };
     await executeIntakePass(executionId, options, {}, createCaseEffectDriver(deps));
     const [row] = await db.select({ state: savCaseEffectExecutions.state, reason: savCaseEffectExecutions.reason }).from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, executionId));

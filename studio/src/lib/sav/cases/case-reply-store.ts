@@ -1,3 +1,4 @@
+import { handoffLegacyDraft } from "./legacy-reply-handoff";
 import { incompleteSmartReply } from "./smart/smart-reply-form";
 import { smartAdmission, type Admission } from "./smart/smart-send-fence";
 import { reviewedReplyBody, caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
@@ -199,7 +200,7 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
     await tx.update(savCaseReplyValidations).set({ state: "superseded", decidedAt: new Date() })
       .where(and(eq(savCaseReplyValidations.caseId, proposal.caseId), eq(savCaseReplyValidations.state, "proposed")));
     const [created] = await tx.insert(savCaseReplyValidations).values({
-      caseId: proposal.caseId, replyKey, payloadHash, caseVersion: proposal.caseVersion, recipient: lower(proposal.recipient), proposalCiphertext: encryptSavPayload(proposal),
+      caseId: proposal.caseId, replyKey, payloadHash, caseVersion: proposal.caseVersion, recipient: lower(proposal.recipient), proposalCiphertext: encryptSavPayload({ ...proposal, controlVersion: 1 }),
     }).returning({ id: savCaseReplyValidations.id });
     return { ok: true, id: created!.id, created: true, state: "proposed" };
   });
@@ -337,10 +338,15 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
   if (!isSupervised(deps)) return refuse("effects_off");
   if (note && (!/^[A-Za-z0-9._@<>=+:-]{1,200}$/.test(note.interactionId) || !note.text.trim() || !Number.isFinite(Date.parse(note.at)))) return refuse("note_invalid");
   // The CRM owner NOW, before an execution exists (outside the transaction; the case of a validation never changes, so it is read unlocked and minimal, nothing decrypted).
-  const [named] = await requireDb().select({ caseId: savCaseReplyValidations.caseId }).from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId));
-  if (!named) return refuse("unknown");
-  const owner = await judgeCurrentTicketOwner(deps.readTicketOwner, await readCaseTicketId(named.caseId));
+  const [approval] = await requireDb().select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId));
+  if (!approval) return refuse("unknown");
+  const owner = await judgeCurrentTicketOwner(deps.readTicketOwner, await readCaseTicketId(approval.caseId));
   if (!owner.ok) return refuse(owner.code);
+  if (approval.state === "approved" && !approval.executionId) {
+    const proposal = proposalOf(approval);
+    if (!proposal.controlVersion && await handoffLegacyDraft(approval.caseId, proposal.triggerEventId, approval.caseVersion, owner.ok))
+      return refuse("legacy_reply_handed_off");
+  }
   // Pilot: the provenance is judged again, outside the transaction: an approved reply whose scope or source changed since is not queued.
   if (deps.pilotProvenance) {
     const [stored] = await requireDb().select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId));

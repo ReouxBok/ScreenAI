@@ -196,6 +196,7 @@ export const caseInvestigationAnalysisAllowed = (level: string) => level === "ru
 const analysisAllowed = caseInvestigationAnalysisAllowed;
 
 export type CaseInvestigationPorts = {
+  handOffLegacyDraft?(snapshot: CaseSnapshot, events: readonly CaseEvent[], inputKey: string): Promise<boolean>;
   refused?: (draft: SmartRefusal) => Promise<void>;
   /** Knowledge scope used for validity, as for intake retrieval. */
   scope: { locale: string; audience: string };
@@ -320,7 +321,7 @@ export type CaseInvestigationOwnerStop = { reason: "ticket_owner_human" | "ticke
 export type CaseInvestigationSkipReason = CaseInvestigationGateReason | "no_customer_input" | CaseInvestigationOwnerStop["reason"] | "pilot_family_not_access" | "access_scope_missing"
   /** Treatment blocks (11/11): the case's block (other than Access) has no valid scope for the policy in force, or one of another family. */
   | "block_scope_missing"
-  | "admission_not_current_input";
+  | "admission_not_current_input" | "legacy_reply_handed_off";
 
 /** Fail closed: only a read that answers the V2 owner lets the run go on. */
 export async function ticketOwnerStop(ports: Pick<CaseInvestigationPorts, "readTicketOwner">, snapshot: CaseSnapshot): Promise<CaseInvestigationOwnerStop | null> {
@@ -465,6 +466,8 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     }
   }
 
+  if (smartCase && !actionsPaused && await ports.handOffLegacyDraft?.(snapshot, events, inputKey))
+    return { status: "skipped", caseId, caseVersion, reason: "legacy_reply_handed_off", modelCalls: 0 };
   const lease = await ports.claim(caseId, caseVersion);
   if ("refused" in lease) {
     if (lease.refused === "paused") return { status: "paused", caseId, modelCalls: 0 };
@@ -480,6 +483,10 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const prior = await ports.progress.load(caseId, inputKey);
     let modelCalls = prior?.modelCalls ?? 0;
     const attempts = [...(prior?.attempts ?? [])];
+    if (smartCase && !actionsPaused && prior?.recordedOn === null && prior.waiting?.reason === "technical_exhausted") {
+      await ports.progress.save(caseId, inputKey, prior);
+      return { status: "technical_exhausted", caseId, caseVersion, modelCalls };
+    }
     if (prior?.waiting?.reason === "usage_uncertain") return { status: "usage_uncertain", caseId, caseVersion, modelCalls };
     // A wait keeps the time it started, so a case retried every hour still shows how long it has been stuck.
     const wait = (reason: CaseInvestigationWaitReason, extra: Pick<CaseInvestigationWait, "problem" | "embeddingCalls" | "diagnostic" | "temporaryIncidentProblem"> = {}): CaseInvestigationWait =>
@@ -756,14 +763,6 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     // A rejected validated proposal, including one read on wake, consumes the same allowance as the brain's rewrite.
     const rejectionsUsed = () => attempts.filter(attempt => attempt.result === "validated" && attempt.outcome === "needs_review").length;
     const brainRewrote = () => (proposal?.output as CaseDecisionProposal | null)?.smartAutonomy?.rewritten === true;
-    const previousDraft = proposal?.output as CaseDecisionProposal | undefined;
-    const damagedDraft = prior?.last?.outcome === "accepted" && validation?.outcome === "needs_review"
-      && validation.rejections.some(row => row.detail === "texte_incomplet") ? previousDraft?.reply?.text : undefined;
-    const archiveDamaged = async (next: "reecriture" | "equipe") => {
-      if (damagedDraft && ports.refused) await ports.refused({ caseId, inputKey, call: prior!.modelCalls, pass: 1,
-        body: damagedDraft, control: "derniere_porte", problems: [{ code: "texte_incomplet", sentence: damagedDraft }],
-        sources: knowledge.map(card => ({ cardId: card.id, version: card.contentVersionId })), next });
-    };
     // A correctable refusal gets a bounded correction call with its exact codes; a case-level stop gets none.
     while (modelCalls < SAV_CASE_INVESTIGATION_MAX_CALLS && validation?.outcome !== "accepted" &&
       (validation === undefined || refusal()?.correctable || decisionContext.smartAutonomy && refusal()?.kind !== "technical") &&
@@ -773,7 +772,6 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       const sent = await dispatch("decision", feedback, []);
       if ("stop" in sent) return sent.stop;
       if ("lastCallFailed" in sent) break;
-      if (damagedDraft && modelCalls === prior!.modelCalls + 1) await archiveDamaged("reecriture");
       proposal = { output: sent.output, proposedOn: caseVersion, ...(incidentFingerprint ? { temporaryIncidentFingerprint: incidentFingerprint } : {}) };
       validation = validate(proposal);
       closure = null;
@@ -835,7 +833,6 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       (decisionContext.smartAutonomy && refused && refused.kind !== "stale" && (brainRewrote() || rejectionsUsed() >= 2 || modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS)
         ? { reason: SAV_CASE_REFUSAL_HANDOFF_REASON, refusals: rejectionsUsed() + Number(brainRewrote()),
           codes: [...refused.codes] } : undefined);
-    if (refusalHandoff && modelCalls === prior?.modelCalls) await archiveDamaged("equipe");
     await ports.record({
       caseId, caseVersion, inputKey, leaseToken: lease.token, mode: "observe", validation: decided, refusal: refused, closure,
       flags: { sensitiveFoundByModel, learningExcluded: sensitiveFoundByModel, sameRefusalRepeated }, attempts, modelCalls,

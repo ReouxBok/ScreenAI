@@ -43,6 +43,7 @@ import { smartAdmission, smartSendProblem } from "./smart/smart-send-fence";
 import { smartSwitchProblem } from "./smart-support-scope";
 import { caseReplyEditableBody } from "./case-reply-outbound";
 import { caseReplyStoredTextProblem, caseReplyTextProblemForBasis } from "./case-reply-mode";
+import { handoffLegacyExecution } from "./legacy-reply-handoff";
 import { judgeCurrentTicketOwner, readCaseTicketId, type CaseOwnerRefusal, type CaseTicketOwnerPort } from "./case-ticket-owner";
 import { findCaseReplySituationTakerForExecution } from "./case-reply-situation";
 import { savCaseReplyValidations } from "./case-reply-validation-table";
@@ -227,7 +228,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     if (phase === "reply" && smartReplySensitiveTransfer(payload.smartReply)) return fault("CANCELLED_SENSITIVE_REQUEST");
     if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
     const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
-    if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "reread") return fault("HOLD_READING_REQUIRED");
+    if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "legacy_questionnaire") return fault("CANCELLED_LEGACY_REPLY");
     if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "no_need") return fault("CANCELLED_NO_NEED");
     if (phase === "reply" && smartAdmission(facts.admissionRecord as Parameters<typeof smartAdmission>[0])) {
       const problem = await smartReplyOrOriginProblem(tx, payload);
@@ -387,7 +388,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
       const [stored] = await requireDb().select({ basis: savCaseReplyValidations.authorizationBasis }).from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, payload.validationId));
       if (await deps.pilotProvenance(payload.proposal, { basis: stored?.basis ?? null })) {
         const reading = await smartReadingForTrigger(requireDb(), payload.proposal.caseId, payload.proposal.triggerEventId);
-        if (reading === "reread") return refuseNewWork(lease, "HOLD_READING_REQUIRED");
+        if (reading === "legacy_questionnaire") return refuseNewWork(lease, "CANCELLED_LEGACY_REPLY");
         if (reading === "no_need")
           return refuseNewWork(lease, "CANCELLED_NO_NEED");
         const problem = await smartReplyOrOriginProblem(requireDb(), payload);
@@ -571,9 +572,13 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
  * nothing else is read. A person owning the ticket ends an execution that has no claim holder and nothing in flight for good (`CANCELLED_OWNER_HUMAN`, a conditional write that
  * leaves a claimed or running execution alone); every other refusal only skips it for now. Nothing here sends, resets or releases anything.
  */
-export async function ownerBeforeClaim(executionId: string, port: CaseTicketOwnerPort | null | undefined): Promise<Readonly<{ ok: true }> | Readonly<{ ok: false; code: CaseOwnerRefusal; ended: boolean }>> {
+export async function ownerBeforeClaim(executionId: string, port: CaseTicketOwnerPort | null | undefined): Promise<Readonly<{ ok: true }> | Readonly<{ ok: false; code: CaseOwnerRefusal | "legacy_reply"; ended: boolean }>> {
   const [execution] = await requireDb().select({ caseId: savCaseEffectExecutions.caseId }).from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, executionId));
   const verdict = execution ? await judgeCurrentTicketOwner(port, await readCaseTicketId(execution.caseId)) : { ok: false as const, code: "owner_ticket_invalid" as const };
+  if (verdict.ok || verdict.code === "owner_human") {
+    const disposition = await handoffLegacyExecution(executionId, verdict.ok);
+    if (disposition) return { ok: false, code: disposition === "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN" ? "owner_human" : "legacy_reply", ended: true };
+  }
   if (verdict.ok) return verdict;
   if (verdict.code !== "owner_human") return { ...verdict, ended: false };
   const ended = await requireDb().transaction(async tx => {

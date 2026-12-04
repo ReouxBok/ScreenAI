@@ -1990,7 +1990,7 @@ describe.each(prodVariants)("SAV-185 au profil de production ($label)", ({ env, 
  * Slack notice), three times each: the Slack posts, the note writes (creations and associations together), and what reached the customer.
  * `grant`: the policy grants `append_case_note` (default) or not; `crmOwner`: the ticket owner the stage reads.
  */
-async function teamReceives(caseId: string, over: Readonly<{ grant?: boolean; crmOwner?: "v2" | "human" }> = {}) {
+async function teamReceives(caseId: string, over: Readonly<{ grant?: boolean; crmOwner?: "v2" | "human"; verifyLegacyStage?: boolean }> = {}) {
   const { effectPolicy, executionPolicy, env } = await handoffPolicy(over.grant === false ? [] : ["append_case_note"]);
   const settings = { ...env, SAV_HANDOFF_NOTICE: "on", SAV_V2_REPLY_NOTE: "on" };
   const notice = { caseId, policy: effectPolicy, env: () => settings };
@@ -2000,7 +2000,19 @@ async function teamReceives(caseId: string, over: Readonly<{ grant?: boolean; cr
   const confirm = async (_intent: EffectIntent, ack: EffectAck | null) => ({ confirmed: true, attributed: true, ack: ack ?? undefined });
   const slack = { dispatch: async (intent: EffectIntent) => { posts.push(intent); return { id: intent.key, channel: "C00000000" }; }, verify: confirm };
   const hubspot = { dispatch: async (intent: EffectIntent) => { writes.push(intent); return { id: "5550001" }; }, verify: confirm };
-  const ticketStage = { dispatch: async (intent: EffectIntent) => ({ id: intent.ticketId! }), verify: confirm };
+  const properties = { hs_pipeline: "0", hs_pipeline_stage: "2", hubspot_owner_id: over.crmOwner === "human" ? "55555" : V2_OWNER };
+  const patches: unknown[] = [];
+  const ticketStage = over.verifyLegacyStage ? createCaseTicketStageAdapters({
+    env: () => ({ ...settings, HUBSPOT_ACCESS_TOKEN: "synthetic" }),
+    network: async (_url, init) => {
+      if (init?.method === "PATCH") {
+        const update = JSON.parse(String(init.body)).properties;
+        patches.push(update);
+        Object.assign(properties, update);
+      }
+      return Response.json({ id: (await readCase(caseId))!.ticketId, properties });
+    },
+  }) : { dispatch: async (intent: EffectIntent) => ({ id: intent.ticketId! }), verify: confirm };
   const context = { policy: executionPolicy, runtime: {} as never };
   for (let pass = 0; pass < 3; pass++) {
     await runHandoffNoticePass({ env: () => settings, network: fetch, deadlineMs: Date.now() + 60_000, limit: 5, context,
@@ -2017,14 +2029,16 @@ async function teamReceives(caseId: string, over: Readonly<{ grant?: boolean; cr
   // The passes also take other cases' due notices: only this case's posts and notes are counted.
   const mine = (intent: EffectIntent) => intent.key.includes(caseId.toLowerCase());
   const own = writes.filter(mine);
-  return { snapshot, stage, notices, slack: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).length,
+  return { snapshot, stage, notices, properties, patches, slack: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).length,
     slackTexts: posts.filter(intent => intent.kind === "handoff_notify" && mine(intent)).map(intent => intent.text ?? ""),
     notes: own.map(intent => intent.kind), noteTexts: own.flatMap(intent => intent.kind === "note_create" ? [intent.text] : []), replies, outbound };
 }
 
 describe("SAV-212 matrice des effets", () => {
   const env = { ...AUTONOMY_ENV, SAV_V2_SMART_INVESTIGATE_FIRST: "on", SAV_V2_CLOSING_HANDOFF_REPLY: "on" };
-  beforeEach(() => {
+  beforeEach(async () => {
+    // Each matrix scenario drives global work queues on its own synthetic cases.
+    await f.client.exec("TRUNCATE sav.cases CASCADE");
     vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on");
     vi.stubEnv("SAV_V2_SMART_CLOSE", "on");
   });
@@ -2055,7 +2069,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(rows.flat().filter(cell => cell !== null)).toHaveLength(55);
   });
 
-  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; beforePassage?: boolean; validator?: "quality" | "safety" } = {}) {
+  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; currentApproval?: boolean; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; beforePassage?: boolean; validator?: "quality" | "safety" } = {}) {
     const mail = await smartMail({ text: situation === 1 || options.previousUnreadable ? SHEET_TEXT : text, verifiedBody: true });
     if (options.previousUnreadable) {
       await f.db.update(savMessages).set({ bodyCiphertext: "illisible-fictif" }).where(eq(savMessages.threadId, mail.threadId));
@@ -2111,7 +2125,7 @@ describe("SAV-212 matrice des effets", () => {
       const [message] = await f.db.select().from(savMessages).where(and(eq(savMessages.threadId, mail.threadId), eq(savMessages.gmailMessageId, inbound.sourceRef.id)));
       const triggerEventId = `inbound:${inbound.sourceRef.id}`;
       const closing = options.historicalBody === SMART_CLOSING_REPLY;
-      const proposal: CaseReplyProposal = { caseId: mail.caseId, caseVersion: current.version, inboundMessageId: message!.id,
+      const proposal: CaseReplyProposal = { ...(options.currentApproval ? { controlVersion: 1 as const } : {}), caseId: mail.caseId, caseVersion: current.version, inboundMessageId: message!.id,
         purpose: closing ? "closing" : "question", triggerEventId, recipient: SENDER, subject: message!.subject ?? "",
         text: prepareCaseReplyText(options.historicalBody, "fr", "automated", closing ? "closing" : "question", { layout: false }),
         ...(closing ? {} : { question: { id: `in:${inbound.id}:q1`, text: DIAGNOSTIC, factKeys: [] } }) };
@@ -2198,7 +2212,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.transport).not.toContain(reply);
   });
 
-  it("reprend une décision historique incomplète avant approbation", async () => {
+  it.each(["incomplète", "questionnaire", "technical_exhausted"] as const)("ancien stock sans approbation %s : transmet sans appel au modèle", async legacy => {
     const result = await turn(0, SHEET_TEXT, oldQuestion, { stored: true, beforePassage: true });
     const [row] = await f.db.select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, result.mail.caseId),
       eq(savCaseEvents.kind, "observation_recorded"))).orderBy(desc(savCaseEvents.caseVersion)).limit(1);
@@ -2206,16 +2220,24 @@ describe("SAV-212 matrice des effets", () => {
     const valid = detail.record.decision!.validation;
     if (valid.outcome !== "accepted" || !valid.decision.reply) throw Error("Décision de fixture manquante");
     delete valid.decision.smartAutonomy!.reviewedTextHash;
-    valid.decision.reply.text = "1. 2. 3.";
+    if (legacy === "incomplète") valid.decision.reply.text = "1. 2. 3.";
+    if (legacy === "questionnaire") detail.record.decision!.flags.firstContactQuestion = true;
+    if (legacy === "technical_exhausted") {
+      detail.record.progress.waiting = { reason: legacy, since: new Date().toISOString(), caseVersion: row!.caseVersion };
+      detail.record.progress.recordedOn = null;
+      detail.record.decision = null;
+    }
     const id = randomUUID();
     await appendCaseEvent({ caseId: result.mail.caseId, kind: "observation_recorded", dedupeKey: "observation:" + id,
       sourceRef: { type: "studio_command", id }, detail });
     const { deps, counts } = wiring({ env, text: SHEET_TEXT, script: oldQuestion });
     const investigation = await runCaseInvestigationRuntime(result.mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) });
-    expect(investigation).toMatchObject({ status: "recorded", outcome: "accepted" });
-    expect(counts.brain.filter(kind => kind === "decide")).toHaveLength(1);
-    expect(await passCaseInvestigationToReplyPlan(result.mail.caseId, result.plan)).toMatchObject({ status: "queued" });
-    expect((await readSmartRefusals(result.mail.caseId)).drafts).toContainEqual(expect.objectContaining({ next: "reecriture", body: "1. 2. 3." }));
+    expect(investigation).toMatchObject(legacy === "technical_exhausted" ? { status: legacy } : { status: "skipped", reason: "legacy_reply_handed_off" });
+    expect(counts.brain).toEqual([]);
+    const received = await teamReceives(result.mail.caseId);
+    expect(received.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    expect(received.noteTexts.join(" ")).toContain(legacy === "technical_exhausted" ? legacy : "ancienne version");
+    expect(result.transport).toEqual([]);
   });
 
   it("deux demandes de capture déjà admise : aucun envoi, un Slack et une note de transfert", async () => {
@@ -2413,8 +2435,8 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
   });
 
-  it.each(["acknowledge", "questionnaire", "questionnaire sans trace", "questionnaire avec besoin", "minuterie", "reçu différé"] as const)("ancien stock %s : annule l’effet approuvé, puis traite un nouveau mail", async legacy => {
-    const inboundText = legacy === "questionnaire avec besoin" ? SHEET_TEXT : THANKS;
+  it.each(["acknowledge", "questionnaire", "questionnaire sans trace", "questionnaire avec besoin", "technical_exhausted", "trigger_already_approved", "minuterie", "reçu différé"] as const)("ancien stock %s : remet l’approbation non envoyée à l’équipe ou conserve son reçu", async legacy => {
+    const inboundText = legacy === "questionnaire avec besoin" || legacy === "trigger_already_approved" ? SHEET_TEXT : THANKS;
     const result = await turn(1, inboundText, oldQuestion, { stored: true, historicalBody: legacy === "acknowledge" ? SMART_CLOSING_REPLY : DIAGNOSTIC });
     const [effect] = result.effects;
     expect(effect).toBeDefined();
@@ -2438,6 +2460,18 @@ describe("SAV-212 matrice des effets", () => {
       const trace = { v: 1, caseId: result.mail.caseId, inputKey: record.inputKey, call: 1, kind: "turn", needs: [], reasons: ["understand:no_need"] };
       if (legacy !== "questionnaire sans trace" && legacy !== "questionnaire avec besoin") await f.db.insert(savSyncState).values({ key: smartTraceKey(trace), cursor: encryptSavPayload(trace) });
     }
+    if (legacy === "technical_exhausted") {
+      record.progress.waiting = { reason: legacy, since: new Date().toISOString(), caseVersion: row!.caseVersion };
+      record.progress.recordedOn = null;
+      record.decision = null;
+    }
+    if (legacy === "trigger_already_approved") {
+      const { proposal } = decryptSavPayload<CaseEffectPayload>(effect!.payloadCiphertext);
+      const { submitCaseReplyProposal } = await import("./case-reply-store");
+      expect(await submitCaseReplyProposal({ ...proposal,
+        text: prepareCaseReplyText("Quel code apparaît sur la feuille ?", "fr", "automated", proposal.purpose) }, result.plan.store))
+        .toMatchObject({ ok: false, code: legacy });
+    }
     if (legacy === "minuterie") await projectReplyReceipt(effect!, result.settings);
     const token = randomUUID();
     await appendCaseEvent({ caseId: result.mail.caseId, kind: "observation_recorded", dedupeKey: `observation:${token}`,
@@ -2459,36 +2493,31 @@ describe("SAV-212 matrice des effets", () => {
       expect(await produceAutoJ2(timer!, (await readCase(result.mail.caseId))!.version, result.plan.store)).toBe("reminder_origin_unproven");
       return;
     }
-    if (legacy.startsWith("questionnaire")) {
-      await result.send();
-      expect(result.transport).toEqual([]);
-      const { deps, counts } = wiring({ env, text: inboundText, script: legacy === "questionnaire avec besoin" ? SCRIPT : courtesyScript(THANKS, "wait") });
-      await runCaseInvestigationRuntime(result.mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) });
-      expect(counts.brain).toContain("understand");
-      if (legacy === "questionnaire avec besoin") {
-        const passage = await passCaseInvestigationToReplyPlan(result.mail.caseId, result.plan);
-        expect(passage).toMatchObject({ status: "queued" });
-        if (passage.status !== "queued") throw Error("Réponse relue attendue");
-        await result.send("v2", [{ id: passage.executionId }]);
-        expect(result.transport).toEqual([SHEET_REPLY]);
-        return;
-      }
-    }
+    await result.send();
     await result.send();
     expect(result.transport).toEqual([]);
-    const [cancelled] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, effect!.id));
-    expect(cancelled).toMatchObject({ state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_NO_NEED" });
+    const received = await teamReceives(result.mail.caseId, { verifyLegacyStage: true });
+    expect(received.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    expect(received.noteTexts).toEqual(["Réponse préparée par l’ancienne version, jamais envoyée : à reprendre."]);
+    expect(received.patches).toHaveLength(1);
+    expect(received.properties).toMatchObject({ hs_pipeline_stage: "1", hubspot_owner_id: "" });
     expect(await listCaseTimers(result.mail.caseId)).toHaveLength(0);
-    if (legacy === "acknowledge") {
-      const closed = await applyProvenResolution({ caseId: result.mail.caseId, policy: result.plan.policy!, ...result.plan.store });
-      expect(closed).toMatchObject({ ok: true, stage: { ok: true } });
-      await expectCourtesyTicketOpen(result.mail, true);
-      return;
-    }
-    await ingestGmailReturn(result.mail, SHEET_TEXT);
-    const { deps } = wiring({ env, text: SHEET_TEXT, script: SCRIPT });
-    expect(await runCaseInvestigationRuntime(result.mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) })).toMatchObject({ outcome: "accepted" });
-    expect(await passCaseInvestigationToReplyPlan(result.mail.caseId, result.plan)).toMatchObject({ status: "queued" });
+  });
+
+  it.each(["journal", "HubSpot"] as const)("ancien stock repris dans %s : conserve le ticket sans effet", async source => {
+    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, historicalBody: DIAGNOSTIC });
+    const current = (await readCase(result.mail.caseId))!;
+    if (source === "journal") await transitionCaseOwner({ caseId: current.caseId, expectedVersion: current.version, actor: { type: "human", staffUserId },
+      transition: "human_takeover", reason: "crm_owner_changed", commandKey: "fixture-human" });
+    const before = await readCase(current.caseId);
+    const crmOwner = source === "journal" ? "v2" : "human";
+    await result.send(crmOwner);
+    const received = await teamReceives(current.caseId, { crmOwner, verifyLegacyStage: true });
+    expect(received.snapshot).toEqual(before);
+    expect(received.patches).toEqual([]);
+    expect(result.transport).toEqual([]);
+    expect(received.notes).toEqual([]);
+    expect(received.properties).toEqual({ hs_pipeline: "0", hs_pipeline_stage: "2", hubspot_owner_id: source === "journal" ? V2_OWNER : "55555" });
   });
 
   it("le profil de reprise écarte le premier envoi des tickets app sans fil", () => {
@@ -2524,7 +2553,7 @@ describe("SAV-212 matrice des effets", () => {
     vi.setSystemTime(new Date(timer!.dueAt));
     expect(await fireCaseTimer({ timerId: timer!.id })).toMatchObject({ fired: true });
     const grant = await handoffPolicy();
-    const reminder = await result.storeHistoricalEffect({ ...origin, caseVersion: (await readCase(result.mail.caseId))!.version,
+    const reminder = await result.storeHistoricalEffect({ ...origin, ...(reason === "texte_incomplet" ? { controlVersion: 1 as const } : {}), caseVersion: (await readCase(result.mail.caseId))!.version,
       purpose: "reminder", question: undefined, triggerEventId: `timer:${timer!.id}`,
       text: prepareCaseReplyText("Avez-vous pu lire notre réponse ?", "fr", "automated", "reminder") }, undefined, grant);
     if (reason === "no_need") {
@@ -2538,11 +2567,13 @@ describe("SAV-212 matrice des effets", () => {
       await appendCaseEvent({ caseId: result.mail.caseId, kind: "observation_recorded", dedupeKey: `observation:${token}`,
         sourceRef: { type: "studio_command", id: token }, detail: stored.detail });
     }
+    if (reason === "no_need") await f.db.update(savCaseEffectExecutions)
+      .set({ state: "waiting", reason: "SAV_CASE_EFFECT_HOLD_READING_REQUIRED" }).where(eq(savCaseEffectExecutions.id, reminder));
     await result.send("v2", [{ id: reminder }], grant);
     expect(result.transport).toEqual([]);
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, reminder));
-    expect(after).toMatchObject({ state: "refused", reason: `SAV_CASE_EFFECT_CANCELLED_${reason.toUpperCase()}` });
-    if (reason === "no_need") expect(await readCase(result.mail.caseId)).toMatchObject({ owner: "agent" });
+    expect(after).toMatchObject({ state: "refused", reason: reason === "no_need" ? "SAV_CASE_EFFECT_CANCELLED_LEGACY_REPLY" : "SAV_CASE_EFFECT_CANCELLED_TEXTE_INCOMPLET" });
+    if (reason === "no_need") expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("Relance J+2 préparée par l’ancienne version");
     else {
       expect(await readCase(result.mail.caseId)).toMatchObject({ phase: "handoff_pending", body: { handoff: { smartTransfer: { note: expect.stringContaining("texte_incomplet") } } } });
       expect((await readSmartRefusals(result.mail.caseId)).drafts).toEqual(expect.arrayContaining([
@@ -2552,7 +2583,7 @@ describe("SAV-212 matrice des effets", () => {
   });
 
   it("arrête un corps changé depuis la contre-lecture malgré son approbation valide", async () => {
-    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, historicalBody: DIAGNOSTIC, reviewedTextHash: "0".repeat(64) });
+    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, currentApproval: true, historicalBody: DIAGNOSTIC, reviewedTextHash: "0".repeat(64) });
     await result.send();
     expect(result.transport).toEqual([]);
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, result.effects[0]!.id));
@@ -2560,8 +2591,8 @@ describe("SAV-212 matrice des effets", () => {
     expect(await readCase(result.mail.caseId)).toMatchObject({ phase: "handoff_pending" });
   });
 
-  it("K-D — incompleteStep, ancien effet déjà approuvé avec une empreinte valide", async () => {
-    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, historicalBody: "1. 2. 3." });
+  it("K-D — incompleteStep, effet approuvé avec une empreinte valide", async () => {
+    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, currentApproval: true, historicalBody: "1. 2. 3." });
     const [effect] = result.effects;
     await result.send();
     expect(result.transport).toEqual([]);

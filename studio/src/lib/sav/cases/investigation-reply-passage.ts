@@ -1,3 +1,4 @@
+import { handoffLegacyDraft } from "./legacy-reply-handoff";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { isTerminalReply, pendingHandoffReply, terminalReplyEnabled, terminalReplyInput } from "./case-terminal-reply";
@@ -14,7 +15,7 @@ import { prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outb
 import { decideCaseReply, type CaseReplyStoreDeps } from "./case-reply-store";
 import type { CaseReplyAuthorizer } from "./case-reply-validation";
 import { proposeCaseReplyFromDraft, queueValidatedCaseReply, resolveCaseReplyLanguage, type CaseReplyDraftInput, type CaseReplyLanguageInput } from "./case-runtime-effects";
-import { judgeCurrentTicketOwner } from "./case-ticket-owner";
+import { readCaseTicketId, judgeCurrentTicketOwner } from "./case-ticket-owner";
 import { listCaseEvents, readCase } from "./case-store";
 import { accessAutoReplyAuthorizer } from "./customer-return-store";
 import { readAccessAutoApprovalConfig, type AccessAutoApprovalFacts } from "./customer-return";
@@ -82,7 +83,7 @@ async function latestDraft(caseId: string, provenance: PilotProvenanceDeps, env:
     ...(read.record.decision?.blockScopes ? { blockScopes: scope?.ok && scope.blocks ? scope.blocks.map(caseAccessScopeStamp) : null } : {}) }, env);
   if (!draft) return { draft: null, reason: "decision_not_accepted" } as const;
   const nextAction = read.record.decision?.validation.outcome === "accepted" ? read.record.decision.validation.decision.nextAction.kind : "none";
-  return { draft, nextAction, events, blockId, blockIds, reason: draft.reply ? null : (draft.replyLimit ?? "no_reply") } as const;
+  return { draft, legacyQuestion: read.record.decision?.flags.firstContactQuestion, nextAction, events, blockId, blockIds, reason: draft.reply ? null : (draft.replyLimit ?? "no_reply") } as const;
 }
 
 /**
@@ -160,6 +161,8 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
   const latest = await latestDraft(caseId, deps.provenance, deps.store.env());
   if (!latest.draft) return { status: "no_reply", caseId, reason: latest.reason };
   const { draft } = latest;
+  if (latest.legacyQuestion && draft.triggerEventId && await handoffLegacyDraft(caseId, draft.triggerEventId, draft.decidedOn,
+    (await judgeCurrentTicketOwner(deps.store.readTicketOwner, await readCaseTicketId(caseId))).ok, "Questionnaire préparé par l’ancienne version : à reprendre.")) return { status: "no_reply", caseId, reason: "legacy_reply_handed_off" };
   // Keep the recorded decision and all call history. The entry persists this explicit operator task;
   // restoration of the original scope allows the ordinary idempotent passage to resume.
   if (draft.replyLimit === "access_scope_changed" || draft.replyLimit === "access_scope_unknown")
@@ -225,6 +228,9 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
     reviewed: !!draft.smartAutonomy?.reviewedTextHash, language: languageInput, ...(auto ? { validation: "automated" as const } : {}),
   };
   const proposed = await proposeCaseReplyFromDraft(input, deps.store);
+  if (!proposed.ok && proposed.code === "trigger_already_approved" && draft.triggerEventId &&
+      await handoffLegacyDraft(caseId, draft.triggerEventId, draft.decidedOn, (await judgeCurrentTicketOwner(deps.store.readTicketOwner, await readCaseTicketId(caseId))).ok))
+    return { status: "no_reply", caseId, reason: "legacy_reply_handed_off" };
   if (!proposed.ok) return { status: "proposal_refused", caseId, code: proposed.code, ...(proposed.detail ? { detail: proposed.detail } : {}) };
   const validationId = proposed.validationId;
   if (proposed.state === "proposed") {

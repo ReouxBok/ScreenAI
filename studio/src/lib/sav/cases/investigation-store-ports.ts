@@ -1,3 +1,4 @@
+import { handoffLegacyDraft } from "./legacy-reply-handoff";
 import { incompleteSmartReply } from "./smart/smart-reply-form";
 import { isSmartSupportStamp } from "./smart-support-scope";
 import { smartAdmission } from "./smart/smart-send-fence";
@@ -98,6 +99,18 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         throw error;
       }
     },
+    handOffLegacyDraft: async (snapshot, events, inputKey) => {
+      const previous = readCaseInvestigationProgress(events, inputKey);
+      if (previous.state !== "found") return false;
+      const decision = previous.record.decision;
+      if (!isSmartSupportStamp(decision?.accessScope) || decision?.validation.outcome !== "accepted") return false;
+      const draft = decision.validation.decision;
+      const note = decision.flags.firstContactQuestion ? "Questionnaire préparé par l’ancienne version : à reprendre."
+        : draft.reply && !draft.smartAutonomy?.reviewedTextHash && incompleteSmartReply(draft.reply.text)
+          ? "Réponse incomplète préparée par l’ancienne version : à reprendre." : undefined;
+      const trigger = note && caseReplyTriggerOf(events, inputKey);
+      return trigger ? handoffLegacyDraft(snapshot.caseId, trigger, decision.caseVersion, true, note) : false;
+    },
     handOffSensitive: async snapshot => {
       try {
         await requireDb().transaction(async tx => {
@@ -138,18 +151,7 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         const read = readCaseInvestigationProgress(await readJournal(caseId), inputKey);
         // Never a fresh start over an unreadable record: the run fails and stays visible.
         if (read.state === "unreadable") throw Error("SAV_CASE_INVESTIGATION_PROGRESS_UNREADABLE");
-        if (read.state !== "found") return null;
-        const { progress, decision } = read.record;
-        if (decision?.flags.firstContactQuestion && decision.validation.outcome === "accepted") {
-          return { ...progress, recordedOn: null, proposal: null, last: null, closure: null };
-        }
-        if (isSmartSupportStamp(decision?.accessScope) && decision?.validation.outcome === "accepted") {
-          const draft = decision.validation.decision;
-          if (draft.reply && incompleteSmartReply(draft.reply.text)) {
-            return { ...progress, recordedOn: null, proposal: { output: draft, proposedOn: draft.caseVersion }, closure: null };
-          }
-        }
-        return progress;
+        return read.state === "found" ? read.record.progress : null;
       },
       save: async (_caseId, inputKey, progress) => { pending = { inputKey, progress: structuredClone(progress) }; },
     },

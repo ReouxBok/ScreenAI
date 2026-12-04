@@ -1,3 +1,4 @@
+import { handoffLegacyDraft } from "./legacy-reply-handoff";
 import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
 import { incompleteSmartReply } from "./smart/smart-reply-form";
 import { reviewedReplyBody } from "./case-reply-outbound";
@@ -21,7 +22,7 @@ import { accessAutoReplyAuthorizer } from "./customer-return-store";
 import { ACCESS_AUTO_APPROVAL_BASIS, readAccessAutoApprovalConfig } from "./customer-return";
 import { caseSmartSupportOpen, smartSwitchProblem } from "./smart-support-scope";
 import { smartAdmission } from "./smart/smart-send-fence";
-import { judgeCurrentTicketOwner } from "./case-ticket-owner";
+import { judgeCurrentTicketOwner, readCaseTicketId } from "./case-ticket-owner";
 import { caseAdmissionStatus } from "./admission-policy";
 import { readCase } from "./case-store";
 import { nextSweepPage } from "./case-sweep-cursor";
@@ -73,6 +74,11 @@ export async function enqueueApprovedJ2(timer: Pick<J2Timer,"id"|"caseId">, case
     eq(savCaseReplyValidations.caseId,timer.caseId),eq(savCaseReplyValidations.state,"approved")));
   if (!row) return "reminder_approval_missing";
   const proposal = decryptSavPayload<CaseReplyProposal>(row.proposalCiphertext);
+  if (!proposal.controlVersion && !row.executionId) {
+    const owner = await judgeCurrentTicketOwner(deps.readTicketOwner, await readCaseTicketId(timer.caseId));
+    if (!owner.ok) return owner.code;
+    if (await handoffLegacyDraft(timer.caseId, trigger, row.caseVersion, owner.ok)) return "legacy_reply_handed_off";
+  }
   if (proposal.purpose !== "reminder" || proposal.triggerEventId !== trigger || proposal.caseId !== timer.caseId ||
       proposal.caseVersion !== caseVersion || row.caseVersion !== caseVersion) return "reminder_approval_stale";
   const result = await queueValidatedCaseReply({validationId:row.id,policy,deps});

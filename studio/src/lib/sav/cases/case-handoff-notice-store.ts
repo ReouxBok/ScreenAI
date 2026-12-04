@@ -240,7 +240,8 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
     const durable = one.inputKey.startsWith("task:") || one.reason === SMART_PARTIAL_TRANSFER || one.reason === SMART_UNSENT_TRANSFER;
     const smart = stored.state === "found" && stored.record.decision?.validation.outcome === "accepted" && Boolean(stored.record.decision.validation.decision.smartAutonomy);
     const result = await admitHandoffNotice(one, snapshot, threadId, attachments, config.teamOwnerId, input.policy,
-      { modelReason: one === trigger ? modelReason : undefined, conversationId, ...(durable || smart && smartAutonomyEnabled(env) ? { smartAutonomy: true } : {}),
+      { stageWritesLegacyNote: snapshot.body.handoff?.smartTransfer?.legacy === true && customerNotices.get(one.inputKey) === snapshot.body.handoff.smartTransfer.inputKey,
+        modelReason: one === trigger ? modelReason : undefined, conversationId, ...(durable || smart && smartAutonomyEnabled(env) ? { smartAutonomy: true } : {}),
         ...(fold?.host === one && fold.customerNotice ? { customerNotice: fold.customerNotice } : {}) });
     first ??= result;
   }
@@ -270,12 +271,12 @@ async function foldCustomerNotice(caseId: string, rows: readonly AdmittedNotice[
 
 async function admitHandoffNotice(trigger: Extract<HandoffNoticeTrigger, { ok: true }>, snapshot: NonNullable<Awaited<ReturnType<typeof readCase>>>, threadId: string | null,
   attachments: Awaited<ReturnType<typeof readReceivedAttachments>>, teamOwnerId: string | null, policy: Readonly<{ id: string; hash: string }>,
-  analysis: { modelReason?: HandoffNoticeFacts["modelReason"]; conversationId: string | null; smartAutonomy?: true; customerNotice?: HandoffNoticeFacts["customerNotice"] }): Promise<EnqueueHandoffNoticeResult> {
+  analysis: { stageWritesLegacyNote: boolean; modelReason?: HandoffNoticeFacts["modelReason"]; conversationId: string | null; smartAutonomy?: true; customerNotice?: HandoffNoticeFacts["customerNotice"] }): Promise<EnqueueHandoffNoticeResult> {
   // SAV-99: a ticket the agent did not take already gets its one short note from its hand-over stage (`case-ticket-stage-store.ts`): no second note here.
   const { modelReason, conversationId, customerNotice } = analysis;
   const facts = { ...handoffNoticeFacts(trigger, snapshot.body, attachments), ...(modelReason ? { modelReason } : {}), ...(conversationId ? { conversationId } : {}),
     ...(customerNotice ? { customerNotice } : {}) };
-  const note = trigger.reason === "agent_not_taken" || trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER ||
+  const note = analysis.stageWritesLegacyNote || trigger.reason === "agent_not_taken" || trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER ||
     trigger.reason === "smart_transferred_task" && snapshot.body.handoff?.smartTransfer?.sent ? undefined : handoffNoteOf(facts, new Date().toISOString());
   return requireDb().transaction(async (tx): Promise<EnqueueHandoffNoticeResult> => {
     let key = handoffNoticeKey(trigger.caseId, trigger.inputKey);

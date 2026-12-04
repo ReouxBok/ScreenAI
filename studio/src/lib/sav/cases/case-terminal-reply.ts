@@ -41,6 +41,7 @@ export function pendingHandoffReply(snapshot: CaseSnapshot, events: readonly Cas
 
 /** The trigger of the hand-over reply the agent may still send (`inbound:<mail>`), or null when no hand-over reply is allowed now. SAV-92 (17/11): also read by the hand-over stage. */
 export function handoffReplyTrigger(snapshot: CaseSnapshot, events: readonly CaseEvent[], env?: Readonly<Record<string, string | undefined>>, text?: string): string | null {
+  if (snapshot.body.handoff?.smartTransfer?.legacy) return null;
   if (snapshot.sensitivity !== "none" || snapshot.body.openRequests.some(row => isSensitiveCaseFamily(row.family)) || !snapshot.body.handoff || !(snapshot.owner === "human" && snapshot.phase === "handoff_pending" && !snapshot.body.handoff.humanSince)) return null;
   const trigger = handoffNoticeTrigger(snapshot, events);
   if (!trigger.ok) return null;
