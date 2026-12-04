@@ -1,3 +1,4 @@
+import { currentCaseMail } from "./current-case-mail";
 import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart/smart-close";
 export { SMART_CLOSING_REPLY, SMART_CLOSURE_NOTE, smartCloseEnabled } from "./smart/smart-close";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
@@ -54,7 +55,7 @@ export function handoffReplyTrigger(snapshot: CaseSnapshot, events: readonly Cas
   if (env && !modelNotice && !closingHandoffReplyEnabled(env)) return null;
   if (at < 0 || (!modelNotice && !agentRepliedBefore(events, trigger.inputKey))) return null;
   if (text && caseReplyEditableBody(text) !== caseReplyEditableBody(modelNotice || HANDOFF_REPLY)) return null;
-  const mail = trigger.inputKey.startsWith("back:") ? events.slice(0, at).findLast(e => e.direction === "customer_inbound" && e.sourceRef.type === "email") : events[at];
+  const mail = trigger.inputKey.startsWith("back:") ? currentCaseMail(events.slice(0, at)) : events[at];
   return mail?.direction === "customer_inbound" && mail.sourceRef.type === "email" ? `inbound:${mail.sourceRef.id}` : null;
 }
 
@@ -84,6 +85,6 @@ export function provenClosingReply(snapshot: CaseSnapshot, events: readonly Case
   if (events.some(e => e.caseVersion > latest!.caseVersion && (e.kind === "human_command" || e.kind === "owner_changed" || e.kind === "inbound_confirmed" || e.direction === "human_outbound"))) return false;
   const at = events.findIndex(e => e.id === key.slice(key.indexOf(":") + 1));
   if (at < 0) return false;
-  const mail = key.startsWith("back:") ? events.slice(0, at).findLast(e => e.direction === "customer_inbound" && e.sourceRef.type === "email") : events[at];
+  const mail = key.startsWith("back:") ? currentCaseMail(events.slice(0, at)) : events[at];
   return mail?.direction === "customer_inbound" && mail.sourceRef.type === "email" && triggerEventId === `inbound:${mail.sourceRef.id}`;
 }

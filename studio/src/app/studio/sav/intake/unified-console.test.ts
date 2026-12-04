@@ -189,3 +189,28 @@ it("shows the durable stop, its age and the ticket owner's explicit resumption a
   expect(line.stage).toContain("ticket_owner_human"); expect(line.stage).toContain("2026-11-16T10:00:00Z");
   expect(line.next).toContain("réattribution explicite");
 });
+
+it("R2 console distinguishes a pending handoff from a confirmed one", () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  try {
+    const pending = found({ owner: "human", phase: "handoff_pending" });
+    expect(unifiedConsoleLine(row(), confirmed, { ...pending, operational: { state: "processing", reason: "handoff_pending", paused: false } })).toMatchObject({ bucket: "to_verify" });
+    expect(unifiedConsoleLine(row(), confirmed, { ...pending, operational: { state: "team", reason: "handoff_confirmed", paused: false } })).toMatchObject({ bucket: "team", stage: "Pris en charge par l’équipe" });
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("R2 console reads the projection once for duplicate rows of the same pending case", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  try {
+    const rows = ["a", "b"].map(threadId => ({ ...row(), threadId, messageId: threadId }));
+    const readers = {
+      progress: async () => ({ ticketId: "201", confirmed: true, effects: [] }),
+      caseByTicket: async () => ({ ...found({ owner: "human", phase: "handoff_pending" }), caseId: "case-a" }),
+      replies: async () => ({ state: "ok", items: [], next: null }),
+      operational: vi.fn(async () => new Map([["case-a", { state: "processing", paused: false, reason: "handoff_pending" }]])),
+    };
+    const lines = await readUnifiedLines(rows, readers as never);
+    expect(readers.operational.mock.calls).toEqual([[["case-a"]]]);
+    expect([lines.a.bucket, lines.b.bucket]).toEqual(["to_verify", "to_verify"]);
+  } finally { vi.unstubAllEnvs(); }
+});

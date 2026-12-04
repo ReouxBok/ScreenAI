@@ -1,3 +1,4 @@
+import { currentCaseMail } from "../current-case-mail";
 import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../request-retrieval";
 import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
@@ -414,7 +415,7 @@ type EarlierRead = Readonly<{ ok: true; texts: string[] } | { ok: false; cause: 
  */
 function readEarlierUnansweredMails(request: CaseInvestigationModelRequest): EarlierRead {
   const inbound = request.events.filter(event => event.direction === "customer_inbound" && event.sourceRef.type === "email");
-  const latest = inbound.at(-1), context = request.customerContext;
+  const latest = currentCaseMail(inbound), context = request.customerContext;
   // SAV-189 (Astra STOP, 03/12): a quoted history longer than its bound is never read in part (a sensitive request could hide past the cut):
   // no reply and no closure on it. The first-mail path has no Gmail thread, so no quoted history.
   const overflow = caseCustomerQuotedOverflow(context?.latestMessage);
@@ -427,7 +428,7 @@ function readEarlierUnansweredMails(request: CaseInvestigationModelRequest): Ear
   const visible: ReadonlyMap<string | undefined, CaseCustomerEarlierMail> = whole
     ?? new Map(context?.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(view => [caseCustomerCompleteGmailId(view), { text: view.text, ownChars: view.text.length, quotedChars: 0 }]));
   // Keep returns with a crossed receipt or a delayed journal entry in scope.
-  const pending = inbound.slice(0, -1).filter(mail => !(sent && mail.caseVersion < sent.caseVersion && Date.parse(mail.occurredAt) <= Date.parse(sent.occurredAt)));
+  const pending = inbound.filter(mail => mail !== latest && !(sent && mail.caseVersion < sent.caseVersion && Date.parse(mail.occurredAt) <= Date.parse(sent.occurredAt)));
   if (whole && pending.length > SAV_SMART_UNANSWERED_MAX_MAILS) return { ok: false, cause: { code: "earlier_too_many", count: pending.length } };
   const mails: CaseCustomerEarlierMail[] = [];
   for (const mail of pending) {
@@ -530,7 +531,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     // Live search (26/11): the cards a live search found are known to the proposal (citable, titles) and given to the runner, which proves them before validating.
     const found = live?.found() ?? [], seen = found.length ? { ...request, knowledge: [...request.knowledge, ...found] } : request;
     if (found.length) deps.liveFound?.(request.callKey, found.map(card => ({ knowledgeId: card.id, contentVersionId: card.contentVersionId })));
-    const latest = close && result.outcome === "close" ? request.events.findLast(event => event.direction === "customer_inbound" && event.sourceRef.type === "email") : undefined;
+    const latest = close && result.outcome === "close" ? currentCaseMail(request.events) : undefined;
     const priorOutbound = latest ? request.events.findLast(event => event.direction === "agent_outbound" && event.caseVersion < latest.caseVersion) : undefined;
     const lastWasClosing = priorOutbound?.detail?.smartClosure === true;
     const lastSent = latest && !lastWasClosing ? (noRepeat?.sent ?? await readSentReplies(deps.sentReplies, request.caseId)).at(-1) : undefined;

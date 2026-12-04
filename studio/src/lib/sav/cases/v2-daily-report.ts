@@ -1,3 +1,4 @@
+import { unifiedCaseEntryOn } from "./smart-entry-switch";
 import "server-only";
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
@@ -145,7 +146,8 @@ export async function v2DailyReport(raw: z.infer<typeof v2DailyReportInput>) {
       perCase.push({ caseId: c.id, recordedCalls: call?.count ?? 0, dispatchedCalls: call?.dispatched ?? 0,
         estimatedMicroUsd: row.cost.confirmedMicroUsd === null || row.cost.reservedMicroUsd === null ? null : row.cost.confirmedMicroUsd + row.cost.reservedMicroUsd, ...row.cost });
     }
-    return { window: input, observedAt, cohort: 'created_at_[from,until)', coverage: { expected: cases.length, checked: rows.length, complete: true },
+    return { ...(unifiedCaseEntryOn() ? { overdueActiveCases: rows.filter(row => row.operational?.clock?.overdue).length,
+      clockUnknown: rows.filter(row => row.operational?.clock?.activeMs == null).length } : {}), window: input, observedAt, cohort: 'created_at_[from,until)', coverage: { expected: cases.length, checked: rows.length, complete: true },
       admitted, refusedByReason, admissionUnknown, handedToTeam, repliesSent: sent,
       mailToSend: { ...reportDistribution(mailDelays), unverified: sent - mailDelays.length }, validationToSend: { ...reportDistribution(validationDelays), unverified: sent - validationDelays.length }, overdueWithoutWake, overdueScheduledWakes,
       provenClosures, reopenedSameIncident, stillBlockedReturns: { confirmedFailedTrialMessages: failedTrialReturns, exhaustiveCount: null }, duplicateCycles, repliesWithUnknownCycle: cycleUnknown, crm, perCase,

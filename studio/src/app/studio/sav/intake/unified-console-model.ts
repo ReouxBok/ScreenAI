@@ -1,3 +1,5 @@
+import { unifiedCaseEntryOn } from "@/lib/sav/cases/smart-entry-switch";
+import type { OperationalCase } from "@/lib/sav/cases/case-operational-state";
 import type { ContinuationStop } from "@/lib/sav/cases/continuation-stop";
 import type { CasePhase } from "@/lib/sav/cases/case-types";
 // Unified operator line: one V1 intake row + the V2 case of its EXACT confirmed ticket.
@@ -9,7 +11,7 @@ export type UnifiedTicket =
   | { state: "confirmed" | "uncertain"; ticketId: string };
 export type UnifiedCase =
   | { state: "absent" } | { state: "unavailable" }
-  | { state: "found"; ticketId: string; owner: "agent" | "human" | "system_hold"; phase: string; updatedAt: string; reply?: UnifiedReply; continuationStop?: ContinuationStop | null };
+  | { state: "found"; ticketId: string; owner: "agent" | "human" | "system_hold"; phase: string; updatedAt: string; operational?: OperationalCase; reply?: UnifiedReply; continuationStop?: ContinuationStop | null };
 /** Latest reply of the exact case, from pole C's registry list (one list read per case, never one read per reply).
  * Only a confirmed Gmail receipt is "sent"; a started send without receipt is "uncertain", never "not sent". */
 export type UnifiedReply =
@@ -67,10 +69,11 @@ export function unifiedConsoleLine(row: UnifiedV1Row, ticket: UnifiedTicket, kas
   const paused = row.blockedCause === "agent_paused" || row.status === "paused" || row.status === "human_hold";
   // A case is shown only when it carries the very ticket V1 confirmed: no contact-level join to an older ticket.
   const exact = kase.state === "found" && ticket.state === "confirmed" && kase.ticketId === ticket.ticketId ? kase : null;
+  const pending = exact?.phase === "handoff_pending" && unifiedCaseEntryOn() && exact.operational?.state !== "team";
   const ticketLine = ticket.state === "confirmed" ? `Ticket ${ticket.ticketId} confirmé`
     : ticket.state === "uncertain" ? `Ticket ${ticket.ticketId} à vérifier (création ou rattachement non confirmé)`
     : ticket.state === "unavailable" ? "Ticket : lecture indisponible" : "Aucun ticket confirmé";
-  const owner = paused || V1_TEAM.has(row.status) || row.view === "to_validate" || row.view === "sensitive" ? "Équipe (protection V1)" : exact ? (exact.owner === "agent" ? "Agent V2" : exact.owner === "human" ? "Équipe" : "En suspens")
+  const owner = paused || V1_TEAM.has(row.status) || row.view === "to_validate" || row.view === "sensitive" ? "Équipe (protection V1)" : pending ? "Remise à confirmer" : exact ? (exact.owner === "agent" ? "Agent V2" : exact.owner === "human" ? "Équipe" : "En suspens")
     : ticket.state === "confirmed" && kase.state === "unavailable" ? "Dossier V2 : lecture indisponible"
     : ticket.state === "confirmed" && kase.state === "absent" ? "Pas de dossier V2 pour ce ticket" : "—";
   const v2Href = exact ? `/studio/sav/v2/${encodeURIComponent(exact.ticketId)}` : null;
@@ -99,6 +102,7 @@ export function unifiedConsoleLine(row: UnifiedV1Row, ticket: UnifiedTicket, kas
       return line("to_verify", `Arrêt V2 : ${stop.code} · depuis ${stop.since || "date inconnue"}`, next);
     }
     if (exact.reply?.state === "unavailable" || exact.reply?.state === "absent") return line("to_verify", "Réponses du dossier V2 non vérifiables", "Lire les réponses dans le dossier V2 avant toute conclusion ; ne rien renvoyer.");
+    if (pending) return line("to_verify", exact.operational?.state === "failed" ? "En panne · remise à confirmer" : "Remise à confirmer", "Vérifier le reçu de remise dans le dossier V2.");
     if (exact.owner === "human" && known.bucket !== "completed") return line("team", "Pris en charge par l’équipe", "Laisser l’équipe répondre ; l’agent n’intervient pas.");
     if (exact.owner === "system_hold" && known.bucket !== "completed") return line("to_verify", "Dossier V2 en suspens", "Lire la cause de la suspension dans le dossier V2.");
     if (exact.phase === "acting" && exact.reply?.state === "prepared") return line("reply", "Réponse préparée", exact.reply.code === "awaiting_validation" ? "Relire la réponse dans le dossier V2 ; la validation depuis le Studio n’existe pas encore." : "Laisser la file d’envoi aboutir.");

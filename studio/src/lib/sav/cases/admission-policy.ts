@@ -53,13 +53,19 @@ export function decideCaseAdmission(input: CaseAdmissionInput & { caseSensitivit
     if (families.some(family => !isSensitive(family))) reasons.add("mixed_sensitive");
   }
   for (const signal of qualification.teamSignals) reasons.add(signal.kind);
-  if (!policy) reasons.add("policy_missing");
+  // `SAV_V2_UNIFIED_ENTRY=on` and `SAV_V2_ENTRY_SMART=on` (`smart-entry-switch.ts`), read inline like `caseAdmissionStatus` below: this rule stays pure (SAV-6 purity test).
+  const smartFallback = process.env.SAV_V2_UNIFIED_ENTRY === "on" && process.env.SAV_V2_ENTRY_SMART === "on" && !policy?.success;
+  if (smartFallback) {
+    // The smart entry did not prove any request. A historical rule or intake hint
+    // cannot substitute for its reading, even with a confirmed contact.
+    if (qualification.requests.some(request => request.provenance.kind !== "team_part")) reasons.add("qualification_unproven");
+  } else if (!policy) reasons.add("policy_missing");
   else if (!policy.success) reasons.add("policy_invalid");
   // SAV-92 (Ugo 14/11): a request no active block covers (`team_part`, read by the entry) is the team's part of an admitted mail. It is never what admits:
   // the other requests must all be proven, and a mail with team parts only has no request for the agent. Exclusions above still read every request.
   const handled = qualification.requests.filter(request => request.provenance.kind !== "team_part");
   if (!handled.length) reasons.add("no_request");
-  if (handled.some(request => request.family === "unknown")) reasons.add("family_unknown");
+  if (!smartFallback && handled.some(request => request.family === "unknown")) reasons.add("family_unknown");
   if (qualification.identity.status !== "confirmed") reasons.add("identity_unconfirmed");
   if (qualification.crmContext !== "complete") reasons.add("context_incomplete");
   if (policy?.success) {

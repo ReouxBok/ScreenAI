@@ -175,6 +175,10 @@ it("names what V1 decided behind plan_without_code, codes only", () => {
     plan: { decision: { classification, disposition }, progress: { kind: progress } } }));
   expect(plan({ kind: "no_ticket", reason: "acknowledgement_only" }, "acknowledgement")).toMatchObject({ waitingCause: "plan_without_code",
     decision: { disposition: "no_ticket", reason: "acknowledgement_only", operation: null, classification: "acknowledgement", progress: "processing" } });
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  expect(plan({ kind: "sender_ticket" }, "support").decision?.disposition).toBeNull();
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  expect(plan({ kind: "sender_ticket" }, "support").decision?.disposition).toBe("sender_ticket");
   expect(plan({ kind: "ticket", target: { operation: "link", ticketId: "1" } }, "support")).toMatchObject({ decision: { disposition: "ticket", operation: "link", classification: "support" } });
   expect(plan({ kind: "request_identification", reason: "sender_contact_absent" }, "support")).toMatchObject({ decision: { disposition: "request_identification", reason: "sender_contact_absent" } });
   expect(plan({ kind: "ticket", target: { operation: "<script>" } }, "free text", "invented_kind")).toMatchObject({ decision: { operation: null, classification: null, progress: null } });

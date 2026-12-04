@@ -185,10 +185,10 @@ describe("SAV-81: the case V1 confirmed while no thread was bound, recovered by 
     // The read that gave it, then the read after the commit.
     expect(ownerReads(w.ticketId)).toHaveLength(2);
   });
-  it("replay and two racing sweeps: one binding, one attribution, one inbound event, nothing read once it is the agent's", async () => {
+  it.each(["off", "on"])("replay and two racing sweeps: one binding, attribution and event (unified entry %s)", async mode => {
     const w = await waitingCase();
     owners.set(w.ticketId, V2_OWNER);
-    const e = env();
+    const e = env({ SAV_V2_UNIFIED_ENTRY: mode });
     await Promise.all([sweep(e), sweep(e), recordCaseAfterConfirmedIntake(w.messageId, deps(e))]);
     const version = (await readCaseByTicket(w.ticketId))!.version;
     requests.length = 0;
@@ -389,8 +389,9 @@ describe("manual qualification renewal on an already agent-owned case", () => {
     const old = (await bindings())[0]!;
     return { w, before, old, next: env() };
   }
-  it("binds the new exact scope through fresh owner proof, without another attribution, event or effect", async () => {
-    const { w, before, old, next } = await agentCase();
+  it.each(["off", "on"])("manual qualification of an old agent case preserves every effect (unified entry %s)", async mode => {
+    const { w, before, old, next: previous } = await agentCase();
+    const next = { ...previous, SAV_V2_UNIFIED_ENTRY: mode };
     const effects = await intakeEffects(w.executionId); requests.length = 0;
     vi.stubGlobal("fetch", network);
     expect(await manualQualificationPorts(next).relay(w.messageId)).toMatchObject({ caseId: w.caseId, owner: "agent" });

@@ -1,3 +1,5 @@
+import { currentCaseMail } from "./current-case-mail";
+import { unifiedCaseEntryOn } from "./smart-entry-switch";
 import "server-only";
 import { and, desc, eq, inArray, lte } from "drizzle-orm";
 import { z } from "zod";
@@ -123,7 +125,8 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
       const db = requireDb(), missing: CaseCustomerContextMissing[] = [];
       const columns = { id: savMessages.id, direction: savMessages.direction, at: savMessages.receivedAt, subject: savMessages.subject, body: savMessages.bodyCiphertext,
         gmailMessageId: savMessages.gmailMessageId, threadId: savMessages.threadId };
-      const latestGmail = inbound[0]?.sourceRef.id;
+      const latestMail = unifiedCaseEntryOn(options.env?.() ?? process.env) ? currentCaseMail(events, true) : inbound[0];
+      const latestGmail = latestMail?.sourceRef.id;
       const [latest] = latestGmail ? await db.select(columns).from(savMessages)
         .where(and(eq(savMessages.direction, "inbound"), eq(savMessages.gmailMessageId, latestGmail), inArray(savMessages.threadId, snapshot.threadIds))).limit(1) : [];
       // The latest customer mail of this input and the few before it; never a later mail (it belongs to a later input).
@@ -137,7 +140,7 @@ export function caseCustomerContextReader(options: Readonly<{ env?: () => Readon
         return { id: row.id, direction: row.direction, at: row.at.toISOString(), subject: row.subject, text: textOf(body), completeBody, ...(strictLatestMessage ? { gmailMessageId: row.gmailMessageId } : {}) };
       });
       let crm: CaseCustomerRawCrm;
-      try { crm = await readV1CrmSnapshot(snapshot, inbound.map(event => event.sourceRef.id)); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
+      try { crm = await readV1CrmSnapshot(snapshot, latestMail ? [latestMail.sourceRef.id, ...inbound.filter(event => event !== latestMail).map(event => event.sourceRef.id)] : []); } catch { crm = { status: "missing", reason: "crm_unavailable" }; }
       const context = buildCaseCustomerContext({ latestMessageId: latest?.id ?? null, messages, crm, missing, strictLatestMessage, fullLatestMessage,
         // SAV-189 (Ugo, 03/12): autonomy always reads the quoted history (labelled data), whatever SAV_V2_SMART_READ_QUOTED_HISTORY says.
         ...(fullLatestMessage ? { readQuotedHistory: true } : {}) });

@@ -1,4 +1,7 @@
 import "server-only";
+import { requireDb } from "@/db";
+import { readOperationalCases } from "@/lib/sav/cases/case-operational-state";
+import { unifiedCaseEntryOn } from "@/lib/sav/cases/smart-entry-switch";
 import { readContinuationStop, type ContinuationStop } from "@/lib/sav/cases/continuation-stop";
 import { readIntakeExecutionProgress } from "@/lib/sav/intake/executor";
 import { readCaseByTicket } from "@/lib/sav/cases/case-store";
@@ -8,8 +11,8 @@ import { replyFromItems, unifiedConsoleLine, type UnifiedCase, type UnifiedLine,
 type Progress = Awaited<ReturnType<typeof readIntakeExecutionProgress>>;
 type Snapshot = Awaited<ReturnType<typeof readCaseByTicket>>;
 type Replies = Awaited<ReturnType<typeof readCaseReplies>>;
-export type UnifiedReaders = { continuationStop?: (caseId: string) => Promise<ContinuationStop | null>; progress: (messageId: string) => Promise<Progress>; caseByTicket: (ticketId: string) => Promise<Snapshot>; replies: (caseId: string) => Promise<Replies> };
-const defaults: UnifiedReaders = { continuationStop: readContinuationStop, progress: readIntakeExecutionProgress, caseByTicket: readCaseByTicket, replies: caseId => readCaseReplies(caseReplyReaders, { caseId }) };
+export type UnifiedReaders = { operational?: (ids: string[]) => ReturnType<typeof readOperationalCases>; continuationStop?: (caseId: string) => Promise<ContinuationStop | null>; progress: (messageId: string) => Promise<Progress>; caseByTicket: (ticketId: string) => Promise<Snapshot>; replies: (caseId: string) => Promise<Replies> };
+const defaults: UnifiedReaders = { operational: ids => readOperationalCases(requireDb(), ids), continuationStop: readContinuationStop, progress: readIntakeExecutionProgress, caseByTicket: readCaseByTicket, replies: caseId => readCaseReplies(caseReplyReaders, { caseId }) };
 export const replyOf = (read: Replies) => read.state === "ok" ? read.next ? { state: "unavailable" as const } : replyFromItems(read.items) : read.state === "absent" ? { state: "absent" as const } : { state: "unavailable" as const };
 export function ticketOf(progress: Progress): UnifiedTicket {
   if (!progress?.ticketId) return { state: "none" };
@@ -28,24 +31,32 @@ export async function readUnifiedLines(rows: readonly (UnifiedV1Row & { messageI
     if (!value) { value = Promise.resolve().then(() => read(key)); cache.set(key, value); }
     return value;
   }
-  const entries: Array<readonly [string, UnifiedLine]> = new Array(page.length);
+  const entries: Awaited<ReturnType<typeof readRow>>[] = new Array(page.length);
   let cursor = 0;
   const readRow = async (row: typeof page[number]) => {
+    let pendingCaseId: string | null = null;
     let ticket: UnifiedTicket = { state: "none" }, kase: UnifiedCase = { state: "absent" };
     if (row.messageId) { try { ticket = ticketOf(await once(progressCache, row.messageId, readers.progress)); } catch { ticket = { state: "unavailable" }; } }
     if (ticket.state === "confirmed") {
       try { const s = await once(caseCache, ticket.ticketId, readers.caseByTicket); if (s && s.ticketId === ticket.ticketId) {
         // One list read (≤10 latest replies) per exact case, already filtered by caseId in SQL; no read per reply.
         let reply; try { reply = replyOf(await once(replyCache, s.caseId, readers.replies)); } catch { reply = { state: "unavailable" as const }; }
+        if (s.phase === "handoff_pending") pendingCaseId = s.caseId;
         kase = { state: "found", ticketId: s.ticketId, owner: s.owner, phase: s.phase, updatedAt: s.updatedAt, reply, continuationStop: readers.continuationStop ? await readers.continuationStop(s.caseId) : null };
       } else kase = { state: "absent" }; }
       catch { kase = { state: "unavailable" }; }
     }
-    return [row.threadId, unifiedConsoleLine(row, ticket, kase)] as const;
+    return { row, ticket, kase, pendingCaseId };
   };
   // At most two independent row chains; each chain awaits its reads in order.
   await Promise.all(Array.from({ length: Math.min(2, page.length) }, async () => {
     while (cursor < page.length) { const index = cursor++; entries[index] = await readRow(page[index]); }
   }));
-  return Object.fromEntries(entries);
+  const pending = [...new Set(entries.flatMap(e => e.pendingCaseId ? [e.pendingCaseId] : []))];
+  const projections = unifiedCaseEntryOn() && pending.length && readers.operational
+    ? await readers.operational(pending).catch(() => null) : null;
+  return Object.fromEntries(entries.map(({ row, ticket, kase, pendingCaseId }) => {
+    const current = kase.state === "found" && pendingCaseId ? { ...kase, operational: projections?.get(pendingCaseId) } : kase;
+    return [row.threadId, unifiedConsoleLine(row, ticket, current)];
+  }));
 }

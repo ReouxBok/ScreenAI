@@ -133,7 +133,9 @@ describe("off", () => {
 });
 
 describe("shadow", () => {
-  it("records what it would do and changes nothing: no owner change, no entry, no hand-back", async () => {
+  it.each(["shadow", "live"])("unified entry observes tickets in %s mode without assignment or first mail", async mode => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+    vi.stubEnv("SAV_APP_TICKETS_MODE", mode);
     const take = ticket(), bill = ticket({ categories: billing }), cancel = ticket({ categories: `${technical};${cancellation}` });
     const mail = ticket({ hasEmail: true }), v1 = ticket({ sourceType: "EMAIL" }), unknownSource = ticket({ sourceType: "CHAT", categories: other });
     const crm = hubspot([take, bill, cancel, mail, v1, unknownSource]);

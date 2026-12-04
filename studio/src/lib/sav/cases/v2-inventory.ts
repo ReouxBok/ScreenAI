@@ -1,3 +1,5 @@
+import { readOperationalCases } from "./case-operational-state";
+import { unifiedCaseEntryOn } from "./smart-entry-switch";
 import "server-only";
 import { publicContinuationStop } from "./continuation-stop";
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -90,6 +92,7 @@ export async function readV2Cases(tx: V2ReadTx, raw: Input, untilExclusive = fal
       .orderBy(asc(savCases.createdAt), asc(savCases.id)).limit(input.limit + 1);
     if (!page.length) return { attendus, observedAt, statesFilterApplied: !!input.state, filteredOut: 0, rows: [], nextCursor: null };
     const ids = page.slice(0, input.limit).map(row => row.id);
+    const operational = unifiedCaseEntryOn() ? await readOperationalCases(tx, ids, Date.parse(observedAt)) : null;
     const idArray = `{${ids.join(",")}}`;
     // One batch per table, with at most 1000 history records per case plus an overflow sentinel.
     const historyLimit = 1000;
@@ -168,7 +171,10 @@ export async function readV2Cases(tx: V2ReadTx, raw: Input, untilExclusive = fal
     let filteredOut = 0;
     // Only public counters/codes are projected. Encrypted event/body content never leaves this function.
     for (const row of page.slice(0, input.limit)) {
-      if (input.state && row.state !== input.state) { filteredOut++; continue; }
+      const projection = operational?.get(row.id);
+      const state = projection?.state === "processing" && row.state === "handed_to_team" ? "processing"
+        : projection?.state === "failed" && (!projection.paused || row.state === "handed_to_team") ? "failed" : row.state;
+      if (input.state && state !== input.state) { filteredOut++; continue; }
       const entry = entries.rows.find(e => e.caseId === row.id);
       const message = entry ? messageRows.find(m => m.gmailId === entry.key.slice("inbound:".length) && row.threadIds.includes(m.threadId)) : undefined;
       const executions = executionsByCase.get(row.id) ?? [];
@@ -217,7 +223,7 @@ export async function readV2Cases(tx: V2ReadTx, raw: Input, untilExclusive = fal
         return !ledgerUnreadable && (call.state === "released" ? receipt?.coverage === 0 : receipt?.coverage === 1);
       });
       const entered = row.receivedAt ? new Date(row.receivedAt) : null, answered = reply?.confirmedAt ?? null;
-      rows.push({ caseId: row.id, threadId: message?.threadId ?? row.threadIds[0] ?? null, messageId: message?.id ?? null, state: row.state, phase: row.phase,
+      rows.push({ ...(operational ? { operational: projection } : {}), caseId: row.id, threadId: message?.threadId ?? row.threadIds[0] ?? null, messageId: message?.id ?? null, state, phase: row.phase,
         receivedAt: entered?.toISOString() ?? null, replyConfirmedAt: answered?.toISOString() ?? null,
         replyDelaySeconds: entered && answered && answered >= entered ? (answered.getTime() - entered.getTime()) / 1000 : null,
         outcomes, hubspot: { note, status }, handoffReason: typeof reason === "string" ? handoffCodes.has(reason) ? reason : "other_internal_reason" : null,
