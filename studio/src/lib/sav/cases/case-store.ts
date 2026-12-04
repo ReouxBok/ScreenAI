@@ -1,3 +1,4 @@
+import { currentCaseMail } from "./current-case-mail";
 import { readOperationalCases, type OperationalCase } from "./case-operational-state";
 import { savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
@@ -8,7 +9,7 @@ import { hasMultiQuestionWait } from "./case-question-followup";
 import "server-only";
 import { readContinuationStop } from "./continuation-stop";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gt, gte, like, lte, max, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, like, lte, max, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations, savCaseTimers, savCases, savIntakeEffects, savIntakeExecutions, savMessages, savSyncState, savThreads } from "@/db/schema";
@@ -190,6 +191,13 @@ async function recordAdmission(tx: CaseTx, row: CaseRow, decision: CaseAdmission
   }).where(and(eq(savCases.id, row.id), eq(savCases.version, appended.row.version))).returning();
   if (!next) throw new CaseVersionStaleError(appended.row.version);
   return next;
+}
+
+/** Shared by the sweep and its locked replay. A later admission input invalidates the stored refusal. */
+export function currentLegacyRefusal() {
+  return and(eq(savCases.owner, "human"), eq(savCases.phase, "handoff_pending"), eq(savCases.admissionTarget, "qualification"),
+    inArray(savCases.admissionReason, ["policy_missing", "policy_invalid"]), lte(savCases.admissionInputVersion, savCases.admissionVersion),
+    eq(savCaseEvents.kind, "inbound_confirmed"), eq(savCaseEvents.caseVersion, savCases.admissionInputVersion));
 }
 
 function pendingLegacyRefusal(snapshot: CaseSnapshot) {
@@ -388,19 +396,9 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
         contractRevision: SAV_CASE_CONTRACT_REVISION, payloadCiphertext: encryptSavPayload(body), admissionTarget: decision.target,
       }).returning();
     }
-    // Under the ticket lock, use customer time, then the stored mail creation order for ties.
-    const [later] = !created && unifiedCaseEntryOn() && event.kind === "inbound_confirmed"
-      ? await tx.select({ id: savCaseEvents.id }).from(savCaseEvents)
-        .where(and(eq(savCaseEvents.caseId, row!.id), eq(savCaseEvents.kind, "inbound_confirmed"),
-          or(gt(savCaseEvents.occurredAt, new Date(event.occurredAt)), sql`(
-            ${savCaseEvents.occurredAt} = ${new Date(event.occurredAt).toISOString()}::timestamptz and exists (
-              select 1 from sav.messages previous, sav.messages incoming
-              where incoming.thread_id = ${input.threadId} and incoming.gmail_message_id = ${event.sourceRef.id}
-                and previous.thread_id = any(${`{${row!.threadIds.join(",")}}`}::uuid[])
-                and 'inbound:' || previous.gmail_message_id = ${savCaseEvents.dedupeKey}
-                and (previous.created_at, previous.id) > (incoming.created_at, incoming.id)))`))).limit(1)
-      : [];
-    const appended = await appendLocked(tx, row!, event, input.threadId, undefined, !!later);
+    const later = !created && unifiedCaseEntryOn() && event.kind === "inbound_confirmed"
+      && (await caseMailPosition(row!.id, event, tx)).historical;
+    const appended = await appendLocked(tx, row!, event, input.threadId, undefined, later);
     const autonomy = smartAutonomyEnabled(process.env) && process.env.SAV_V2_ENTRY_SMART === "on";
     let reevaluate = appended.appended;
     let admission = { ...input.admission, qualification };
@@ -414,17 +412,13 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
       // A late sensitive mail still routes to the team. Keep the more recent mail’s qualification.
       reevaluate = decideCaseAdmission({ ...admission, caseSensitivity: toSnapshot(appended.row).sensitivity }).target === "team";
     }
-    if (!later && !appended.appended && legacy && event.kind === "inbound_confirmed") {
-      const current = toSnapshot(appended.row);
-      // A retry can explain this input's previous refusal, never overwrite a later input or take over a human-owned ticket.
-      const stored = current.admission;
-      if (stored?.target === "qualification" && stored.inputVersion === current.admissionInputVersion) {
-        const [original] = await tx.select({ version: savCaseEvents.caseVersion }).from(savCaseEvents)
-          .where(and(eq(savCaseEvents.caseId, current.caseId), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
-        if (original?.version === stored.inputVersion) {
-          admission = { policy: null, qualification: stored.qualification };
-          reevaluate = decideCaseAdmission({ ...admission, caseSensitivity: current.sensitivity }).target === "qualification";
-        }
+    if (!appended.appended && unifiedCaseEntryOn() && savV2EntrySmartOn(process.env) && event.kind === "inbound_confirmed") {
+      // Only explain the stored refusal. No qualification from the replay is used and no owner is changed.
+      const [refusal] = await tx.select({ id: savCases.id }).from(savCases).innerJoin(savCaseEvents, eq(savCaseEvents.caseId, savCases.id))
+        .where(and(eq(savCases.id, row!.id), eq(savCaseEvents.dedupeKey, event.dedupeKey), currentLegacyRefusal()));
+      if (refusal) {
+        admission = { policy: null, qualification: toSnapshot(row!).admission!.qualification };
+        reevaluate = true;
       }
     }
     row = reevaluate ? await applyAdmission(tx, appended.row, admission, event.sourceRef, later ? toSnapshot(row!).admission?.qualification : undefined) : appended.row;
@@ -943,6 +937,19 @@ export async function listCaseTimers(caseId: string): Promise<CaseTimer[]> {
   return (await requireDb().select().from(savCaseTimers).where(eq(savCaseTimers.caseId, caseId)).orderBy(asc(savCaseTimers.createdAt), asc(savCaseTimers.id))).map(toTimer);
 }
 
+/** Called under the ticket lock on writes. A replay uses the same position as its first delivery. */
+export async function caseMailPosition(caseId: string, incoming: Pick<CaseEvent, "direction" | "occurredAt" | "sourceRef"> & { detail?: Record<string, unknown> },
+  tx: Pick<CaseTx, "select"> = requireDb()) {
+  const events = await listCaseEvents(caseId, { inboundOnly: true }, tx);
+  const known = events.find(event => event.sourceRef.id === incoming.sourceRef.id);
+  if (known) return { recorded: true, historical: currentCaseMail(events, true) !== known };
+  const messageId = incoming.detail?.messageId;
+  const [message] = typeof messageId === "string" && UUID.test(messageId)
+    ? await tx.select({ createdAt: savMessages.createdAt }).from(savMessages).where(eq(savMessages.id, messageId)) : [];
+  const candidate = { ...incoming, mailCreatedAt: message?.createdAt.toISOString() };
+  return { recorded: false, historical: currentCaseMail([...events, candidate], true) !== candidate };
+}
+
 /** With `tx` (lot 3) the read is part of the caller's transaction and sees its own writes; it takes no lock. */
 export async function readCase(caseId: string, tx?: CaseTx) {
   if (!UUID.test(caseId)) return null;
@@ -956,20 +963,37 @@ export async function readCaseByTicket(ticketId: string, tx?: CaseTx) {
 }
 /** Without options the whole journal (short cases); a long case is read by pages of at most
  * 500 events after a known version, so no reader has to decrypt everything each time. */
-export async function listCaseEvents(caseId: string, page?: { afterVersion?: number; limit?: number }, tx?: Pick<CaseTx, "select">): Promise<CaseEvent[]> {
+export async function listCaseEvents(caseId: string, page?: { afterVersion?: number; limit?: number; inboundOnly?: boolean }, tx?: Pick<CaseTx, "select">): Promise<CaseEvent[]> {
   if (!UUID.test(caseId)) return [];
-  const limit = page?.limit ?? (page ? 500 : undefined);
+  const limit = page?.limit ?? (page && !page.inboundOnly ? 500 : undefined);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) fault("PAGE_INVALID");
   const afterVersion = page?.afterVersion ?? 0;
   if (!Number.isInteger(afterVersion) || afterVersion < 0) fault("PAGE_INVALID");
-  const query = (tx ?? requireDb()).select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, afterVersion))).orderBy(asc(savCaseEvents.caseVersion));
+  const query = (tx ?? requireDb()).select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, afterVersion),
+    page?.inboundOnly ? eq(savCaseEvents.kind, "inbound_confirmed") : undefined)).orderBy(asc(savCaseEvents.caseVersion));
   const rows = limit === undefined ? await query : await query.limit(limit);
-  return rows.map(row => {
+  const events: CaseEvent[] = rows.map(row => {
     const payload = decryptSavPayload<{ sourceRef: SourceRef; detail: Record<string, unknown> | null }>(row.payloadCiphertext);
     return { id: row.id, caseId: row.caseId, kind: member(Object.keys(SAV_CASE_DEDUPE_PATTERNS) as CaseEventKind[], row.kind), dedupeKey: row.dedupeKey,
       caseVersion: row.caseVersion, direction: member(SAV_CASE_EVENT_DIRECTIONS, row.direction), occurredAt: row.occurredAt.toISOString(),
       sourceRef: payload.sourceRef, detail: payload.detail, createdAt: row.createdAt.toISOString() };
   });
+  return withMailCreationTimes(events, tx ?? requireDb());
+}
+
+// Old journal entries carry the local message id. Resolve tie breakers in one read, also on old stock.
+async function withMailCreationTimes(events: CaseEvent[], tx: Pick<CaseTx, "select">) {
+  if (!unifiedCaseEntryOn()) return events;
+  const ids = events.flatMap(event => event.direction === "customer_inbound" && typeof event.detail?.messageId === "string"
+    && UUID.test(event.detail.messageId) ? [event.detail.messageId] : []);
+  if (!ids.length) return events;
+  const messages = await tx.select({ id: savMessages.id, createdAt: savMessages.createdAt }).from(savMessages).where(inArray(savMessages.id, ids));
+  const times = new Map(messages.map(message => [message.id, message.createdAt.toISOString()]));
+  for (const event of events) {
+    const at = times.get(String(event.detail?.messageId));
+    if (at) event.mailCreatedAt = at;
+  }
+  return events;
 }
 
 /** Read-only diagnostics field: no customer content, nothing decrypted. */
@@ -1036,7 +1060,7 @@ export async function readCaseQualificationDiagnostic(caseId: string, caller: Ca
     const input = rows.find(event => event.caseVersion === row.admissionInputVersion);
     if (!input && row.admissionInputVersion > 0) fault("DIAGNOSTIC_UNREADABLE");
     const events = rows.map(event => {
-      const needed = event.kind === "owner_changed" || (event.direction === "customer_inbound" && event.caseVersion === row.admissionInputVersion);
+      const needed = event.kind === "owner_changed" || (event.direction === "customer_inbound" && (unifiedCaseEntryOn() || event.caseVersion === row.admissionInputVersion));
       let payload: { sourceRef?: SourceRef; detail: Record<string, unknown> | null } = { detail: null };
       if (needed) {
         let read: unknown;
@@ -1046,9 +1070,9 @@ export async function readCaseQualificationDiagnostic(caseId: string, caller: Ca
         payload = parsed.data!;
       }
       // A projection with only what the check reads: the other events carry neither source nor detail.
-      return { id: event.id, kind: event.kind, direction: event.direction, caseVersion: event.caseVersion, detail: payload.detail, sourceRef: payload.sourceRef } as unknown as CaseEvent;
+      return { id: event.id, kind: event.kind, direction: event.direction, caseVersion: event.caseVersion, occurredAt: event.occurredAt.toISOString(), detail: payload.detail, sourceRef: payload.sourceRef } as unknown as CaseEvent;
     });
-    const precheck = caseQualificationPrecheck({ admissionInputVersion: row.admissionInputVersion }, events);
+    const precheck = caseQualificationPrecheck({ admissionInputVersion: row.admissionInputVersion }, await withMailCreationTimes(events, tx));
     const since = input?.occurredAt.toISOString() ?? null;
     if (precheck.outcome === "eligible") return { ...base, state: "stale_ready" as const, inputKey: precheck.inputKey, since, block: null, nature: null };
     if (precheck.outcome === "blocked") return { ...base, state: "stale_blocked" as const, inputKey: precheck.inputKey, since, block: precheck.block, nature: "contract_blocked" as const };

@@ -54,6 +54,38 @@ afterAll(async () => { state.db = null; await f.client.close(); vi.unstubAllEnvs
 beforeEach(() => { vi.stubEnv("SAV_ENCRYPTION_KEY_V1", "intake-boundary-fixture-key-32-characters"); vi.stubEnv("SAV_CASE_RECORDING", "on"); });
 afterEach(() => { vi.unstubAllEnvs(); });
 
+it("R3 first production sweep relays a fresh confirmation ahead of 50 stale refusals", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  for (let index = 0; index < 50; index++) {
+    const first = await intake(), second = await intake({ threadId: first.threadId, ticketId: first.ticketId });
+    for (const mail of [first, second]) {
+      await recordCaseAfterConfirmedIntake(mail.messageId, confirmed(first.ticketId));
+    }
+  }
+  const fresh = await intake();
+  const deps = confirmed(fresh.ticketId);
+  vi.stubEnv("SAV_V2_ENTRY_SMART", "on");
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  const pass = await sweepCaseRelays({ deps });
+  expect(pass).toMatchObject({ relayed: 1, unchanged: 0, failed: {} });
+  expect(await readCaseByTicket(fresh.ticketId)).not.toBeNull();
+  expect(deps.readProgress.mock.calls).toEqual([[fresh.messageId]]);
+  expect(await sweepCaseRelays({ deps })).toMatchObject({ relayed: 0, unchanged: 0, failed: {} });
+
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  const recoverable = await intake();
+  await recordCaseAfterConfirmedIntake(recoverable.messageId, confirmed(recoverable.ticketId));
+  const next = await intake();
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  const tickets = new Map<string, string>([recoverable, next].map(mail => [mail.messageId, mail.ticketId]));
+  const readProgress = async (id: string) => ({ confirmed: true, state: "confirmed", ticketId: tickets.get(id) ?? null });
+  const one = () => sweepCaseRelays({ limit: 1, deps: { readProgress } });
+  expect(await one()).toMatchObject({ relayed: 1, failed: {} });
+  expect((await readCaseByTicket(recoverable.ticketId))?.admission?.reasons[0]).toBe("policy_missing");
+  await one();
+  expect((await readCaseByTicket(recoverable.ticketId))?.admission?.reasons).toContain("qualification_unproven");
+}, 60_000);
+
 describe("recordCaseAfterConfirmedIntake", () => {
   it("does nothing, not even a progress read, while the switch is off", async () => {
     const source = await intake(), deps = confirmed(source.ticketId);
@@ -364,6 +396,34 @@ describe("relay feeds the case memory B reads (contract v8, integration findings
       intentHash: intakeRuntimeHash(options.tamper ? { ...intent, ticketId: "1" } : intent), intentCiphertext: encryptSavPayload(intent), ...(options.state ?? "confirmed") === "confirmed" ? { confirmedAt: new Date(), dispatchedAt: new Date() } : {} });
   }
 
+  it.each(["earlier", "tied"])("R3 investigation and Setup take the recent mail across two threads (%s reception)", async reception => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+    const env = { ...V2_ENV, SAV_V2_UNIFIED_ENTRY: "on", SAV_V2_ENTRY: "on" };
+    const recent = await intake({ text: "Message récent" }), late = await intake({ ticketId: recent.ticketId, requests: ["support", "support"] });
+    await f.db.update(savMessages).set({ receivedAt: new Date(reception === "tied" ? RECEIVED : "2020-01-01"),
+      createdAt: new Date("2020-01-01") }).where(eq(savMessages.id, late.messageId));
+    const deps = { ...qualifiedDeps(recent.ticketId), env, routeReturn: v2EntryRelayDeps(env).routeReturn };
+    for (const mail of [recent, late]) await recordCaseAfterConfirmedIntake(mail.messageId, deps);
+    const waiting = (await readCaseByTicket(recent.ticketId))!;
+    const events = await listCaseEvents(waiting.caseId);
+    const { caseLatestCustomerMail, caseAdmissionNamesLatestInput } = await import("./investigation-runner");
+    expect(caseLatestCustomerMail(events)?.gmail).toBe(`gm-${recent.messageId}`);
+    expect(caseAdmissionNamesLatestInput(waiting, events)).toBe(true);
+    const oldInput = events.find(event => event.dedupeKey === caseDedupeKey.inbound(`gm-${late.messageId}`))!;
+    expect(caseAdmissionNamesLatestInput({ admission: { ...waiting.admission!, inputVersion: oldInput.caseVersion } }, events)).toBe(false);
+    const { caseCustomerContextReader } = await import("./investigation-customer-context-reader");
+    const { smartSupportProvenance } = await import("./case-types");
+    const admission = waiting.admission!;
+    const smart = { ...admission, qualification: { ...admission.qualification,
+      requests: admission.qualification.requests.map(request => ({ ...request, provenance: smartSupportProvenance(RECEIVED) })) } };
+    const readContext = caseCustomerContextReader({ env: () => ({ ...env, SAV_V2_SMART_CLOSE: "on" }) });
+    expect((await readContext({ ...waiting, admission: smart }, events)).latestMessage?.text).toBe("Message récent");
+    expect(waiting.owner).toBe("human");
+    await sweepCaseRelays({ deps: { ...deps, readCreatedTicketOwner: async () => V2_OWNER } });
+    const assigned = (await readCaseByTicket(recent.ticketId))!;
+    expect(assigned.owner).toBe("agent");
+    expect(assigned.admission?.qualification.requests).toEqual(waiting.admission?.qualification.requests);
+  });
   it("opens each V1 request in the case, one id per mail, without copying customer text", async () => {
     const source = await intake({ requests: ["support"] });
     const relayed = await recordCaseAfterConfirmedIntake(source.messageId, confirmed(source.ticketId)) as { caseId: string };

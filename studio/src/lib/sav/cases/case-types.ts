@@ -408,6 +408,8 @@ export type CaseEvent = {
   /** Case version right after this event was appended. */
   caseVersion: number;
   direction: CaseEventDirection;
+  /** Original message storage time for equal reception times. */
+  mailCreatedAt?: string;
   /** When the source happened (message received or sent); `createdAt` is when it was recorded. */
   occurredAt: string;
   sourceRef: SourceRef;

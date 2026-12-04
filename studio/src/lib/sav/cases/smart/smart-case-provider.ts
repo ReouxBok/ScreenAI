@@ -1,3 +1,4 @@
+import { currentCaseMail } from "../current-case-mail";
 import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../request-retrieval";
 import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
@@ -373,14 +374,15 @@ const SECOND_REFUSAL_CALL = 3;
 /** The case journal names the mails, and the exact views used by the first reading prove their coverage. */
 function earlierUnansweredMails(request: CaseInvestigationModelRequest): string[] | null {
   const inbound = request.events.filter(event => event.direction === "customer_inbound" && event.sourceRef.type === "email");
-  const latest = inbound.at(-1), context = request.customerContext;
+  const latest = currentCaseMail(inbound), context = request.customerContext;
   if (!latest || caseCustomerCompleteGmailId(context?.latestMessage) !== latest.sourceRef.id) return null;
   const sent = request.events.findLast(event => event.kind === "outbound_observed" && event.sourceRef.type === "email"
     && event.direction === "agent_outbound" && event.caseVersion < latest.caseVersion
     && Date.parse(event.occurredAt) <= Date.parse(latest.occurredAt));
   const visible = new Map(context?.thread.slice(-SAV_SMART_THREAD_MESSAGES).map(view => [caseCustomerCompleteGmailId(view), view.text]));
   const earlier: string[] = [];
-  for (const mail of inbound.slice(0, -1)) {
+  for (const mail of inbound) {
+    if (mail === latest) continue;
     // Keep returns with a crossed receipt or a delayed journal entry in scope.
     if (sent && mail.caseVersion < sent.caseVersion && Date.parse(mail.occurredAt) <= Date.parse(sent.occurredAt)) continue;
     const text = visible.get(mail.sourceRef.id);
@@ -473,7 +475,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     // Live search (26/11): the cards a live search found are known to the proposal (citable, titles) and given to the runner, which proves them before validating.
     const found = live?.found() ?? [], seen = found.length ? { ...request, knowledge: [...request.knowledge, ...found] } : request;
     if (found.length) deps.liveFound?.(request.callKey, found.map(card => ({ knowledgeId: card.id, contentVersionId: card.contentVersionId })));
-    const latest = close && result.outcome === "close" ? request.events.findLast(event => event.direction === "customer_inbound" && event.sourceRef.type === "email") : undefined;
+    const latest = close && result.outcome === "close" ? currentCaseMail(request.events) : undefined;
     const priorOutbound = latest ? request.events.findLast(event => event.direction === "agent_outbound" && event.caseVersion < latest.caseVersion) : undefined;
     const lastWasClosing = priorOutbound?.detail?.smartClosure === true;
     const lastSent = latest && !lastWasClosing ? (noRepeat?.sent ?? await readSentReplies(deps.sentReplies, request.caseId)).at(-1) : undefined;

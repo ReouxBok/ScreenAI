@@ -61,11 +61,7 @@ export type CustomerReturnRoute =
   | Readonly<{ route: "keep_latest"; reason: "older_than_latest" }>
   | Readonly<{ route: "already_recorded" }>;
 
-/** The explicit order of two customer mails: reception, then storage, then id, so a tie gives one answer whichever pass reads it. Positive: `a` is later. */
-export type CustomerMailPosition = Readonly<{ receivedAt: Date; createdAt: Date; id: string }>;
-export function customerMailOrder(a: CustomerMailPosition, b: CustomerMailPosition) {
-  return a.receivedAt.getTime() - b.receivedAt.getTime() || a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-}
+export { customerMailOrder, type CustomerMailPosition } from "./current-case-mail";
 
 /** Order is the contract: the link first (no blind continuation), then the journal (no duplicate), then who holds the case, then what the mail is. */
 export function decideCustomerReturn(facts: CustomerReturnFacts): CustomerReturnRoute {

@@ -1,3 +1,5 @@
+import { unifiedCaseEntryOn } from "./smart-entry-switch";
+import { currentCaseMail } from "./current-case-mail";
 import { caseDecisionProposalSchema } from "./decision-contract";
 import type { CaseModelTransportDiagnostic } from "./investigation-transport-diagnostic";
 import { assessSavKnowledgeValidity, savRetrievalCardSizeFixOn, savRetrievalModelCard, type SavRetrievalCandidate } from "../request-retrieval";
@@ -866,10 +868,13 @@ function sameRefusalTwice(attempts: readonly CaseInvestigationAttempt[]) {
  * never count.
  */
 export function latestInvestigationInput(events: readonly CaseEvent[]): string | null {
-  const inputs: CaseEvent[] = [];
+  const ordered = [...events].sort((a, b) => a.caseVersion - b.caseVersion);
+  const mail = unifiedCaseEntryOn() ? currentCaseMail(ordered, true) : ordered.findLast(event => event.direction === "customer_inbound");
+  if (!mail) return null;
+  let last = mail;
   let hold: unknown;
-  for (const event of [...events].sort((a, b) => a.caseVersion - b.caseVersion)) {
-    if (event.direction === "customer_inbound") inputs.push(event);
+  for (const event of ordered) {
+    if (event === mail) last = mail;
     if (event.kind !== "owner_changed") continue;
     const transition = event.detail?.transition;
     // A hold is not an input. Q9 (Ugo 28/10, pole A cfa2c37): the end of a technical or organisational hold is not new
@@ -880,10 +885,8 @@ export function latestInvestigationInput(events: readonly CaseEvent[]): string |
     if (transition === "v2_attribution") continue;
     const keptThrough = transition === "hold_release" && (SAV_CASE_HOLDS_KEEPING_TIMERS as readonly unknown[]).includes(hold);
     hold = undefined;
-    if (!keptThrough) inputs.push(event);
+    if (!keptThrough) last = event;
   }
-  if (!inputs.some(event => event.direction === "customer_inbound")) return null;
-  const last = inputs.at(-1)!;
   return `${last.direction === "customer_inbound" ? "in" : "back"}:${last.id}`;
 }
 
@@ -911,7 +914,11 @@ export function caseAdmissionNamesLatestInput(snapshot: Pick<CaseSnapshot, "admi
   const latest = caseLatestCustomerMail(events), requests = snapshot.admission?.qualification.requests ?? [];
   if (!latest || !requests.length) return false;
   // A mail V1 relayed: its admission input version already orders the admission after it (the gate's `input_newer`).
-  if (!latest.customerReturn) return true;
+  if (!latest.customerReturn) {
+    if (!unifiedCaseEntryOn()) return true;
+    const input = events.find(event => event.caseVersion === snapshot.admission?.inputVersion);
+    return input?.direction !== "customer_inbound" || input.id === latest.event.id;
+  }
   const ruled = requests.flatMap(request => request.provenance.kind === "qualified_rule" ? [Date.parse(request.provenance.at)] : []);
   const mailAt = Date.parse(latest.event.occurredAt);
   return ruled.length > 0 && Number.isFinite(mailAt) && ruled.every(at => Number.isFinite(at) && at >= mailAt);

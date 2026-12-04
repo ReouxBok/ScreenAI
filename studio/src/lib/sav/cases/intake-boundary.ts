@@ -1,8 +1,9 @@
+import { currentCaseMail } from "./current-case-mail";
 import { enterCase, type IntakeProgress } from "./case-entry";
 import { smartAutonomyEnabled, smartQualifiedSensitivePart } from "./smart/smart-autonomy";
 import "server-only";
 import { savV2QualificationMessageAllowed } from "./qualification-scope";
-import { and, asc, desc, eq, isNotNull, min, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, min, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEvents, savCases, savIntakeEffects, savIntakeExecutions, savIntakeRuns, savMessages } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
@@ -21,7 +22,7 @@ import { savV2OwnerHandoverEnabled } from "./owner-handover-config";
 import { isSmartSupportProvenance, savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
 import { savV2SmartRequalifyOn, smartRequalifyHints } from "./smart-requalify";
 import { rememberSmartRefusal, smartRefusalRemembered } from "./smart-refusal-memo";
-import { listCaseEvents, openCaseEvent, readCaseByTicket, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
+import { currentLegacyRefusal, listCaseEvents, caseMailPosition, openCaseEvent, readCaseByTicket, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
 import {
   SAV_CASE_SENSITIVE_FAMILIES, SAV_CASE_SUBJECT_LENGTH, caseDedupeKey, caseRequestId, caseRequestSubjectSchema,
   SAV_CASE_ACCESS_BLOCK_ID, type CaseAdmissionQualification, type CaseAttributionProof, type CaseOwnerAtCreationProof, type CaseRelayProof, caseAwaitsV2Attribution, type CaseRequestSubject, type CaseSensitivity, type CaseSnapshot,
@@ -441,6 +442,12 @@ async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps): 
         if (current?.caseId !== target.id || current.ticketId !== target.ticketId) throw Error("SAV_CASE_INTAKE_NOT_CONFIRMED");
         if (proof.via === "ticket") {
           // V2's thread lookup can miss this case. Compare its recorded inbound mails under the ticket lock.
+          if (unifiedCaseEntryOn(deps.env)) {
+            const mail = await caseMailPosition(target.id, { direction: "customer_inbound", sourceRef: { type: "email", id: message.gmailMessageId! },
+              occurredAt: message.receivedAt.toISOString(), detail: { messageId } }, tx);
+            if (!mail.recorded && mail.historical) throw olderThanLatest;
+            return;
+          }
           const recorded = await tx.select({ key: savCaseEvents.dedupeKey, at: savCaseEvents.occurredAt,
             mail: { id: savMessages.id, receivedAt: savMessages.receivedAt, createdAt: savMessages.createdAt } }).from(savCaseEvents)
             .innerJoin(savCases, eq(savCases.id, savCaseEvents.caseId))
@@ -578,18 +585,13 @@ export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoun
   const noEvent = (caseId: unknown) => sql`not exists (select 1 from sav.case_events ev where ev.case_id = ${caseId} and ev.dedupe_key = 'inbound:' || ${savMessages.gmailMessageId})`;
   const env = deps.env ?? process.env;
   const retryLegacy = unifiedCaseEntryOn(env) && savV2EntrySmartOn(env) && !await relayPaused(db);
-  // Only retry the confirmed mail on which the still-current refusal was based.
-  const legacyInput = retryLegacy ? sql`or (
-    ${savCases.owner} = 'human' and ${savCases.phase} = 'handoff_pending'
-    and ${savCases.admissionTarget} = 'qualification' and ${savCases.admissionReason} in ('policy_missing','policy_invalid')
-    and exists (select 1 from sav.case_events ev where ev.case_id = ${savCases.id}
-      and ev.case_version = ${savCases.admissionInputVersion} and ev.kind = 'inbound_confirmed'
-      and ev.dedupe_key = 'inbound:' || ${savMessages.gmailMessageId}))` : sql``;
+  const unrelayed = sql`${savCaseEvents.id} is null`;
   const confirmed = await db.select({ id: savIntakeExecutions.messageId }).from(savIntakeExecutions)
     .innerJoin(savMessages, eq(savMessages.id, savIntakeExecutions.messageId)).leftJoin(savCases, eq(savCases.ticketId, savIntakeExecutions.ticketId))
+    .leftJoin(savCaseEvents, and(eq(savCaseEvents.caseId, savCases.id), eq(savCaseEvents.dedupeKey, sql`'inbound:' || ${savMessages.gmailMessageId}`)))
     .where(and(eq(savIntakeExecutions.state, "confirmed"), isNotNull(savIntakeExecutions.ticketId), eq(savMessages.direction, "inbound"), isNotNull(savMessages.gmailMessageId),
-      sql`(${savCases.id} is null or ${noEvent(savCases.id)} ${legacyInput})`))
-    .orderBy(asc(savIntakeExecutions.updatedAt), asc(savIntakeExecutions.id)).limit(limit);
+      retryLegacy ? or(unrelayed, currentLegacyRefusal()) : unrelayed))
+    .orderBy(...(retryLegacy ? [desc(unrelayed)] : []), asc(savIntakeExecutions.updatedAt), asc(savIntakeExecutions.id)).limit(limit);
   const ticketAcknowledgements = savIntakeThreadAlwaysLinkEnabled(deps.env) || savIntakeZeroToValidateEnabled(deps.env);
   const onThread = sql`${savMessages.threadId} = any(${savCases.threadIds})`;
   const acknowledgementTarget = ticketAcknowledgements
@@ -624,13 +626,15 @@ export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoun
     for (const { ticketId } of waiting) {
       const current = await readCaseByTicket(ticketId);
       if (!current || !caseAwaitsV2Attribution(current)) continue;
-      const messageId = (await listCaseEvents(current.caseId)).flatMap(event => {
-        const relay = event.kind === "inbound_confirmed" ? (event.detail as { relay?: CaseRelayProof } | undefined)?.relay : undefined;
-        return relay?.kind === "intake_effects_confirmed" ? [relay.messageId] : [];
-      }).at(-1);
+      const events = await listCaseEvents(current.caseId);
+      const confirmedRelay = (event: typeof events[number] | undefined) => {
+        const relay = event?.kind === "inbound_confirmed" ? event.detail?.relay as CaseRelayProof | undefined : undefined;
+        return relay?.kind === "intake_effects_confirmed" ? relay : undefined;
+      };
+      const messageId = unifiedCaseEntryOn(env) ? confirmedRelay(currentCaseMail(events, true))?.messageId
+        : events.map(confirmedRelay).findLast(Boolean)?.messageId;
       if (!messageId) continue;
       // SAV-169: the same mail, refused at this very revision, is not read again (no smart entry, no log, no CRM read) until something it depends on changes.
-      const env = deps.env ?? process.env;
       if (savV2SmartRequalifyOn(env) && await smartRefusalRemembered({ messageId, caseId: current.caseId, caseVersion: current.version }, env)) {
         outcome.skipped.smart_refusal_remembered = (outcome.skipped.smart_refusal_remembered ?? 0) + 1;
         continue;

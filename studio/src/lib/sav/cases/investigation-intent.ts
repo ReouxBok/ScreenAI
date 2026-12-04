@@ -1,3 +1,4 @@
+import { currentCaseMail } from "./current-case-mail";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { createHash } from "node:crypto";
 import { CLOSING_REPLY, HANDOFF_REPLY, SMART_CLOSING_REPLY, agentRepliedBefore, closingHandoffReplyEnabled, smartCloseEnabled } from "./case-terminal-reply";
@@ -59,7 +60,7 @@ export function caseReplyTriggerOf(events: readonly Pick<CaseEvent, "id" | "dire
   const at = events.findIndex(event => event.id === id);
   if (at < 0) return null;
   if (kind === "in") return mail(events[at]);
-  if (kind === "back") return mail(events.slice(0, at).findLast(event => mail(event) !== null));
+  if (kind === "back") return mail(currentCaseMail(events.slice(0, at)));
   // SAV-96 B: the first mail of a ticket with no thread answers the ticket's own stored event (`ticket:<event id>`, `threadlessReplyShape`).
   if (kind === "ticket") return events[at]!.direction === "internal" && events[at]!.sourceRef.type === "hubspot_object" ? `ticket:${id}` : null;
   return null;
