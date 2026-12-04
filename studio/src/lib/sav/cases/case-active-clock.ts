@@ -37,7 +37,7 @@ export function caseClock(current: OperationalCase, since: number, now: number, 
 type Reader = Pick<ReturnType<typeof requireDb>, "execute" | "select">;
 type Transition = { agent: string; at: string; previous: string; next: string };
 type OwnerEvent = { at: string; payload: string };
-type CaseTime = { id: string; since: string; held: boolean; owners: OwnerEvent[]; waitPayload: string | null };
+type CaseTime = { id: string; since: string; held: boolean; owners: OwnerEvent[]; observations: OwnerEvent[] };
 const millis = (at: string) => new Date(at).getTime();
 const levels = ["running", "actions_paused", "fully_paused"];
 
@@ -50,8 +50,9 @@ export async function readCaseClocks(db: Reader, ids: string[], states: Map<stri
     )::text as since,
     coalesce((select json_agg(json_build_object('at',e.created_at,'payload',e.payload_ciphertext) order by e.case_version)
       from sav.case_events e where e.case_id=c.id and e.kind='owner_changed'),'[]') as owners,
-    (select e.payload_ciphertext from sav.case_events e where e.case_id=c.id and e.kind='observation_recorded'
-      and e.dedupe_key like 'observation:%' order by e.case_version desc limit 1) as "waitPayload"
+    coalesce((select json_agg(json_build_object('at',e.created_at,'payload',e.payload_ciphertext) order by e.case_version)
+      from sav.case_events e where e.case_id=c.id and e.kind='observation_recorded'
+      and e.dedupe_key like 'observation:%' and e.created_at >= c.created_at),'[]') as observations
     from sav.cases c where c.id=any(${`{${ids.join(",")}}`}::uuid[])`);
   const transitions = await db.execute<Transition>(sql`
     select entity_id as agent, created_at::text as at, technical_metadata->>'previousLevel' as previous, technical_metadata->>'nextLevel' as next
@@ -92,8 +93,22 @@ export async function readCaseClocks(db: Reader, ids: string[], states: Map<stri
     }
     if (heldSince !== null) windows.push({ start: heldSince, end: now });
     if (row.held !== (heldSince !== null)) known = false;
-    const stored = row.waitPayload ? decryptSavPayload<{ detail?: { record?: { progress?: { waiting?: { reason?: string; since?: string } } } } }>(row.waitPayload) : null;
-    const wait = stored?.detail?.record?.progress?.waiting;
+    let wait: { reason?: string; since?: string } | undefined;
+    let lastDecision: string | undefined;
+    for (const event of row.observations) {
+      const { detail } = decryptSavPayload<{ detail?: { applied?: boolean; record?: {
+        kind?: string; inputKey?: string; decision?: { validation?: { outcome?: string; decision?: unknown } };
+        progress?: { waiting?: typeof wait };
+      } } }>(event.payload);
+      const record = detail?.record;
+      wait = record?.progress?.waiting;
+      const validation = record?.decision?.validation;
+      if (!detail?.applied || record?.kind !== "sav-case-investigation.v1" || !record.inputKey
+        || validation?.outcome !== "accepted" || !validation.decision) continue;
+      const decision = JSON.stringify([record.inputKey, validation.decision]);
+      if (decision !== lastDecision) since = Math.max(since, millis(event.at));
+      lastDecision = decision;
+    }
     const reason = wait?.since && millis(wait.since) >= since && wait.reason && Object.hasOwn(waitActions, wait.reason) ? wait.reason : undefined;
     states.set(row.id, caseClock({ ...state, paused: state.paused || globallyPaused }, since, now, windows, known, reason));
   }

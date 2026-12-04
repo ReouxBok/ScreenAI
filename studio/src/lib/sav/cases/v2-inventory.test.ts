@@ -12,6 +12,7 @@ import { readOperationalCases } from "./case-operational-state";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { emptyCaseBody, SAV_CASE_CONTRACT_REVISION } from "./case-types";
 import { markContinuationStop } from "./continuation-stop";
+import { v2DailyReport } from "./v2-daily-report";
 import { listV2Cases, v2InventoryInput } from "./v2-inventory";
 let f: Awaited<ReturnType<typeof createSavTestDb>>, mailboxId: string, policyId: string, sequence = 10000;
 const network = vi.fn(() => { throw Error("NETWORK_FORBIDDEN"); });
@@ -366,4 +367,46 @@ it("reads two historical pauses and the active deadline without a worker or a wa
     expect(await read(70 * 60_000 - 1000)).toMatchObject({ state: "processing", clock: { activeMs: 3_599_000 } });
     expect(await read(70 * 60_000)).toMatchObject({ state: "failed", reason: "no_progress", clock: { overdue: true } });
   } finally { await f.db.delete(dbSchema.auditLogs).where(eq(dbSchema.auditLogs.actorEmail, "clock@example.invalid")); }
+});
+
+it("R2 paused overdue handoff without receipt stays outside the team's total", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  await fixture({ owner: "human", phase: "handoff_pending", handoff: "decision_refused", createdAt: at });
+  const pauseAt = new Date(at.getTime() + 65 * 60000);
+  await f.db.insert(savSyncState).values({
+    key: "sav-agent-pause.v1:intake", status: "active", cursor: encryptSavPayload({
+      revision: "sav-agent-pause.v1", agent: "intake", level: "fully_paused", setAt: pauseAt.toISOString(), setBy: "fixture@example.invalid", reason: "fixture pause"
+    })
+  });
+  await f.db.insert(dbSchema.auditLogs).values({
+    action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: "fixture@example.invalid",
+    createdAt: pauseAt, technicalMetadata: { previousLevel: "running", nextLevel: "fully_paused" }
+  });
+  try {
+    const page = await run();
+    expect(page.rows[0]?.operational).toMatchObject({ state: "failed", paused: true, clock: { overdue: true, activeMs: 65 * 60000 } });
+    expect(page.rows[0]?.state).toBe("failed");
+    expect((await run({ state: "handed_to_team" })).rows).toHaveLength(0);
+    expect(await v2DailyReport({ from: at.toISOString(), until: pauseAt.toISOString() })).toMatchObject({ handedToTeam: 0 });
+  } finally { await f.db.delete(dbSchema.auditLogs).where(eq(dbSchema.auditLogs.actorEmail, "fixture@example.invalid")); }
+});
+
+it("R2 an applied investigation decision is progress after two pauses", async () => {
+  const c = await fixture({ createdAt: at });
+  const time = (minute: number) => new Date(at.getTime() + minute * 60000);
+  const changes = [[5, "running", "actions_paused"], [10, "actions_paused", "running"], [20, "running", "fully_paused"], [25, "fully_paused", "running"]] as const;
+  const actor = "clock-progress@example.invalid";
+  try {
+    for (const [minute, previous, next] of changes) await f.db.insert(dbSchema.auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: actor, createdAt: time(minute), technicalMetadata: { previousLevel: previous, nextLevel: next } });
+    const decision = { validation: { outcome: "accepted", decision: { nextAction: { kind: "answer" } } } };
+    for (const [minute, applied, result] of [[65, true, decision], [66, true, null], [67, true, decision], [68, false, decision]] as const) {
+      await f.db.insert(savCaseEvents).values({
+        caseId: c.caseId, kind: "observation_recorded", direction: "internal",
+        dedupeKey: "observation:" + randomUUID(), caseVersion: minute, occurredAt: time(minute), createdAt: time(minute),
+        payloadCiphertext: encryptSavPayload({ detail: { applied, record: { kind: "sav-case-investigation.v1", inputKey: "in:synthetic", decision: result } } })
+      });
+    }
+    const read = await readOperationalCases(f.db as never, [c.caseId], time(70).getTime());
+    expect(read.get(c.caseId)).toMatchObject({ state: "processing", clock: { activeMs: 5 * 60000, overdue: false } });
+  } finally { await f.db.delete(dbSchema.auditLogs).where(eq(dbSchema.auditLogs.actorEmail, actor)); }
 });

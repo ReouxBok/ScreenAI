@@ -18,7 +18,7 @@ import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from
 import { decideCaseAdmission } from "./admission-policy";
 import { customerMailOrder } from "./customer-return";
 import { savV2OwnerHandoverEnabled } from "./owner-handover-config";
-import { isSmartSupportProvenance, savV2EntrySmartOn } from "./smart-entry-switch";
+import { isSmartSupportProvenance, savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
 import { savV2SmartRequalifyOn, smartRequalifyHints } from "./smart-requalify";
 import { rememberSmartRefusal, smartRefusalRemembered } from "./smart-refusal-memo";
 import { listCaseEvents, openCaseEvent, readCaseByTicket, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
@@ -576,10 +576,19 @@ export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoun
   const db = requireDb();
   const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
   const noEvent = (caseId: unknown) => sql`not exists (select 1 from sav.case_events ev where ev.case_id = ${caseId} and ev.dedupe_key = 'inbound:' || ${savMessages.gmailMessageId})`;
+  const env = deps.env ?? process.env;
+  const retryLegacy = unifiedCaseEntryOn(env) && savV2EntrySmartOn(env) && !await relayPaused(db);
+  // Only retry the confirmed mail on which the still-current refusal was based.
+  const legacyInput = retryLegacy ? sql`or (
+    ${savCases.owner} = 'human' and ${savCases.phase} = 'handoff_pending'
+    and ${savCases.admissionTarget} = 'qualification' and ${savCases.admissionReason} in ('policy_missing','policy_invalid')
+    and exists (select 1 from sav.case_events ev where ev.case_id = ${savCases.id}
+      and ev.case_version = ${savCases.admissionInputVersion} and ev.kind = 'inbound_confirmed'
+      and ev.dedupe_key = 'inbound:' || ${savMessages.gmailMessageId}))` : sql``;
   const confirmed = await db.select({ id: savIntakeExecutions.messageId }).from(savIntakeExecutions)
     .innerJoin(savMessages, eq(savMessages.id, savIntakeExecutions.messageId)).leftJoin(savCases, eq(savCases.ticketId, savIntakeExecutions.ticketId))
     .where(and(eq(savIntakeExecutions.state, "confirmed"), isNotNull(savIntakeExecutions.ticketId), eq(savMessages.direction, "inbound"), isNotNull(savMessages.gmailMessageId),
-      sql`(${savCases.id} is null or ${noEvent(savCases.id)})`))
+      sql`(${savCases.id} is null or ${noEvent(savCases.id)} ${legacyInput})`))
     .orderBy(asc(savIntakeExecutions.updatedAt), asc(savIntakeExecutions.id)).limit(limit);
   const ticketAcknowledgements = savIntakeThreadAlwaysLinkEnabled(deps.env) || savIntakeZeroToValidateEnabled(deps.env);
   const onThread = sql`${savMessages.threadId} = any(${savCases.threadIds})`;

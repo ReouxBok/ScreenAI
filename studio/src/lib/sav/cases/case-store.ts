@@ -149,7 +149,7 @@ async function cancelScheduledTimers(tx: CaseTx, caseId: string, reason: CaseTim
 /** Insert first: (caseId, dedupeKey) is unique, so a replay inserts nothing and bumps nothing.
  * Timers the event ends are cancelled in the same transaction, so a due timer and a crossing
  * signal are serialised by the case lock. */
-async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadId?: string, keepTimerId?: string) {
+async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadId?: string, keepTimerId?: string, historicalMail = false) {
   const version = row.version + 1;
   const [inserted] = await tx.insert(savCaseEvents).values({
     caseId: row.id, kind: input.kind, dedupeKey: input.dedupeKey, caseVersion: version, direction: input.direction, occurredAt: new Date(input.occurredAt),
@@ -158,7 +158,7 @@ async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadI
   if (!inserted) return { appended: false, row };
   const threadIds = threadId && !row.threadIds.includes(threadId) ? [...row.threadIds, threadId] : row.threadIds;
   // An input makes the recorded admission stale until it is re-evaluated.
-  const admissionInputVersion = caseEventIsAdmissionInput(input.kind, input.direction, input.crmChange) ? version : row.admissionInputVersion;
+  const admissionInputVersion = !historicalMail && caseEventIsAdmissionInput(input.kind, input.direction, input.crmChange) ? version : row.admissionInputVersion;
   const [next] = await tx.update(savCases).set({ version, threadIds, admissionInputVersion, updatedAt: new Date() })
     .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
   if (!next) throw new CaseVersionStaleError(row.version);
@@ -201,7 +201,7 @@ function pendingLegacyRefusal(snapshot: CaseSnapshot) {
 /** Re-evaluated admission applied to the case: sensitivity only rises; an agent case that
  * is no longer admitted goes to the team ("to take", not "taken"); a human or held case
  * keeps its owner whatever the result. */
-async function applyAdmission(tx: CaseTx, row: CaseRow, admission: CaseAdmissionInput, sourceRef: SourceRef) {
+async function applyAdmission(tx: CaseTx, row: CaseRow, admission: CaseAdmissionInput, sourceRef: SourceRef, retainedQualification?: CaseAdmissionQualification) {
   const current = toSnapshot(row);
   const qualification = parseQualification(admission.qualification);
   const decision = decideCaseAdmission({ policy: admission.policy, qualification, caseSensitivity: current.sensitivity });
@@ -211,7 +211,7 @@ async function applyAdmission(tx: CaseTx, row: CaseRow, admission: CaseAdmission
   const refreshLegacyReason = unifiedCaseEntryOn() && savV2EntrySmartOn(process.env) && pendingLegacyRefusal(current);
   if ((caseAwaitsV2Attribution(current) || refreshLegacyReason) && decision.target !== "agent") extra.payloadCiphertext = encryptSavPayload(parseBody({ ...current.body, handoff: { reason: decision.reasons[0]! } }));
   if (withdraw) Object.assign(extra, { ...NO_CLAIM, owner: "human", phase: "handoff_pending", payloadCiphertext: encryptSavPayload(parseBody({ ...current.body, handoff: { reason: decision.reasons[0]! } })) });
-  const recorded = await recordAdmission(tx, row, decision, qualification, sourceRef, extra);
+  const recorded = await recordAdmission(tx, row, decision, retainedQualification ?? qualification, sourceRef, extra);
   if (!withdraw) return recorded;
   return (await appendLocked(tx, recorded, validEvent({
     kind: "owner_changed", dedupeKey: caseDedupeKey.admissionRule(recorded.version), sourceRef,
@@ -388,7 +388,19 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
         contractRevision: SAV_CASE_CONTRACT_REVISION, payloadCiphertext: encryptSavPayload(body), admissionTarget: decision.target,
       }).returning();
     }
-    const appended = await appendLocked(tx, row!, event, input.threadId);
+    // Under the ticket lock, use customer time, then the stored mail creation order for ties.
+    const [later] = !created && unifiedCaseEntryOn() && event.kind === "inbound_confirmed"
+      ? await tx.select({ id: savCaseEvents.id }).from(savCaseEvents)
+        .where(and(eq(savCaseEvents.caseId, row!.id), eq(savCaseEvents.kind, "inbound_confirmed"),
+          or(gt(savCaseEvents.occurredAt, new Date(event.occurredAt)), sql`(
+            ${savCaseEvents.occurredAt} = ${new Date(event.occurredAt).toISOString()}::timestamptz and exists (
+              select 1 from sav.messages previous, sav.messages incoming
+              where incoming.thread_id = ${input.threadId} and incoming.gmail_message_id = ${event.sourceRef.id}
+                and previous.thread_id = any(${`{${row!.threadIds.join(",")}}`}::uuid[])
+                and 'inbound:' || previous.gmail_message_id = ${savCaseEvents.dedupeKey}
+                and (previous.created_at, previous.id) > (incoming.created_at, incoming.id)))`))).limit(1)
+      : [];
+    const appended = await appendLocked(tx, row!, event, input.threadId, undefined, !!later);
     const autonomy = smartAutonomyEnabled(process.env) && process.env.SAV_V2_ENTRY_SMART === "on";
     let reevaluate = appended.appended;
     let admission = { ...input.admission, qualification };
@@ -398,7 +410,11 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
       const decision = decideCaseAdmission({ ...admission, caseSensitivity: toSnapshot(appended.row).sensitivity });
       reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!) || (legacy && decision.target === "qualification");
     }
-    if (!appended.appended && legacy && event.kind === "inbound_confirmed") {
+    if (later && reevaluate) {
+      // A late sensitive mail still routes to the team. Keep the more recent mail’s qualification.
+      reevaluate = decideCaseAdmission({ ...admission, caseSensitivity: toSnapshot(appended.row).sensitivity }).target === "team";
+    }
+    if (!later && !appended.appended && legacy && event.kind === "inbound_confirmed") {
       const current = toSnapshot(appended.row);
       // A retry can explain this input's previous refusal, never overwrite a later input or take over a human-owned ticket.
       const stored = current.admission;
@@ -411,7 +427,7 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
         }
       }
     }
-    row = reevaluate ? await applyAdmission(tx, appended.row, admission, event.sourceRef) : appended.row;
+    row = reevaluate ? await applyAdmission(tx, appended.row, admission, event.sourceRef, later ? toSnapshot(row!).admission?.qualification : undefined) : appended.row;
     if (autonomy && appended.appended && event.kind === "inbound_confirmed") {
       let hasSensitive = false;
       for (const request of input.opens ?? []) {
@@ -429,7 +445,7 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
         });
     }
     if (appended.appended && input.opens?.length) row = await openRequestsLocked(tx, row, input.opens, { ...input.admission, qualification }, event);
-    if (input.attribution && input.attribution !== "pending") row = await attributeLocked(tx, row, proof!, { ...input.admission, qualification }, event.sourceRef, input.attributionPhase);
+    if (!later && input.attribution && input.attribution !== "pending") row = await attributeLocked(tx, row, proof!, { ...input.admission, qualification }, event.sourceRef, input.attributionPhase);
     return { case: toSnapshot(row), created, appended: appended.appended };
   });
 }

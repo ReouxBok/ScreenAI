@@ -571,3 +571,36 @@ describe("v10: a searchable subject per relayed request, from V1's accepted anal
       expect(await subject(preFix)).toEqual({ status: "absent", reason: "source_invalid" });
   });
 });
+
+it("R2 legacy refusal resumes through the ordinary catch-up without new mail", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  const source = await intake();
+  const deps = confirmed(source.ticketId);
+  await recordCaseAfterConfirmedIntake(source.messageId, deps);
+  const old = await readCaseByTicket(source.ticketId);
+  expect(old?.body.handoff?.reason).toBe("policy_missing");
+  vi.stubEnv("SAV_V2_ENTRY_SMART", "on");
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  await sweepCaseRelays({ limit: 200, deps });
+  const resumed = await readCaseByTicket(source.ticketId);
+  expect(resumed).toMatchObject({ owner: "human", admission: { target: "qualification" } });
+  expect(resumed?.body.handoff?.reason).toBe(resumed?.admission?.reasons[0]);
+  expect(resumed?.body.handoff?.reason).not.toBe("policy_missing");
+  await sweepCaseRelays({ limit: 200, deps });
+  expect(await readCaseByTicket(source.ticketId)).toEqual(resumed);
+});
+
+it("R2 legacy admission keeps the newest request when an older confirmed mail is first relayed late", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  const source = await intake();
+  await recordCaseAfterConfirmedIntake(source.messageId, confirmed(source.ticketId));
+  const before = await readCaseByTicket(source.ticketId);
+  expect(before?.body.handoff?.reason).toBe("policy_missing");
+  const older = await intake({ threadId: source.threadId, ticketId: source.ticketId, classification: "support", requests: ["support", "support"] });
+  await f.db.update(savMessages).set({ receivedAt: new Date("2020-01-01T10:00:00Z") }).where(eq(savMessages.id, older.messageId));
+  vi.stubEnv("SAV_V2_ENTRY_SMART", "on"); vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  await recordCaseAfterConfirmedIntake(older.messageId, confirmed(older.ticketId));
+  const after = await readCaseByTicket(source.ticketId);
+  expect(after?.admissionInputVersion).toBe(before?.admissionInputVersion);
+  expect(after?.admission?.qualification.requests).toEqual(before?.admission?.qualification.requests);
+});

@@ -173,7 +173,7 @@ export async function readV2Cases(tx: V2ReadTx, raw: Input, untilExclusive = fal
     for (const row of page.slice(0, input.limit)) {
       const projection = operational?.get(row.id);
       const state = projection?.state === "processing" && row.state === "handed_to_team" ? "processing"
-        : projection?.state === "failed" && !projection.paused ? "failed" : row.state;
+        : projection?.state === "failed" && (!projection.paused || row.state === "handed_to_team") ? "failed" : row.state;
       if (input.state && state !== input.state) { filteredOut++; continue; }
       const entry = entries.rows.find(e => e.caseId === row.id);
       const message = entry ? messageRows.find(m => m.gmailId === entry.key.slice("inbound:".length) && row.threadIds.includes(m.threadId)) : undefined;
