@@ -4,7 +4,7 @@
 #   témoin   : un passage sous N, puis un deuxième sous N ;
 #   candidat : un passage sous N+1 (cet arbre, interrupteur allumé), puis un retour à N (R2).
 # Compare après chaque passage : versions, tentatives, états, journal et ses empreintes, bail, preuve de reprise, reprise de
-# lecture, décisions humaines, appels au modèle, décision. Code de sortie 1 si un stock non humain diverge.
+# lecture, décisions humaines, appels au modèle, décision. Code de sortie 1 si un stock diverge.
 # Usage : scripts/sav-release-two-builds.sh <ancien-sha>   (depuis studio/ ; sous le verrou /private/tmp/sav-heavy.lock)
 # Aucun npm install : l'arbre N réutilise le lien studio/node_modules. Rien n'est écrit dans le dépôt.
 set -euo pipefail
@@ -12,6 +12,8 @@ OLD_SHA=${1:?usage: scripts/sav-release-two-builds.sh <ancien-sha>}
 NEW_TREE=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d /private/tmp/sav-two-builds.XXXXXX)
 HARNESS=src/lib/sav/intake/release-continuity.harness.test.ts
+# Même instant de référence pour toutes les phases : sinon les bornes de N changent d'un processus à l'autre et le témoin fait une release.
+export SAV_TWO_BUILDS_T0=$(node -e 'console.log(Date.now())')
 mkdir -p "$WORK/old" "$WORK/data"
 git -C "$NEW_TREE" archive "$OLD_SHA" studio | tar -x -C "$WORK/old"
 ln -s "$(readlink "$NEW_TREE/node_modules")" "$WORK/old/studio/node_modules"
@@ -33,18 +35,16 @@ run "$OLD" pass candidat1 0 candidat2
 node - "$WORK/data" <<'NODE'
 const fs = require("node:fs"), dir = process.argv[2];
 const read = name => JSON.parse(fs.readFileSync(`${dir}/${name}.json`, "utf8"));
-// Les commandes humaines restent immobilisées jusqu'à 195-3 : affichées, jamais comptées comme régression ici.
-const human = name => name.startsWith("décision humaine");
 let regressions = 0;
 for (const [label, control, candidate] of [["N+1", "temoin1", "candidat1"], ["R2 (N+1 puis N)", "temoin2", "candidat2"]]) {
   console.log(`\n${label}`);
   for (let i = 0; fs.existsSync(`${dir}/stock${i}.json`); i++) {
     const a = read(`${control}${i}`), b = read(`${candidate}${i}`);
     const differs = Object.keys(a.after).filter(key => JSON.stringify(a.after[key]) !== JSON.stringify(b.after[key]));
-    if (differs.length && !human(a.name)) regressions++;
-    console.log(`${String(i).padStart(2)} ${a.name.padEnd(48)} ${differs.length ? `DIFFÈRE (${differs.join(", ")})${human(a.name) ? " — attendu jusqu'à 195-3" : ""}` : "identique"}`);
+    if (differs.length) regressions++;
+    console.log(`${String(i).padStart(2)} ${a.name.padEnd(48)} ${differs.length ? `DIFFÈRE (${differs.join(", ")})` : "identique"}`);
   }
 }
-console.log(`\n${regressions} écart(s) hors commandes humaines. Données : ${dir}`);
+console.log(`\n${regressions} écart(s). Données : ${dir}`);
 process.exit(regressions ? 1 : 0);
 NODE
