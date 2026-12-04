@@ -264,25 +264,18 @@ describe("SAV-99: an assigned ticket without mail, the category never decides", 
     expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
   });
 
-  it("Ugo 04/12: a PERSON's assignment without mail the agent does not take: « Nouveau » and the note only, the owner never written; a person who takes it just before the PATCH keeps their name", async () => {
-    for (const race of [false, true]) {
+  it("Ugo 04/12 r5: the owner read just before the PATCH decides: still Setup -> cleared; a person -> stage and note only, their name intact", async () => {
+    for (const person of [false, true]) {
       const s = ticket({ subject: "Export de mes contacts", content: "Comment exporter la liste de mes contacts au format CSV ?" }, SAV_HUBSPOT_SUPPORT.categories.access);
       const at = Date.parse(s.input.observedAt);
+      // A person's assignment (the key of `owner-handover-markers.ts`): nothing in the queue marks it; only the read decides.
       const input = { ...s.input, ownerTransitionKey: `hubspot-owner:${s.input.ticketId}:${at}:${OWNER}` };
-      // HubSpot's owner history: that assignment is the latest owner change (the executor's last read checks it).
-      const history = [{ timestamp: s.input.observedAt, sourceType: "CRM_UI", value: OWNER }];
-      Object.assign(s.record, { propertiesWithHistory: { hubspot_owner_id: history } });
       expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait", reason: "no_block_match" });
-      const realFetch = fetch;
-      if (race) vi.stubGlobal("fetch", (async (url, init) => {
-        // A person takes the ticket between the executor's last GET and its PATCH.
-        if (init?.method === "PATCH") s.record.properties.hubspot_owner_id = HUMAN_OWNER;
-        return realFetch(url, init);
-      }) as typeof fetch);
-      const done = await runHandBack(() => "v2", s.input.ticketId);
-      expect(s.counts.stageWrites).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new }]);
-      expect(s.record.properties.hubspot_owner_id).toBe(race ? HUMAN_OWNER : OWNER);
-      expect(JSON.stringify(done.notes[0])).toContain("son propriétaire n'est pas modifié");
+      if (person) s.record.properties.hubspot_owner_id = HUMAN_OWNER;
+      const done = await runHandBack(() => person ? "human" : "v2", s.input.ticketId);
+      expect(s.counts.stageWrites).toEqual([person ? { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new } : { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" }]);
+      expect(s.record.properties.hubspot_owner_id).toBe(person ? HUMAN_OWNER : null);
+      expect(JSON.stringify(done.notes[0])).toContain("sans propriétaire s'il est encore à l'Agent SAV");
       const row = await caseOf(s.input.ticketId);
       expect((await executionsOf(row!.id)).find(execution => execution.replyKey.startsWith("case-stage:"))).toMatchObject({ state: "confirmed" });
       expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
@@ -340,11 +333,13 @@ describe("SAV-99: an assigned ticket without mail, the category never decides", 
     expect([s.counts.gmail, s.counts.writes]).toEqual([0, 0]);
   });
 
-  it("a ticket the V2 owner no longer holds (a person took it back) is never moved: the stage holds, nothing is written", async () => {
+  it("Ugo 04/12 r5: a ticket a person took back before the executor's read: the note and « Nouveau » are written, the person's name is never written", async () => {
     const s = ticket({ subject: "Export", content: "Comment exporter mes contacts ?" }, "");
     expect(await startV2FromThreadlessTicket(s.input)).toMatchObject({ status: "human_wait" });
     s.record.properties.hubspot_owner_id = "999";
     const done = await runHandBack(() => "human", s.input.ticketId);
-    expect([done.notes, s.counts.stageWrites]).toEqual([[], []]);
+    expect(done.notes.map(intent => intent.kind)).toEqual(["note_create", "note_associate"]);
+    expect(s.counts.stageWrites).toEqual([{ hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new }]);
+    expect(s.record.properties.hubspot_owner_id).toBe("999");
   });
 });

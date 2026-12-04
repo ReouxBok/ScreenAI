@@ -18,7 +18,7 @@ const MARKER_PREFIX = "sav-v2-owner-handover:";
 const WINDOW_MS = 30 * 86_400_000;
 const HOUR_MS = 3_600_000;
 const SCAN = 1_000;
-type Issue = "treated" | "waiting" | "team" | "team_requested" | "closed" | "in_progress" | "gap";
+type Issue = "treated" | "waiting" | "due" | "team" | "team_requested" | "closed" | "in_progress" | "gap";
 type Row = { ticketId: string; source: "assignment" | "case" | "poll"; issue: Issue; code: string; ageHours: number };
 
 const TREATED = new Set(["relayed", "awaiting_customer", "started", "queued"]);
@@ -28,7 +28,12 @@ const TREATED = new Set(["relayed", "awaiting_customer", "started", "queued"]);
 const TEAM = new Set(["owner_changed", "case_preserved"]);
 
 function assignmentIssue(status: string, lastError: string | null, age: number): { issue: Issue; code: string } {
-  if (status === "waiting") return { issue: "waiting", code: readOwnerHandoverWait(lastError)?.cause || "unknown" };
+  if (status === "waiting") {
+    // Model r5 (Ugo 04/12): its hour of active waiting over, the hand-back is DUE until done (its reason as code): never hidden among the waiting ones.
+    const wait = readOwnerHandoverWait(lastError);
+    return wait?.due ? { issue: "due", code: wait.due } : { issue: "waiting", code: wait?.cause || "unknown" };
+  }
+  // Left by the code before model r5 only (taken back by the sweep as `waiting:read_failed`).
   if (status === "failed") return { issue: "gap", code: "read_or_relay_failed" };
   if (status === "pending" || status === "running") return { issue: age > HOUR_MS ? "gap" : "in_progress", code: status };
   const outcome = lastError?.startsWith("outcome:") ? lastError.slice("outcome:".length) : "outcome_unknown";
@@ -47,21 +52,29 @@ function assignmentIssue(status: string, lastError: string | null, age: number):
  * poll could not read a few minutes ago is not counted yet.
  */
 export function ticketsWithoutIssueOverOneHour(rows: readonly Pick<Row, "ticketId" | "issue" | "ageHours">[]) {
-  return new Set(rows.filter(row => (row.issue === "gap" || row.issue === "team_requested") && row.ageHours >= 1).map(row => row.ticketId)).size;
+  // A due hand-back is always counted: its hour of active waiting is already over (model r5, review Astra r4 point 4).
+  return new Set(rows.filter(row => row.issue === "due" || ((row.issue === "gap" || row.issue === "team_requested") && row.ageHours >= 1)).map(row => row.ticketId)).size;
 }
 
+type Tally = { total: number; reasons: Record<string, number> };
 /**
- * Ugo (04/12): the assignments passed to the team because the agent could not take them (`handed_back_<reason>`, or a ticket without mail born with the
- * team, `human_wait`), requested or confirmed, with their reasons. This must stay rare: each reason is a missing right, tool or piece of knowledge to fix.
+ * Model r5 (Ugo 04/12): the assignments the agent did not take, in four SEPARATE counters, each with its reasons: `waiting` (its cause), `due` (the hour
+ * over, the hand-back not written yet), `requested` (handed back in Studio, the HubSpot stage not confirmed yet) and `confirmed` (« Nouveau » read back).
+ * The entry reason of a ticket born with the team is kept (`handed_back_<reason>`); `threadless_not_taken` is the outcome of the code before model r5 only.
+ * This must stay rare: each reason is a missing right, tool or piece of knowledge to fix.
  */
-export function handedToTeamForLackOfTake(rows: readonly Pick<Row, "source" | "issue" | "code">[]) {
-  const reasons: Record<string, number> = {};
+export function assignmentsNotTaken(rows: readonly Pick<Row, "source" | "issue" | "code">[]) {
+  const tally = (): Tally => ({ total: 0, reasons: {} });
+  const counters = { waiting: tally(), due: tally(), requested: tally(), confirmed: tally() };
+  const add = (counter: Tally, reason: string) => { counter.total++; counter.reasons[reason] = (counter.reasons[reason] ?? 0) + 1; };
   for (const row of rows) {
-    if (row.source !== "assignment" || (row.issue !== "team" && row.issue !== "team_requested")) continue;
+    if (row.source !== "assignment") continue;
+    if (row.issue === "waiting" || row.issue === "due") { add(counters[row.issue], row.code); continue; }
+    if (row.issue !== "team" && row.issue !== "team_requested") continue;
     const reason = row.code.startsWith("handed_back_") ? row.code.slice("handed_back_".length) : row.code === "human_wait" ? "threadless_not_taken" : null;
-    if (reason) reasons[reason] = (reasons[reason] ?? 0) + 1;
+    if (reason) add(row.issue === "team" ? counters.confirmed : counters.requested, reason);
   }
-  return { total: Object.values(reasons).reduce((sum, count) => sum + count, 0), reasons };
+  return counters;
 }
 
 /**
@@ -116,12 +129,12 @@ export async function readOwnerHandoverReport(input: { limit: number }, now = ne
     rows.push({ ticketId: current.ticketId, source: "case", issue: age > HOUR_MS ? "gap" : "in_progress", code: "awaiting_v2_attribution", ageHours: Math.floor(age / HOUR_MS) });
   }
   const counts = rows.reduce<Record<string, number>>((all, row) => ({ ...all, [row.issue]: (all[row.issue] ?? 0) + 1 }), {});
-  const order: Record<Issue, number> = { gap: 0, team_requested: 1, waiting: 2, in_progress: 3, team: 4, closed: 5, treated: 6 };
+  const order: Record<Issue, number> = { gap: 0, due: 1, team_requested: 2, waiting: 3, in_progress: 4, team: 5, closed: 6, treated: 7 };
   rows.sort((left, right) => order[left.issue] - order[right.issue] || right.ageHours - left.ageHours || left.ticketId.localeCompare(right.ticketId));
   return {
     readAt: now.toISOString(), windowDays: WINDOW_MS / 86_400_000, counts, awaitingAttribution,
     withoutIssueOverOneHour: ticketsWithoutIssueOverOneHour(rows),
-    handedToTeamForLackOfTake: handedToTeamForLackOfTake(rows),
+    notTaken: assignmentsNotTaken(rows),
     truncated: markers.length === SCAN || unread.length === SCAN || waitingCases.length === SCAN,
     rows: rows.slice(0, input.limit),
   };

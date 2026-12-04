@@ -14,28 +14,30 @@ const LEASE_MS = 300_000;
 const RETRY_MS = 120_000;
 const MAX_ATTEMPTS = 5;
 /**
- * SAV-190 (Ugo 03/12): a handover that cannot start for a cause that will pass (a pause, a missing right, a renewed authority) is never `complete`:
- * it WAITS (`waiting`, the cause in `lastError`), without consuming an attempt, and is tried again every WAIT_RECHECK_MS after the due ones.
- * Ugo (04/12): after OWNER_HANDOVER_MAX_WAIT_MS of waiting (1 h, the time paused NOT counted) it goes back to the team with its real cause
- * (`owner-handover.ts`), retried as soon as possible meanwhile. Never a lost assignment.
+ * SAV-190 (Ugo 03/12, model r5 of 04/12): a handover the agent has not taken is never `complete` and never `failed`: it WAITS (`waiting`, the cause in
+ * `lastError`, a read error included), without consuming an attempt, with its active minutes accumulated (never reset), and is checked again on every
+ * sweep once WAIT_RECHECK_MS has passed. After OWNER_HANDOVER_MAX_WAIT_MS of active waiting (1 h, the time paused NOT counted) its hand-back is DUE
+ * (`due=<reason>`), tried on every sweep until done; never a lost assignment (`owner-handover.ts`).
  */
 export const OWNER_HANDOVER_WAIT_RECHECK_MS = 120_000;
 export const OWNER_HANDOVER_MAX_WAIT_MS = 3_600_000;
 export const OWNER_HANDOVER_WAIT_PREFIX = "waiting:";
 
 /**
- * Ugo (04/12): the waiting time counted so far, kept with the cause in `lastError` (`waiting:<cause>;waited=<ms>;at=<ms>`, no schema change): `at` is the
- * last check. A marker the old code wrote (`waiting:<cause>`) starts at 0. Codes only.
+ * Ugo (04/12): the waiting time counted so far, kept with the cause in `lastError` (`waiting:<cause>;waited=<ms>;at=<ms>[;due=<reason>]`, no schema
+ * change): `at` is the last check, `due` the hand-back owed once the hour is over. A marker the old code wrote (`waiting:<cause>`) starts at 0. Codes only.
  */
-export type OwnerHandoverWait = { cause: string; waitedMs: number; atMs: number | null };
+export type OwnerHandoverWait = { cause: string; waitedMs: number; atMs: number | null; due: string | null };
 export function readOwnerHandoverWait(lastError: string | null | undefined): OwnerHandoverWait | null {
   if (!lastError?.startsWith(OWNER_HANDOVER_WAIT_PREFIX)) return null;
   const [cause = "", ...fields] = lastError.slice(OWNER_HANDOVER_WAIT_PREFIX.length).split(";");
+  const text = (name: string) => fields.find(item => item.startsWith(`${name}=`))?.slice(name.length + 1);
   const field = (name: string) => {
-    const value = Number(fields.find(item => item.startsWith(`${name}=`))?.slice(name.length + 1));
+    const value = Number(text(name));
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
   };
-  return { cause, waitedMs: field("waited") ?? 0, atMs: field("at") };
+  const due = text("due");
+  return { cause, waitedMs: field("waited") ?? 0, atMs: field("at"), due: due && /^[a-z0-9_]{1,80}$/.test(due) ? due : null };
 }
 const CRM_ID = /^\d{1,30}$/;
 
@@ -116,20 +118,23 @@ export async function observeSavOwnerHandoverEvents(events: readonly OwnerEvent[
 
 function dueMarkers(now: Date) {
   return and(lte(savSyncState.startedAt, new Date(now.getTime() - OWNER_HANDOVER_DELAY_MS)),
-    lt(savSyncState.processedCount, MAX_ATTEMPTS),
     or(
-      and(eq(savSyncState.status, "pending"), or(eq(savSyncState.processedCount, 0), lte(savSyncState.updatedAt, new Date(now.getTime() - RETRY_MS)))),
-      and(eq(savSyncState.status, "running"), lte(savSyncState.updatedAt, new Date(now.getTime() - LEASE_MS))),
+      and(eq(savSyncState.status, "pending"), lt(savSyncState.processedCount, MAX_ATTEMPTS),
+        or(eq(savSyncState.processedCount, 0), lte(savSyncState.updatedAt, new Date(now.getTime() - RETRY_MS)))),
+      and(eq(savSyncState.status, "running"), lt(savSyncState.processedCount, MAX_ATTEMPTS), lte(savSyncState.updatedAt, new Date(now.getTime() - LEASE_MS))),
+      // Model r5: a waiting handover gives its attempt back at every check, so it is never bounded by the attempt counter (never reset either).
       and(eq(savSyncState.status, "waiting"), lte(savSyncState.updatedAt, new Date(now.getTime() - OWNER_HANDOVER_WAIT_RECHECK_MS))),
     ));
 }
 
-export function listDueOwnerHandovers(now: Date) {
-  return requireDb().select().from(savSyncState)
-    .where(and(sql`${savSyncState.key} like ${PREFIX + "%"}`, dueMarkers(now)))
-    // A waiting handover never takes the place of a new one.
-    // Ugo (04/12): waiting ones retried as soon as possible, the least recently checked first, so none is starved by the others.
-    .orderBy(sql`${savSyncState.status} = 'waiting'`, asc(savSyncState.updatedAt), asc(savSyncState.startedAt), asc(savSyncState.key)).limit(5);
+/** Model r5 (Ugo 04/12): per sweep, up to `limit` new handovers AND up to `limit` waiting ones (the least recently checked first): none is starved. */
+export async function listDueOwnerHandovers(now: Date, limit = 5) {
+  const db = requireDb(), mine = sql`${savSyncState.key} like ${PREFIX + "%"}`;
+  const fresh = await db.select().from(savSyncState).where(and(mine, dueMarkers(now), sql`${savSyncState.status} <> 'waiting'`))
+    .orderBy(asc(savSyncState.startedAt), asc(savSyncState.key)).limit(limit);
+  const waiting = await db.select().from(savSyncState).where(and(mine, dueMarkers(now), eq(savSyncState.status, "waiting")))
+    .orderBy(asc(savSyncState.updatedAt), asc(savSyncState.key)).limit(limit);
+  return [...fresh, ...waiting];
 }
 
 export function ownerHandoverFromMarker(row: Marker): OwnerHandoverTransition {
@@ -157,21 +162,21 @@ export async function ownerHandoverClaimIsCurrent(row: Marker, tx?: CaseTx) {
 /** SAV-99 (19/11): a finished handover now keeps WHY it ended (`outcome:<status>`), so a later reading never has to guess it. */
 export const ownerHandoverOutcome = (status: string) => `outcome:${status.replace(/[^a-z0-9_]/gi, "_").slice(0, 60)}`;
 
-export async function finishOwnerHandover(row: Marker, retry: boolean, now: Date, outcome?: string, wait?: boolean, waitedMs = 0) {
-  if (wait && !retry && outcome) {
-    // SAV-190: the claim's attempt is given back; the cause stays readable, with the waiting time counted so far (Ugo 04/12).
+/** Model r5: a waiting handover's state after this check (its active minutes, the hand-back owed once the hour is over). */
+export type OwnerHandoverWaitState = { waitedMs: number; due: string | null };
+
+export async function finishOwnerHandover(row: Marker, now: Date, outcome: string, wait?: OwnerHandoverWaitState) {
+  if (wait) {
+    // SAV-190: the claim's attempt is given back; the cause stays readable, with the waiting time counted so far and the hand-back owed (Ugo 04/12).
     await requireDb().update(savSyncState).set({
-      status: "waiting", lastError: `${OWNER_HANDOVER_WAIT_PREFIX}${ownerHandoverOutcome(outcome).slice("outcome:".length)};waited=${Math.max(0, Math.round(waitedMs))};at=${now.getTime()}`,
+      status: "waiting", lastError: `${OWNER_HANDOVER_WAIT_PREFIX}${ownerHandoverOutcome(outcome).slice("outcome:".length)};waited=${Math.max(0, Math.round(wait.waitedMs))};at=${now.getTime()}${
+        wait.due ? `;due=${wait.due.replace(/[^a-z0-9_]/g, "_").slice(0, 80)}` : ""}`,
       updatedAt: now, completedAt: null,
       processedCount: sql`greatest(${savSyncState.processedCount} - 1, 0)`,
     }).where(sameClaim(row));
     return;
   }
-  const status = retry ? row.processedCount < MAX_ATTEMPTS ? "pending" : "failed" : "complete";
-  await requireDb().update(savSyncState).set({
-    status, lastError: retry ? "owner_handover_read_or_relay_failed" : outcome ? ownerHandoverOutcome(outcome) : null, updatedAt: now,
-    completedAt: status === "pending" ? null : now,
-  }).where(sameClaim(row));
+  await requireDb().update(savSyncState).set({ status: "complete", lastError: ownerHandoverOutcome(outcome), updatedAt: now, completedAt: now }).where(sameClaim(row));
 }
 
 /**
@@ -200,25 +205,33 @@ export async function reopenPreOutcomeOwnerHandovers(now: Date, floor: Date, lim
   return reopened;
 }
 
+/** The `failed` marker the code before model r5 left after five read errors (never written any more). */
+const LEGACY_FAILED = "owner_handover_read_or_relay_failed";
+
 /**
  * SAV-190 (review Astra 03/12, P1-3): before SAV-190, a handover stopped by a cause that passes (a pause, a missing right or authority...) ended
  * `complete` with that outcome, and was lost. Such a marker is taken ONCE more, as a waiting one: same transition, same attempt counter (nothing reset),
  * the same guards in `runSavOwnerHandover` (owner still Setup by the same human transition, ticket open, pause, right, case). Only from the poll's floor,
  * at most `limit` per pass. Its `lastError` becomes `waiting:<cause>`, and the new code never ends such a cause `complete`: never reopened twice.
+ * Model r5 (review Astra 04/12 r4, point 2): a marker left `failed` after five read errors is taken back the same way, as `waiting:read_failed` (its
+ * counter untouched: a waiting handover is not bounded by it); the new code never writes `failed`.
  */
 export async function reopenTemporaryOwnerHandovers(now: Date, floor: Date, causes: readonly string[], limit = 5) {
   const outcomes = causes.map(ownerHandoverOutcome);
   if (!outcomes.length) return 0;
   const db = requireDb();
-  const rows = await db.select({ key: savSyncState.key, lastError: savSyncState.lastError }).from(savSyncState).where(and(sql`${savSyncState.key} like ${PREFIX + "%"}`,
-    eq(savSyncState.status, "complete"), inArray(savSyncState.lastError, outcomes), gte(savSyncState.startedAt, floor), lt(savSyncState.processedCount, MAX_ATTEMPTS)))
+  const rows = await db.select({ key: savSyncState.key, status: savSyncState.status, lastError: savSyncState.lastError }).from(savSyncState)
+    .where(and(sql`${savSyncState.key} like ${PREFIX + "%"}`, gte(savSyncState.startedAt, floor), or(
+      and(eq(savSyncState.status, "complete"), inArray(savSyncState.lastError, outcomes), lt(savSyncState.processedCount, MAX_ATTEMPTS)),
+      and(eq(savSyncState.status, "failed"), eq(savSyncState.lastError, LEGACY_FAILED)))))
     .orderBy(asc(savSyncState.startedAt), asc(savSyncState.key)).limit(limit);
   let reopened = 0;
-  for (const { key, lastError } of rows) {
+  for (const { key, status, lastError } of rows) {
+    const cause = status === "failed" ? "read_failed" : lastError!.slice("outcome:".length);
     // Due at once for the sweep that follows, and only if nobody touched the row since.
-    const [row] = await db.update(savSyncState).set({ status: "waiting", lastError: OWNER_HANDOVER_WAIT_PREFIX + lastError!.slice("outcome:".length), completedAt: null,
+    const [row] = await db.update(savSyncState).set({ status: "waiting", lastError: OWNER_HANDOVER_WAIT_PREFIX + cause, completedAt: null,
       updatedAt: new Date(now.getTime() - OWNER_HANDOVER_WAIT_RECHECK_MS) })
-      .where(and(eq(savSyncState.key, key), eq(savSyncState.status, "complete"), eq(savSyncState.lastError, lastError!))).returning({ key: savSyncState.key });
+      .where(and(eq(savSyncState.key, key), eq(savSyncState.status, status), eq(savSyncState.lastError, lastError!))).returning({ key: savSyncState.key });
     if (row) reopened++;
   }
   return reopened;

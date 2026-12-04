@@ -106,9 +106,8 @@ export function caseNotTakenWhy(reason: string | null | undefined) {
     : reason.startsWith("access_skill_") ? "l'agent n'a pas pu lire la demande de façon fiable" : reason.startsWith("waited_") ? WAITED : NOT_TAKEN[reason] ?? NOT_TAKEN_GENERIC;
 }
 
-export function caseThreadlessHandoffNoteText(reason: string | null | undefined, ownerKept = false) {
-  // SAV-190 (review Astra 04/12, point 2): written BEFORE the stage (it needs the V2 owner on the ticket), so it says what is asked, not what is done.
-  // Ugo (04/12): the hand-back of a person's assignment never touches the owner (`ownerKept`).
-  return `Ticket attribué à l'Agent SAV mais non pris en charge : ${caseNotTakenWhy(reason)}. Aucun mail envoyé au client. Remise à l'équipe demandée : le ticket repasse en « Nouveau », ${
-    ownerKept ? "son propriétaire n'est pas modifié" : "sans propriétaire, sauf si une personne l'a pris entre-temps"}.`;
+export function caseThreadlessHandoffNoteText(reason: string | null | undefined) {
+  // SAV-190 (review Astra 04/12, point 2): written BEFORE the stage, so it says what is asked, not what is done. Ugo (04/12, r5): the owner is cleared only
+  // if it is still the Agent SAV when the stage is written; a person who took the ticket keeps it.
+  return `Ticket attribué à l'Agent SAV mais non pris en charge : ${caseNotTakenWhy(reason)}. Aucun mail envoyé au client. Remise à l'équipe demandée : le ticket repasse en « Nouveau », sans propriétaire s'il est encore à l'Agent SAV ; une personne qui l'a pris le garde.`;
 }
