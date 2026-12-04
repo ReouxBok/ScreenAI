@@ -368,12 +368,14 @@ describe.runIf(TWO_BUILDS)("deux vraies versions de code", () => {
   const dir = TWO_BUILDS!, phase = process.env.SAV_TWO_BUILDS_PHASE;
   async function save(name: string, meta: Record<string, unknown>) {
     await writeFile(`${dir}/${name}.json`, JSON.stringify({ ...meta, mailboxId, threadId, now: Date.now() }));
+    // The two-build run saves a PGlite data directory; a native Postgres fixture has none to dump.
+    if (!(f.client instanceof PGlite)) throw Error("SAV_TWO_BUILDS_PGLITE_ONLY");
     await writeFile(`${dir}/${name}.tar`, new Uint8Array(await (await f.client.dumpDataDir("none")).arrayBuffer()));
   }
   async function load(name: string) {
     await f.client.close();
     const client = new PGlite({ extensions: { vector }, loadDataDir: new Blob([await readFile(`${dir}/${name}.tar`)]) });
-    f = { client, db: drizzle(client, { schema }) } as typeof f; state.db = f.db;
+    f = { client, db: drizzle(client, { schema }) as unknown as typeof f.db }; state.db = f.db; // same cast as test/sav-db.ts
     const meta = JSON.parse(await readFile(`${dir}/${name}.json`, "utf8"));
     mailboxId = meta.mailboxId; threadId = meta.threadId;
     vi.useFakeTimers({ toFake: ["Date"], now: meta.now });
