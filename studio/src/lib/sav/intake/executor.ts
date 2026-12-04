@@ -406,11 +406,11 @@ export type PassDriver = {
      * the verification-only driver) the protocol below is unchanged. */
     deferEffect?(lease: ExecutionLease, seen: Effect, reason: string): Promise<void>;
 };
-/** SAV-188 (reviews 03-04/12): one bound for one provider call. With a pass deadline (V1 cron batch and wake), the pass deadline only decides
- * whether an effect STARTS (this whole bound must fit before it); once its marker is written, the call runs under its own signal of this length,
- * never the pass signal. 20 s = the HubSpot write cap (hubspot-transport) and the Gmail request default (gmail.ts), token refresh included. */
-export const SAV_INTAKE_EFFECT_START_MARGIN_MS = 20_000;
-const EFFECT_MARGIN_CODE = "SAV_INTAKE_EXECUTION_EFFECT_MARGIN";
+/** SAV-188 (reviews 03-04/12, Ugo's decision 04/12): one bound for one provider call. With a pass deadline (V1 cron batch and wake), once its marker
+ * is written the call runs under its own signal of this length, never the pass signal, so an admitted send is never cut. No start margin: measured
+ * on production (27/11-04/12), a 20 s margin before the marker would have deferred 22-47 % of woken dossiers. The pass can therefore end up to this
+ * bound after its 55 s, inside the 80 s lease. 20 s = the HubSpot write cap (hubspot-transport) and the Gmail request default (gmail.ts). */
+export const SAV_INTAKE_EFFECT_CALL_MS = 20_000;
 export type VerificationOutcome = { proof: Awaited<ReturnType<ExecutorAdapters["verify"]>> } | { error: string };
 export type VerificationSettlement = "confirmed" | "deferred" | "stale";
 const intakePassDriver: PassDriver = {
@@ -467,10 +467,6 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
                 // the ticket. Nothing was sent yet; no ticket exists to write on. Only local reads follow until the POST.
                 if (current.kind === "ticket_create" && !await creationOwnerStillGranted(lease, options, effectIntent(current)))
                     current = await withdrawCreationOwner(lease, current, "SAV_INTAKE_EXECUTION_V2_OWNER_WITHDRAWN");
-                // SAV-188 (review 03/12): decided BEFORE the marker. Too little time left for the provider call: no marker, no call; the effect stays
-                // planned and the execution waits, resumed by a later pass (an interrupted call would leave it uncertain and the client maybe without mail).
-                if (options.deadlineMs !== undefined && Date.now() + SAV_INTAKE_EFFECT_START_MARGIN_MS > options.deadlineMs)
-                    throw Error(EFFECT_MARGIN_CODE);
                 current = await markEffectDispatched(lease, current);
                 await hooks.afterMarker?.(current);
                 // Last pause check before the provider call. A pause seen here proves nothing
@@ -483,7 +479,7 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
                     throw error;
                 }
                 const result = await options.adapters.dispatch(effectIntent(current),
-                    options.deadlineMs === undefined ? options.signal : AbortSignal.timeout(SAV_INTAKE_EFFECT_START_MARGIN_MS));
+                    options.deadlineMs === undefined ? options.signal : AbortSignal.timeout(SAV_INTAKE_EFFECT_CALL_MS));
                 await recordEffectAck(current, result);
                 await hooks.afterAck?.(current);
                 current = (await getExecutionEffects(executionId)).find(e => e.id === current!.id)!;
@@ -750,7 +746,7 @@ export async function reconcileIntakeExecutor(overrides: {
         if ("skipped" in result && pauseCodes.has(String(result.skipped))) { stop = "paused"; break; }
     }
     // Review 04/12: sent = provider calls of this pass that returned an acknowledgement; confirmed = effects this pass confirmed;
-    // a dossier deferred for lack of time no longer stops the batch: the next one is checked against the window like any other.
+    // a dossier left waiting does not stop the batch: the next one is checked against the window like any other.
     const batch = { selected: seen.length, claimed, sent, confirmed, verifications, stop };
     console.info("sav_intake_execution_batch", batch);
     return first ? { ...first, batch } : { skipped: "no_execution", batch };

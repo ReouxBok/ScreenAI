@@ -120,7 +120,7 @@ export type ExecutionOptions = {
     env: () => Record<string, string | undefined>;
     adapters: ExecutorAdapters;
     signal: AbortSignal;
-    /** SAV-188 (review 03/12): when `signal` expires (ms). Given, an effect starts (marker then provider call) only while the provider call still has
-     * SAV_INTAKE_EFFECT_START_MARGIN_MS; otherwise it stays planned and resumable. Absent (V2 case drivers), unchanged. */
+    /** SAV-188: when `signal` expires (ms). Given (V1 cron batch and wake), a marked provider call runs under its own SAV_INTAKE_EFFECT_CALL_MS
+     * signal, never `signal`; `signal` expired between marker and call withdraws the marker. Absent (V2 case drivers), unchanged. */
     deadlineMs?: number;
 };
