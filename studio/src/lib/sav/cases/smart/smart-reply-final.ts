@@ -14,8 +14,10 @@ export function finalTextProblem(payload: Pick<CaseEffectPayload, "proposal" | "
 }
 
 export async function smartReplyOrOriginProblem(db: Pick<CaseTx, "select">, payload: CaseEffectPayload) {
+  if (payload.proposal.purpose !== "reminder") return finalTextProblem(payload);
+  // J+2 uses a deterministic template. Only the original customer reply was model-reviewed.
   const origin = await confirmedReminderOrigin(db, payload.proposal);
-  return (origin && finalTextProblem(origin)) ?? finalTextProblem(payload);
+  return origin && finalTextProblem(origin);
 }
 
 export async function confirmedReminderOrigin(db: Pick<CaseTx, "select">, proposal: Pick<CaseEffectPayload["proposal"], "caseId" | "triggerEventId" | "purpose">) {

@@ -1,4 +1,4 @@
-import { handoffLegacyDraft } from "./legacy-reply-handoff";
+import { smartCloseEnabled } from "./case-terminal-reply";
 import { isSmartSupportStamp } from "./smart-support-scope";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
@@ -108,7 +108,9 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         : draft.reply && !draft.smartAutonomy?.reviewedTextHash
           ? "Réponse de l’ancienne version à reprendre (jugement absent : completeness)." : undefined;
       const trigger = note && caseReplyTriggerOf(events, inputKey);
-      return trigger ? handoffLegacyDraft(snapshot.caseId, trigger, decision.caseVersion, true, note) : false;
+      if (!trigger) return false;
+      const { handoffLegacyDraft } = await import("./legacy-reply-handoff");
+      return handoffLegacyDraft(snapshot.caseId, trigger, decision.caseVersion, true, note);
     },
     handOffSensitive: async snapshot => {
       try {
@@ -175,9 +177,12 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         let body = snapshot && accepted ? reconcileCaseQuestionAnswers(snapshot.body, accepted, await readJournal(caseId)) : null;
         const batchWait = body && hasMultiQuestionWait(body);
         const hadBatchWait = snapshot && hasMultiQuestionWait(snapshot.body);
-        const noNeed = Boolean(accepted?.smartWait || accepted?.smartClosure || accepted?.smartAutonomy?.noNeed);
-        if (noNeed && body) body = { ...body, waiting: null };
-        const phase = noNeed ? "queued" as const : hadBatchWait && accepted?.nextAction.kind === "observe_only" ? batchWait ? "awaiting_customer" as const : "queued" as const
+        const heldSmartWait = smartCloseEnabled(process.env) && snapshot?.phase === "queued" && smartAdmission(snapshot.admission)
+          && snapshot.body.waiting?.kind === "customer" && Boolean(snapshot.body.waiting.timerId);
+        const smartWait = heldSmartWait && !accepted?.smartAutonomy?.noNeed && accepted?.smartWait === true && accepted.nextAction.kind === "observe_only";
+        const noNeed = Boolean(accepted?.smartClosure || accepted?.smartAutonomy?.noNeed);
+        if ((noNeed || heldSmartWait && !smartWait && !hadBatchWait) && body) body = { ...body, waiting: null };
+        const phase = smartWait ? "awaiting_customer" as const : noNeed ? "queued" as const : hadBatchWait && accepted?.nextAction.kind === "observe_only" ? batchWait ? "awaiting_customer" as const : "queued" as const
           : hadBatchWait && (accepted?.nextAction.kind === "ask" || accepted?.nextAction.kind === "answer") ? "queued" as const : undefined;
         const observation = { caseId, claimToken: token, currentPolicyRevision: policyRevision, observation: { record, ...(body ? { body } : {}), ...(phase ? { phase } : {}) } };
         if (handoffReason) {

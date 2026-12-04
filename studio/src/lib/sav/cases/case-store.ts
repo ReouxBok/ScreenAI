@@ -1,6 +1,7 @@
 import { smartReadingForTrigger } from "./smart-no-need";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
+import { smartCloseEnabled } from "./case-terminal-reply";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { hasMultiQuestionWait } from "./case-question-followup";
 import "server-only";
@@ -147,7 +148,7 @@ async function cancelScheduledTimers(tx: CaseTx, caseId: string, reason: CaseTim
 /** Insert first: (caseId, dedupeKey) is unique, so a replay inserts nothing and bumps nothing.
  * Timers the event ends are cancelled in the same transaction, so a due timer and a crossing
  * signal are serialised by the case lock. */
-async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadId?: string) {
+async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadId?: string, keepTimerId?: string) {
   const version = row.version + 1;
   const [inserted] = await tx.insert(savCaseEvents).values({
     caseId: row.id, kind: input.kind, dedupeKey: input.dedupeKey, caseVersion: version, direction: input.direction, occurredAt: new Date(input.occurredAt),
@@ -161,7 +162,7 @@ async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadI
     .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
   if (!next) throw new CaseVersionStaleError(row.version);
   const cancel = timerCancelReason(input, next);
-  if (cancel) await cancelScheduledTimers(tx, row.id, cancel, cancel === "customer_inbound" ? (hasMultiQuestionWait(toSnapshot(row).body) ? toSnapshot(row).body.waiting?.timerId : undefined) : undefined);
+  if (cancel) await cancelScheduledTimers(tx, row.id, cancel, cancel === "customer_inbound" ? keepTimerId ?? (hasMultiQuestionWait(toSnapshot(row).body) ? toSnapshot(row).body.waiting?.timerId : undefined) : undefined);
   return { appended: true, row: next };
 }
 
@@ -1111,7 +1112,22 @@ export async function recordCustomerReturn(input: CustomerReturnWrite): Promise<
     if (row.ticketId !== input.ticketId || !row.threadIds.includes(input.threadId)) fault("RETURN_LINK_CHANGED");
     const before = toSnapshot(row);
     if (before.owner !== "agent") fault("RETURN_OWNER_CHANGED");
-    const appended = await appendLocked(tx, row, event);
+    const pending = before.body.waiting;
+    // Keep the current question's clock while the smart reading decides if this return answered it.
+    // Other returns still make the timer ineligible immediately, since the case goes back to queued.
+    const keepTimer = smartCloseEnabled(process.env) && input.route === "continue" && before.sensitivity === "none" && smartAdmission(before.admission)
+      && pending?.kind === "customer" && pending.timerId
+      ? pending.timerId : undefined;
+    const [activeTimer] = keepTimer ? await tx.select({ id: savCaseTimers.id }).from(savCaseTimers)
+      .where(and(eq(savCaseTimers.id, keepTimer), eq(savCaseTimers.caseId, row.id), or(eq(savCaseTimers.state, "scheduled"), eq(savCaseTimers.state, "fired")))).limit(1) : [];
+    // A late courtesy return can keep a due clock only while that reminder has no execution or send entry.
+    const reminderKey = activeTimer && `reply:${row.id}:timer:${activeTimer.id}`;
+    const [execution] = reminderKey ? await tx.select({ id: savCaseEffectExecutions.id }).from(savCaseEffectExecutions)
+      .where(eq(savCaseEffectExecutions.replyKey, reminderKey)).limit(1) : [];
+    const [effect] = reminderKey ? await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects)
+      .where(eq(savIntakeEffects.businessKey, reminderKey)).limit(1) : [];
+    const retainedTimer = !execution && !effect ? activeTimer?.id : undefined;
+    const appended = await appendLocked(tx, row, event, undefined, retainedTimer);
     if (!appended.appended) throw new CaseVersionStaleError(row.version);
     if (input.route === "hand_to_team") {
       const body = parseBody({ ...before.body, waiting: null, handoff: { reason: input.reason, humanSince: new Date().toISOString() } });
@@ -1136,7 +1152,7 @@ export async function recordCustomerReturn(input: CustomerReturnWrite): Promise<
     const reopened = input.route === "reopen"
       ? before.body.openRequests.filter(request => request.status === "resolved" && !caseSensitivityForFamily(request.family)).map(request => request.id) : [];
     const body = parseBody({
-      ...before.body, waiting: hasMultiQuestionWait(before.body) ? before.body.waiting : null, trials: await trialsOnCustomerReturn(tx, before, input),
+      ...before.body, waiting: retainedTimer || hasMultiQuestionWait(before.body) ? before.body.waiting : null, trials: await trialsOnCustomerReturn(tx, before, input),
       ...(input.route === "reopen" ? { cycle: { number: before.body.cycle.number + 1 },
         openRequests: before.body.openRequests.map(request => reopened.includes(request.id) ? { ...request, status: "open" as const } : request) } : {}),
     });

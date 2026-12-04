@@ -572,7 +572,7 @@ ${question}`;
     expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
   });
 
-  it.each(["before_due", "paused_past_due", "already_fired"])("annule la relance de la question après un mail sans besoin (%s)", async timing => {
+  it.each(["before_due", "paused_past_due", "already_fired"])("sends and closes once after a single-question wait (%s)", async timing => {
     vi.stubEnv("SAV_V2_SMART_CLOSE", "on");
     const mail = await smartMail();
     const env = { ...CLOSURE_ENV, SAV_V2_J2_CONTEXTUAL: "on", SAV_V2_J2_AUTO: "on" };
@@ -605,15 +605,23 @@ ${question}`;
     finally { await f.db.delete(savSyncState).where(eq(savSyncState.key, pauseKey)); }
     const { deps } = wiring({ env: CLOSURE_ENV, text, script: courtesyScript(text, "wait") });
     expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ outcome: "accepted", closure: null });
-    expect(await readCase(mail.caseId)).toMatchObject({ phase: "queued", body: { waiting: null } });
+    expect(await readCase(mail.caseId)).toMatchObject({ phase: "awaiting_customer", body: { waiting: { timerId: timer!.id, dueAt: timer!.dueAt } } });
+    expect(await listCaseTimers(mail.caseId)).toEqual([expect.objectContaining({ id: timer!.id, dueAt: timer!.dueAt })]);
     vi.setSystemTime(due);
+    if (timing !== "already_fired") expect(await fireCaseTimer({ timerId: timer!.id, now: due })).toMatchObject({ fired: true });
     const version = (await readCase(mail.caseId))!.version;
-    expect(await produceAutoJ2(timer!, version, plan.store)).not.toBe("approved");
-    expect(await enqueueApprovedJ2(timer!, version, plan.policy!, plan.store)).not.toBe("queued");
-    expect((await listCaseTimers(mail.caseId)).filter(row => row.state === "scheduled")).toEqual([]);
+    expect(await produceAutoJ2(timer!, version, plan.store)).toBe("approved");
+    expect(await enqueueApprovedJ2(timer!, version, plan.policy!, plan.store)).toBe("queued");
     const effects = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
-    expect(effects.filter(effect => effect.replyKey.endsWith(`timer:${timer!.id}`))).toHaveLength(0);
-    expect((await listCaseEvents(mail.caseId)).filter(event => event.detail?.purpose === "reminder")).toHaveLength(0);
+    const reminders = effects.filter(effect => effect.replyKey.endsWith(`timer:${timer!.id}`));
+    expect(reminders).toHaveLength(1);
+    expect(await readCase(mail.caseId)).toMatchObject({ phase: "awaiting_customer" });
+    const { driver } = await projectReplyReceipt(reminders[0]!, env);
+    expect(await driver.claim(reminders[0]!.id)).toEqual({ blocked: "occupied" });
+    expect(await readCase(mail.caseId)).toMatchObject({ phase: "closed_no_reply" });
+    expect((await listCaseEvents(mail.caseId)).filter(event => event.detail?.purpose === "reminder")).toHaveLength(1);
+    const closureEffects = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
+    expect(closureEffects.filter(effect => effect.replyKey.includes(":closed:"))).toHaveLength(1);
   });
 
   it("a sensitive reading takes priority over a closure marker", async () => {
@@ -704,7 +712,7 @@ describe("SAV-161 J+2 on a smart case", () => {
     await fireCaseTimer({ timerId: timer!.id, now });
     expect(await revalidateJ2Timer({ timerId: timer!.id, caseId: mail.caseId, currentPolicyRevision: null, now,
       ports: { smartClose: true, reminderEffect: async () => "none", budgetAvailable: async () => true } }))
-      .toMatchObject({ status: "not_fired" });
+      .toMatchObject({ status: "obsolete", reasons: expect.arrayContaining(["inbound_after_question"]) });
     const proposal: CaseReplyProposal = { ...sent, purpose: "reminder", triggerEventId: `timer:${timer!.id}`, question: undefined };
     expect(await f.db.transaction(tx => closeAfterConfirmedJ2(tx, proposal, "unused", now, env))).toBeNull();
     expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
@@ -2278,7 +2286,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.transport).not.toContain(reply);
   });
 
-  it.each(["v2", "human"] as const)("soumission tardive du brouillon enregistré, propriétaire %s", async owner => {
+  it.each(["v2", "human"] as const)("exception R2 : premier refus à la soumission après approbation, équipe directe sans réécriture, propriétaire %s", async owner => {
     const result = await turn(0, SHEET_TEXT, oldQuestion, { stored: true, beforePassage: true });
     const [row] = await f.db.select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, result.mail.caseId),
       eq(savCaseEvents.kind, "observation_recorded"))).orderBy(desc(savCaseEvents.caseVersion)).limit(1);
@@ -2291,7 +2299,9 @@ describe("SAV-212 matrice des effets", () => {
     await appendCaseEvent({ caseId: result.mail.caseId, kind: "observation_recorded", dedupeKey: "observation:" + id,
       sourceRef: { type: "studio_command", id }, detail });
     const plan = { ...result.plan, store: { ...result.plan.store, readTicketOwner: async () => owner } };
-    for (let i = 0; i < 2; i++) await passCaseInvestigationToReplyPlan(result.mail.caseId, plan);
+    await passCaseInvestigationToReplyPlan(result.mail.caseId, plan);
+    expect(await readSmartRefusals(result.mail.caseId)).toMatchObject({ drafts: [{ next: "equipe" }] });
+    await passCaseInvestigationToReplyPlan(result.mail.caseId, plan);
     const drafts = (await readSmartRefusals(result.mail.caseId)).drafts;
     expect(drafts).toEqual([expect.objectContaining({ body: valid.decision.reply.text, next: "equipe",
       problems: [{ code: "ai_notice_missing", sentence: valid.decision.reply.text }] })]);
@@ -2529,9 +2539,18 @@ describe("SAV-212 matrice des effets", () => {
     await fireCaseTimer({ timerId: timer!.id, now: due });
     const version = (await readCase(result.mail.caseId))!.version;
     await produceAutoJ2(timer!, version, result.plan.store);
-    const queued = await enqueueApprovedJ2(timer!, version, result.plan.policy, result.plan.store);
-    if (situation === 2) expect(queued).not.toBe("queued");
-    else expect(queued).toBe("queued");
+    const authority = await handoffPolicy();
+    const executions: { id: string }[] = [];
+    const queued = await enqueueApprovedJ2(timer!, version, authority.effectPolicy, result.plan.store, id => executions.push({ id }));
+    if (situation === 2) {
+      expect(queued).not.toBe("queued");
+      expect(executions).toHaveLength(0);
+    } else {
+      expect(queued).toBe("queued");
+      expect(executions).toHaveLength(1);
+      await result.send("v2", executions, authority);
+      expect(result.transport).toHaveLength(1);
+    }
   });
 
   cells("incompleteStep", [0, 1], async situation => {
