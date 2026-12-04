@@ -50,7 +50,8 @@ export async function intakeRunConfigurationBound(run: typeof savIntakeRuns.$inf
     return candidates!==null&&value.reinvestigate===true&&value.revision==="sav-intake-human.v1"&&value.mailboxId===config.mailboxId
       &&run.policyHash===config.policyHash&&value.policyHash===config.policyHash&&value.resourcesHash===config.resourcesHash
       &&payload.configuration?.configHash===config.configHash&&payload.configuration.resourcesHash===config.resourcesHash
-      &&payload.configuration.codeRevision===config.codeRevision&&value.parentPayloadHash===intakeRuntimeHash(payload)
+      // SAV-195 (195-3): with the switch on, a run bound by its configuration hash may come from the previous code revision.
+      &&(payload.configuration.codeRevision===config.codeRevision||Boolean(config.releaseBinding))&&value.parentPayloadHash===intakeRuntimeHash(payload)
       &&value.candidatesHash===intakeRuntimeHash(value.candidateContactIds)&&intakeRuntimeHash(candidates)===value.candidatesHash&&!value.contactId&&!value.ticketId;
   }
   if (await intakeRunBound(db, run, config)) {

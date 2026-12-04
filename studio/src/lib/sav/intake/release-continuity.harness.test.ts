@@ -44,7 +44,6 @@ import { SAV_INTAKE_OPERATIONAL_PROFILE } from "./budget-profile";
 
 /** Cas encore rouges sur le code actuel, et la PR qui doit les rendre verts. Chaque PR 195 retire ses lignes. */
 const ECHEC_ATTENDU: Record<string, string> = {
-  "décision humaine en attente": "195-3", "décision humaine qui exige une nouvelle analyse": "195-3",
 };
 
 const KEY = "synthetic-release-continuity-encryption-key";
@@ -311,6 +310,14 @@ describe.skipIf(TWO_BUILDS)("harnais : le témoin lui-même", () => {
     expect(on.after).toEqual(today.after);
     expect(on.after.versions.length).toBe(on.written.versions.length + 1);
     expect(on.after.versions.at(-1)!.state).toBe("observed");
+  });
+  // 195-3 : une commande humaine enregistrée par 74aa794f n'a pas de clé : la release N+1 allumée fait exactement ce que fait
+  // une release aujourd'hui (la commande reste en attente, 0 lecture). Pas pire qu'aujourd'hui ; seule l'option (a) la reprendrait.
+  it.each(STOCK.filter(s => s.name.startsWith("décision humaine")).map(s => [s.name, s] as const))("stock écrit par 74aa794f (« %s ») : comme une release d'aujourd'hui", async (_, stock) => {
+    const today = await play(stock, [1], false, "74aa794f");
+    const on = await play(stock, [[1, "on"]], false, "74aa794f");
+    expect(on.after).toEqual(today.after);
+    expect(on.after.human).toEqual([{ state: "waiting", readAttempts: 0 }]);
   });
 });
 
