@@ -12,10 +12,10 @@ import type { IntakeRuntimeConfig } from "../intake/runtime-contract";
 import { caseAdmissionStatus } from "./admission-policy";
 import { readCaseBlockHold } from "./case-block-hold";
 import { nextCaseTeamPartWait, readCaseTeamPartWait, SAV_CASE_TEAM_PART_WAIT_BOUNDS } from "./case-team-part-wait";
-import { listCaseEvents, openCaseEvent, readCase, readCaseByTicket, readCaseDiagnostics, reevaluateCaseAdmission, updateCaseRecord } from "./case-store";
+import { CaseVersionStaleError, claimCaseForDecision, fireCaseTimer, listCaseEvents, openCaseEvent, readCase, readCaseByTicket, readCaseDiagnostics, reevaluateCaseAdmission, updateCaseRecord } from "./case-store";
 import { caseDedupeKey } from "./case-types";
 import { recordCaseAfterConfirmedIntake, sweepCaseRelays } from "./intake-boundary";
-import { scheduleJ2ForConfirmedQuestion } from "./timer-store";
+import { revalidateJ2Timer, scheduleJ2ForConfirmedQuestion } from "./timer-store";
 import { continueCaseAfterCommit, customerReturnGate, sweepCaseContinuations, v2EntryRelayDeps } from "./v2-entry";
 import { SAV_V2_QUALIFICATION_SCOPE_SCHEMA, savV2QualificationScopeHash } from "./qualification-scope";
 import { caseContinuationReport } from "./v2-entry-binding";
@@ -204,6 +204,73 @@ describe("entrée de V1 : un retour sur dossier ouvert, avant toute classificati
     expect(await runRow(again.id)).toMatchObject({ isCurrent: false, state: "superseded" });
     expect(await inboundCount(w.caseId)).toBe(2);
   });
+});
+
+describe.each(["relay", "v1"] as const)("customer return through %s", source => {
+  const consume = (w: Awaited<ReturnType<typeof waitingWithReturn>>) => {
+    const env = { ...ON, SAV_V2_UNIFIED_ENTRY: "on" };
+    return source === "v1" ? customerReturnGate(w.run.id, entry({ env }))
+      : recordCaseAfterConfirmedIntake(w.reply.id, { ...v2EntryRelayDeps(env, entry()), readProgress: async () => null });
+  };
+  it("uses the old question and consumes a normal reply exactly once", async () => {
+    const w = await waitingWithReturn();
+    await consume(w);
+    expect(await inboundCount(w.caseId)).toBe(2);
+    expect(await timer(w.timerId)).toMatchObject({ state: "cancelled" });
+    if (source === "relay") await customerReturnGate(w.run.id, entry());
+    expect(await runRow(w.run.id)).toMatchObject({ state: "superseded", isCurrent: false, attempts: 0 });
+    expect(await inboundCount(w.caseId)).toBe(2);
+  });
+  it("retains the original J2 for a proven automated reply", async () => {
+    const w = await waitingWithReturn({ subject: "Réponse automatique : Connexion fictive", text: "Je suis absent jusqu'au 10 novembre.",
+      headers: { "x-studio-automation-headers": "singleton-v1", "x-studio-automation-body": "complete-plain-v1", "auto-submitted": "auto-replied",
+        "in-reply-to": "<sav-fictif@studio.example.invalid>", "content-type": "text/plain; charset=UTF-8" } });
+    await consume(w);
+    expect(await inboundCount(w.caseId)).toBe(1);
+    expect(await timer(w.timerId)).toMatchObject({ state: "scheduled" });
+    expect(calls).toEqual([]);
+  });
+  it("keeps the newer customer input when an older mail arrives late", async () => {
+    const w = await waitingWithReturn();
+    const newer = await inbound(w.threadId, w.mailboxId, { receivedAt: new Date(T1.getTime() + 30_000) });
+    await openCaseEvent({ ticketId: w.ticketId, threadId: w.threadId, admission: ADMITTED, kind: "inbound_confirmed",
+      dedupeKey: caseDedupeKey.inbound(newer.gmail), sourceRef: { type: "email", id: newer.gmail }, occurredAt: new Date(T1.getTime() + 30_000).toISOString() });
+    const before = await readCase(w.caseId);
+    await consume(w);
+    expect(await readCase(w.caseId)).toEqual(before);
+    expect(await inboundCount(w.caseId)).toBe(2);
+    expect(calls).toEqual([]);
+  });
+});
+
+it("fences an in-flight J2 when the relay and V1 consume the same customer return", async () => {
+  const w = await waitingWithReturn();
+  const env = { ...ON, SAV_V2_UNIFIED_ENTRY: "on" };
+  const now = new Date("2026-11-05T10:00:00Z");
+  expect(await fireCaseTimer({ timerId: w.timerId, now })).toMatchObject({ fired: true });
+  const queued = vi.fn();
+  const worker = await revalidateJ2Timer({ timerId: w.timerId, caseId: w.caseId, currentPolicyRevision: POLICY, now, ports: {
+    budgetAvailable: async () => true,
+    reminderEffect: async () => {
+      // The worker has read the timer and case version. Both entry paths now see the same reply.
+      await Promise.all([customerReturnGate(w.run.id, entry({ env })), recordCaseAfterConfirmedIntake(w.reply.id, {
+        ...v2EntryRelayDeps(env, entry()), readProgress: async () => null,
+      })]);
+      return "none";
+    },
+    onConditionsMet: async ({ caseVersion }) => {
+      try {
+        const claim = await claimCaseForDecision({ caseId: w.caseId, expectedVersion: caseVersion, currentPolicyRevision: POLICY,
+          holder: "synthetic-j2", ttlSeconds: 60, settleSeconds: 0 });
+        if (claim.claimed) queued();
+      } catch (error) { if (!(error instanceof CaseVersionStaleError)) throw error; }
+    },
+  } });
+  expect(worker.status).not.toBe("not_fired");
+  expect(queued).not.toHaveBeenCalled();
+  expect(await inboundCount(w.caseId)).toBe(2);
+  expect(await runRow(w.run.id)).toMatchObject({ isCurrent: false, state: "superseded" });
+  expect(network.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
 });
 
 describe("sonde de l'entrée canonique : mail déjà consommé, réessai V1 et fermeture concurrente", () => {

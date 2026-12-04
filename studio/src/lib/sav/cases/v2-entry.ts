@@ -23,7 +23,8 @@ import { settleCaseTeamPartWait, SAV_CASE_TEAM_PART_WAIT_CODE } from "./case-tea
 import { caseDedupeKey, SAV_CASE_ACCESS_BLOCK_ID, SAV_CASE_AGENT_REQUESTS_PER_MAIL, type CaseAdmissionQualification, type CaseTeamPartReason } from "./case-types";
 import { readCaseAccessScope } from "./investigation-access-scope";
 import { caseAccessScopeConfigReader } from "./investigation-pilot-readers";
-import { routeCustomerReturn, type CustomerReturnDeps } from "./customer-return-store";
+import { enterCase } from "./case-entry";
+import type { CustomerReturnDeps } from "./customer-return-store";
 import { v2OwnerAtCreationPort } from "./owner-attribution";
 import { bindSavV2QualificationThread, previewSavV2QualificationThread, savV2QualificationCaseAllowed, savV2QualificationMessageAllowed } from "./qualification-scope";
 import { caseBlockCandidates, caseBlockRuleProvenance, caseRuleBlockId, planCaseMultiBlockModes, selectCaseBlockRule, selectCaseRequestBlock, type CaseBlockDetector, type CaseEntryBlockMode, type CaseEntryRule } from "./case-blocks";
@@ -459,7 +460,7 @@ export function v2EntryRelayDeps(env: Env, input: Omit<EntryDeps, "env"> = {}): 
     routeReturn: async (messageId): Promise<CaseRelayResult | null> => {
       // SAV-80: outside the qualification scope a mail is never routed as a V2 return; the normal relay goes on.
       if (!(await savV2QualificationMessageAllowed(env, messageId)).allowed) return null;
-      const outcome = await routeCustomerReturn(messageId, sources);
+      const outcome = await enterCase({ kind: "customer_return", messageId, deps: sources });
       if ("skipped" in outcome) return null;
       if (outcome.written) return { caseId: outcome.record.case.caseId, version: outcome.record.case.version, created: false, appended: !outcome.record.replayed, owner: outcome.record.case.owner,
         relay: "v2_customer_return", admission: outcome.record.case.admission && { target: outcome.record.case.admission.target, reasons: outcome.record.case.admission.reasons } };
@@ -540,7 +541,8 @@ export async function customerReturnGate(runId: string, input: EntryDeps): Promi
   const [message] = await db.select({ id: savMessages.id, threadId: savMessages.threadId, receivedAt: savMessages.receivedAt, gmailMessageId: savMessages.gmailMessageId }).from(savMessages).where(eq(savMessages.id, run.messageId));
   if (execution || !message || thread?.aiPaused || await intakeHasHumanDecision(run.messageId) || await readSavExternalCompletion(message)) return null;
   try {
-    const outcome = await routeCustomerReturn(run.messageId, { ...returnSources(input), fence: tx => endRunInTransaction(tx, run.id, run.threadId, run.messageId, "continue") });
+    const outcome = await enterCase({ kind: "customer_return", messageId: run.messageId, deps: { ...returnSources(input),
+      fence: tx => endRunInTransaction(tx, run.id, run.threadId, run.messageId, "continue") } });
     if ("skipped" in outcome) return null;
     if (outcome.written) {
       if (outcome.route.route !== "continue") return null; // handed to the team: V1 goes on, so the person gets the mail on the ticket as today.

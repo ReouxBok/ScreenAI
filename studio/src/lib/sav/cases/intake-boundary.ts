@@ -338,11 +338,11 @@ export async function recordCaseAfterConfirmedIntake(messageId: string, deps: Ca
   if (deps.ownerHandover && !savV2OwnerHandoverEnabled(deps.env)) return { skipped: "owner_handover_off" };
   const readProgress = deps.readProgress ?? (await import("../intake/executor")).readIntakeExecutionProgress;
   const progress = await readProgress(messageId);
-  return enterCase({ kind: "relay", messageId, progress, ownerTicket: deps.ownerHandover?.ticketId }, {
+  return enterCase({ kind: "relay", messageId, progress, ownerTicket: deps.ownerHandover?.ticketId, ports: {
     routeReturn: deps.routeReturn,
     confirmed: receipt => relayConfirmedEffects(messageId, receipt, deps),
     acknowledge: () => relayAcknowledgement(messageId, deps),
-  });
+  } });
 }
 
 async function relayConfirmedEffects(messageId: string, progress: NonNullable<IntakeProgress>, deps: CaseBoundaryDeps): Promise<CaseRelayResult> {
