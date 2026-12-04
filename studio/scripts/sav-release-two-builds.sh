@@ -11,6 +11,8 @@ set -euo pipefail
 OLD_SHA=${1:?usage: scripts/sav-release-two-builds.sh <ancien-sha>}
 NEW_TREE=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d /private/tmp/sav-two-builds.XXXXXX)
+# Chaque essai pèse environ 3 Go : le dossier temporaire est supprimé à la sortie, quoi qu'il arrive (SAV_TWO_BUILDS_KEEP=1 pour le garder).
+[ "${SAV_TWO_BUILDS_KEEP:-}" = 1 ] || trap 'rm -rf "$WORK"' EXIT
 HARNESS=src/lib/sav/intake/release-continuity.harness.test.ts
 # Même instant de référence pour toutes les phases : sinon les bornes de N changent d'un processus à l'autre et le témoin fait une release.
 export SAV_TWO_BUILDS_T0=$(node -e 'console.log(Date.now())')
@@ -23,7 +25,7 @@ cp "$NEW_TREE/$HARNESS" "$WORK/old/studio/$HARNESS"
 run() { # run <arbre> <phase> [FROM STEP TO]
   (cd "$1" && SAV_TWO_BUILDS_DIR="$WORK/data" SAV_TWO_BUILDS_PHASE="$2" SAV_TWO_BUILDS_FROM="${3:-}" SAV_TWO_BUILDS_STEP="${4:-}" SAV_TWO_BUILDS_TO="${5:-}" \
     ./node_modules/.bin/vitest run "$HARNESS" --configLoader runner --maxWorkers=2 >"$WORK/$2-${5:-stock}.log" 2>&1) \
-    || { echo "phase $2 ${5:-stock} en échec, voir $WORK/$2-${5:-stock}.log"; exit 2; }
+    || { echo "phase $2 ${5:-stock} en échec :"; tail -40 "$WORK/$2-${5:-stock}.log"; exit 2; }
 }
 OLD="$WORK/old/studio"
 run "$OLD" write

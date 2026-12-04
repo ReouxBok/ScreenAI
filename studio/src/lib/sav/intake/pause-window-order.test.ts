@@ -132,6 +132,17 @@ describe("ordre du stock après une pause (SAV-211 D)", () => {
     expect(first).toBe(pauseMail);
   });
 
+  it("without a pause (Astra r2): 5 old mails + 1 recent mail, the catch-up queues the same 4 oldest as 74aa794f", async () => {
+    const now = Date.now(), ids = [];
+    for (const at of [10 * DAY, 9 * DAY, 8 * DAY, 7 * DAY, 6 * DAY, HOUR]) ids.push(await queuedAt(new Date(now - at)));
+    const mails = await f.db.select({ id: savIntakeRuns.id, messageId: savIntakeRuns.messageId }).from(savIntakeRuns);
+    const messageOf = (id: string) => mails.find(r => r.id === id)!.messageId;
+    const release = runtime("b".repeat(40));
+    expect(await catchupSavIntake(release)).toBe(4);
+    const queued = await f.db.select({ messageId: savIntakeRuns.messageId }).from(savIntakeRuns).where(eq(savIntakeRuns.configHash, release.configHash));
+    expect(queued.map(r => r.messageId).sort()).toEqual(ids.slice(0, 4).map(messageOf).sort());
+  });
+
   it("an unreadable window row is ignored (plain window), never an error", async () => {
     const t = Date.now() - 3 * DAY, { november, during } = await weekend(t);
     await f.db.insert(savSyncState).values({ key: "sav-agent-pause-window.v1:intake", status: "active", cursor: encryptSavPayload({ startedAt: "pas une date" }) });
