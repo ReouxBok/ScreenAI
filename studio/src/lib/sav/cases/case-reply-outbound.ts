@@ -93,8 +93,8 @@ export function readCaseReplyDisclosure(text: string): CaseReplyDisclosure | nul
     const footer = `\n\n${savReplyFooter(language, mode)}`;
     if (!text.endsWith(footer)) continue;
     const body = text.slice(0, -footer.length);
-    if (!body.trim() || cleanSavModelDraft(body) !== body) return null;
-    return renderSavOutboundReply(text, language, mode) === text ? { mode, language } : null;
+    if (!body.trim() || cleanSavModelDraft(body) !== body.trim()) return null;
+    return { mode, language };
   }
   return null;
 }

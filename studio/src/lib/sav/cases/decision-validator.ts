@@ -1,11 +1,11 @@
-import { incompleteSmartReply } from "./smart/smart-reply-form";
+import { prepareCaseReplyText, caseReplyFinalTextProblem } from "./case-reply-outbound";
 import { createHash as replyHash } from "node:crypto";
 import { loginCustomerStatement, reportsOngoingLoginFailure, reportsRestoredAccess } from "./restored-access";
 import { splitSavMessageText } from "../message-context";
 import { assessSavKnowledgeValidity, type SavRetrievalCandidate } from "../request-retrieval";
 import {
   caseAdmissionRefusalCode, caseDecisionAttachmentMail, caseDecisionProposalSchema, caseDecisionRejectionLabels, caseDecisionSignalLabels, caseDecisionUnverifiedLabels,
-  isSensitiveCaseFamily, SAV_CASE_ACCESS_URL, SAV_CASE_DECISION_CONTRACT_REVISION, SAV_CASE_TEAM_PART_MENTION,
+  isSensitiveCaseFamily, SAV_CASE_ACCESS_URL, SAV_CASE_DECISION_CONTRACT_REVISION,
   type CaseDecisionKnowledgeRef, type CaseDecisionRejection, type CaseDecisionRejectionCode, type CaseDecisionSignal,
   type CaseDecisionSourceRef, type CaseDecisionUnverifiedJudgment, type CaseDecisionValidation,
   type CaseDecisionProposal, type CaseDecisionValidationContext, type CaseResolutionEvidence, type SavCaseSensitiveFamily,
@@ -428,7 +428,7 @@ function checkTeamPartMention(result: CaseDecisionValidation, context: CaseDecis
   if (result.outcome !== "accepted" || !context.teamParts?.length) return result;
   const { decision } = result, reply = decision.reply;
   if (context.smartAutonomy && decision.smartAutonomy?.transfer) return result;
-  if (!reply || (decision.nextAction.kind !== "answer" && decision.nextAction.kind !== "ask") || reply.text.includes(SAV_CASE_TEAM_PART_MENTION)) return result;
+  if (!reply || (decision.nextAction.kind !== "answer" && decision.nextAction.kind !== "ask") || reply.transferVerdict === "matches") return result;
   return { outcome: "needs_review", contractRevision: result.contractRevision, unverified: result.unverified, signals: result.signals,
     rejections: [{ code: "proposal_schema_invalid", label: caseDecisionRejectionLabels.proposal_schema_invalid, path: "reply.text", detail: "team_part_mention_missing" }] };
 }
@@ -460,7 +460,12 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
   const autonomy = context.smartAutonomy === true && proposal.smartAutonomy?.revision === "sav-smart-autonomy.v2";
   const transfer = autonomy ? proposal.smartAutonomy?.transfer : undefined;
   if (proposal.smartAutonomy && !autonomy) reject("proposal_schema_invalid", "smartAutonomy", "autonomy_off");
-  if (context.smartAutonomy && proposal.reply && incompleteSmartReply(proposal.reply.text)) reject("proposal_schema_invalid", "reply.text", "texte_incomplet");
+  if (autonomy && proposal.smartAutonomy?.reviewedTextHash && proposal.reply) {
+    // Use the store's disclosure contract while the durable rewrite and refusal archive are still available.
+    const rendered = prepareCaseReplyText(proposal.reply.text, "fr", "automated", undefined, { reviewed: true });
+    const issue = caseReplyFinalTextProblem(rendered, "automated");
+    if (issue) reject("proposal_schema_invalid", "reply.text", issue);
+  }
   if (autonomy && proposal.reply) {
     if (proposal.smartAutonomy?.reviewedTextHash && replyHash("sha256").update(proposal.reply.text).digest("hex") !== proposal.smartAutonomy.reviewedTextHash)
       reject("proposal_schema_invalid", "reply.text", "texte_modifie");

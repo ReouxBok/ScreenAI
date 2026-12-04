@@ -32,7 +32,7 @@ const CARD = { id: "fiche-boite-mail", contentVersionId: "v1", title: "Connecter
   availability: { active: true, published: true, indexed: true, archived: false, aiEnabled: true, locale: "fr-FR", audience: "support" } } as SavRetrievalCandidate;
 const at = (minute: number) => `2026-11-30T08:${String(minute).padStart(2, "0")}:00Z`;
 const snapshotAt = (version: number) => ({ contractRevision: SAV_CASE_CONTRACT_REVISION, caseId: "case-fictif", ticketId: "t-fictif", threadIds: ["th-fictif"], version, owner: "agent",
-  phase: "queued", sensitivity: "none", createdAt: at(0), updatedAt: at(0), admissionInputVersion: 1, admission: { admission: "smart_support" },
+  phase: "queued", sensitivity: "none", createdAt: at(0), updatedAt: at(0), admissionInputVersion: 1, admission: { admission: "smart_support", qualification: { requests: [] } },
   body: { ...emptyCaseBody(), openRequests: [{ id: "r1", family: "other", status: "open", openedAt: at(0) }] } }) as unknown as CaseSnapshot;
 const inbound = (id: string, version: number, minute: number): CaseEvent => ({ id, caseId: "case-fictif", kind: "inbound_confirmed", dedupeKey: `inbound:${id}`, caseVersion: version,
   direction: "customer_inbound", occurredAt: at(minute), sourceRef: { type: "email", id }, detail: null, createdAt: at(minute) });
@@ -130,7 +130,8 @@ describe("the case of 30/11, in fiction: signature GIF only, « voir copie écra
     for (const call of brain.calls) expect(payloadOf(call)).not.toHaveProperty("attachmentInventory");
     expect(payloadOf(brain.calls[1]!)).not.toHaveProperty("firstContact");
     const prompts = smartTurnPrompts(true, { autonomy: true });
-    expect(brain.calls[0]!.system).toBe(prompts.understand);
+    expect(brain.calls[0]!.system).toContain(prompts.understand);
+    expect(brain.calls[0]!.system).toContain("transferThanks");
     expect(brain.calls[1]!.system).toBe(prompts.decide);
   });
 

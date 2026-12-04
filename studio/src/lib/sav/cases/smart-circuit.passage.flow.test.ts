@@ -1,3 +1,4 @@
+import { savReplyFooter } from "../reply-format";
 import { readSmartRefusals, storeSmartRefusal } from "./smart/smart-refusal-store";
 import { threadlessSmartFirstMail } from "./app-tickets-config";
 import { smartTraceKey } from "./smart/smart-trace-store";
@@ -2063,10 +2064,10 @@ describe("SAV-212 matrice des effets", () => {
 
   it("fixe une attente pour chaque situation applicable", () => {
     const rows = Object.values(controlMatrix);
-    expect(rows).toHaveLength(21);
-    expect(registered.size).toBe(55);
+    expect(rows).toHaveLength(25);
+    expect(registered.size).toBe(59);
     expect(rows.every(row => row.length === 4)).toBe(true);
-    expect(rows.flat().filter(cell => cell !== null)).toHaveLength(55);
+    expect(rows.flat().filter(cell => cell !== null)).toHaveLength(59);
   });
 
   async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; currentApproval?: boolean; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; beforePassage?: boolean; validator?: "quality" | "safety" } = {}) {
@@ -2177,6 +2178,43 @@ describe("SAV-212 matrice des effets", () => {
     }
     return { mail, report, plan, settings, transport, effects, send, storeHistoricalEffect, replies, calls: counts.brain, snapshot };
   }
+
+  cells("unusableCorrection", [1], async situation => {
+    const result = await turn(situation, SHEET_TEXT, { ...SCRIPT, verify: refused("need_forgotten"),
+      correct: [{ fail: "empty_response" }, { output: { reply: "Une personne reprend votre demande." } }] });
+    expect(result.transport).toEqual([]);
+    expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
+    expect(result.snapshot?.owner).toBe("human");
+    expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("correction illisible (empty response)");
+  });
+
+  cells("transferThanks", [2], async () => {
+    const result = await turn(1, "Merci pour le transfert.", { understand: { output: smartReading({ needs: [], transferThanks: true }) } });
+    expect(result.calls).toEqual(["understand"]);
+    expect(result.transport).toEqual([]);
+    expect(result.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    expect((await listCaseTimers(result.mail.caseId)).filter(timer => timer.state === "scheduled")).toEqual([]);
+  });
+
+  cells("signedQuestion", [0], async situation => {
+    const reply = "Quel message s’affiche sur votre feuille ?\n\nL’équipe Limova";
+    const result = await turn(situation, SHEET_TEXT, { ...SCRIPT, decide: { output: { ...diagnostic(), reply } } });
+    expect(result.transport).toHaveLength(1);
+    const [row] = result.effects;
+    expect(decryptSavPayload<CaseEffectPayload>(row!.payloadCiphertext).proposal.text).toContain(reply);
+  });
+
+  cells("invalidDisclosure", [0], async situation => {
+    const reply = DIAGNOSTIC + "\n\n" + savReplyFooter("en", "manual_reviewed");
+    const result = await turn(situation, SHEET_TEXT, { ...SCRIPT, decide: { output: { ...diagnostic(), reply } } });
+    expect(result.report.modelCalls).toBe(2);
+    expect(result.snapshot?.owner).toBe("human");
+    expect(result.transport).toEqual([]);
+    const drafts = (await readSmartRefusals(result.mail.caseId)).drafts;
+    for (const next of ["reecriture", "equipe"]) expect(drafts).toContainEqual(expect.objectContaining({
+      body: reply, next, problems: expect.arrayContaining([{ code: "ai_notice_missing", sentence: reply }]),
+    }));
+  });
 
   it("transfère sans avis après une correction au format inutilisable", async () => {
     const result = await turn(1, SHEET_TEXT, { ...SCRIPT,
@@ -2429,7 +2467,7 @@ describe("SAV-212 matrice des effets", () => {
 
   cells("incompleteStep", [0, 1], async situation => {
     const damaged = { ...diagnostic(), reply: "1. 2. 3.", memory: { question: DIAGNOSTIC } };
-    const result = await turn(situation, SHEET_TEXT, { ...SCRIPT, decide: { output: damaged },
+    const result = await turn(situation, SHEET_TEXT, { ...SCRIPT, decide: { output: damaged }, verify: refused("texte_incomplet", damaged.reply),
       correct: { output: diagnostic() }, reverify: { output: SMART_CONFORME } });
     expect(result.transport).toEqual([DIAGNOSTIC]);
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);

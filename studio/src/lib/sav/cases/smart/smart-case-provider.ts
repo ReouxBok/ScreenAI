@@ -1,6 +1,6 @@
 import type { storeSmartRefusal } from "./smart-refusal-store";
 import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../request-retrieval";
-import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../case-types";
+import { caseRequestSearchText, caseTeamPartRequests, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
 import { smartCloseEnabled } from "./smart-close";
 import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory,
@@ -176,6 +176,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const open = openRequests(request.snapshot), decision = result.decision;
   const autonomy = closureOptions?.autonomy === true;
   const autonomyStamp = autonomy ? { smartAutonomy: { revision: "sav-smart-autonomy.v2" as const,
+    ...(result.reasons.includes("thanks_for_transfer") ? { transferThanks: true as const } : {}),
     ...(result.reviewedTextHash ? { reviewedTextHash: result.reviewedTextHash } : {}),
     ...(result.corrected ? { rewritten: true as const } : {}),
     ...(result.reasons.includes("refused_after_correction") ? { silentHandoff: true as const } : {}),
@@ -204,7 +205,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   if (result.outcome === "team_sensitive") return handoff("sensitive_request");
   const noteReason = result.reasons.includes("refused_after_correction") ? "repeated_failure" : (result.teamNote?.raison && HANDOFF_REASON[result.teamNote.raison]) || "diagnosis_out_of_tools";
   if (result.outcome !== "reply" && result.outcome !== "ask") return handoff(noteReason);
-  const text = decision?.reply?.trim();
+  const text = decision?.reply;
   // 26/11 (`SAV_V2_SMART_COMMERCIAL_FORWARD`): the turn says every other need is answered or asked; its commercial needs are the only ones handed and
   // leave with the proposal (`commercialPart`), forwarded to sales by the reply passage. Without it, one handed need still hands the whole mail over.
   const commercial = result.commercialForward ? new Set((result.reading?.needs ?? []).filter(need => need.commercial === true).map(need => need.id)) : null;
@@ -237,7 +238,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const known = (cardId: string | null, version: string | null) => request.knowledge.some(card => card.id === cardId && card.contentVersionId === version);
   const cited = [...new Map(decision.facts.filter(fact => fact.sourceKind === "fiche" && known(fact.cardId, fact.version))
     .map(fact => [`${fact.cardId}:${fact.version}`, { knowledgeId: fact.cardId!, contentVersionId: fact.version!, sentence: stepText(fact) }])).values()];
-  const reply = { text: cut(text, 6000), citations: cited.slice(0, 10).map(({ knowledgeId, contentVersionId }) => ({ knowledgeId, contentVersionId })), impossibilityClaims: [], accountAdvice: "none" as const };
+  const reply = { text, ...(autonomy && caseTeamPartRequests(request.snapshot).length && (result.verdicts.second ?? result.verdicts.first)?.verdict === "conforme" ? { transferVerdict: "matches" as const } : {}), citations: cited.slice(0, 10).map(({ knowledgeId, contentVersionId }) => ({ knowledgeId, contentVersionId })), impossibilityClaims: [], accountAdvice: "none" as const };
   if (result.outcome === "ask") {
     const question = cut(decision.memory.question || text, 600);
     return { caseVersion: request.snapshot.version, understanding, reply, ...commercialPart, ...stamp,
@@ -487,7 +488,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
       ...(smartCommercialForwardOn(deps.env()) ? { commercialForward: true } : {}),
       ...(close ? { smartClose: true } : {}), ...investigateFirst,
-      ...(autonomy ? { autonomy: true, caseRequests: request.snapshot.body.openRequests.map(row => ({
+      ...(autonomy ? { autonomy: true, requiredTeamParts: caseTeamPartRequests(request.snapshot).map(row => ({ requestIds: [row.id], need: caseRequestSearchText(row) || row.summary })), caseRequests: request.snapshot.body.openRequests.map(row => ({
         id: row.id, summary: caseRequestSearchText(row) || row.summary, family: row.family, status: row.status === "handed_off" && isSensitiveCaseFamily(row.family) ? "open" : row.status,
       })) } : {}),
     });

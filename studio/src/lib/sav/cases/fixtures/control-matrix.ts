@@ -1,6 +1,10 @@
 // Columns describe the incoming mail: first request, following request, no need, sensitive/mixed.
 // A null cell is unreachable. The outcomes describe observable effects of the whole turn.
 export const controlMatrix = {
+  unusableCorrection: [null, "team", null, null],
+  transferThanks: [null, null, "team", null],
+  signedQuestion: ["reply", null, null, null],
+  invalidDisclosure: ["correctOrTransfer", null, null, null],
   sensitive: [null, null, null, "team"],
   humanRequested: ["notice", "notice", null, "team"],
   oversizedMail: ["team", "team", "team", "team"],

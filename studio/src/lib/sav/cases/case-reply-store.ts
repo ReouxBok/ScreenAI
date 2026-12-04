@@ -1,7 +1,5 @@
 import { handoffLegacyDraft } from "./legacy-reply-handoff";
-import { incompleteSmartReply } from "./smart/smart-reply-form";
-import { smartAdmission, type Admission } from "./smart/smart-send-fence";
-import { reviewedReplyBody, caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
+import { caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
 import { sealSmartReplyObligation, type SmartReplyObligation } from "./case-smart-transfer-store";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 // SAV-10 (pole C): the DURABLE human validation of a prepared reply, and its idempotent hand-off to the executor's queue.
@@ -163,7 +161,6 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
   const revision = await deps.currentPolicyRevision();
   const result = await requireDb().transaction(async (tx): Promise<SubmitCaseReplyResult> => {
     const facts = await readCaseReplyFacts(tx, requested, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
-    if (smartAdmission(facts.admissionRecord as Admission) && incompleteSmartReply(reviewedReplyBody(requested.text))) return refuse("proposal_invalid", "texte_incomplet");
     if (facts.caseVersion === null) return refuse("case_unknown");
     if (requested.caseVersion > facts.caseVersion) return refuse("version_unknown");
     let proposal = requested;
@@ -270,7 +267,6 @@ export async function decideCaseReply(input: Readonly<{
       if (locked.state !== "proposed") return refuse("not_proposed", locked.state);
       if (expectedCaseVersion !== undefined && lockedVersion !== expectedCaseVersion) return refuse("case_version_changed");
       if (facts) {
-        if (smartAdmission(facts.admissionRecord as Admission) && incompleteSmartReply(reviewedReplyBody(proposal.text))) return refuse("proposal_invalid", "texte_incomplet");
         if (!facts.admission.admitted) return refuse(facts.admission.reason === "input_newer" ? "new_input" : "not_admitted", facts.admission.reason);
         if (facts.storedSender === null || lower(facts.storedSender) !== locked.recipient) return refuse("recipient_changed");
         // B-7: under the case lock every approval of this case is serialized, so the second name of a situation sees the first one's approval here.

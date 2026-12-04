@@ -256,9 +256,10 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   const withFirstContact = (system: string) => firstTurn ? `${system}\n\n${SAV_SMART_FIRST_CONTACT_INSTRUCTION}` : system;
   // `SAV_V2_SMART_NO_REPEAT` (26/11): off, `noRepeat` is null and `prompts` are exactly the prompt set's (`smartTurnPrompts(false, promptSet)`).
   const noRepeat = ports.noRepeat ? smartNoRepeatContext(ports.noRepeat, input.thread, input.body) : null, prompts = smartTurnPrompts(Boolean(noRepeat), promptSet);
-  const understandPrompt = ports.smartClose ? `${prompts.understand}
+  const readingPrompt = autonomy ? prompts.understand + '\nSi le client remercie uniquement pour un transfert, rends "transferThanks": true, sans proposer de clôture.' : prompts.understand;
+  const understandPrompt = ports.smartClose ? `${readingPrompt}
 
-Lis aussi les demandes des mails précédents restées sans réponse. Ne propose aucune clôture si une de ces demandes reste ouverte. Seulement si le dernier mail ne contient AUCUN besoin : ajoute "closure": {"kind":"close","quote":"citation exacte du dernier mail"} pour un remerciement sans réserve ou une confirmation de résolution. Ne le fais pas pour un merci lié à un transfert ou à une réponse à venir. Si le client annonce qu'il va regarder et revenir, ajoute "closure": {"kind":"wait"}. Une nouvelle demande l'emporte toujours sur la politesse. Omet "closure" dans les autres cas.` : prompts.understand;
+Lis aussi les demandes des mails précédents restées sans réponse. Ne propose aucune clôture si une de ces demandes reste ouverte. Seulement si le dernier mail ne contient AUCUN besoin : ajoute "closure": {"kind":"close","quote":"citation exacte du dernier mail"} pour un remerciement sans réserve ou une confirmation de résolution. Ne le fais pas pour un merci lié à un transfert ou à une réponse à venir. Si le client annonce qu'il va regarder et revenir, ajoute "closure": {"kind":"wait"}. Une nouvelle demande l'emporte toujours sur la politesse. Omet "closure" dans les autres cas.` : readingPrompt;
   const alreadySent = noRepeat ? { alreadySent: noRepeat.view } : {};
   const caseRequests = autonomy && ports.caseRequests ? { caseRequests: ports.caseRequests } : {};
 
@@ -379,6 +380,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   // N2 (Ugo, 20/11): a very upset or threatening customer (cancel, bad review, lawyer) goes to the team, judged by the model, never by a word list.
   if (reading.upset) return handoff([...hints, "understand:upset"], "upset");
   if (!reading.needs.length && (!autonomy || customer.mail.trim())) {
+    if (autonomy && reading.transferThanks) return end("wait", [...hints, "understand:no_need", "thanks_for_transfer"]);
     const canClose = ports.smartClose && closure?.kind === "close" && hasCurrentQuote(closure.quote);
     return end(canClose ? "close" : "wait", [...hints, "understand:no_need"]);
   }
@@ -524,13 +526,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     const server = noRepeat ? smartWithRepeatCheck(checked, current, noRepeat.sentTexts) : checked;
     if (current.outcome === "handoff" && !current.reply?.trim()) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: null };
     const transferInstruction = autonomy
-      ? "\nCompare le transfert annoncé par le texte à l’action prévue pour chaque besoin (outcome, coverage et requiredTeamParts). Signale promise si le texte annonce un transfert sans action correspondante, ou need_forgotten si un transfert prévu est absent du texte. Toute formulation claire convient. Cite la phrase en cause. Pour les réponses et questions, liste dans announcedTransfers les id des besoins dont le TEXTE annonce le transfert. Liste vide si aucun, unknown si la part est impossible à identifier."
+      ? "\nJuge si le brouillon contient une réponse complète et utilisable. Si des étapes sont vides ou que la réponse s’interrompt, signale texte_incomplet avec le passage concerné. Compare le transfert annoncé par le texte à l’action prévue pour chaque besoin (outcome, coverage et requiredTeamParts). Signale promise si le texte annonce un transfert sans action correspondante, ou need_forgotten si un transfert prévu est absent du texte. La transmission commerciale marquée silencieuse doit rester absente du texte. Toute formulation claire convient. Cite la phrase en cause. Pour les réponses et questions, liste dans announcedTransfers les id des besoins dont le TEXTE annonce le transfert. Liste vide si aucun, unknown si la part est impossible à identifier."
       : "";
     const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + transferInstruction + (autonomy && understandFiles ? "\nCompare le renseignement demandé au mail et aux observations providedInformation. Si le client a déjà donné cette information, signale question_repeated avec la phrase concernée. Une vue différente peut être nécessaire." : ""), {
       customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
       ...filesSummary(), ...inventoryView(false), ...caseRequests,
       ...(autonomy && understandFiles ? { providedInformation: (reading!.providedInformation ?? []).filter(row => files!.files.some(file => file.id === row.id)) } : {}),
-      ...(autonomy ? { outcome: current.outcome, requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
+      ...(autonomy ? { silentCommercialForward: ports.commercialForward === true, outcome: current.outcome, requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
       needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
       // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.
       reply: current.reply, facts: current.facts.map(fact => ({ type: fact.type, source: fact.cardId ?? fact.toolCallId ?? fact.sourceKind, excerpt: fact.excerpt,
@@ -540,7 +542,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     if (read.status === "failed") return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
     const verdict = parseSmartOutput(smartVerdictSchemaFor({ ...promptSet, noRepeat: Boolean(noRepeat) }), read.output);
     if (autonomy && verdict.ok && current.outcome !== "handoff" && verdict.value.verdict === "conforme") {
-      const expected = new Set(current.coverage.filter(row => row.status === "handed").map(row => row.needId));
+      const expected = new Set(current.coverage.filter(row => row.status === "handed" && !(ports.commercialForward && commercialIds.has(row.needId))).map(row => row.needId));
       const announced = verdict.value.announcedTransfers;
       if (!announced || announced.some(id => !expected.has(id)) || [...expected].some(id => !announced.includes(id))) {
         return { codes: [...server.codes], factProblems: server.factProblems, failed: null,
@@ -553,7 +555,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const refused = (result: Awaited<ReturnType<typeof review>>) =>
     result.codes.length > 0 || result.verdict?.verdict === "non_conforme" || (result.verdict?.problems.length ?? 0) > 0;
   const accepted = (current: SmartDecision) => {
-    const text = current.reply?.trim() ? `${current.reply.trim()}\n\n${savReplyFooter("fr", "automated")}` : null;
+    const text = current.reply?.trim() ? `${current.reply}\n\n${savReplyFooter("fr", "automated")}` : null;
     return end(current.outcome, reasons, { replyWithFooter: text, note: current.outcome === "handoff" || current.coverage.some(row => row.status === "handed") ? current.teamNote : null });
   };
 
@@ -598,21 +600,19 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   }
   corrected = true;
   const fixed = await call("correct", filesNoted(correctPrompt, SAV_SMART_FILES_FACTS_NOTE), { ...textOnly(lastPayload), ...filesSummary(), tools: [], lastStep: true, previousDecision: decision, problems }, 0.3);
-  const invalidCorrection = () => silentRefusal(["correction illisible"], ["correct:output_invalid", "refused_once"]);
-  if (autonomy && fixed.status === "failed" && fixed.problem.startsWith("output_json_invalid")) return invalidCorrection();
-  if (fixed.status === "failed" && fixed.problem !== "deadline" && firstTurn) return end("failed", [...reasons, `correct:${fixed.problem}`, "refused_once"]);
-  if (fixed.status === "failed") return fixed.problem === "deadline" ? end("interrupted", [...reasons, "correct:deadline"]) : handoff([...reasons, `correct:${fixed.problem}`, "refused_once"], "panne");
-  const output = smartUnwrapOutput(fixed.output) as { decision?: unknown } | null;
+  const output = fixed.status === "ok" ? smartUnwrapOutput(fixed.output) : null;
   const parsedFix = parseSmartOutput(decisionSchema, output && typeof output === "object" && "decision" in output ? output.decision : output);
-  if (!parsedFix.ok) return autonomy ? invalidCorrection() : handoff([...reasons, "correct:output_invalid", "refused_once"], "panne");
+  if (!parsedFix.ok) {
+    const problem = fixed.status === "failed" ? fixed.problem : "output_invalid";
+    return silentRefusal([`correction illisible (${problem})`], [`correct:${problem}`, "refused_once"]);
+  }
   decision = gate.mustHandOff && parsedFix.value.outcome !== "handoff" ? forceHandoff(parsedFix.value, "trop_d_echanges") : bind(parsedFix.value);
   const second = await review(decision, "reverify");
   if (refused(second)) await remember(second, decision, 2, "equipe");
   checks.second = second.codes; verdicts.second = second.verdict;
-  if (second.failed === "deadline") return end("interrupted", [...reasons, "reverify:deadline"]);
   if (second.failed || refused(second)) {
     const codes = [...second.codes, ...(second.verdict?.problems.map(problem => problem.code) ?? [])];
-    if (second.failed) return end("failed", [...reasons, second.failed]);
+    if (second.failed) return silentRefusal([second.failed], [second.failed]);
     return silentRefusal(codes, [...second.codes.map(code => `check:${code}`),
       ...(second.verdict?.problems ?? []).map(problem => `verify:${problem.code}`)]);
   }

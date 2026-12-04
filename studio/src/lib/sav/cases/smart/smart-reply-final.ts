@@ -9,7 +9,7 @@ import { incompleteSmartReply } from "./smart-reply-form";
 
 export function finalTextProblem(payload: Pick<CaseEffectPayload, "proposal" | "smartReply">) {
   const body = reviewedReplyBody(payload.proposal.text);
-  if (incompleteSmartReply(body)) return "CANCELLED_TEXTE_INCOMPLET";
+  if (!payload.smartReply?.reviewedTextHash && incompleteSmartReply(body)) return "CANCELLED_TEXTE_INCOMPLET";
   if (payload.smartReply?.reviewedTextHash && createHash("sha256").update(body).digest("hex") !== payload.smartReply.reviewedTextHash)
     return "CANCELLED_TEXTE_MODIFIE";
   return null;

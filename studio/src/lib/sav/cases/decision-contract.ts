@@ -82,8 +82,9 @@ export const caseDecisionModelProposalSchema = z.object({
   }).strict(),
   nextAction: nextActionSchema,
   reply: z.object({
-    text: text(6000), citations: z.array(caseDecisionKnowledgeRefSchema).max(10),
+    text: z.string().max(6000).refine(value => !!value.trim()), citations: z.array(caseDecisionKnowledgeRefSchema).max(10),
     impossibilityClaims: z.array(z.object({ requestId: id, statement: text(600), knowledge: caseDecisionKnowledgeRefSchema }).strict()).max(5),
+    transferVerdict: z.enum(["matches", "mismatch"]).optional(),
     accountAdvice: z.enum(["none", "existing_account_access", "new_subscription", "new_account"]),
   }).strict().optional(),
 }).strict();
@@ -91,6 +92,7 @@ const [askAction, answerAction, resolutionAction, handoffAction, observeAction] 
 const smartAutonomySchema = z.object({
   revision: z.literal("sav-smart-autonomy.v2"),
   noNeed: z.literal(true).optional(),
+  transferThanks: z.literal(true).optional(),
   rewritten: z.literal(true).optional(),
   reviewedTextHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   silentHandoff: z.literal(true).optional(),

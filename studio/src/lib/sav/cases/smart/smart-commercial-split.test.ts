@@ -346,7 +346,7 @@ describe("26/11 B : mail mixte, l'usage répondu, la seule partie commerciale tr
 
   it("allumé : la réponse couvre l'usage, le besoin commercial seul est passé à la main, le tour porte la partie à transmettre (ses mots, pas la réponse)", async () => {
     const { model, calls } = brain({ today: READING_TODAY, split: READING_SPLIT }, decisionWith("handed", MODEL_NOTE));
-    const result = await runSmartTurn(mail(FIVE_QUESTIONS), ports(model, knowledge(), MIXED_ON));
+    const result = await runSmartTurn(mail(FIVE_QUESTIONS), ports(model, knowledge(), { ...MIXED_ON, autonomy: true }));
     expect(result.outcome).toBe("reply");
     expect(result.commercialForward).toEqual({ asks: [COMMERCIAL_ASK] });
     expect(result.replyWithFooter).not.toMatch(/offre|démo|commercial|transmis/i);

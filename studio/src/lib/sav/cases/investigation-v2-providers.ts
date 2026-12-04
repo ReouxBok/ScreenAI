@@ -18,7 +18,7 @@ import { createSavKnowledgeVectorIndex, SAV_RETRIEVAL_EMBEDDING_DIMENSION } from
 import type { CaseOwnerReadTransport } from "./admission-owner-reader";
 import { caseRequestSearchText, type SourceRef } from "./case-types";
 import { caseResolutionCheckSchema } from "./investigation-closure";
-import { caseDecisionModelProposalSchema, SAV_CASE_TEAM_PART_MENTION } from "./decision-contract";
+import { caseDecisionModelProposalSchema } from "./decision-contract";
 import { reduceCaseCustomerContext, SAV_CASE_CUSTOMER_CONTEXT_LEVELS } from "./investigation-customer-context";
 import { appendCaseAttachmentParts, caseAttachmentPartsOf, fitCaseCustomerAttachmentMedia, SAV_CASE_ATTACHMENTS_INSTRUCTION } from "./investigation-customer-attachments";
 import type { CaseEmbeddingTransport, CaseKnowledgeVectorSearch } from "./investigation-budgeted-retrieval";
@@ -176,7 +176,7 @@ export const SAV_CASE_CUSTOMER_CONTEXT_INSTRUCTION = [
 ].join("\n");
 
 /** SAV-92 (multi-request mails): sent only when part of the mail is the team's, so every other request keeps its exact wording and body. */
-export const SAV_CASE_TEAM_PARTS_INSTRUCTION = `handedToTeam liste les demandes confiées à l'équipe. Réponds uniquement aux demandes de openRequests. Signale la transmission dans ta réponse avec la phrase « ${SAV_CASE_TEAM_PART_MENTION} ».`;
+export const SAV_CASE_TEAM_PARTS_INSTRUCTION = `handedToTeam liste les demandes confiées à l'équipe. Réponds uniquement aux demandes de openRequests. Annonce ces transferts avec tes propres mots. Compare les transferts que ta réponse annonce aux actions prévues et rends reply.transferVerdict = "matches" si elles concordent, "mismatch" sinon.`;
 
 /** Review of batch 2 (finding 5): a request's subject that is the customer's own verified words (multi-request mails) is DATA, kept inside the customer data. */
 /** SAV-92 counter-review of 66e648a: sent ONLY from two open requests (one request keeps the v4 prompt exactly); the validator refuses a reply that leaves one uncovered. */

@@ -26,7 +26,6 @@ import type { CaseReplyAuthorizer } from "./case-reply-validation";
 import { listCaseEvents, readCase } from "./case-store";
 import { caseTeamPartRequests, type CaseAdmissionQualification, type CaseSnapshot, type KnowledgeRef } from "./case-types";
 import { planCaseTicketStage, readCaseTicketStageConfig } from "./customer-return";
-import { SAV_CASE_TEAM_PART_MENTION } from "./decision-contract";
 import { recordCaseAfterConfirmedIntake } from "./intake-boundary";
 import { caseCallLedgerAdapter } from "./investigation-call-ledger";
 import { caseDecisionDraft } from "./investigation-intent";
@@ -107,11 +106,11 @@ const backend: SavRetrievalBackend = { readRevision: async () => "kb-r1", search
 /** The synthetic model: ONE decision answering every open request together (the team's part is not open), in ONE reply. */
 const answer = (request: CaseInvestigationModelRequest) => {
   const snapshot: CaseSnapshot = request.snapshot, open = snapshot.body.openRequests.filter(row => row.status === "open");
-  const mention = snapshot.body.openRequests.some(row => row.status === "handed_off") ? `\n\n${SAV_CASE_TEAM_PART_MENTION}` : "";
+  const mention = snapshot.body.openRequests.some(row => row.status === "handed_off") ? `\n\nNotre service technique prend en charge votre deuxième demande et vous recontactera.` : "";
   return { status: "ok" as const, output: { caseVersion: snapshot.version,
     understanding: { requests: open.map(row => ({ id: row.id, summary: "Connexion impossible.", family: "access", status: "open" })), newFacts: [] },
     nextAction: { kind: "answer", requestIds: open.map(row => row.id), steps: [{ text: "Suivre la fiche citée.", knowledge: refOf(LOGIN) }], expectedResult: "La connexion fonctionne." },
-    reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche.${mention}`, citations: [refOf(LOGIN)], impossibilityClaims: [], accountAdvice: "none" } } };
+    reply: { transferVerdict: "matches", text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche.${mention}`, citations: [refOf(LOGIN)], impossibilityClaims: [], accountAdvice: "none" } } };
 };
 
 /** B's runner on A's stores; the qualification is the one the relay stored (the entry's reading is deterministic on the same run). */
@@ -232,7 +231,7 @@ describe("three requests of the active block: ONE decision, ONE reply", () => {
     const record = (await recordOf(mail.caseId))!;
     expect(record.decision!.validation).toMatchObject({ outcome: "accepted", decision: { nextAction: { kind: "answer", requestIds: [mail.id("r0"), mail.id("r1"), mail.id("r2")] } } });
     const proposal = await oneReplyPerMail(mail);
-    expect(proposal.text).not.toContain(SAV_CASE_TEAM_PART_MENTION);
+    expect(proposal.text).not.toContain("Notre service technique prend en charge votre deuxième demande et vous recontactera.");
     expect(handoffNoticeTrigger((await readCase(mail.caseId))!, await listCaseEvents(mail.caseId))).toEqual({ ok: false, why: "not_handoff" });
     expect((await f.db.select().from(savCaseCalls).where(eq(savCaseCalls.caseId, mail.caseId)))).toHaveLength(1);
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
@@ -290,12 +289,12 @@ describe("two requests of the active block and one no block covers: ONE reply th
     const record = (await recordOf(mail.caseId))!;
     expect(record.decision!.validation).toMatchObject({ outcome: "accepted", decision: { nextAction: { kind: "answer", requestIds: [mail.id("r0"), mail.id("r2")] } } });
     const reply = (record.decision!.validation as { decision: { reply: { text: string } } }).decision.reply.text;
-    expect(reply.endsWith(`\n\n${SAV_CASE_TEAM_PART_MENTION}`)).toBe(true);
-    expect(reply.split(SAV_CASE_TEAM_PART_MENTION)).toHaveLength(2);
+    expect(reply.endsWith(`\n\nNotre service technique prend en charge votre deuxième demande et vous recontactera.`)).toBe(true);
+    expect(reply.split("Notre service technique prend en charge votre deuxième demande et vous recontactera.")).toHaveLength(2);
 
     // Exactly one reply for the customer's mail, and it carries the mention.
     const proposal = await oneReplyPerMail(mail);
-    expect(proposal.text).toContain(SAV_CASE_TEAM_PART_MENTION);
+    expect(proposal.text).toContain("Notre service technique prend en charge votre deuxième demande et vous recontactera.");
 
     // The team is told exactly which part is theirs, on the same input key, without the case being transferred; the trigger is for Slack, never for the customer.
     const now = (await readCase(mail.caseId))!, events = await listCaseEvents(mail.caseId);
@@ -326,7 +325,7 @@ describe("two requests of the active block and one no block covers: ONE reply th
     expect(caseInvestigationPrompt(provider.mock.calls[0]![0] as never).instruction).toContain(SAV_CASE_COVER_EVERY_REQUEST_INSTRUCTION);
     const record = (await recordOf(mail.caseId))!;
     expect(record.decision!.validation).toMatchObject({ outcome: "accepted", decision: { nextAction: { kind: "answer", requestIds: [0, 1, 2, 3].map(index => mail.id(`r${index}`)) } } });
-    expect((record.decision!.validation as { decision: { reply: { text: string } } }).decision.reply.text.endsWith(`\n\n${SAV_CASE_TEAM_PART_MENTION}`)).toBe(true);
+    expect((record.decision!.validation as { decision: { reply: { text: string } } }).decision.reply.text.endsWith(`\n\nNotre service technique prend en charge votre deuxième demande et vous recontactera.`)).toBe(true);
     const notice = handoffNoticeTrigger((await readCase(mail.caseId))!, await listCaseEvents(mail.caseId));
     expect(notice).toMatchObject({ ok: true, reason: "outside_active_blocks", report: { expectedIntervention: HANDOFF_TEAM_PART_INTERVENTION } });
     const need = (notice as { report: { need: string } }).report.need;

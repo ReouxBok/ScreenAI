@@ -162,14 +162,14 @@ export type HandoffNoticeTrigger = Readonly<{
 }> | Readonly<{ ok: false; why: HandoffTriggerRefusal }>;
 
 /** The handoff a twice-refused decision stands for: requests, observed facts and trials as stored, refusal labels as written by our validator. */
-function refusedHandoffAction(snapshot: Pick<CaseSnapshot, "body">, rejections: ReadonlyArray<{ label: string }>) {
+function refusedHandoffAction(snapshot: Pick<CaseSnapshot, "body">, rejections: ReadonlyArray<{ label: string; detail?: string }>) {
   const open = snapshot.body.openRequests.filter(row => row.status === "open");
   const need = open.map(row => caseRequestSearchText(row) ?? row.summary).join(" ; ") || "non précisé";
   const observed = snapshot.body.facts.filter(fact => fact.kind === "observed").slice(-3).map(fact => fact.text).join(" ; ") || null;
   return { kind: "handoff" as const, reason: "decision_refused" as const, report: { need, expected: null, observed,
     trialIds: snapshot.body.trials.map(trial => trial.id), hypotheses: [] as string[],
     // Rendered as « Motifs des refus » for this reason (renderHandoffNotice).
-    missingInformation: [...new Set(rejections.map(row => row.label))].slice(0, 5), expectedIntervention: HANDOFF_REFUSED_INTERVENTION } };
+    missingInformation: [...new Set(rejections.map(row => row.detail ? `${row.label} (${row.detail})` : row.label))].slice(0, 5), expectedIntervention: HANDOFF_REFUSED_INTERVENTION } };
 }
 
 /**

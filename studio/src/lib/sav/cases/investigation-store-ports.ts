@@ -167,7 +167,7 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
       // An accepted handoff, or (Ugo 14/11) a decision the validator refused twice: the same durable transfer to the team, then the same notice.
       // Ugo (25/11): a technical dead end (no decision, no automatic retry) goes to the team the same way, the wait code as reason, never left with the agent.
       const accepted = decision?.validation.outcome === "accepted" ? decision.validation.decision : null;
-      const transferThanks = Boolean(accepted?.smartClosure && decision?.closure?.plan === "no_close_transfer_thanks" && decision.closure.reason === "checked");
+      const transferThanks = Boolean(accepted?.smartAutonomy?.transferThanks || accepted?.smartClosure && decision?.closure?.plan === "no_close_transfer_thanks" && decision.closure.reason === "checked");
       const handoffReason = transferThanks ? "thanks_for_transfer" : action?.kind === "handoff" ? action.reason : decision?.validation.outcome === "needs_review" ? decision.refusalHandoff?.reason ?? null
         : decision ? null : caseTechnicalHandoffWait(kept.progress);
       decision = null;

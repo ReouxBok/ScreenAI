@@ -83,6 +83,7 @@ const smartReadingBase = z.object({
     ? value.map(item => typeof item === "string" ? item.trim().toLowerCase() : item).filter(item => !NO_FAMILY.has(item as string)) : value,
   z.array(z.enum(SAV_SMART_SENSITIVE_FAMILIES)).max(6).default([])),
   providedInformation: z.array(z.object({ id: text(20), information: clipped(300) })).max(6).optional().catch(undefined),
+  transferThanks: z.boolean().optional(),
   closure: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("close"), quote: z.string().trim().min(1).max(300) }),
     z.object({ kind: z.literal("wait") }),
@@ -239,7 +240,7 @@ export const SAV_SMART_VERIFY_CODES = [
   // N2 (20/11): the reply commits to a sensitive action on the account (cancel, refund, change the holder, delete data, give a credential).
   "sensitive_commitment",
   // v21 (25/11): a guarantee, a permanence, a future statement or the answer the customer asked for, not carried by any cited excerpt (or deduced from a nearby one).
-  "unsourced_claim",
+  "unsourced_claim", "texte_incomplet",
 ] as const;
 export type SmartVerifyCode = typeof SAV_SMART_VERIFY_CODES[number];
 /**
