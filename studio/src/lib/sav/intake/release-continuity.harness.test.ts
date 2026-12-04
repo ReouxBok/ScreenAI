@@ -220,6 +220,20 @@ const STOCK: Stock[] = [
     await requestIntakeReinvestigation({ commandKey: randomUUID(), threadId, messageId: m.id, reason: "Réanalyse fictive demandée par l'opérateur." });
     return { messageId: m.id };
   } },
+  // Plan v4 §3.2 : une première décision consommée sous N (parent dérivé), puis une seconde décision en attente sur ce parent.
+  { name: "décision humaine sur un parent déjà dérivé", build: async (old, p) => {
+    const m = await analysed(old, p);
+    const first = (await readSavIntakeCurrent(threadId, old.config))!;
+    await admin();
+    await recordIntakeHumanCommand({ commandKey: randomUUID(), threadId, messageId: m.id, runId: first.id, version: first.version, sourceHash: first.sourceHash!,
+      candidatesHash: intakeRuntimeHash([...(first.candidateContactIds ?? [])].sort()), kind: "classify", classification: "support", reason: "Première décision fictive." });
+    await pass(old, p);
+    const derived = (await readSavIntakeCurrent(threadId, old.config))!;
+    expect(derived.version).toBeGreaterThan(first.version);
+    await recordIntakeHumanCommand({ commandKey: randomUUID(), threadId, messageId: m.id, runId: derived.id, version: derived.version, sourceHash: derived.sourceHash!,
+      candidatesHash: intakeRuntimeHash([...(derived.candidateContactIds ?? [])].sort()), kind: "classify", classification: "other", reason: "Seconde décision fictive." });
+    return { messageId: m.id };
+  } },
   // Astra r1 : une vraie preuve de reprise (lecture CRM paginée sans fin), puis la lecture complète 5 min plus tard.
   { name: "preuve de reprise réelle", build: async (old, p) => {
     p.s.partial = true;
@@ -317,7 +331,7 @@ describe.skipIf(TWO_BUILDS)("harnais : le témoin lui-même", () => {
     const today = await play(stock, [1], false, "74aa794f");
     const on = await play(stock, [[1, "on"]], false, "74aa794f");
     expect(on.after).toEqual(today.after);
-    expect(on.after.human).toEqual([{ state: "waiting", readAttempts: 0 }]);
+    expect(on.after.human.at(-1)).toEqual({ state: "waiting", readAttempts: 0 });
   });
 });
 
