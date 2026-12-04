@@ -331,8 +331,14 @@ export async function catchupSavIntake(config: IntakeRuntimeConfig, limit = 4) {
     sql`not exists (select 1 from sav.intake_runs r where r.message_id = ${savMessages.id} and ${intakeRunBoundSql(sql`r.config_hash`, config)}${config.releaseBinding ? sql` and r.is_current` : sql``})`,
     sql`not exists (select 1 from sav.messages m where m.thread_id = ${savMessages.threadId} and m.direction = 'inbound' and (least(m.received_at,m.created_at),m.created_at,m.id) > (${savEffectiveReceivedAt},${savMessages.createdAt},${savMessages.id}))`);
   limit = Math.min(4, Math.max(1, limit));
-  // SAV-211 D (Astra r1): the same lanes as pendingSavIntakeRuns from the catch-up on, so mail of the pause (or of the last 6 h)
-  // is queued before the older stock, newest first, one slot kept for the stock. Before, the oldest four were always taken first.
+  // SAV-211 D (Astra r1, r2): only in the recovery window of a pause, mail of the pause (and of the last 6 h) is queued before the
+  // older stock, newest first, one slot kept for the stock. Outside it, the order of 74aa794f exactly: the oldest four first.
+  const pause = await intakePauseRecentSince(new Date());
+  if (!pause) {
+    const oldest = await requireDb().select({ id: savMessages.id }).from(savMessages).where(queueable).orderBy(savMessages.createdAt).limit(limit);
+    for (const message of oldest) await enqueueSavIntakeMessage(message.id, config);
+    return oldest.length;
+  }
   const recentSince = await intakeRecentSince(new Date());
   const recent = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(queueable, sql`${savEffectiveReceivedAt} >= ${recentSince.toISOString()}::timestamptz`))
     .orderBy(sql`${savEffectiveReceivedAt} desc`, savMessages.createdAt).limit(limit);
@@ -591,10 +597,14 @@ export async function failSavIntakeRun(lease: IntakeLease, payload: IntakeRuntim
  * recent: after a weekend pause it passes before the older stock instead of after it. Otherwise the plain recent window. */
 async function intakeRecentSince(now: Date) {
   const plain = new Date(now.getTime() - SAV_INTAKE_DISPATCH_LANES.recentWindowMs);
+  const started = await intakePauseRecentSince(now);
+  return started && started < plain ? started : plain;
+}
+/** SAV-211 D (Astra r2): the start of a pause still under way, or lifted less than the recent window ago; null otherwise. */
+async function intakePauseRecentSince(now: Date) {
   const window = await readSavAgentPauseWindow(requireDb());
-  if (!window || window.resumedAt && now.getTime() - Date.parse(window.resumedAt) >= SAV_INTAKE_DISPATCH_LANES.recentWindowMs) return plain;
-  const started = new Date(window.startedAt);
-  return started < plain ? started : plain;
+  if (!window || window.resumedAt && now.getTime() - Date.parse(window.resumedAt) >= SAV_INTAKE_DISPATCH_LANES.recentWindowMs) return null;
+  return new Date(window.startedAt);
 }
 export async function pendingSavIntakeRuns(config: IntakeRuntimeConfig, now = new Date(), schedulingFilter?: ReturnType<typeof sql>, limit: number = SAV_INTAKE_DISPATCH_LANES.normalBatch) {
   limit = Math.max(1, Math.min(SAV_INTAKE_DISPATCH_LANES.catchUpBatch, Math.floor(limit)));
