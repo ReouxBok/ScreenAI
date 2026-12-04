@@ -429,8 +429,9 @@ function checkTeamPartMention(result: CaseDecisionValidation, context: CaseDecis
   const { decision } = result, reply = decision.reply;
   if (context.smartAutonomy && decision.smartAutonomy?.transfer) return result;
   if (!reply || (decision.nextAction.kind !== "answer" && decision.nextAction.kind !== "ask") || reply.transferVerdict === "matches") return result;
+  const code = reply.transferVerdict ? "proposal_schema_invalid" : "transfer_verdict_missing";
   return { outcome: "needs_review", contractRevision: result.contractRevision, unverified: result.unverified, signals: result.signals,
-    rejections: [{ code: "proposal_schema_invalid", label: caseDecisionRejectionLabels.proposal_schema_invalid, path: "reply.text", detail: "team_part_mention_missing" }] };
+    rejections: [{ code, label: caseDecisionRejectionLabels[code], path: "reply.transferVerdict", ...(reply.transferVerdict ? { detail: "team_part_transfer_mismatch" } : {}) }] };
 }
 
 /** `composed`: the proposal is this validator's own next step on the login, checked like any other but not composed again. */

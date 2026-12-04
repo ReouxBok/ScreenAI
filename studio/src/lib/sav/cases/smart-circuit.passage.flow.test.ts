@@ -4,7 +4,7 @@ import { threadlessSmartFirstMail } from "./app-tickets-config";
 import { smartTraceKey } from "./smart/smart-trace-store";
 import type { CaseDecisionProposal } from "./decision-contract";
 import { controlMatrix } from "./fixtures/control-matrix";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
@@ -1122,8 +1122,8 @@ describe("SAV-163 smart autonomy", () => {
       const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, prepared!.id));
       expect(after).toMatchObject({ state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_SENSITIVE_REQUEST" });
       // The cancellation hands the case to the team at once (the existing « reply not sent » hand-over, its note on the stage), never left with the agent.
-      // As on main: the « reply not sent » note of the hand-over stage and the Slack notice's own note.
-      expectTeamOnly(await teamReceives(mail.caseId), "none", [UNSENT_NOTE, expect.any(String)]);
+      // The stage records the reason once, including for a reply approved by an earlier release.
+      expectTeamOnly(await teamReceives(mail.caseId), "none", [UNSENT_NOTE]);
       expect((await listCaseEvents(mail.caseId)).map(readSmartTeamTask).filter(task => task?.kind === "customer_notice")).toHaveLength(1);
       await send();
       expect(dispatch).not.toHaveBeenCalled();
@@ -1143,7 +1143,7 @@ describe("SAV-163 smart autonomy", () => {
     expect(await runCaseInvestigationRuntime(mail.caseId, wiring({ env: AUTONOMY_ENV }).deps)).toMatchObject({ modelCalls: 0 });
     // The old stock keeps the existing note of a cancelled reply (the team prevents the customer); a new mail gets the sensitive note.
     // Second mail: the earlier decision announces no « team part » on a case now sensitive; only the sensitive notice goes, with its one note.
-    expectTeamOnly(await teamReceives(mail.caseId), "finance", route === "old_stock" ? [UNSENT_NOTE, expect.any(String)] : [SENSITIVE_NOTE]);
+    expectTeamOnly(await teamReceives(mail.caseId), "finance", route === "old_stock" ? [UNSENT_NOTE] : [SENSITIVE_NOTE]);
     // A later effects pass, the case now with the team, still sends nothing. Old stock: cancelled (admission withdrawn). Second mail: held by the
     // provenance check that runs first (the decision no longer names the latest mail), as for any reply a new mail overtakes; never sent either way.
     await send();
@@ -2250,6 +2250,36 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.transport).not.toContain(reply);
   });
 
+  it.each(["v2", "human"] as const)("soumission tardive du brouillon enregistré, propriétaire %s", async owner => {
+    const result = await turn(0, SHEET_TEXT, oldQuestion, { stored: true, beforePassage: true });
+    const [row] = await f.db.select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, result.mail.caseId),
+      eq(savCaseEvents.kind, "observation_recorded"))).orderBy(desc(savCaseEvents.caseVersion)).limit(1);
+    const { detail } = decryptSavPayload<{ detail: { record: import("./investigation-record").CaseInvestigationStoredRecord } }>(row!.payloadCiphertext);
+    const valid = detail.record.decision!.validation;
+    if (valid.outcome !== "accepted" || !valid.decision.reply) throw Error("Décision de fixture manquante");
+    valid.decision.reply.text = DIAGNOSTIC + "\n\n" + savReplyFooter("en", "manual_reviewed");
+    valid.decision.smartAutonomy!.reviewedTextHash = createHash("sha256").update(valid.decision.reply.text).digest("hex");
+    const id = randomUUID();
+    await appendCaseEvent({ caseId: result.mail.caseId, kind: "observation_recorded", dedupeKey: "observation:" + id,
+      sourceRef: { type: "studio_command", id }, detail });
+    const plan = { ...result.plan, store: { ...result.plan.store, readTicketOwner: async () => owner } };
+    for (let i = 0; i < 2; i++) await passCaseInvestigationToReplyPlan(result.mail.caseId, plan);
+    const drafts = (await readSmartRefusals(result.mail.caseId)).drafts;
+    expect(drafts).toEqual([expect.objectContaining({ body: valid.decision.reply.text, next: "equipe",
+      problems: [{ code: "ai_notice_missing", sentence: valid.decision.reply.text }] })]);
+    const received = await teamReceives(result.mail.caseId, { verifyLegacyStage: true, crmOwner: owner });
+    expect(received.snapshot.owner).toBe("human");
+    if (owner === "v2") {
+      expect(received.patches).toEqual([{ hs_pipeline_stage: "1", hubspot_owner_id: "" }]);
+      expect(received.noteTexts).toEqual([expect.stringContaining("ai_notice_missing")]);
+    } else {
+      expect(received.patches).toEqual([]);
+      expect(received.properties).toMatchObject({ hs_pipeline_stage: "2", hubspot_owner_id: "55555" });
+      expect(received.noteTexts).toEqual([]);
+    }
+    expect(received.outbound).toEqual([]);
+    expect(received.replies).toEqual([]);
+  });
   it.each(["incomplète", "questionnaire", "technical_exhausted"] as const)("ancien stock sans approbation %s : transmet sans appel au modèle", async legacy => {
     const result = await turn(0, SHEET_TEXT, oldQuestion, { stored: true, beforePassage: true });
     const [row] = await f.db.select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, result.mail.caseId),

@@ -55,7 +55,7 @@ const accepted = (input: unknown, ctx?: Context) => { const result = run(input, 
 it("une mention de transfert manquante est refusée sans ajout au brouillon", () => {
   const draft = proposal(ask(), { reply: reply("Quel résultat obtenez-vous ?") });
   expect(run(draft, context({ teamParts: [{ id: "r2" }] }))).toMatchObject({
-    outcome: "needs_review", rejections: [{ path: "reply.text", detail: "team_part_mention_missing" }],
+    outcome: "needs_review", rejections: [{ path: "reply.transferVerdict", code: "transfer_verdict_missing" }],
   });
 });
 

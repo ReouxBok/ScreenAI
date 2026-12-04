@@ -22,7 +22,7 @@ export async function smartReplyOrOriginProblem(db: Pick<CaseTx, "select">, payl
   return origin ? finalTextProblem(origin) : null;
 }
 
-export async function confirmedReminderOrigin(db: Pick<CaseTx, "select">, proposal: CaseEffectPayload["proposal"]) {
+export async function confirmedReminderOrigin(db: Pick<CaseTx, "select">, proposal: Pick<CaseEffectPayload["proposal"], "caseId" | "triggerEventId" | "purpose">) {
   const { caseId, triggerEventId, purpose } = proposal;
   if (purpose !== "reminder" || !/^timer:[a-f0-9-]{36}$/i.test(triggerEventId)) return null;
   const [origin] = await db.select({ ciphertext: savCaseEffectExecutions.payloadCiphertext }).from(savCaseTimers)

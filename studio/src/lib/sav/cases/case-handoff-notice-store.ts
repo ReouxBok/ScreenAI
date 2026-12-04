@@ -11,6 +11,7 @@
 //              the notice ends as before and the journal says the note was not granted.
 // Nothing here is called by a route, a cron or an action: the caller injects the clock, the network and the policy. OFF until `SAV_HANDOFF_NOTICE=on` AND the execution
 // policy grants `notify_case_handoff`; `SAV_CASE_EFFECTS` (reply and note effects) is neither read nor needed.
+import { caseReplyTriggerOf } from "./investigation-intent";
 import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER, SMART_UNSENT_TRANSFER } from "./smart/smart-autonomy";
 import { readSmartTeamTask, SMART_TEAM_TASK_KEY_PREFIX } from "./case-smart-team-tasks";
 import { SAV_CASE_KNOWLEDGE_EMBEDDING_PURPOSE } from "./investigation-budgeted-retrieval";
@@ -234,13 +235,15 @@ export async function enqueueHandoffNotice(input: Readonly<{ caseId: string; pol
       }
     }
   }
+  const transfer = snapshot.body.handoff?.smartTransfer;
+  const unsentTrigger = transfer && !transfer.sent ? caseReplyTriggerOf(events, transfer.inputKey) ?? transfer.inputKey : null;
   let first: EnqueueHandoffNoticeResult | null = null;
   for (const one of queue) {
     const stored = readCaseInvestigationProgress(events, one.inputKey);
     const durable = one.inputKey.startsWith("task:") || one.reason === SMART_PARTIAL_TRANSFER || one.reason === SMART_UNSENT_TRANSFER;
     const smart = stored.state === "found" && stored.record.decision?.validation.outcome === "accepted" && Boolean(stored.record.decision.validation.decision.smartAutonomy);
     const result = await admitHandoffNotice(one, snapshot, threadId, attachments, config.teamOwnerId, input.policy,
-      { stageWritesLegacyNote: snapshot.body.handoff?.smartTransfer?.legacy === true && customerNotices.get(one.inputKey) === snapshot.body.handoff.smartTransfer.inputKey,
+      { stageWritesTaskNote: unsentTrigger !== null && customerNotices.get(one.inputKey) === unsentTrigger,
         modelReason: one === trigger ? modelReason : undefined, conversationId, ...(durable || smart && smartAutonomyEnabled(env) ? { smartAutonomy: true } : {}),
         ...(fold?.host === one && fold.customerNotice ? { customerNotice: fold.customerNotice } : {}) });
     first ??= result;
@@ -271,12 +274,12 @@ async function foldCustomerNotice(caseId: string, rows: readonly AdmittedNotice[
 
 async function admitHandoffNotice(trigger: Extract<HandoffNoticeTrigger, { ok: true }>, snapshot: NonNullable<Awaited<ReturnType<typeof readCase>>>, threadId: string | null,
   attachments: Awaited<ReturnType<typeof readReceivedAttachments>>, teamOwnerId: string | null, policy: Readonly<{ id: string; hash: string }>,
-  analysis: { stageWritesLegacyNote: boolean; modelReason?: HandoffNoticeFacts["modelReason"]; conversationId: string | null; smartAutonomy?: true; customerNotice?: HandoffNoticeFacts["customerNotice"] }): Promise<EnqueueHandoffNoticeResult> {
+  analysis: { stageWritesTaskNote: boolean; modelReason?: HandoffNoticeFacts["modelReason"]; conversationId: string | null; smartAutonomy?: true; customerNotice?: HandoffNoticeFacts["customerNotice"] }): Promise<EnqueueHandoffNoticeResult> {
   // SAV-99: a ticket the agent did not take already gets its one short note from its hand-over stage (`case-ticket-stage-store.ts`): no second note here.
   const { modelReason, conversationId, customerNotice } = analysis;
   const facts = { ...handoffNoticeFacts(trigger, snapshot.body, attachments), ...(modelReason ? { modelReason } : {}), ...(conversationId ? { conversationId } : {}),
     ...(customerNotice ? { customerNotice } : {}) };
-  const note = analysis.stageWritesLegacyNote || trigger.reason === "agent_not_taken" || trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER ||
+  const note = analysis.stageWritesTaskNote || trigger.reason === "agent_not_taken" || trigger.reason === SMART_PARTIAL_TRANSFER || trigger.reason === SMART_UNSENT_TRANSFER ||
     trigger.reason === "smart_transferred_task" && snapshot.body.handoff?.smartTransfer?.sent ? undefined : handoffNoteOf(facts, new Date().toISOString());
   return requireDb().transaction(async (tx): Promise<EnqueueHandoffNoticeResult> => {
     let key = handoffNoticeKey(trigger.caseId, trigger.inputKey);

@@ -707,6 +707,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const save = (waiting: CaseInvestigationWait | null) => ports.progress.save(caseId, inputKey, { modelCalls, attempts, waiting, proposal, last: validation ?? null, closure, recordedOn });
 
     // One call through the single model port: pause read first, a deferral consumes nothing, a failure is stored as a wait.
+    const missingTransferVerdict = () => attempts.some(row => row.result === "validated" && row.codes.includes("transfer_verdict_missing"));
     const dispatch = async (purpose: CaseInvestigationCallPurpose, feedback: CaseInvestigationModelRequest["feedback"], items: CaseClosureItem[]): Promise<Dispatched> => {
       // The pause is read before every call, not only at the start: a full pause set mid-investigation stops the next
       // call; an actions pause lets it run and marks the decision.
@@ -754,7 +755,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       if (result.status === "ok") { if (liveSearch) await adoptLiveCards([...liveSearch.take(`${subjectKey}:call${call}`), ...smartProposalKnowledgeRefs(result.output)], result.output); return { output: result.output }; }
       attempts.push({ call, result: "failed", purpose, uncertain: result.uncertain, ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) });
       // The last allowed call failed after a proposal: that proposal is the result, recorded below.
-      if (!result.uncertain && call >= SAV_CASE_INVESTIGATION_MAX_CALLS && validation) { await save(null); return { lastCallFailed: true }; }
+      if (!result.uncertain && validation && (call >= SAV_CASE_INVESTIGATION_MAX_CALLS || missingTransferVerdict())) { await save(null); return { lastCallFailed: true }; }
       const status = result.uncertain ? "usage_uncertain" : call < SAV_CASE_INVESTIGATION_MAX_CALLS ? "technical_wait" : "technical_exhausted";
       await save(wait(status, result.diagnostic ? { diagnostic: result.diagnostic } : {}));
       return { stop: { status, caseId, caseVersion, modelCalls } };
@@ -766,7 +767,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     // A correctable refusal gets a bounded correction call with its exact codes; a case-level stop gets none.
     while (modelCalls < SAV_CASE_INVESTIGATION_MAX_CALLS && validation?.outcome !== "accepted" &&
       (validation === undefined || refusal()?.correctable || decisionContext.smartAutonomy && refusal()?.kind !== "technical") &&
-      (!decisionContext.smartAutonomy || !brainRewrote() && rejectionsUsed() < 2) && !sameRefusalTwice(attempts)) {
+      (!decisionContext.smartAutonomy || !brainRewrote() && rejectionsUsed() < 2) && (!missingTransferVerdict() || rejectionsUsed() < 2) && !sameRefusalTwice(attempts)) {
       const current = validation?.outcome === "needs_review" ? validation.rejections : [];
       const feedback = current.map(({ code, label, path, detail }) => ({ code, label, path, ...(detail === undefined ? {} : { detail }), kind: caseDecisionRefusalKinds[code] }));
       const sent = await dispatch("decision", feedback, []);
@@ -830,7 +831,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     // Measured on the journal read at the start plus this run's own calls: a flag for the team, decided after the fact.
     const callSignal = caseCallSignal(events, ports.now(), ports.callSignal, modelCalls - (prior?.modelCalls ?? 0));
     const refusalHandoff = caseRefusalHandoff(refused, attempts) ??
-      (decisionContext.smartAutonomy && refused && refused.kind !== "stale" && (brainRewrote() || rejectionsUsed() >= 2 || modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS)
+      ((decisionContext.smartAutonomy || missingTransferVerdict()) && refused && refused.kind !== "stale" && (brainRewrote() || rejectionsUsed() >= 2 || modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS || attempts.at(-1)?.result === "failed" && missingTransferVerdict())
         ? { reason: SAV_CASE_REFUSAL_HANDOFF_REASON, refusals: rejectionsUsed() + Number(brainRewrote()),
           codes: [...refused.codes] } : undefined);
     await ports.record({
@@ -847,7 +848,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     // A refused decision is never left with the agent: it stays listed until the team takes it. Refused twice, the store hands it to the team
     // when it persists this record (`refusalHandoff`), and the team notice follows (`case-handoff-notice.ts`).
     recordedOn = caseVersion;
-    await save(refused ? wait("decision_refused") : null);
+    await save(refused && !(refusalHandoff && missingTransferVerdict()) ? wait("decision_refused") : null);
     return { status: "recorded", caseId, caseVersion, outcome: decided.outcome, refusal: refused, closure: closure?.plan ?? null, modelCalls, actionsPaused, callSignal };
   } finally {
     await ports.release(caseId, lease.token);

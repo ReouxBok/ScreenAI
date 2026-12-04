@@ -264,9 +264,14 @@ describe("passage to the send plan (B): C's store, A's rule, nothing short of ev
     expect(again).toMatchObject({ status: "queued", executionId: row!.executionId, created: false });
     expect((await sideEffects(mail.caseId)).effects).toBe(1);
   });
-  it("auto on but a person holds the ticket, or the scope is gone: no automated text asked, the proposal waits", async () => {
+  it("auto on but a person holds the ticket: the refusal hands the case to the team", async () => {
     const mail = await answered();
     expect(await passCaseInvestigationToReplyPlan(mail.caseId, passage(AUTO, "human"))).toMatchObject({ status: "proposal_refused" });
+    expect((await readCase(mail.caseId))?.owner).toBe("human");
+    expect((await sideEffects(mail.caseId)).effects).toBe(0);
+  });
+  it("missing scope still requests a human task", async () => {
+    const mail = await answered();
     // Without the approved scope the recorded decision has no reply at all (its scope cannot be checked): nothing is proposed.
     const gone = { ...passage(AUTO), provenance: { ...provenance, accessScope: async () => null } };
     expect(await passCaseInvestigationToReplyPlan(mail.caseId, gone)).toEqual({ status: "human_task_required", caseId: mail.caseId, reason: "access_scope_unknown" });

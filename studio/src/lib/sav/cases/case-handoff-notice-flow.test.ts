@@ -939,6 +939,29 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
       reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche. Notre service technique prend en charge votre deuxième demande et vous recontactera.`, transferVerdict: "matches", citations: [cited], impossibilityClaims: [], accountAdvice: "none" } } };
   };
 
+  it.each(["verdict absent", "correction indisponible"])("transfère le mail après une seule correction : %s", async variant => {
+    const ticketId = String(++ticketSeq), threadId = randomUUID();
+    await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `gmail-${threadId}`, customerEmail: CUSTOMER });
+    crmReading = () => goodCrm(ticketId);
+    kb.cards = [LOGIN];
+    const c = await twoPartMail(ticketId, threadId, "syn-verdict");
+    const noVerdict: Answer = request => {
+      const result = answerAll(request);
+      if (result.status !== "ok") throw Error("Réponse de fixture manquante");
+      const proposal = result.output as import("./decision-contract").CaseDecisionProposal;
+      delete proposal.reply!.transferVerdict;
+      return result;
+    };
+    const report = await investigate(c.caseId, variant === "verdict absent" ? [noVerdict, noVerdict] : [noVerdict], { keepAdmission: true });
+    expect(report).toMatchObject({ status: "recorded", modelCalls: 2 });
+    expect(await readCase(c.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    await pass(); await pass();
+    expect(posts()).toHaveLength(1);
+    expect(messageOf()).toContain("la concordance entre les transferts annoncés et les transferts prévus");
+    expect((await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, c.caseId)))
+      .map(row => row.replyKey.split(":")[0])).toEqual(["handoff-notice"]);
+  });
+
   it("counter-review n°2: mail 1 answered with its partial notice queued, then mail 2 reaches the bound: mail 1's partial notice leaves as is, ONE whole-mail notice for mail 2", async () => {
     const ticketId = String(++ticketSeq), threadId = randomUUID();
     await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `gmail-${threadId}`, customerEmail: CUSTOMER }).onConflictDoNothing();

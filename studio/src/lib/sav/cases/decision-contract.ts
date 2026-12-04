@@ -211,6 +211,7 @@ export const SAV_CASE_ACCESS_URL = "https://new.limova.ai";
 
 export const caseDecisionRejectionLabels = {
   context_invalid: "Contexte de validation incohérent : la décision ne peut pas être vérifiée.",
+  transfer_verdict_missing: "Le modèle n’a pas vérifié la concordance entre les transferts annoncés et les transferts prévus.",
   proposal_schema_invalid: "La décision proposée ne respecte pas le format attendu.",
   too_many_questions: "Le mail proposé dépasse la limite de 5 questions : aucun envoi autorisé.",
   case_version_stale: "Le dossier a changé depuis la lecture : la décision porte sur une version périmée.",

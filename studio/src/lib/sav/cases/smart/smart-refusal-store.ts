@@ -1,7 +1,7 @@
 import "server-only";
 import { confirmedReminderOrigin, finalTextProblem } from "./smart-reply-final";
 import type { CaseReplyProposal } from "../case-effects";
-import { listCaseEvents } from "../case-store";
+import { listCaseEvents, type CaseTx } from "../case-store";
 import { caseReplyTriggerOf } from "../investigation-intent";
 import { readCaseInvestigationProgress } from "../investigation-record";
 import { reviewedReplyBody } from "../case-reply-outbound";
@@ -33,30 +33,31 @@ async function withinArchiveDeadline(caseId: string, write: () => Promise<void>)
 }
 
 export function storeFinalReplyRefusal(proposal: CaseReplyProposal, code: string, next: SmartRefusal["next"]) {
-  return withinArchiveDeadline(proposal.caseId, () => saveFinalRefusal(proposal, code, next));
+  return withinArchiveDeadline(proposal.caseId, () => requireDb().transaction(tx => archiveFinalRefusal(tx, proposal, code, next)));
 }
 
-async function saveFinalRefusal(proposal: CaseReplyProposal, code: string, next: SmartRefusal["next"]) {
-  const body = reviewedReplyBody(proposal.text);
+export type RecordedReply = Pick<CaseReplyProposal, "caseId" | "triggerEventId" | "caseVersion" | "purpose" | "text" | "procedures">;
+
+export async function archiveFinalRefusal(tx: CaseTx, proposal: RecordedReply, code: string, next: SmartRefusal["next"], body = reviewedReplyBody(proposal.text)) {
   if (proposal.purpose === "reminder") {
-    const origin = await confirmedReminderOrigin(requireDb(), proposal);
+    const origin = await confirmedReminderOrigin(tx, proposal);
     if (origin && origin.proposal.purpose !== "reminder" && finalTextProblem(origin)) {
-      await saveFinalRefusal(origin.proposal, code, next);
-      await writeSmartRefusal({ caseId: proposal.caseId, inputKey: proposal.triggerEventId, call: null, caseVersion: proposal.caseVersion, pass: 1,
+      await archiveFinalRefusal(tx, origin.proposal, code, next);
+      await insertSmartRefusal(tx, { caseId: proposal.caseId, inputKey: proposal.triggerEventId, call: null, caseVersion: proposal.caseVersion, pass: 1,
         control: "derniere_porte", body, problems: [{ code: `origine_${code}`, sentence: reviewedReplyBody(origin.proposal.text) }], next, sources: [] }, new Date());
       return;
     }
   }
   let sources = (proposal.procedures ?? []).map(({ procedure }) => ({ cardId: procedure.knowledgeId, version: procedure.contentVersionId }));
   try {
-    const events = await listCaseEvents(proposal.caseId);
+    const events = await listCaseEvents(proposal.caseId, undefined, tx);
     const input = events.find(event => caseReplyTriggerOf([event], `in:${event.id}`) === proposal.triggerEventId);
     if (input) {
       const reading = readCaseInvestigationProgress(events.filter(event => event.caseVersion <= proposal.caseVersion + 1), `in:${input.id}`);
       if (reading.state === "found" && reading.record.decision) sources = reading.record.decision.knowledge.map(card => ({ cardId: card.knowledgeId, version: card.contentVersionId }));
     }
   } catch { console.warn("sav_smart_refusal_sources_unavailable", { caseId: proposal.caseId }); }
-  await writeSmartRefusal({ caseId: proposal.caseId, inputKey: proposal.triggerEventId, call: null, caseVersion: proposal.caseVersion, pass: 1,
+  await insertSmartRefusal(tx, { caseId: proposal.caseId, inputKey: proposal.triggerEventId, call: null, caseVersion: proposal.caseVersion, pass: 1,
     control: "derniere_porte", body, problems: [{ code, sentence: body }], next, sources }, new Date());
 }
 
@@ -65,19 +66,23 @@ export function storeSmartRefusal(refusal: SmartRefusal, now = new Date()) {
   return withinArchiveDeadline(refusal.caseId, () => writeSmartRefusal(refusal, now));
 }
 
-async function writeSmartRefusal(refusal: SmartRefusal, now: Date): Promise<void> {
+async function insertSmartRefusal(db: Pick<CaseTx, "insert" | "delete">, refusal: SmartRefusal, now = new Date()) {
+  const id = createHash("sha256").update(JSON.stringify([refusal.inputKey, refusal.call, refusal.caseVersion ?? null, refusal.pass, refusal.control, refusal.body, refusal.problems])).digest("hex");
+  await db.insert(savSyncState).values({ key: `${SMART_REFUSAL_PREFIX}:${refusal.caseId}:${id}`, status: "done",
+    cursor: encryptSavPayload(refusal), startedAt: now, completedAt: now, updatedAt: now }).onConflictDoNothing();
+  await purgeSmartRefusals(now, db);
+}
+
+async function writeSmartRefusal(refusal: SmartRefusal, now: Date) {
   try {
-    const id = createHash("sha256").update(JSON.stringify([refusal.inputKey, refusal.call, refusal.caseVersion ?? null, refusal.pass, refusal.control, refusal.body, refusal.problems])).digest("hex");
-    await requireDb().insert(savSyncState).values({ key: `${SMART_REFUSAL_PREFIX}:${refusal.caseId}:${id}`, status: "done",
-      cursor: encryptSavPayload(refusal), startedAt: now, completedAt: now, updatedAt: now }).onConflictDoNothing();
-    await purgeSmartRefusals(now);
+    await insertSmartRefusal(requireDb(), refusal, now);
   } catch {
     console.warn("sav_smart_refusal_write_failed", { caseId: refusal.caseId, control: refusal.control });
   }
 }
 
-export async function purgeSmartRefusals(now = new Date()) {
-  await requireDb().delete(savSyncState).where(and(like(savSyncState.key, `${SMART_REFUSAL_PREFIX}:%`), lt(savSyncState.startedAt, new Date(now.getTime() - retention))));
+export async function purgeSmartRefusals(now = new Date(), db: Pick<CaseTx, "delete"> = requireDb()) {
+  await db.delete(savSyncState).where(and(like(savSyncState.key, `${SMART_REFUSAL_PREFIX}:%`), lt(savSyncState.startedAt, new Date(now.getTime() - retention))));
 }
 
 /** Staff dossier only. A read failure leaves the other parts of the dossier available. */

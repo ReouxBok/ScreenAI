@@ -1,4 +1,5 @@
 import "server-only";
+import { handoffRefusedSubmission } from "../case-smart-transfer-store";
 import { requireDb } from "@/db";
 import { containsPromptInjection } from "../../policy";
 import { accessSkillKernelHits } from "../access-skill/access-skill-kernel";
@@ -186,8 +187,12 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
   const automated = finalizeCaseReplyProposal({ ...shape, text: reply.text }, { language: "unknown", validation: "automated" });
   const reasons = await autoReasons(snapshot, automated, deps, smart, stored.ownerTransitionKey);
   const proposal = reasons.length ? finalizeCaseReplyProposal({ ...shape, text: reply.text }, { language: "unknown", validation: "human" }) : automated;
+  const refuse = async (reason: string): Promise<ThreadlessFirstMailResult> => {
+    await handoffRefusedSubmission({ ...proposal, text: reply.text }, draft.inputKey, reason, deps.readTicketOwner);
+    return { status: "team", reason };
+  };
   const submitted = await submitCaseReplyProposal(proposal, store);
-  if (!submitted.ok) return { status: "fallback", reason: `proposal_${submitted.code}` };
+  if (!submitted.ok) return refuse(submitted.detail ?? submitted.code);
   if (reasons.length) return { status: "awaiting_person", validationId: submitted.id, reasons };
   const config = readAccessAutoApprovalConfig(env);
   if (config.mode !== "on" || !deps.executionPolicy) return { status: "awaiting_person", validationId: submitted.id, reasons: ["auto_off"] };
@@ -195,10 +200,10 @@ export async function composeThreadlessFirstMail(caseId: string, deps: Threadles
     const decided = await decideCaseReply({ action: "approve", validationId: submitted.id, approverId: config.approverId, deps: store,
       seen: { payloadHash: submitted.storedPayloadHash ?? caseReplyPayloadHash(proposal), caseVersion: proposal.caseVersion, recipient: proposal.recipient },
       authorizer: firstMailAuthorizer(caseId, proposal, deps, smart, stored.ownerTransitionKey) });
-    if (!decided.ok) return { status: "awaiting_person", validationId: submitted.id, reasons: [decided.code, ...(decided.detail ? [decided.detail] : [])] };
-  } else if (submitted.state !== "approved") return { status: "awaiting_person", validationId: submitted.id, reasons: [`validation_${submitted.state}`] };
+    if (!decided.ok) return refuse(decided.detail ?? decided.code);
+  } else if (submitted.state !== "approved") return refuse(`validation_${submitted.state}`);
   const queued = await queueValidatedCaseReply({ validationId: submitted.id, policy: deps.executionPolicy, deps: store });
-  if (!queued.ok) return { status: "awaiting_person", validationId: submitted.id, reasons: [queued.code] };
+  if (!queued.ok) return refuse(("detail" in queued && queued.detail) || queued.code);
   return { status: "queued", validationId: submitted.id, executionId: queued.executionId };
 }
 
