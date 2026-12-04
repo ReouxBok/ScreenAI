@@ -12,19 +12,19 @@ vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATAB
 vi.mock("./execution-policy", async importOriginal => ({ ...await importOriginal<typeof import("./execution-policy")>(), executionAdministrator: async () => state.staff }));
 import { encryptSavPayload } from "../crypto";
 import { intakeRuntimeHash, savIntakeRuntimeConfig, type IntakeRuntimeConfig } from "./runtime-contract";
-import { enqueueSavIntakeMessage, pendingSavIntakeRuns } from "./runtime-store";
+import { catchupSavIntake, enqueueSavIntakeMessage, pendingSavIntakeRuns } from "./runtime-store";
 import { setSavAgentPause } from "./agent-pause-admin";
 import { readSavAgentPauseWindow } from "./agent-pause";
 
 const KEY = "synthetic-pause-window-encryption-key-32-characters", HOUR = 3_600_000, DAY = 24 * HOUR;
 let f: Awaited<ReturnType<typeof createSavTestDb>>, mailboxId: string, config: IntakeRuntimeConfig;
 
-function runtime() {
+function runtime(code = "a".repeat(40)) {
   const policy = { relationRevision: "relations-fictives", admittedRelations: [], resources: {} };
-  return savIntakeRuntimeConfig({ SAV_INTAKE_RUNTIME_MODE: "observe", SAV_CODE_REVISION: "a".repeat(40), SAV_AI_MODEL: "gemini-3.6-flash", SAV_GEMINI_API_KEY: "fake-model",
+  return savIntakeRuntimeConfig({ SAV_INTAKE_RUNTIME_MODE: "observe", SAV_CODE_REVISION: code, SAV_AI_MODEL: "gemini-3.6-flash", SAV_GEMINI_API_KEY: "fake-model",
     HUBSPOT_ACCESS_TOKEN: "fake-crm", SAV_ENCRYPTION_KEY_V1: KEY, SAV_INTAKE_RUNTIME_POLICY: JSON.stringify(policy), SAV_INTAKE_RUNTIME_RESOURCES: "[]",
     SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ mailboxId, receivedAfter: "2020-01-01T00:00:00.000Z", createdAfter: "2020-01-01T00:00:00.000Z", expiresAt: new Date(Date.now() + 20 * DAY).toISOString(),
-      codeRevision: "a".repeat(40), policyHash: intakeRuntimeHash(policy), resourcesHash: intakeRuntimeHash([]), maxNanoUsd: 3_000_000_000, maxCalls: 300,
+      codeRevision: code, policyHash: intakeRuntimeHash(policy), resourcesHash: intakeRuntimeHash([]), maxNanoUsd: 3_000_000_000, maxCalls: 300,
       budgetProfile: "operational_utc_v1", maxRollingNanoUsd: 90_000_000_000 }) })!;
 }
 /** One mail on its own thread, received at `at`, queued and left waiting for analysis as at `at`. */
@@ -113,6 +113,23 @@ describe("ordre du stock après une pause (SAV-211 D)", () => {
     await pauseAt(start + 2 * HOUR, "running");
     await pauseAt(start + 3 * DAY, "fully_paused");
     expect(await readSavAgentPauseWindow(f.db)).toEqual({ startedAt: new Date(start + 3 * DAY).toISOString(), resumedAt: null });
+  });
+
+  it("after a pause and a release (Astra r1): the catch-up queues the pause mail before the older stock, then it is due", async () => {
+    // 5 old mails and 1 mail of the pause, all queued by the previous release; the pause was lifted a minute ago.
+    const now = Date.now(), DAYS = [10, 9, 8, 7, 6, 2];
+    const ids = [];
+    for (const days of DAYS) ids.push(await queuedAt(new Date(now - days * DAY)));
+    const pauseMail = (await f.db.select({ messageId: savIntakeRuns.messageId }).from(savIntakeRuns).where(eq(savIntakeRuns.id, ids.at(-1)!)))[0]!.messageId;
+    await f.db.insert(savSyncState).values({ key: "sav-agent-pause-window.v1:intake", status: "active",
+      cursor: encryptSavPayload({ startedAt: new Date(now - 3 * DAY).toISOString(), resumedAt: new Date(now - 60_000).toISOString() }) });
+    const release = runtime("b".repeat(40));
+    expect(await catchupSavIntake(release)).toBe(4);
+    const queued = await f.db.select({ messageId: savIntakeRuns.messageId }).from(savIntakeRuns).where(eq(savIntakeRuns.configHash, release.configHash));
+    expect(queued.map(r => r.messageId)).toContain(pauseMail);
+    const due = await pendingSavIntakeRuns(release, new Date());
+    const first = (await f.db.select({ messageId: savIntakeRuns.messageId }).from(savIntakeRuns).where(eq(savIntakeRuns.id, due[0]!.id)))[0]!.messageId;
+    expect(first).toBe(pauseMail);
   });
 
   it("an unreadable window row is ignored (plain window), never an error", async () => {

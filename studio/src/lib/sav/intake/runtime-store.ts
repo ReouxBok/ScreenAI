@@ -325,12 +325,20 @@ export async function catchupSavIntake(config: IntakeRuntimeConfig, limit = 4) {
   const completedIds = await listSavExternalCompletionMessageIds(requireDb(), false, config.mailboxId);
   const notCompleted = completedIds.length ? sql`${savMessages.id} not in (${sql.join(completedIds.map(id => sql`${id}::uuid`), sql`, `)})` : undefined;
   const noHuman = await intakeConsoleInstalled() ? sql`not exists(select 1 from sav.intake_human_events h where h.message_id=${savMessages.id})` : undefined;
-  const messages = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.mailboxId, config.mailboxId), eq(savMessages.direction, "inbound"),
+  const queueable = and(eq(savMessages.mailboxId, config.mailboxId), eq(savMessages.direction, "inbound"),
     gt(savMessages.receivedAt, new Date(config.receivedAfter)), gt(savMessages.createdAt, new Date(config.createdAfter)),
     or(unclaimedMessage, sql`${savMessages.analysisStatus} like 'intake_%'`), noHuman, noCommittedExecution, notCompleted,
     sql`not exists (select 1 from sav.intake_runs r where r.message_id = ${savMessages.id} and ${intakeRunBoundSql(sql`r.config_hash`, config)}${config.releaseBinding ? sql` and r.is_current` : sql``})`,
-    sql`not exists (select 1 from sav.messages m where m.thread_id = ${savMessages.threadId} and m.direction = 'inbound' and (least(m.received_at,m.created_at),m.created_at,m.id) > (${savEffectiveReceivedAt},${savMessages.createdAt},${savMessages.id}))`))
-    .orderBy(savMessages.createdAt).limit(Math.min(4, Math.max(1, limit)));
+    sql`not exists (select 1 from sav.messages m where m.thread_id = ${savMessages.threadId} and m.direction = 'inbound' and (least(m.received_at,m.created_at),m.created_at,m.id) > (${savEffectiveReceivedAt},${savMessages.createdAt},${savMessages.id}))`);
+  limit = Math.min(4, Math.max(1, limit));
+  // SAV-211 D (Astra r1): the same lanes as pendingSavIntakeRuns from the catch-up on, so mail of the pause (or of the last 6 h)
+  // is queued before the older stock, newest first, one slot kept for the stock. Before, the oldest four were always taken first.
+  const recentSince = await intakeRecentSince(new Date());
+  const recent = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(queueable, sql`${savEffectiveReceivedAt} >= ${recentSince.toISOString()}::timestamptz`))
+    .orderBy(sql`${savEffectiveReceivedAt} desc`, savMessages.createdAt).limit(limit);
+  const stock = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(queueable, sql`${savEffectiveReceivedAt} < ${recentSince.toISOString()}::timestamptz`))
+    .orderBy(savMessages.createdAt).limit(limit);
+  const messages = [...recent.slice(0, limit - Math.min(stock.length, SAV_INTAKE_DISPATCH_LANES.oldStockSlots)), ...stock].slice(0, limit);
   for (const message of messages) await enqueueSavIntakeMessage(message.id, config);
   return messages.length;
 }
