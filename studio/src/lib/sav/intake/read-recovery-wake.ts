@@ -6,6 +6,7 @@ import { auditLogs,savIntakeRuns,savThreads,savMessages,savIntakeHumanEvents } f
 import { decryptSavPayload,encryptSavPayload } from "../crypto";
 import { savIntakeRuntimeConfig,type IntakeRuntimePayload } from "./runtime-contract";
 import { readRecoveryDue } from "./read-recovery";
+import { intakeRunBound } from "./run-binding";
 import { readRecoveryMarker,writeReadRecoveryMarker } from "./read-recovery-store";
 import { readSavAgentPause,savAgentPauseCode } from "./agent-pause";
 import { processSavIntakeReadRecoveryWorkflow } from "@/workflows/sav-intake-read-recovery";
@@ -20,9 +21,9 @@ export async function readReadRecoveryWake(runId:string,env:Env=process.env,now=
   const [initial]=await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id,runId));if(!initial)return {state:"stopped" as const};
   const [thread]=await tx.select().from(savThreads).where(eq(savThreads.id,initial.threadId)).for("update");
   const [run]=await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id,runId)).for("update");
-  if(!run.isCurrent||run.configHash!==config.configHash)return {state:"stopped" as const};
+  if(!run.isCurrent||!await intakeRunBound(tx,run,config))return {state:"stopped" as const};
   if(run.state==="observed")return {state:"observed" as const};
-  const payload=decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext),r=readRecoveryDue(payload.readRecovery,config,now,true);
+  const payload=decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext),r=readRecoveryDue(payload.readRecovery,{...config,configHash:run.configHash},now,true);
   if(!r)return {state:"stopped" as const};
   const [human]=await tx.select({id:savIntakeHumanEvents.id}).from(savIntakeHumanEvents).where(eq(savIntakeHumanEvents.messageId,run.messageId)).limit(1);
   const [message]=await tx.select().from(savMessages).where(eq(savMessages.id,run.messageId));

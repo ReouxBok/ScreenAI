@@ -35,6 +35,12 @@ export async function intakeRunBound(db: Reader, run: { configHash: string }, co
   if (!config.releaseBinding) return false;
   return await readIntakeRoutingKey(db, run.configHash) === config.releaseBinding.routingKey;
 }
+/** The configuration a bound run is worked under: today's settings and code, the run's own configuration hash. Everything the
+ * analysis compares or writes against the hash (lease, resume proof, read retry, journal) stays that of the run, so a rollback to
+ * the release that created it finds it unchanged. Not bound: today's configuration, and today's path for a changed configuration. */
+export async function intakeConfigForRun<C extends Pick<IntakeRuntimeConfig, "configHash" | "releaseBinding">>(db: Reader, run: { configHash: string }, config: C): Promise<C> {
+  return run.configHash !== config.configHash && await intakeRunBound(db, run, config) ? { ...config, configHash: run.configHash } : config;
+}
 /** The SQL twin, for selectors that cannot decrypt: the same answer as `intakeRunBound` for the configuration hash column given.
  * Switch off: exactly the equality used today. */
 export function intakeRunBoundSql(configHash: SQL, config: Pick<IntakeRuntimeConfig, "configHash" | "releaseBinding">): SQL {

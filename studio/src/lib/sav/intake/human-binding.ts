@@ -6,6 +6,7 @@ import { savIntakeHumanEvents, savIntakeRuns, savIntakeJournal } from "@/db/sche
 import { decryptSavPayload } from "../crypto";
 import { intakeRuntimeHash, type IntakeRuntimeConfig } from "./runtime-contract";
 import { intakeConsoleInstalled } from "./console-capability";
+import { intakeRunBound } from "./run-binding";
 export type HumanEventPayload = {
   revision: "sav-intake-human.v1"; actor: { id: string; email: string };
   mailboxId: string; policyHash: string; resourcesHash: string; candidatesHash: string;
@@ -52,7 +53,7 @@ export async function intakeRunConfigurationBound(run: typeof savIntakeRuns.$inf
       &&payload.configuration.codeRevision===config.codeRevision&&value.parentPayloadHash===intakeRuntimeHash(payload)
       &&value.candidatesHash===intakeRuntimeHash(value.candidateContactIds)&&intakeRuntimeHash(candidates)===value.candidatesHash&&!value.contactId&&!value.ticketId;
   }
-  if (run.configHash === config.configHash) {
+  if (await intakeRunBound(db, run, config)) {
     if (run.humanChoiceCiphertext !== null) return false;
     if (!await intakeHasHumanDecision(run.messageId, db)) return true;
     if (!pendingEventId) return false;
