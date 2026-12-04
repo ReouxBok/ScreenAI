@@ -1,3 +1,4 @@
+import { smartNoNeedForTrigger } from "./smart-no-need";
 // SAV-10 (pole C), INTEGRATION PATCH: the driver that lets the EXISTING executor (`intake/executor.ts::executeIntakePass`) run the effects of a case.
 // There is one executor and one ledger (`sav.intake_effects`): this file only says what is different for a case execution —
 // where the parent row lives, what is checked before every marker, what is recorded once the reply is confirmed — and never sends, marks,
@@ -118,6 +119,13 @@ async function commitReceipt(
       const verified = typeof ack.sentAt === "string" ? new Date(ack.sentAt) : null;
       const sentAt = verified && Number.isFinite(verified.getTime()) && verified.getTime() >= reply.dispatchedAt.getTime() - 60_000 && verified.getTime() <= reply.dispatchedAt.getTime() + 600_000 ? verified : reply.dispatchedAt;
       const receipt = { proposal, effectId: reply.id, gmailMessageId: ack.id, gmailThreadId: ack.threadId, sentAt, currentPolicyRevision };
+      if (!smartReply?.transfer && !isTerminalReply(proposal.purpose) && await smartNoNeedForTrigger(tx, proposal.caseId, proposal.triggerEventId)) {
+        // An old Gmail receipt proves the mail left. It creates no customer wait or reminder for a mail already read as resolved.
+        await recordConfirmedCaseReply(receipt, { tx, outboundOnly: true });
+        if (owned.leaseUntil <= new Date()) return fault("LEASE_LOST");
+        await conclude(tx, reply);
+        return reply;
+      }
       const outcome = smartReply?.transfer
         ? await recordConfirmedCaseReply(receipt, { tx, outboundOnly: true })
         : await recordConfirmedCaseReply(receipt, { tx, contextualJ2: env().SAV_V2_J2_CONTEXTUAL === "on" });
@@ -217,6 +225,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     if (phase === "reply" && smartReplySensitiveTransfer(payload.smartReply)) return fault("CANCELLED_SENSITIVE_REQUEST");
     if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
     const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
+    if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "no_need") return fault("CANCELLED_NO_NEED");
     if (phase === "reply" && (payload.smartReply || proposal.purpose === "handoff")) {
       const manual = await customerNoticeWithTeamState(tx, proposal.caseId, proposal.triggerEventId);
       if (manual === "confirmed") return fault("CANCELLED_CUSTOMER_NOTICE_WITH_TEAM");
@@ -369,7 +378,11 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
       const payload = payloads.get(lease)!;
       // SAV-92: the PERSISTED basis of the approval, read again here (the correction basis is the only one that lets a person's text differ from the decision's).
       const [stored] = await requireDb().select({ basis: savCaseReplyValidations.authorizationBasis }).from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, payload.validationId));
-      if (await deps.pilotProvenance(payload.proposal, { basis: stored?.basis ?? null })) return refuseNewWork(lease, "HOLD_PROVENANCE_UNPROVEN");
+      if (await deps.pilotProvenance(payload.proposal, { basis: stored?.basis ?? null })) {
+        if (await smartNoNeedForTrigger(requireDb(), payload.proposal.caseId, payload.proposal.triggerEventId))
+          return refuseNewWork(lease, "CANCELLED_NO_NEED");
+        return refuseNewWork(lease, "HOLD_PROVENANCE_UNPROVEN");
+      }
     }
     await localFenceAfterRead(lease);
   }
@@ -519,7 +532,7 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
         }).where(and(eq(savCaseEffectExecutions.id, lease.row.id), eq(savCaseEffectExecutions.leaseToken, lease.token))).returning({ id: savCaseEffectExecutions.id });
         if (row && cancelled) {
           const payload = payloads.get(lease);
-          if (payload?.smartReply) {
+          if (payload?.smartReply && !reason.endsWith("_NO_NEED")) {
             const { proposal } = payload;
             const [engaged] = await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(and(
               eq(savIntakeEffects.businessKey, caseReplyKey(proposal.caseId, proposal.triggerEventId)), ne(savIntakeEffects.state, "planned"),

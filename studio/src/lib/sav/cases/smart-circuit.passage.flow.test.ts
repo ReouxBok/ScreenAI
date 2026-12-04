@@ -1,11 +1,12 @@
+import { smartTraceKey } from "./smart/smart-trace-store";
 import type { CaseDecisionProposal } from "./decision-contract";
 import { controlMatrix } from "./fixtures/control-matrix";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
 import { prodProfileVariants, stubProdProfile } from "../../../../test/sav-prod-profile";
-import { savCases, savCaseEffectExecutions, savCaseReplyValidations, savCaseTimers, savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
+import { savCases, savCaseEvents, savCaseEffectExecutions, savCaseReplyValidations, savCaseTimers, savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 // Strict local ports: no V1 executor, no model dispatcher, and fetch throws.
@@ -65,10 +66,10 @@ import { recordConfirmedCaseReply } from "./case-effect-outcomes";
 import { SMART_CLOSING_REPLY } from "./case-terminal-reply";
 import { caseReplyPayloadHash, type CaseReplyProposal } from "./case-effects";
 import type { CaseEffectPayload } from "./case-reply-store";
-import { caseReplyEditableBody, readCaseReplyDisclosure } from "./case-reply-outbound";
+import { prepareCaseReplyText, caseReplyEditableBody, readCaseReplyDisclosure } from "./case-reply-outbound";
 import { decideCaseReply, enqueueApprovedCaseReply } from "./case-reply-store";
 import { CASE_REPLY_STUDIO_APPROVAL_BASIS } from "./case-reply-validation";
-import { listCaseEvents, listCaseTimers, readCase, recordSmartTeamTask, recordCustomerReturn, transitionCaseOwner } from "./case-store";
+import { appendCaseEvent, listCaseEvents, listCaseTimers, readCase, recordSmartTeamTask, recordCustomerReturn, transitionCaseOwner } from "./case-store";
 import { smartSupportProvenance, type CaseAdmissionQualification } from "./case-types";
 import { recordCaseAfterConfirmedIntake } from "./intake-boundary";
 import { readCaseInvestigationProgress } from "./investigation-record";
@@ -389,7 +390,7 @@ async function confirmPriorSupportReply(mail: Awaited<ReturnType<typeof smartMai
     effectId: randomUUID(), gmailMessageId: `sent-${randomUUID()}`, gmailThreadId: `thread-${mail.threadId}`, sentAt, currentPolicyRevision: null });
 }
 
-async function expectCourtesyTicketOpen(mail: Awaited<ReturnType<typeof smartMail>>) {
+async function expectCourtesyTicketOpen(mail: Awaited<ReturnType<typeof smartMail>>, closed = false) {
   const plan = passage({ env: CLOSURE_ENV });
   await applyProvenResolution({ caseId: mail.caseId, policy: plan.policy!, ...plan.store });
   const closure = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
@@ -407,9 +408,9 @@ async function expectCourtesyTicketOpen(mail: Awaited<ReturnType<typeof smartMai
     const ack = await adapters.dispatch(stage, signal);
     expect(await adapters.verify(stage, ack, new Date(), signal)).toMatchObject({ confirmed: true });
   }
-  expect.soft(hubspot.hs_pipeline_stage).toBe("2");
-  expect.soft((await readCase(mail.caseId))?.phase).toBe("queued");
-  expect.soft(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
+  expect.soft(hubspot.hs_pipeline_stage).toBe(closed ? "4" : "2");
+  expect.soft((await readCase(mail.caseId))?.phase).toBe(closed ? "resolved" : "queued");
+  if (!closed) expect.soft(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
 }
 
 /** Seed the confirmed Gmail receipt at the provider boundary, then run the real receipt transaction. */
@@ -431,13 +432,13 @@ async function projectReplyReceipt(execution: typeof savCaseEffectExecutions.$in
 }
 
 describe("SAV-161 smart closure", () => {
-  it.each(["off", "ON"])("keeps the existing courtesy handoff with %s", async value => {
+  it.each(["off", "ON"])("attend silencieusement quand la fermeture est désactivée (%s)", async value => {
     const mail = await smartMail();
     await returnMail(mail, THANKS);
     const { deps, counts } = wiring({ env: { SAV_V2_SMART_CLOSE: value }, text: THANKS, script: courtesyScript(THANKS) });
     expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ status: "recorded", closure: null });
-    expect(counts.brain).toEqual(["understand", "decide", "verify"]);
-    expect(await readCase(mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    expect(counts.brain).toEqual(["understand"]);
+    expect(await readCase(mail.caseId)).toMatchObject({ owner: "agent", phase: "queued" });
     expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
   });
 
@@ -455,18 +456,8 @@ describe("SAV-161 smart closure", () => {
     const plan = passage({ env: CLOSURE_ENV });
     const resolution = () => applyProvenResolution({ caseId: mail.caseId, policy: plan.policy!, ...plan.store });
     const reply = await passCaseInvestigationToReplyPlan(mail.caseId, plan);
-    if (silent) {
-      expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
-    } else {
-      expect(await resolution()).toEqual({ ok: false, code: "closing_reply_unconfirmed" });
-      expect(reply).toMatchObject({ status: "queued" });
-      const [row] = await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.caseId, mail.caseId));
-      const proposal = decryptSavPayload<CaseReplyProposal>(row!.proposalCiphertext);
-      expect(proposal.purpose).toBe("closing");
-      expect(caseReplyEditableBody(proposal.text)).toBe(SMART_CLOSING_REPLY);
-      await recordConfirmedCaseReply({ proposal, effectId: randomUUID(), gmailMessageId: `sent-${randomUUID()}`,
-        gmailThreadId: `thread-${mail.threadId}`, sentAt: new Date(), currentPolicyRevision: null });
-    }
+    expect(reply.status).toBe("no_reply");
+    expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
     expect(await resolution()).toMatchObject({ ok: true, applied: "resolved", stage: { ok: true, created: true } });
     expect(await resolution()).toMatchObject({ ok: true, applied: "already_resolved", stage: { ok: true, created: false } });
     expect(await readCase(mail.caseId)).toMatchObject({ phase: "resolved" });
@@ -578,7 +569,7 @@ ${question}`;
     expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
   });
 
-  it.each(["before_due", "paused_past_due", "already_fired"])("sends and closes once after a single-question wait (%s)", async timing => {
+  it.each(["before_due", "paused_past_due", "already_fired"])("annule la relance de la question après un mail sans besoin (%s)", async timing => {
     vi.stubEnv("SAV_V2_SMART_CLOSE", "on");
     const mail = await smartMail();
     const env = { ...CLOSURE_ENV, SAV_V2_J2_CONTEXTUAL: "on", SAV_V2_J2_AUTO: "on" };
@@ -611,23 +602,15 @@ ${question}`;
     finally { await f.db.delete(savSyncState).where(eq(savSyncState.key, pauseKey)); }
     const { deps } = wiring({ env: CLOSURE_ENV, text, script: courtesyScript(text, "wait") });
     expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ outcome: "accepted", closure: null });
-    expect(await readCase(mail.caseId)).toMatchObject({ phase: "awaiting_customer", body: { waiting: { timerId: timer!.id, dueAt: timer!.dueAt } } });
-    expect(await listCaseTimers(mail.caseId)).toEqual([expect.objectContaining({ id: timer!.id, dueAt: timer!.dueAt })]);
+    expect(await readCase(mail.caseId)).toMatchObject({ phase: "queued", body: { waiting: null } });
     vi.setSystemTime(due);
-    if (timing !== "already_fired") expect(await fireCaseTimer({ timerId: timer!.id, now: due })).toMatchObject({ fired: true });
     const version = (await readCase(mail.caseId))!.version;
-    expect(await produceAutoJ2(timer!, version, plan.store)).toBe("approved");
-    expect(await enqueueApprovedJ2(timer!, version, plan.policy!, plan.store)).toBe("queued");
+    expect(await produceAutoJ2(timer!, version, plan.store)).not.toBe("approved");
+    expect(await enqueueApprovedJ2(timer!, version, plan.policy!, plan.store)).not.toBe("queued");
+    expect((await listCaseTimers(mail.caseId)).filter(row => row.state === "scheduled")).toEqual([]);
     const effects = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
-    const reminders = effects.filter(effect => effect.replyKey.endsWith(`timer:${timer!.id}`));
-    expect(reminders).toHaveLength(1);
-    expect(await readCase(mail.caseId)).toMatchObject({ phase: "awaiting_customer" });
-    const { driver } = await projectReplyReceipt(reminders[0]!, env);
-    expect(await driver.claim(reminders[0]!.id)).toEqual({ blocked: "occupied" });
-    expect(await readCase(mail.caseId)).toMatchObject({ phase: "closed_no_reply" });
-    expect((await listCaseEvents(mail.caseId)).filter(event => event.detail?.purpose === "reminder")).toHaveLength(1);
-    const closureEffects = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
-    expect(closureEffects.filter(effect => effect.replyKey.includes(":closed:"))).toHaveLength(1);
+    expect(effects.filter(effect => effect.replyKey.endsWith(`timer:${timer!.id}`))).toHaveLength(0);
+    expect((await listCaseEvents(mail.caseId)).filter(event => event.detail?.purpose === "reminder")).toHaveLength(0);
   });
 
   it("a sensitive reading takes priority over a closure marker", async () => {
@@ -718,7 +701,7 @@ describe("SAV-161 J+2 on a smart case", () => {
     await fireCaseTimer({ timerId: timer!.id, now });
     expect(await revalidateJ2Timer({ timerId: timer!.id, caseId: mail.caseId, currentPolicyRevision: null, now,
       ports: { smartClose: true, reminderEffect: async () => "none", budgetAvailable: async () => true } }))
-      .toMatchObject({ status: "obsolete", reasons: expect.arrayContaining(["inbound_after_question"]) });
+      .toMatchObject({ status: "not_fired" });
     const proposal: CaseReplyProposal = { ...sent, purpose: "reminder", triggerEventId: `timer:${timer!.id}`, question: undefined };
     expect(await f.db.transaction(tx => closeAfterConfirmedJ2(tx, proposal, "unused", now, env))).toBeNull();
     expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
@@ -735,7 +718,7 @@ describe("Quoted history on a customer return (SAV-189: read whatever SAV_V2_SMA
   const outlook = "De : Support <support@example.invalid>\nEnvoyé : lundi 30 novembre 2026\nÀ : Client <client@example.invalid>\nObjet : Tableau";
 
   it.each([
-    { scenario: "old confirmation", head: blocked, history: THANKS, quote: THANKS, closure: null, calls: ["understand", "decide", "verify"] },
+    { scenario: "old confirmation", head: blocked, history: THANKS, quote: THANKS, closure: null, calls: ["understand"] },
     { scenario: "old cancellation stays with the team", head: resolved, history: cancel, quote: resolved, sensitive: cancel, closure: null, handoff: "sensitive_request", calls: ["understand"] },
     { scenario: "current confirmation", head: resolved, history: blocked, quote: resolved, closure: "soft_close", calls: ["understand", "verify"] },
     { scenario: "current cancellation", head: cancel, history: resolved, quote: resolved, sensitive: cancel, closure: null, handoff: "sensitive_request", calls: ["understand"] },
@@ -2046,14 +2029,7 @@ describe("SAV-212 matrice des effets", () => {
   type Row = keyof typeof controlMatrix;
   type Gap = "K-A" | "K-B" | "K-C" | "K-D";
   const knownGaps: Partial<Record<Row, Partial<Record<number, Gap>>>> = {
-    reminder: { 2: "K-C" },
-    inadequateCorrection: { 2: "K-C" },
-    modelHandoff: { 2: "K-C" },
-    verifiedClosure: { 2: "K-C" },
-    noClosure: { 2: "K-C" },
-    correctionAccepted: { 2: "K-C" },
-    validatorQuality: { 2: "K-C" },
-    incompleteStep: { 0: "K-D", 1: "K-D", 2: "K-C" },
+    incompleteStep: { 0: "K-D", 1: "K-D" },
   };
   const registered = new Set<string>();
   function cells(row: Row, situations: number[], verify: (situation: number) => Promise<void>) {
@@ -2076,7 +2052,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(rows.flat().filter(cell => cell !== null)).toHaveLength(55);
   });
 
-  async function turn(situation: number, text: string, script: SmartScript, options: { attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; validator?: "quality" | "safety" } = {}) {
+  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; validator?: "quality" | "safety" } = {}) {
     const mail = await smartMail({ text: situation === 1 || options.previousUnreadable ? SHEET_TEXT : text, verifiedBody: true });
     if (options.previousUnreadable) {
       await f.db.update(savMessages).set({ bodyCiphertext: "illisible-fictif" }).where(eq(savMessages.threadId, mail.threadId));
@@ -2110,7 +2086,28 @@ describe("SAV-212 matrice des effets", () => {
     const authority = await handoffPolicy();
     const settings = { ...authority.env, ...env, SAV_CASE_EFFECTS: "supervised", SAV_V2_J2_AUTO: "on", SAV_V2_J2_CONTEXTUAL: "on" };
     const plan = { ...passage({ env: settings }), policy: authority.effectPolicy };
-    await passCaseInvestigationToReplyPlan(mail.caseId, plan);
+    if (options.historicalBody) {
+      // A pre-release effect with a matching approval. Follow the historical migration's immutable row transitions.
+      const current = (await readCase(mail.caseId))!;
+      const inbound = (await listCaseEvents(mail.caseId)).findLast(event => event.direction === "customer_inbound")!;
+      const [message] = await f.db.select().from(savMessages).where(and(eq(savMessages.threadId, mail.threadId), eq(savMessages.gmailMessageId, inbound.sourceRef.id)));
+      const triggerEventId = `inbound:${inbound.sourceRef.id}`, replyKey = `reply:${mail.caseId}:${triggerEventId}`;
+      const closing = options.historicalBody === SMART_CLOSING_REPLY;
+      const proposal: CaseReplyProposal = { caseId: mail.caseId, caseVersion: current.version, inboundMessageId: message!.id,
+        purpose: closing ? "closing" : "question", triggerEventId, recipient: SENDER, subject: message!.subject ?? "",
+        text: prepareCaseReplyText(options.historicalBody, "fr", "automated", closing ? "closing" : "question", { layout: false }),
+        ...(closing ? {} : { question: { id: `in:${inbound.id}:q1`, text: DIAGNOSTIC, factKeys: [] } }) };
+      const validationId = randomUUID(), executionId = randomUUID();
+      await f.db.transaction(async tx => {
+        await tx.insert(savCaseReplyValidations).values({ id: validationId, caseId: mail.caseId, replyKey, payloadHash: caseReplyPayloadHash(proposal),
+          caseVersion: current.version, recipient: SENDER, proposalCiphertext: encryptSavPayload(proposal) });
+        await tx.insert(savCaseEffectExecutions).values({ id: executionId, caseId: mail.caseId, replyKey, threadId: mail.threadId,
+          policyId: authority.effectPolicy.id, policyHash: authority.effectPolicy.hash, payloadCiphertext: encryptSavPayload({ validationId, proposal,
+            context: { mailboxEmail: "support@exemple.invalid", gmailThreadId: `thread-${mail.threadId}`, priorRfcMessageId: "<synthetic@exemple.invalid>", inboundFromEmail: SENDER } }) });
+        await tx.update(savCaseReplyValidations).set({ state: "approved", decidedAt: new Date(), decidedBy: APPROVER,
+          authorizationBasis: "auto_access.v1", executionId }).where(eq(savCaseReplyValidations.id, validationId));
+      });
+    } else await passCaseInvestigationToReplyPlan(mail.caseId, plan);
     const effects = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId));
     const replies = effects.map(row => decryptSavPayload<CaseEffectPayload>(row.payloadCiphertext))
       .flatMap(payload => payload.proposal ? [caseReplyEditableBody(payload.proposal.text)] : []);
@@ -2338,18 +2335,71 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
   });
 
-  it.fails("K-D — incompleteStep, ancien effet déjà approuvé avec une empreinte valide", async () => {
-    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true });
+  it.each(["acknowledge", "questionnaire", "minuterie", "reçu différé"] as const)("ancien stock %s : annule l’effet approuvé, puis traite un nouveau mail", async legacy => {
+    const result = await turn(1, THANKS, oldQuestion, { stored: true, historicalBody: legacy === "acknowledge" ? SMART_CLOSING_REPLY : DIAGNOSTIC });
     const [effect] = result.effects;
-    const payload = decryptSavPayload<CaseEffectPayload>(effect!.payloadCiphertext);
-    const proposal = { ...payload.proposal, text: payload.proposal.text.replace(DIAGNOSTIC, "1. 2. 3.") };
-    expect(proposal.text).not.toBe(payload.proposal.text);
-    await f.db.transaction(async tx => {
-      await tx.update(savCaseReplyValidations).set({ payloadHash: caseReplyPayloadHash(proposal), proposalCiphertext: encryptSavPayload(proposal) })
-        .where(eq(savCaseReplyValidations.id, payload.validationId));
-      await tx.update(savCaseEffectExecutions).set({ payloadCiphertext: encryptSavPayload({ ...payload, proposal }) })
-        .where(eq(savCaseEffectExecutions.id, effect!.id));
-    });
+    expect(effect).toBeDefined();
+    const [row] = await f.db.select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, result.mail.caseId), eq(savCaseEvents.kind, "observation_recorded"))).orderBy(desc(savCaseEvents.caseVersion)).limit(1);
+    const stored = decryptSavPayload<{ detail: { record: import("./investigation-record").CaseInvestigationStoredRecord } }>(row!.payloadCiphertext);
+    const record = stored.detail.record;
+    const valid = record.decision!.validation;
+    if (valid.outcome !== "accepted") throw Error("Décision de fixture manquante");
+    delete valid.decision.smartAutonomy;
+    if (legacy === "acknowledge") {
+      const input = (await listCaseEvents(result.mail.caseId)).find(event => `in:${event.id}` === record.inputKey)!;
+      const requestId = valid.decision.understanding.requests[0]!.id;
+      valid.decision.smartClosure = "acknowledge";
+      valid.decision.nextAction = { kind: "confirm_resolution", requestIds: [requestId], evidence: [{ requestId, quote: THANKS, source: input.sourceRef, trialId: null }] };
+      delete valid.decision.reply;
+      record.decision!.closure = { plan: "soft_close", reason: "checked", verdicts: [{ requestId, verdict: "resolved" }] };
+
+    }
+    else {
+      record.decision!.flags.firstContactQuestion = true;
+      const trace = { v: 1, caseId: result.mail.caseId, inputKey: record.inputKey, call: 1, kind: "turn", needs: [], reasons: ["understand:no_need"] };
+      await f.db.insert(savSyncState).values({ key: smartTraceKey(trace), cursor: encryptSavPayload(trace) });
+    }
+    if (legacy === "minuterie") await projectReplyReceipt(effect!, result.settings);
+    const token = randomUUID();
+    await appendCaseEvent({ caseId: result.mail.caseId, kind: "observation_recorded", dedupeKey: `observation:${token}`,
+      sourceRef: { type: "studio_command", id: token }, detail: stored.detail });
+    if (legacy === "reçu différé") {
+      await projectReplyReceipt(effect!, result.settings);
+      expect(await listCaseTimers(result.mail.caseId)).toHaveLength(0);
+      expect(await listCaseEvents(result.mail.caseId)).toContainEqual(expect.objectContaining({ kind: "outbound_observed",
+        detail: expect.objectContaining({ purpose: "question" }) }));
+      const stages = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, result.mail.caseId));
+      expect(stages.filter(row => row.replyKey.includes(":waiting_customer:"))).toHaveLength(0);
+      return;
+    }
+    if (legacy === "minuterie") {
+      const [timer] = await listCaseTimers(result.mail.caseId);
+      expect(timer?.state).toBe("scheduled");
+      const due = new Date(timer!.dueAt);
+      expect(await fireCaseTimer({ timerId: timer!.id, now: due })).toMatchObject({ fired: false, timer: { state: "cancelled" } });
+      expect(await produceAutoJ2(timer!, (await readCase(result.mail.caseId))!.version, result.plan.store)).toBe("reminder_origin_unproven");
+      return;
+    }
+    await result.send();
+    expect(result.transport).toEqual([]);
+    const [cancelled] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, effect!.id));
+    expect(cancelled).toMatchObject({ state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_NO_NEED" });
+    expect(await listCaseTimers(result.mail.caseId)).toHaveLength(0);
+    if (legacy === "acknowledge") {
+      const closed = await applyProvenResolution({ caseId: result.mail.caseId, policy: result.plan.policy!, ...result.plan.store });
+      expect(closed).toMatchObject({ ok: true, stage: { ok: true } });
+      await expectCourtesyTicketOpen(result.mail, true);
+      return;
+    }
+    await ingestGmailReturn(result.mail, SHEET_TEXT);
+    const { deps } = wiring({ env, text: SHEET_TEXT, script: SCRIPT });
+    expect(await runCaseInvestigationRuntime(result.mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) })).toMatchObject({ outcome: "accepted" });
+    expect(await passCaseInvestigationToReplyPlan(result.mail.caseId, result.plan)).toMatchObject({ status: "queued" });
+  });
+
+  it.fails("K-D — incompleteStep, ancien effet déjà approuvé avec une empreinte valide", async () => {
+    const result = await turn(1, SHEET_TEXT, oldQuestion, { stored: true, historicalBody: "1. 2. 3." });
+    const [effect] = result.effects;
     await result.send();
     expect(result.transport).toEqual([]);
     const [after] = await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, effect!.id));

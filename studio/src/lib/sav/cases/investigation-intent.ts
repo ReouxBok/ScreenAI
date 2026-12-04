@@ -1,6 +1,6 @@
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { createHash } from "node:crypto";
-import { CLOSING_REPLY, HANDOFF_REPLY, SMART_CLOSING_REPLY, agentRepliedBefore, closingHandoffReplyEnabled, smartCloseEnabled } from "./case-terminal-reply";
+import { CLOSING_REPLY, HANDOFF_REPLY, agentRepliedBefore, closingHandoffReplyEnabled } from "./case-terminal-reply";
 import { isSensitiveCaseFamily } from "./decision-contract";
 import type { CaseEvent, KnowledgeRef } from "./case-types";
 import { inboundInteractionId, type CaseReplyProposal } from "./case-effects";
@@ -80,17 +80,12 @@ export function caseDecisionDraft(caseId: string, stored: CaseInvestigationStore
   const triggerEventId = caseReplyTriggerOf(events, stored.inputKey);
   const terminal = closingHandoffReplyEnabled(env) && !decision.actionsPaused && !proposal.understanding.requests.some(row => isSensitiveCaseFamily(row.family));
   const autonomy = proposal.smartAutonomy && smartAutonomyEnabled(env);
-  if (proposal.smartAutonomy?.silentHandoff && action.kind === "handoff") replyLimit = "no_reply";
+  if (proposal.smartClosure || proposal.smartAutonomy?.noNeed) replyLimit = "no_reply";
+  else if (proposal.smartAutonomy?.silentHandoff && action.kind === "handoff") replyLimit = "no_reply";
   else if (proposal.smartAutonomy && !autonomy && (proposal.smartAutonomy.source || proposal.smartAutonomy.transfer || action.kind === "handoff"))
     replyLimit = "no_reply";
   else if (autonomy && action.kind === "handoff" && !decision.actionsPaused && proposal.reply && action.reason !== "sensitive_request")
     reply = { purpose: "handoff", text: proposal.reply.text };
-  else if (proposal.smartClosure) {
-    if (proposal.smartClosure === "acknowledge" && smartCloseEnabled(env) && !decision.actionsPaused &&
-        action.kind === "confirm_resolution" && decision.closure?.plan === "soft_close" && decision.closure.reason === "checked")
-      reply = { purpose: "closing", text: SMART_CLOSING_REPLY };
-    else replyLimit = "no_reply";
-  }
   else if (terminal && action.kind === "confirm_resolution" && decision.closure?.plan === "soft_close" && decision.closure.reason === "checked")
     reply = { purpose: "closing", text: CLOSING_REPLY };
   else if (terminal && action.kind === "handoff" && action.reason !== "sensitive_request") {

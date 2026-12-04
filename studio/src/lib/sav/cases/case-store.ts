@@ -1,6 +1,6 @@
+import { smartNoNeedForTrigger } from "./smart-no-need";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
-import { smartCloseEnabled } from "./case-terminal-reply";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { hasMultiQuestionWait } from "./case-question-followup";
 import "server-only";
@@ -147,7 +147,7 @@ async function cancelScheduledTimers(tx: CaseTx, caseId: string, reason: CaseTim
 /** Insert first: (caseId, dedupeKey) is unique, so a replay inserts nothing and bumps nothing.
  * Timers the event ends are cancelled in the same transaction, so a due timer and a crossing
  * signal are serialised by the case lock. */
-async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadId?: string, keepTimerId?: string) {
+async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadId?: string) {
   const version = row.version + 1;
   const [inserted] = await tx.insert(savCaseEvents).values({
     caseId: row.id, kind: input.kind, dedupeKey: input.dedupeKey, caseVersion: version, direction: input.direction, occurredAt: new Date(input.occurredAt),
@@ -161,7 +161,7 @@ async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadI
     .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
   if (!next) throw new CaseVersionStaleError(row.version);
   const cancel = timerCancelReason(input, next);
-  if (cancel) await cancelScheduledTimers(tx, row.id, cancel, cancel === "customer_inbound" ? keepTimerId ?? (hasMultiQuestionWait(toSnapshot(row).body) ? toSnapshot(row).body.waiting?.timerId : undefined) : undefined);
+  if (cancel) await cancelScheduledTimers(tx, row.id, cancel, cancel === "customer_inbound" ? (hasMultiQuestionWait(toSnapshot(row).body) ? toSnapshot(row).body.waiting?.timerId : undefined) : undefined);
   return { appended: true, row: next };
 }
 
@@ -807,8 +807,8 @@ export async function recordCaseObservation(input: { caseId: string; claimToken:
     const [done] = await tx.update(savCases).set({ ...NO_CLAIM, ...(next ? { phase: next.phase, payloadCiphertext: encryptSavPayload(next.body) } : {}) })
       .where(and(eq(savCases.id, row.id), eq(savCases.version, appended.row.version))).returning();
     if (!done) throw new CaseVersionStaleError(appended.row.version);
-    if (next && smartCloseEnabled(process.env) && smartAdmission(current.admission) && current.phase === "queued"
-        && current.body.waiting?.kind === "customer" && current.body.waiting.timerId && !next.body.waiting && !hasMultiQuestionWait(current.body))
+    if (next && smartAdmission(current.admission) && current.phase === "queued"
+        && current.body.waiting?.kind === "customer" && current.body.waiting.timerId && !next.body.waiting)
       await cancelScheduledTimers(tx, row.id, "customer_inbound");
     return { replayed: false, applied: !reason, reason, case: toSnapshot(done) };
   });
@@ -878,6 +878,11 @@ export async function fireCaseTimer(input: { timerId: string; now?: Date }) {
     const [timer] = await tx.select().from(savCaseTimers).where(eq(savCaseTimers.id, input.timerId)).for("update");
     if (timer!.state !== "scheduled" || timer!.dueAt > now) return { fired: false, timer: toTimer(timer!), version: row.version };
     if (row.owner === "system_hold") return { fired: false, reason: "case_on_hold" as const, timer: toTimer(timer!), version: row.version };
+    if (await smartNoNeedForTrigger(tx, head.caseId, `timer:${timer!.id}`)) {
+      const [cancelled] = await tx.update(savCaseTimers).set({ state: "cancelled", cancelReason: "customer_inbound", cancelledAt: now })
+        .where(eq(savCaseTimers.id, timer!.id)).returning();
+      return { fired: false, timer: toTimer(cancelled!), version: row.version };
+    }
     const [fired] = await tx.update(savCaseTimers).set({ state: "fired", firedAt: now }).where(and(eq(savCaseTimers.id, timer!.id), eq(savCaseTimers.state, "scheduled"))).returning();
     const appended = await appendLocked(tx, row, validEvent({ kind: "timer_fired", dedupeKey: caseDedupeKey.timer(timer!.id), sourceRef: { type: "timer", id: timer!.id },
       occurredAt: now.toISOString(), detail: { questionEffectId: timer!.questionEffectId, dueAt: timer!.dueAt.toISOString() } }));
@@ -1106,22 +1111,7 @@ export async function recordCustomerReturn(input: CustomerReturnWrite): Promise<
     if (row.ticketId !== input.ticketId || !row.threadIds.includes(input.threadId)) fault("RETURN_LINK_CHANGED");
     const before = toSnapshot(row);
     if (before.owner !== "agent") fault("RETURN_OWNER_CHANGED");
-    const pending = before.body.waiting;
-    // Keep the current question's clock while the smart reading decides if this return answered it.
-    // Other returns still make the timer ineligible immediately, since the case goes back to queued.
-    const keepTimer = smartCloseEnabled(process.env) && input.route === "continue" && before.sensitivity === "none" && smartAdmission(before.admission)
-      && pending?.kind === "customer" && pending.timerId
-      ? pending.timerId : undefined;
-    const [activeTimer] = keepTimer ? await tx.select({ id: savCaseTimers.id }).from(savCaseTimers)
-      .where(and(eq(savCaseTimers.id, keepTimer), eq(savCaseTimers.caseId, row.id), or(eq(savCaseTimers.state, "scheduled"), eq(savCaseTimers.state, "fired")))).limit(1) : [];
-    // A late courtesy return can keep a due clock only while that reminder has no execution or send entry.
-    const reminderKey = activeTimer && `reply:${row.id}:timer:${activeTimer.id}`;
-    const [execution] = reminderKey ? await tx.select({ id: savCaseEffectExecutions.id }).from(savCaseEffectExecutions)
-      .where(eq(savCaseEffectExecutions.replyKey, reminderKey)).limit(1) : [];
-    const [effect] = reminderKey ? await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects)
-      .where(eq(savIntakeEffects.businessKey, reminderKey)).limit(1) : [];
-    const retainedTimer = !execution && !effect ? activeTimer?.id : undefined;
-    const appended = await appendLocked(tx, row, event, undefined, retainedTimer);
+    const appended = await appendLocked(tx, row, event);
     if (!appended.appended) throw new CaseVersionStaleError(row.version);
     if (input.route === "hand_to_team") {
       const body = parseBody({ ...before.body, waiting: null, handoff: { reason: input.reason, humanSince: new Date().toISOString() } });
@@ -1146,7 +1136,7 @@ export async function recordCustomerReturn(input: CustomerReturnWrite): Promise<
     const reopened = input.route === "reopen"
       ? before.body.openRequests.filter(request => request.status === "resolved" && !caseSensitivityForFamily(request.family)).map(request => request.id) : [];
     const body = parseBody({
-      ...before.body, waiting: retainedTimer || hasMultiQuestionWait(before.body) ? before.body.waiting : null, trials: await trialsOnCustomerReturn(tx, before, input),
+      ...before.body, waiting: hasMultiQuestionWait(before.body) ? before.body.waiting : null, trials: await trialsOnCustomerReturn(tx, before, input),
       ...(input.route === "reopen" ? { cycle: { number: before.body.cycle.number + 1 },
         openRequests: before.body.openRequests.map(request => reopened.includes(request.id) ? { ...request, status: "open" as const } : request) } : {}),
     });

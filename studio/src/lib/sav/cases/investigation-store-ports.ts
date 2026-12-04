@@ -1,4 +1,3 @@
-import { smartCloseEnabled } from "./case-terminal-reply";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { caseReplyTriggerOf } from "./investigation-intent";
@@ -161,11 +160,9 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         let body = snapshot && accepted ? reconcileCaseQuestionAnswers(snapshot.body, accepted, await readJournal(caseId)) : null;
         const batchWait = body && hasMultiQuestionWait(body);
         const hadBatchWait = snapshot && hasMultiQuestionWait(snapshot.body);
-        const heldSmartWait = smartCloseEnabled(process.env) && snapshot?.phase === "queued" && smartAdmission(snapshot.admission)
-          && snapshot.body.waiting?.kind === "customer" && Boolean(snapshot.body.waiting.timerId);
-        const smartWait = heldSmartWait && accepted?.smartWait === true && accepted.nextAction.kind === "observe_only";
-        if (heldSmartWait && !smartWait && !hadBatchWait && body) body = { ...body, waiting: null };
-        const phase = smartWait ? "awaiting_customer" as const : hadBatchWait && accepted?.nextAction.kind === "observe_only" ? batchWait ? "awaiting_customer" as const : "queued" as const
+        const noNeed = Boolean(accepted?.smartWait || accepted?.smartClosure || accepted?.smartAutonomy?.noNeed);
+        if (noNeed && body) body = { ...body, waiting: null };
+        const phase = noNeed ? "queued" as const : hadBatchWait && accepted?.nextAction.kind === "observe_only" ? batchWait ? "awaiting_customer" as const : "queued" as const
           : hadBatchWait && (accepted?.nextAction.kind === "ask" || accepted?.nextAction.kind === "answer") ? "queued" as const : undefined;
         const observation = { caseId, claimToken: token, currentPolicyRevision: policyRevision, observation: { record, ...(body ? { body } : {}), ...(phase ? { phase } : {}) } };
         if (handoffReason) {

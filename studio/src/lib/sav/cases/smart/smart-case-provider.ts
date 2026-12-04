@@ -1,11 +1,10 @@
 import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../request-retrieval";
 import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
-import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart-close";
+import { smartCloseEnabled } from "./smart-close";
 import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory,
   caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerEarlierMail } from "../investigation-customer-context";
 import { SAV_SMART_MAIL_MAX_CHARS, smartMailChars, smartMask } from "./smart-net";
-import { caseReplyEditableBody } from "../case-reply-outbound";
 import { smartAutonomyEnabled } from "./smart-autonomy";
 import { smartUnwrapOutput } from "./smart-contract";
 import { SAV_CASE_LEXICAL_RECALL } from "../investigation-knowledge";
@@ -137,14 +136,6 @@ export function smartModelWithFeedback(model: SmartModelPort, feedback: CaseInve
 }
 
 const cut = (value: string, max: number) => value.trim().slice(0, max);
-/** The team note of a thank-you / confirmation mail without request (PR #339 review). Fixed words, the brain's proposed courtesy text when there is one. */
-export const SMART_COURTESY_NEED = "Message de remerciement / confirmation, aucune demande.";
-export const smartCourtesyNote = (proposed: string | null): SmartTeamNote => ({
-  raison: "other", besoin: SMART_COURTESY_NEED,
-  compris: proposed ? cut(`Réponse de courtoisie proposée par l'assistant (non envoyée) : ${proposed}`, 800) : "Aucune réponse proposée par l'assistant.",
-  verifie: [], essaye: [], hypotheses: [],
-  prochaineVerification: "Rien à traiter : clore le dossier ou répondre par une formule de politesse.", ditAuClient: null,
-});
 const HANDOFF_REASON: Readonly<Record<string, Extract<CaseDecisionProposal["nextAction"], { kind: "handoff" }>["reason"]>> = {
   wants_human: "explicit_human_request", sensitive: "sensitive_request", no_source: "knowledge_missing", pas_de_progres: "repeated_failure", trop_d_echanges: "repeated_failure",
 };
@@ -203,7 +194,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
     const closure = result.reading?.closure;
     if (closure?.kind !== "close" || !options.source || !open.length || open.length > 6) return handoff("diagnosis_out_of_tools");
     return {
-      caseVersion: request.snapshot.version, understanding, ...autonomyStamp, smartClosure: options.silent ? "silent" : "acknowledge",
+      caseVersion: request.snapshot.version, understanding, ...autonomyStamp, smartClosure: "silent",
       nextAction: { kind: "confirm_resolution", requestIds: open.map(row => row.id),
         evidence: open.map(row => ({ requestId: row.id, source: options.source!, trialId: null, quote: closure.quote })) },
     };
@@ -212,10 +203,6 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const noteReason = result.reasons.includes("refused_after_correction") ? "repeated_failure" : (result.teamNote?.raison && HANDOFF_REASON[result.teamNote.raison]) || "diagnosis_out_of_tools";
   if (result.outcome !== "reply" && result.outcome !== "ask") return handoff(noteReason);
   const text = decision?.reply?.trim();
-  // PR #339 review: a thank-you or a confirmation without request (the brain's courtesy reply, `understand:no_need`) still goes to the team in production (the
-  // circuit has no closing outcome, Ugo decides later between closing silently, a polite reply or the team), but its note says what it is, never « aucune
-  // fiche retrouvée ». The proposed courtesy text is given to the team, not sent.
-  if (result.reasons.includes("understand:no_need") && !result.reading?.needs.length) return handoff("diagnosis_out_of_tools", smartCourtesyNote(text ?? null));
   // 26/11 (`SAV_V2_SMART_COMMERCIAL_FORWARD`): the turn says every other need is answered or asked; its commercial needs are the only ones handed and
   // leave with the proposal (`commercialPart`), forwarded to sales by the reply passage. Without it, one handed need still hands the whole mail over.
   const commercial = result.commercialForward ? new Set((result.reading?.needs ?? []).filter(need => need.commercial === true).map(need => need.id)) : null;
@@ -513,13 +500,8 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const found = live?.found() ?? [], seen = found.length ? { ...request, knowledge: [...request.knowledge, ...found] } : request;
     if (found.length) deps.liveFound?.(request.callKey, found.map(card => ({ knowledgeId: card.id, contentVersionId: card.contentVersionId })));
     const latest = close && result.outcome === "close" ? request.events.findLast(event => event.direction === "customer_inbound" && event.sourceRef.type === "email") : undefined;
-    const priorOutbound = latest ? request.events.findLast(event => event.direction === "agent_outbound" && event.caseVersion < latest.caseVersion) : undefined;
-    const lastWasClosing = priorOutbound?.detail?.smartClosure === true;
-    const lastSent = latest && !lastWasClosing ? (noRepeat?.sent ?? await readSentReplies(deps.sentReplies, request.caseId)).at(-1) : undefined;
-    const silent = lastWasClosing || Boolean(lastSent && lastSent.at && latest && Date.parse(lastSent.at) <= Date.parse(latest.occurredAt)
-      && (lastSent.text === SMART_CLOSING_REPLY || caseReplyEditableBody(lastSent.text) === SMART_CLOSING_REPLY));
     const usage = smartTurnUsage(result);
-    let proposal = smartProposalFromTurn(result, seen, close || autonomy ? { source: latest?.sourceRef, silent, autonomy } : undefined);
+    let proposal = smartProposalFromTurn(result, seen, { source: latest?.sourceRef, silent: true, autonomy });
     if (proposal?.smartAutonomy && found.length) {
       const open = openRequests(request.snapshot);
       const liveBindings = found.flatMap(card => {

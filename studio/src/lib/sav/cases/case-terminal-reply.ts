@@ -50,7 +50,7 @@ export function handoffReplyTrigger(snapshot: CaseSnapshot, events: readonly Cas
   if (events.some(e => e.caseVersion > read.caseVersion && (e.direction === "human_outbound" || e.kind === "inbound_confirmed"))) return null;
   const id = trigger.inputKey.slice(trigger.inputKey.indexOf(":") + 1), at = events.findIndex(e => e.id === id);
   const proposal = read.record.decision.validation.decision;
-  if (proposal.smartAutonomy?.silentHandoff) return null;
+  if (proposal.smartAutonomy?.noNeed || proposal.smartAutonomy?.silentHandoff) return null;
   const modelNotice = env && smartAutonomyEnabled(env) && proposal.smartAutonomy && proposal.reply?.text;
   if (env && !modelNotice && !closingHandoffReplyEnabled(env)) return null;
   if (at < 0 || (!modelNotice && !agentRepliedBefore(events, trigger.inputKey))) return null;

@@ -363,31 +363,26 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   if (reading.wantsHuman) return handoff([...hints, "understand:wants_human"], "wants_human");
   // N2 (Ugo, 20/11): a very upset or threatening customer (cancel, bad review, lawyer) goes to the team, judged by the model, never by a word list.
   if (reading.upset) return handoff([...hints, "understand:upset"], "upset");
-  // Bench 22/11 (« C'est fait… Merci ! », « je l'ai invité. Bonne journée ! »): a mail with no need (a thank-you, a confirmation) is no longer handed
-  // over. The model writes a short courtesy reply (`noNeed: true`, no card, no tool, no fact), checked and counter-read like any reply; the progress
-  // rule does not apply (closing a case is not going round in circles). The contract has no « close without reply » outcome: a reply it is.
-  const courtesy = !reading.needs.length && (!autonomy || Boolean(customer.mail.trim()));
-  if (ports.smartClose && courtesy && closure) {
-    if (closure.kind === "wait") return end("wait", [...hints, "understand:no_need"]);
-    if (hasCurrentQuote(closure.quote)) return end("close", [...hints, "understand:no_need"]);
+  if (!reading.needs.length && (!autonomy || customer.mail.trim())) {
+    const canClose = ports.smartClose && closure?.kind === "close" && hasCurrentQuote(closure.quote);
+    return end(canClose ? "close" : "wait", [...hints, "understand:no_need"]);
   }
   const searchNeeds = reading.needs.filter(need => !commercialIds.has(need.id) && !(autonomy && need.sensitiveFamily));
 
   // 2. Search: the existing search, through the port; expired temporary cards are never given.
   // A transient failure (`knowledge_search_unavailable`) gets ONE more attempt (`smartSearchWithRetry`, 22/11), inside the port's embed cap.
-  const found: SmartKnowledgeResult = courtesy || !searchNeeds.length ? { status: "ok", sources: [], codes: [] } : await smartSearchWithRetry(ports.knowledge, searchNeeds);
+  const found: SmartKnowledgeResult = !searchNeeds.length ? { status: "ok", sources: [], codes: [] } : await smartSearchWithRetry(ports.knowledge, searchNeeds);
   sources = found.sources.filter(source => !source.validUntil || source.validUntil >= ports.today);
   const reasons: string[] = [...hints, ...found.codes.map(code => `knowledge:${code}`)];
   if (found.status !== "ok") reasons.push("knowledge:unavailable");
   if (found.initialSearchUnavailable) return end("failed", reasons);
-  if (courtesy) reasons.push("understand:no_need");
   if (commercialIds.size) reasons.push("understand:commercial");
   if (noRepeat) reasons.push("no_repeat:on");
 
   // 3. The bounded decide loop.
   const rawGate = smartProgressGate(memoryBefore, ports.maxExchanges ?? (autonomy ? 8 : SAV_SMART_DEFAULT_MAX_EXCHANGES));
   // 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): on a first contact the exchange cap never hands over (the customer has not answered once).
-  const gate = courtesy ? { ...rawGate, mustHandOff: false, noProgressLastTurn: false } : firstTurn ? { ...rawGate, mustHandOff: false } : rawGate;
+  const gate = firstTurn ? { ...rawGate, mustHandOff: false } : rawGate;
   if (gate.mustHandOff) reasons.push(`progress:${gate.reason}`);
   if (autonomy && gate.mustHandOff) return handoff(reasons, "trop_d_echanges");
   const tools = createSmartToolRunner({ knowledge: ports.knowledge, academy: ports.academy ?? [], customerText, needIds: reading.needs.map(need => need.id), today: ports.today, given: sources });
@@ -403,7 +398,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     const toolResults = results.flatMap(round => compactOld && round.pass < pass - 1
       ? round.outcomes.map(row => ({ id: row.id, tool: row.tool, status: row.status, summary: `t${round.pass}: ${row.status}${row.code ? ` (${row.code})` : ""}` }))
       : round.outcomes.map(row => row.result));
-    const last = courtesy || pass >= SAV_SMART_MAX_DECIDE_PASSES || tools.used() >= SAV_SMART_TOOL_LIMITS.maxCallsPerMail;
+    const last = pass >= SAV_SMART_MAX_DECIDE_PASSES || tools.used() >= SAV_SMART_TOOL_LIMITS.maxCallsPerMail;
     return {
       customer: { ...customer, thread }, ...(decideFiles ? filesView : {}), ...inventoryView(decideFiles), ...(firstTurn ? { firstContact: true } : {}), ...caseRequests,
       ...(ports.requiredTeamParts?.length ? { requiredTeamParts: ports.requiredTeamParts } : {}),
@@ -411,7 +406,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       ...(noRepeat ? { alreadySent: noRepeat.viewWithCards(allCards) } : {}),
       exchange: gate.exchange, mustHandOff: gate.mustHandOff, noProgressLastTurn: gate.noProgressLastTurn,
       cards: allCards.map(cardView), needsWithoutCard: reading!.needs.filter(need => !allCards.some(card => card.needIds.includes(need.id))).map(need => need.id),
-      tools: last ? [] : catalogue, lastStep: last, ...(courtesy ? { noNeed: true } : {}),
+      tools: last ? [] : catalogue, lastStep: last,
       ...(toolResults.length ? { toolResultsNote: SAV_SMART_TOOL_RESULTS_NOTE, toolResults } : {}),
     };
   };
@@ -501,7 +496,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   decision = bind(decision);
   if (gate.mustHandOff && decision.outcome !== "handoff") decision = forceHandoff(decision, "trop_d_echanges");
   const tentative = smartMergeMemory({ memory: memoryBefore, decision, reading, latestCustomerText, recordOwn: false });
-  if (!autonomy && !courtesy && decision.outcome !== "handoff" && smartNoProgressTwice(memoryBefore, tentative.progressed)) {
+  if (!autonomy && decision.outcome !== "handoff" && smartNoProgressTwice(memoryBefore, tentative.progressed)) {
     decision = forceHandoff(decision, "pas_de_progres");
     reasons.push("progress:no_progress");
   }
@@ -547,7 +542,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     const reason = codes.map(code => code === "question_repeated" ? "information déjà fournie redemandée" : code.replaceAll("_", " ")).join(", ") || "contre-lecture non conforme";
     return end("handoff", [...reasons, "refused_after_correction", ...details], {
       note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }), prochaineVerification: `Vérifier la réponse refusée : ${reason}.` },
-      noteText: `Réponse refusée après réécriture : ${reason}.`,
+      noteText: `Réponse refusée après réécriture : ${codes.join(", ") || reason}.`,
     });
   };
   const first = await review(decision, "verify");
