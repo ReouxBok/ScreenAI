@@ -19,6 +19,8 @@ export const SAV_AGENT_PAUSE_CODES = {
 } as const;
 /** Codes that stop an analysis: the attempt they interrupt is given back, never burned. */
 export const SAV_AGENT_ANALYSIS_PAUSE_CODES: ReadonlySet<string> = new Set([SAV_AGENT_PAUSE_CODES.fully_paused, SAV_AGENT_PAUSE_CODES.invalid]);
+/** Every change of an agent pause leaves one audit row (`agent-pause-admin.ts`): the pause history read by SAV-190 r6 (`owner-handover-active-time.ts`). */
+export const SAV_AGENT_PAUSE_AUDIT = { action: "sav_agent_pause_set", entityType: "sav_agent_pause" } as const;
 export const savAgentPauseKey = (agent: SavAgentKey) => `${SAV_AGENT_PAUSE_REVISION}:${agent}`;
 export const savAgentPauseSchema = z.object({
   revision: z.literal(SAV_AGENT_PAUSE_REVISION), agent: z.enum(SAV_AGENT_KEYS), level: z.enum(SAV_AGENT_PAUSE_LEVELS),

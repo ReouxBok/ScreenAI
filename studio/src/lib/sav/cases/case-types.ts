@@ -443,6 +443,8 @@ export const SAV_CASE_HOLDS_KEEPING_TIMERS: readonly CaseOwnerTransition[] = ["t
 /** v9: team reason of an admitted case whose HubSpot ticket does not carry the V2 owner yet.
  * Every case the relay creates for the agent starts here; only `v2_attribution` leaves it to the agent. */
 export const SAV_CASE_AWAITING_V2_ATTRIBUTION = "awaiting_v2_attribution";
+/** SAV-190 (review Astra 03/12, P1-2): the command key of a person's assignment the agent did not take, given back on its case (`returnCaseTicketToTeam`). */
+export const SAV_CASE_OWNER_RETURN_COMMAND = "owner-handover-return.";
 export function caseAwaitsV2Attribution(current: Pick<CaseSnapshot, "owner" | "phase" | "body">) {
   return current.owner === "human" && current.phase === "handoff_pending" && current.body.handoff?.reason === SAV_CASE_AWAITING_V2_ATTRIBUTION && !current.body.handoff.humanSince;
 }

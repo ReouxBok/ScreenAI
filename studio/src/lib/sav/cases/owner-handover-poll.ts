@@ -76,6 +76,17 @@ export async function ownerHandoverPollFloor(env: Env, now: Date) {
   return new Date(state ? state.floor : now.getTime() - ownerHandoverPollLookbackMs(env));
 }
 
+/**
+ * SAV-190 (Ugo 03/12): the floor the poll actually holds (its first run minus the lookback), or null with no readable poll state. It replaces the
+ * authority's `receivedAfter` for an owner assignment only (`threadless-guard.ts`): a release renews the authority, and an assignment made before it
+ * must not be refused for that. The right itself is still read today.
+ */
+export async function ownerHandoverPollHeldFloor(db: Pick<ReturnType<typeof requireDb>, "select"> = requireDb()) {
+  const [row] = await db.select({ cursor: savSyncState.cursor }).from(savSyncState).where(eq(savSyncState.key, OWNER_HANDOVER_POLL_KEY));
+  const state = parseState(row?.cursor);
+  return state ? new Date(state.floor) : null;
+}
+
 function parseState(cursor: string | null | undefined): PollState | null {
   if (!cursor) return null;
   try { return stateSchema.parse(JSON.parse(cursor)); } catch { return null; }

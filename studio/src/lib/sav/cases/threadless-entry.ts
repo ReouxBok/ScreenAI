@@ -47,7 +47,7 @@ async function start(input: Input, env: NodeJS.ProcessEnv, options: EntryOptions
   if (!await threadlessActionAllowed(env, db)) return { status: "paused" };
   if (!await threadlessSchemaInstalled(db)) return { status: "unavailable" };
   if (await hasLocalThreadForTicket(input.ticketId)) return { status: "existing_thread" };
-  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt);
+  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt, input.ownerTransitionKey);
   if (!authority) return { status: "unavailable" };
   const read = await readThreadlessTicket(input.ticketId, env);
   if (read.status !== "ready" && read.status !== "human_wait") return { status: read.status };
@@ -141,7 +141,7 @@ export async function handBackOwnerHandoverTicket(input: Input, reason: string):
   const db = requireDb();
   if (!await threadlessActionAllowed(env, db)) return { status: "paused" };
   if (!await threadlessSchemaInstalled(db)) return { status: "unavailable" };
-  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt);
+  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt, input.ownerTransitionKey);
   if (!authority) return { status: "unavailable" };
   const read = await readThreadlessTicket(input.ticketId, env, { handback: true });
   if (read.status !== "ready" && read.status !== "human_wait") return { status: read.status };

@@ -339,7 +339,7 @@ describe("SAV_V2_ENTRY_SMART=on (N8): a handed-over ticket read by the smart ent
     onlyReads(read);
   });
 
-  it("SAV-118: a manual handover on a ticket with no contact goes back to the team once with `crm_missing_primary`; the marker is consumed once", async () => {
+  it("SAV-118: a manual handover on a ticket with no contact goes back to the team once with `crm_missing_primary`; SAV-190 r6: the marker waits for « Nouveau » confirmed, never handed back twice", async () => {
     const input = await scheduled();
     await manualMail(input.ticketId);
     const marker = async () => (await database.db.select().from(savSyncState).where(eq(savSyncState.key, `sav-v2-owner-handover:${input.ticketId}`)))[0]!;
@@ -348,7 +348,10 @@ describe("SAV_V2_ENTRY_SMART=on (N8): a handed-over ticket read by the smart ent
     fixture.blockEvidence.mockImplementation(smartEvidence);
     await expect(wake(input)).resolves.toEqual({ status: "handed_back:crm_missing_primary" });
     expect(fixture.handBack).toHaveBeenCalledExactlyOnceWith(input, "crm_missing_primary");
-    expect((await marker()).processedCount).toBe(before.processedCount + 1);
+    // Model r6 (c): requested, not done until HubSpot confirms « Nouveau »: it waits, its attempt given back; the next check only settles it.
+    expect(await marker()).toMatchObject({ status: "waiting", processedCount: before.processedCount, lastError: "waiting:handed_back_crm_missing_primary" });
+    await expect(wake(input, DUE + 10 * 60_000)).resolves.toEqual({ status: "handed_back:crm_missing_primary" });
+    expect(fixture.handBack).toHaveBeenCalledTimes(1);
   });
 
   it("SAV-118: switch off, the same mails keep their historical hand-backs (words, `no_contact`)", async () => {

@@ -66,6 +66,7 @@
     "SAV_V2_NEW_THREAD": "on",
     "SAV_V2_NEW_THREAD_AUTO": "on",
     "SAV_V2_OWNER_HANDOVER": "on",
+    "SAV_V2_OWNER_HANDOVER_POLL": "on",
     "SAV_APP_TICKETS_MODE": "shadow",
     "SAV_V2_WAKE_WORKFLOWS": "on",
     "SAV_V2_ATTACHMENT_MEDIA": "off",

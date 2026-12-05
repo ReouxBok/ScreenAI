@@ -51,6 +51,8 @@ export type CaseBoundaryDeps = {
    * after the fresh reading of the V2 owner. False refuses: the mail is recorded, never attributed. Not injected: no other way to bind than at creation. */
   bindQualificationThread?: (input: { messageId: string; ticketId: string; executionId: string; runId: string | null; runVersion: number; write: boolean }) => Promise<boolean>;
   ownerHandover?: { ticketId: string; awaitCustomer: boolean; assertFresh: (tx: CaseTx) => Promise<void> };
+  /** SAV-190 (`unowned-ticket-claim.ts`): an admitted case whose ticket reads with NO owner; given the reader, returns the owner as it reads after the claim. */
+  claimUnownedTicket?: (ticketId: string, readOwner: (ticketId: string) => Promise<string | null | undefined>) => Promise<string | null | undefined>;
 };
 export type CaseRelayRequest = { requestId: string; kind: string };
 /** What the relay is about to record, from its own V1 proof: a qualification port compares its
@@ -117,6 +119,9 @@ async function ownerReadProof(input: { ticketId: string; messageId: string; admi
   let reading: string | null | undefined;
   try { reading = await deps.readCreatedTicketOwner(ticketId); }
   catch (error) { if (deps.ownerHandover) throw error; return "pending"; }
+  // SAV-190: admitted (decided just above), no owner at all: Setup takes it with its right. A failure leaves the case waiting, as before.
+  // Never on a person's assignment (`deps.ownerHandover`): there the reader turns « owner changed » (a person, maybe) into null, never an empty ticket.
+  if (reading === null && !input.manual && !deps.ownerHandover && deps.claimUnownedTicket) reading = await deps.claimUnownedTicket(ticketId, deps.readCreatedTicketOwner).catch(() => null);
   input.onReading?.(reading);
   return reading === ownerId ? { kind: "hubspot_owner_read", messageId: input.messageId, ticketId, ownerId, ...(input.manual ? { handover: "manual" as const } : {}) } : "pending";
 }

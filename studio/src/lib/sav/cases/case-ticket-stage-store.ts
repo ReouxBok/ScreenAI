@@ -22,7 +22,7 @@ import { savIntakeRuntimeConfig } from "../intake/runtime-contract";
 import { ownedExecution, settleVerification } from "./case-effect-driver";
 import { caseEffectSchemaInstalled } from "./case-effect-recovery";
 import { buildTicketStageIntent, TICKET_STAGE_KEY_PREFIX, type TicketStagePayload } from "./case-ticket-stage";
-import { caseTeamPartPending, lastCustomerInboundAt, openHandoffVersion } from "./case-ticket-stage-queue";
+import { caseTeamPartPending, lastCustomerInboundAt, legacyHandBackStage, openHandoffVersion, stageIsOwnerHandBack } from "./case-ticket-stage-queue";
 import { createCaseTicketStageAdapters, TICKET_STAGE_NOT_APPLIED_PREFIX } from "./case-ticket-stage-hubspot";
 import { v2HubspotOwnerId } from "./intake-boundary";
 import { lockCaseForWrite, readCase } from "./case-store";
@@ -86,6 +86,16 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
   const caseIds = new WeakMap<ExecutionLease, string>();
   /** Set by the guard once the CURRENT owner was read for the ledger write that follows; consumed by the lease's check of that write. A ledger write with no reading is held. */
   const ownerRead = new WeakMap<ExecutionLease, CustomerReturnOwnerNow>();
+  const handBacks = new WeakMap<ExecutionLease, boolean>();
+  /** SAV-190 r8: this stage hands back a person's assignment (its flag, or a stage queued by `main`: its provenance read on the case), read once per lease. */
+  async function ownerHandBackOf(lease: ExecutionLease, threadIds?: readonly string[]) {
+    const known = handBacks.get(lease);
+    if (known !== undefined) return known;
+    const caseId = caseIds.get(lease)!;
+    const value = await stageIsOwnerHandBack(requireDb(), caseId, threadIds ?? (await readCase(caseId))?.threadIds ?? [], payloads.get(lease)!);
+    handBacks.set(lease, value);
+    return value;
+  }
 
   /**
    * Under the execution lock and the case lock (the order of the reply driver), in the transaction that writes a plan or a marker: pole A's gate on the facts read now. A person
@@ -232,16 +242,27 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     const created = effects.find(effect => effect.businessKey === keys.create), associated = effects.find(effect => effect.businessKey === keys.associate);
     const stopped = !caseReplyNoteEnabled(deps.env());
     const newWrite = (effect: Effect | undefined) => !effect || effect.state === "planned";
+    // SAV-190 r7 (review Astra r6, point 3b): the hand-back of an assignment the agent did not take is done only with its note. Its note cannot follow the stage (the
+    // stage clears Setup, and every write of this driver needs Setup on the ticket), so without the note the stage is HELD, never written alone: once the switch or
+    // the right is back, the note then the stage, one PATCH. Any other hand-over keeps `main`'s rule (the stage goes on alone). r8 (review Astra r7, points 2
+    // and 3): a stage queued by `main` is recognised by its provenance; and the owner is read before holding: a person who took the ticket meanwhile ends it
+    // (`CANCELLED_OWNER_CHANGED`, theirs), it is never held for a note on their ticket.
+    const withoutNote = async (code: string) => {
+      if (!await ownerHandBackOf(lease, snapshot.threadIds)) return null;
+      await newWorkGuard(lease, options, SAV_CASE_EFFECT_PERMISSIONS.stage);
+      ownerRead.delete(lease);
+      return fault(code);
+    };
     if (!created || created.state !== "confirmed") {
-      if (stopped && newWrite(created)) return null;
+      if (stopped && newWrite(created)) return await withoutNote("HOLD_REPLY_NOTE_OFF");
       if (created) return effectIntent(created);
       const { policy } = await readIntakeExecutionAuthority(options.config);
-      if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return null;
+      if (!policy.mutations.includes(SAV_CASE_EFFECT_PERMISSIONS.note)) return await withoutNote("HOLD_NOTE_NOT_GRANTED");
       return buildCaseNoteIntent({ caseId, interactionId: keys.interactionId, ticketId: payload.intent.ticketId, sourceMessageId: caseId,
         text: payload.smartHandoffNote ?? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason), at: new Date().toISOString() }) as unknown as EffectIntent;
     }
     if (associated?.state === "confirmed") return null;
-    if (stopped && newWrite(associated)) return null;
+    if (stopped && newWrite(associated)) return await withoutNote("HOLD_REPLY_NOTE_OFF");
     if (associated) return effectIntent(associated);
     const objectId = ackOf(created)?.id;
     if (!objectId) return fault("NOTE_ACK_MISSING");
@@ -279,6 +300,11 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     async adopt() { /* a stage is never re-planned against a newer run */ },
     async nextIntent(lease, effects, options) {
       const payload = payloads.get(lease)!;
+      // SAV-190 r9 (review Astra r8): a hand-back of a person's assignment `main` queued, nothing sent yet: never run as queued, held here before any call
+      // (0 note, 0 PATCH, never its priority) until the re-evaluation of its assignment cancels it and plans the hand-back again (`owner-handover.ts`,
+      // `cancelLegacyHandBackStages`); one effect already engaged: only verified and finished, as today.
+      if (await legacyHandBackStage(requireDb(), caseIds.get(lease)!, (await readCase(caseIds.get(lease)!))?.threadIds ?? [], payload, effects.map(effect => effect.state)) === "cancel")
+        return fault("HOLD_LEGACY_REEVALUATION");
       const existing = effects.find(effect => effect.businessKey === payload.intent.key);
       // A ledger row that exists is what was planned: its stored intent is returned, never a rebuilt one.
       if (existing) return existing.state === "confirmed" ? nextClosureNoteIntent(lease, effects, existing, options) : effectIntent(existing);
@@ -288,7 +314,7 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
       if (note) return note;
       const owner = v2HubspotOwnerId(deps.env());
       if (!owner) return fault("HOLD_OWNER_ID_MISSING");
-      return buildTicketStageIntent(payload.intent, owner);
+      return buildTicketStageIntent(payload.intent, owner, await ownerHandBackOf(lease));
     },
     async preflight(lease, options, intent) {
       if (!intent) return;

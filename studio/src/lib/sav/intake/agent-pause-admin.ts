@@ -5,9 +5,9 @@ import { requireDb } from "@/db";
 import { auditLogs, savSyncState } from "@/db/schema";
 import { encryptSavPayload } from "../crypto";
 import { executionAdministrator } from "./execution-policy";
-import { readSavAgentPause, readSavAgentPauseWindow, savAgentPauseWindowKey, savAgentPauseKey, SAV_AGENT_PAUSE_LEVELS, SAV_AGENT_PAUSE_REVISION, type SavAgentPause, type SavAgentPauseLevel, type SavAgentPauseState } from "./agent-pause";
+import { readSavAgentPause, readSavAgentPauseWindow, savAgentPauseWindowKey, SAV_AGENT_PAUSE_AUDIT, savAgentPauseKey, SAV_AGENT_PAUSE_LEVELS, SAV_AGENT_PAUSE_REVISION, type SavAgentPause, type SavAgentPauseLevel, type SavAgentPauseState } from "./agent-pause";
 
-const AUDIT = { action: "sav_agent_pause_set", entityType: "sav_agent_pause" } as const;
+const AUDIT = SAV_AGENT_PAUSE_AUDIT;
 /** Same authority as the execution policy: active admin/owner with SAV access. */
 export async function savAgentPauseAdministrator() {
   return executionAdministrator().catch(() => { throw Error("SAV_AGENT_PAUSE_UNAUTHORIZED"); });
