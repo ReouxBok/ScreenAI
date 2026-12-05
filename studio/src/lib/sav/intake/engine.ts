@@ -647,7 +647,10 @@ export async function planSavIntake(
       const proposedClass = analysis.routing?.class;
       const outsideRouting = proposedClass !== undefined
         && (SAV_INTAKE_ROUTING_RECIPIENTS[proposedClass] !== undefined || SAV_INTAKE_ROUTING_ARCHIVED.includes(proposedClass));
-      if (zero && (!identifyAndRoute || classification === "finance" || classification === "cancellation" || outsideRouting))
+      // 05/12 (Astra r2): a request the model typed commercial, investor or partnership never gets the identification email either,
+      // even when its routing class stayed undecided: the team routes it (Sacha / Nathan).
+      const outsideRequest = analysis.requests.some(request => ["commercial", "investor", "partnership"].includes(request.kind));
+      if (zero && (!identifyAndRoute || classification === "finance" || classification === "cancellation" || outsideRouting || outsideRequest))
         return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
       if (threadCommercial) return context("contact_lookup_incomplete", "request_scope_uncertain");
       // SAV-128: never an identification email in answer to a thank-you (the thread's ticket was identified before).
