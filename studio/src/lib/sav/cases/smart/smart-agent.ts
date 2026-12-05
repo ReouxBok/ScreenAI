@@ -1,5 +1,5 @@
 import type { SmartRefusal } from "./smart-refusal-store";
-import { replyTextHash } from "./smart-reply-form";
+import { incompleteFinalReply, replyTextHash } from "./smart-reply-form";
 import { savReplyFooter } from "../../reply-format";
 import { savRetrievalCardSizeFixOn, SAV_RETRIEVAL_TRUNCATION_MARKER, truncateSavRetrievalText } from "../../request-retrieval";
 import { smartRelevanceView, smartRepairFactSources, smartServerChecks, type SmartCheckResult, type SmartSource } from "./smart-checks";
@@ -313,7 +313,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     if (!("verdict" in fields)) problem("jugement absent : verdict");
     if (!("problems" in fields)) problem("jugement absent : problems");
     if (!("completeness" in fields)) problem("jugement absent : completeness");
-    else if (fields.completeness === "incomplete") problem("texte_incomplet");
+    else if (fields.completeness === "incomplete" || (fields.completeness === "complete" && incompleteFinalReply(text))) problem("texte_incomplet");
     if (!parsed.success) {
       const invalid = new Set(parsed.error.issues.map(issue => issue.path[0] ?? "problems"));
       for (const field of ["verdict", "problems", "completeness", "announcedTransfers", "asksForProvidedInformation"] as const) {
@@ -346,7 +346,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
         const verified = await call(problems.length ? "reverify" : "verify",
           `Vérifie que cet avis indique uniquement le transfert sans conseil, fait, tarif, promesse ou délai. ${completenessInstruction} Rends verdict, problems et completeness.`,
           { reply: text }, 0);
-        const reviewed = verified.status === "ok" ? judgeFinalReply(verified.output, reply) : null;
+        const reviewed = verified.status === "ok" ? judgeFinalReply(verified.output, text) : null;
         problems = reviewed?.problems ?? [{ code: verified.status === "failed" ? verified.problem : "avis_non_verifie", sentence: reply }];
         if (!problems.length && reviewed?.verdict.ok && reviewed.verdict.value.verdict === "conforme") {
           reviewedTextHash = replyTextHash(text);
@@ -597,6 +597,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     const transferInstruction = autonomy
       ? "\nJuge si le brouillon contient une réponse complète et utilisable. Si des étapes sont vides ou que la réponse s’interrompt, signale texte_incomplet avec le passage concerné. Compare le transfert annoncé par le texte à l’action prévue pour chaque besoin (outcome, coverage et requiredTeamParts). Signale promise si le texte annonce un transfert sans action correspondante, ou need_forgotten si un transfert prévu est absent du texte. La transmission commerciale marquée silencieuse doit rester absente du texte. Toute formulation claire convient. Cite la phrase en cause. Pour les réponses et questions, liste dans announcedTransfers les id des besoins dont le TEXTE annonce le transfert. Pour les demandes de requiredTeamParts, utilise leurs requestIds. Liste vide si aucun, unknown si la part est impossible à identifier."
       : "";
+    const reviewText = autonomy && current.reply ? finalReply(current.reply) : current.reply;
     const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + (autonomy ? completenessInstruction : "") + transferInstruction + (autonomy && understandFiles ? "\nCompare le renseignement demandé au mail et aux observations providedInformation. Rends asksForProvidedInformation (true ou false). Si le client a déjà donné cette information, signale question_repeated avec la phrase concernée. Une vue différente peut être nécessaire." : ""), {
       customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
       ...filesSummary(), ...inventoryView(false), ...caseRequests,
@@ -604,12 +605,12 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       ...(autonomy ? { silentCommercialForward: ports.commercialForward === true, outcome: current.outcome, requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
       needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
       // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.
-      reply: autonomy && current.reply ? finalReply(current.reply) : current.reply, facts: current.facts.map(fact => ({ type: fact.type, source: fact.cardId ?? fact.toolCallId ?? fact.sourceKind, excerpt: fact.excerpt,
+      reply: reviewText, facts: current.facts.map(fact => ({ type: fact.type, source: fact.cardId ?? fact.toolCallId ?? fact.sourceKind, excerpt: fact.excerpt,
         ...(fact.sentence.trim() ? { sentence: fact.sentence } : {}) })),
       ...(reading!.instructionText ? { injectedInstruction: reading!.instructionText } : {}), ...(noRepeat ? { alreadySent: noRepeat.view } : {}),
     }, 0);
     if (read.status === "failed") return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
-    const { verdict, problems, problem, fields } = judgeFinalReply(read.output, current.reply ?? "");
+    const { verdict, problems, problem, fields } = judgeFinalReply(read.output, reviewText ?? "");
     if (autonomy) {
       if (current.outcome !== "handoff") {
         const announced = verdict.ok ? verdict.value.announcedTransfers : undefined;
@@ -628,8 +629,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       }
       if (problems.length) return { codes: [...server.codes], factProblems: server.factProblems,
         verdict: { verdict: "non_conforme", problems }, failed: null };
-      if (verdict.ok && verdict.value.verdict === "conforme" && current.reply && !server.codes.length)
-        reviewedTextHash = replyTextHash(finalReply(current.reply));
+      if (verdict.ok && verdict.value.verdict === "conforme" && reviewText && !server.codes.length)
+        reviewedTextHash = replyTextHash(reviewText);
     }
     return { codes: [...server.codes], factProblems: server.factProblems, verdict: verdict.ok ? verdict.value : null, failed: verdict.ok ? null : `${kind}:output_invalid` };
   };

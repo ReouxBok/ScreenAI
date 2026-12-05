@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { seedDecemberPause } from "../../../../test/sav-december-pause";
 import { createSavTestDb } from "../../../../test/sav-db";
 import { executionProvider } from "../../../../test/sav-intake-execution-provider";
 const state = vi.hoisted(() => ({ db: null as unknown, user: null as unknown }));
@@ -17,6 +18,8 @@ import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { approveIntakeExecutionPolicy, intakeExecutionConfig, type ExecutionPolicy } from "../intake/execution-policy";
 import { createIntakeExecutorAdapters, type GmailRequest } from "../intake/execution-adapters";
 import { executeIntakePass } from "../intake/executor";
+import { setSavAgentPause } from "../intake/agent-pause-admin";
+import { savAgentPauseWindowKey } from "../intake/agent-pause";
 import { getExecutionEffects } from "../intake/execution-store";
 import type { ExecutionOptions, ExecutorAdapters } from "../intake/execution-types";
 import { listCaseEvents, listCaseTimers, openCaseEvent, readCase, transitionCaseOwner } from "./case-store";
@@ -274,7 +277,7 @@ describe("SAV-94: a reply stored before the layout pass is never re-formatted", 
     expect(resumed).toMatchObject({ ok: true, validationId, created: false, state: "approved", payloadHash: caseReplyPayloadHash(old) });
     const queued = await queueValidatedCaseReply({ validationId, policy: policyArg(), deps: storeDeps() });
     expect(queued).toMatchObject({ ok: true, created: true });
-    expect(await storedProposal(validationId)).toEqual(old);
+    expect(await storedProposal(validationId)).toEqual({ ...old, controlVersion: 1 });
     expect((await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId)))[0]!.payloadHash).toBe(caseReplyPayloadHash(old));
     expect(await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.caseId, s.caseId))).toHaveLength(1);
     expect((await pass()).supervised).toEqual([{ executionId: (queued as { executionId: string }).executionId, state: "confirmed", reason: null }]);
@@ -288,7 +291,7 @@ describe("SAV-94: a reply stored before the layout pass is never re-formatted", 
     const { draft, old, validationId } = await storedBeforeLayout(s);
     const resumed = await proposeCaseReplyFromDraft(draft, storeDeps());
     expect(resumed).toMatchObject({ ok: true, validationId, created: false, state: "proposed", payloadHash: caseReplyPayloadHash(old) });
-    expect(await storedProposal(validationId)).toEqual(old);
+    expect(await storedProposal(validationId)).toEqual({ ...old, controlVersion: 1 });
     const decided = await decideCaseReply({ action: "approve", validationId, approverId: APPROVER, authorizer: allow, deps: storeDeps(),
       seen: { payloadHash: (resumed as { payloadHash: string }).payloadHash, caseVersion: old.caseVersion, recipient: old.recipient } });
     expect(decided).toMatchObject({ ok: true, state: "approved" });
@@ -1512,16 +1515,18 @@ describe("automatic J2 production and sending", () => {
 it.each(["cron", "wake"])("December recovery keeps an old triggering email from sending via %s", async entry => {
   const dossier = await scenario("answer");
   const { id } = await admit(dossier);
-  const [stamp] = await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
-    actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
-    createdAt: new Date("2026-12-04T07:19:17Z") }).returning();
+  await seedDecemberPause(f.db);
   try {
+    await setSavAgentPause({ agent: "intake", level: "running", reason: "Synthetic resume" });
     if (entry === "cron") await pass();
     else await run(id);
     expect(sends).toBe(0);
     expect(counts.dispatch ?? 0).toBe(0);
     expect(await execution(id)).toMatchObject({ state: "refused", reason: "mis de côté : avant la pause" });
-  } finally { await f.db.delete(auditLogs).where(eq(auditLogs.id, stamp.id)); }
+  } finally {
+    await f.db.delete(auditLogs).where(eq(auditLogs.action, "sav_agent_pause_set"));
+    await f.db.delete(savSyncState).where(eq(savSyncState.key, savAgentPauseWindowKey("intake")));
+  }
 });
 
 it("December pause: a new email on the old case sends once and its old reply stays parked", async () => {
@@ -1530,7 +1535,7 @@ it("December pause: a new email on the old case sends once and its old reply sta
   await f.db.update(savCases).set({ createdAt: new Date("2026-12-04T07:19:16Z") }).where(eq(savCases.id, dossier.caseId));
   const [stamp] = await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
     actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
-    createdAt: new Date("2026-12-04T07:19:17Z") }).returning();
+    createdAt: new Date("2026-12-04T07:19:17.968Z") }).returning();
   try {
     const gmailMessageId = randomUUID(), receivedAt = new Date("2026-12-04T07:20:00Z");
     const { threadId, mailboxId, fromEmail, toEmails, subject, bodyCiphertext } = dossier.message;

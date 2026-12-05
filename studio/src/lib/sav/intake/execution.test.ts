@@ -2805,7 +2805,7 @@ it.each([true, false])("December pause, old execution %s: counts actual provider
     const row = await admission();
   await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
     actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
-    createdAt: new Date("2026-12-04T07:19:17Z") });
+    createdAt: new Date("2026-12-04T07:19:17.968Z") });
     p.calls.length = 0;
     if (old) {
       const beforePause = new Date("2026-12-04T07:19:16Z");
@@ -2828,7 +2828,7 @@ it.each([true, false])("December pause, old execution %s: counts actual provider
 it("December pause: two customer emails on one thread yield one identification email for the last message", async () => {
     p.setContacts([]);
     await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
-        actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date("2026-12-04T07:19:17Z") });
+        actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date("2026-12-04T07:19:17.968Z") });
     await f.db.update(savMessages).set({ bodyCiphertext: encryptSavPayload({ text: "The first request mentions calendar synchronisation.", headers: {}, attachments: [] }) })
         .where(eq(savMessages.id, messageId));
     const latest = await storedMessage();
@@ -2854,7 +2854,7 @@ it("December pause: a fresh email on an uncertain ticket creation goes to consol
     expect(await options.adapters.verify(intent, null, effect.dispatchedAt!, options.signal)).toEqual({ confirmed: false, attributed: false });
     expect(row.ticketId).toBeNull();
     expect(p.calls.filter(call => call.method === "POST" && call.path.endsWith("/tickets"))).toHaveLength(0);
-    const cutoff = new Date("2026-12-04T07:19:17Z");
+    const cutoff = new Date("2026-12-04T07:19:17.968Z");
     await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
         actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: cutoff });
     await f.db.update(savMessages).set({ receivedAt: new Date(cutoff.getTime() - 1) }).where(eq(savMessages.id, row.messageId));
@@ -2892,7 +2892,7 @@ it("December recovery re-reads the source of a pause mail with an older analysis
     await f.db.update(savIntakeRuns).set({ configHash: "a1".repeat(32) }).where(eq(savIntakeRuns.id,previous));
     const pause = { action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: "fixture@example.invalid" };
     await f.db.insert(auditLogs).values([
-      { ...pause, technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date("2026-12-04T07:19:17Z") },
+      { ...pause, technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date("2026-12-04T07:19:17.968Z") },
       { ...pause, technicalMetadata: { previousLevel: "actions_paused", nextLevel: "running" }, createdAt: new Date(Date.now() + 1) },
     ]);
     p.setContacts([]);

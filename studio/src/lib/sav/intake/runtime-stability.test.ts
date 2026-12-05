@@ -168,7 +168,7 @@ describe("an older message stored with a future provider date (review P1)", () =
 it("after the December pause only the newest mail is analysed, with the text of both messages", async () => {
   await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
     actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
-    createdAt: new Date("2026-12-04T07:19:17Z") });
+    createdAt: new Date("2026-12-04T07:19:17.968Z") });
   const firstAt = new Date(Date.now() - 300);
   const old = await stored(firstAt, firstAt, "Le premier incident concerne mon agenda partagé.");
   const reply = await stored();

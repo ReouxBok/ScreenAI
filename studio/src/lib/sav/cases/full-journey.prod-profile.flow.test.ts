@@ -3,7 +3,7 @@
  * Nothing is inserted by hand between the mail and the closure:
  *   mail HTML (Gmail MIME) → stored by the ingestion → the REAL triage wake (`processSavIntakeWake`: analysis runtime, admission, executor, relay to V2)
  *   → the V2 runtime (scripted brain behind its port) asks a question → the customer answers « je regarde » → the REAL J+2 trigger (`reconcileCaseJ2`)
- *   → reminder queued → its receipt closes the case.
+ *   → silence after a return, or one reminder and closure if the customer never returned.
  * Only the providers are synthetic: Gemini and HubSpot answer from `network` (no socket), Gmail from the execution provider, the V2 brain is scripted.
  * Harness values that are not settings (runtime pins, authority id, owner and approver ids, admission record, spend policy) are added to the profile,
  * never in place of a profile value. Fictional data only (`@exemple.invalid`).
@@ -70,7 +70,7 @@ const questionScript: SmartScript = {
   verify: { output: SMART_CONFORME },
 };
 const waitScript: SmartScript = {
-  understand: { output: smartReading({ needs: [], closure: { kind: "wait" } }) },
+  understand: { output: smartReading({ needs: [], transferThanks: false, closure: { kind: "wait" } }) },
   decide: { output: smartGoodDecision({ reply: "Bonne journée !", facts: [], coverage: [] }) },
   verify: { output: SMART_CONFORME },
 };
@@ -198,7 +198,7 @@ async function receipt(execution: typeof savCaseEffectExecutions.$inferSelect, e
 const caseEffects = async (caseId: string) => await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, caseId));
 
 describe.each(prodProfileVariants())("parcours complet, vrai tri et vrai déclencheur J+2 ($label)", ({ env: profile }) => {
-  it("mail HTML → tri réel → dossier → question → attente du client → réponse traitée une fois → J+2 réel → fermeture", async () => {
+  it.each(["sans demande", "absent", "diagnostic"])("mail HTML → question → J+2 réel (retour client = %s)", async returnedBeforeReminder => {
     const net = providers(SENDER);
     const { env, grant } = await deployment(profile, net.network);
     // The production readers that use the global fetch (V2 relay, owner reads) reach the same synthetic HubSpot; any other host still throws.
@@ -237,24 +237,48 @@ describe.each(prodProfileVariants())("parcours complet, vrai tri et vrai déclen
 
     const due = new Date(timer!.dueAt);
     vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date(due.getTime() - 5 * 60_000));
-    const reply = "Merci, je regarde et je reviens vers vous.";
-    const before = (await readCase(caseId))!, returnId = randomUUID();
-    await f.db.insert(savMessages).values({ id: returnId, threadId: mail.threadId, mailboxId: (await f.db.select().from(savMailboxes))[0]!.id, direction: "inbound", fromEmail: SENDER,
-      toEmails: [SUPPORT], subject: "Re: Google Sheet vide", bodyCiphertext: encryptSavPayload({ text: reply, headers: { "message-id": "<retour@exemple.invalid>" } }),
-      receivedAt: new Date(), gmailMessageId: `gm-${returnId}` });
-    const returned = await recordCustomerReturn({ route: "continue", reason: "open_case_v2_owner", caseId, expectedVersion: before.version, ticketId: progress!.ticketId!,
-      threadId: mail.threadId, messageId: returnId, gmailMessageId: `gm-${returnId}`, receivedAt: new Date().toISOString(),
-      admission: { policy: null, qualification: { ...before.admission!.qualification, requests: before.admission!.qualification.requests.map(row => ({ ...row, provenance: smartSupportProvenance(new Date().toISOString()) })) } } });
-    expect(returned.admission).toBe("readmitted");
-    const second = v2(env, waitScript, reply);
-    expect(await runCaseInvestigationRuntime(caseId, second.deps)).toMatchObject({ outcome: "accepted", closure: null });
-    const calls = second.calls.length;
-    expect(calls).toBeGreaterThan(0);
-    await runCaseInvestigationRuntime(caseId, second.deps);
-    expect(second.calls).toHaveLength(calls);
-    expect(await readCase(caseId)).toMatchObject({ owner: "agent", phase: "awaiting_customer", body: { waiting: { timerId: timer!.id } } });
-
+    if (returnedBeforeReminder !== "absent") {
+      vi.setSystemTime(new Date(due.getTime() - 5 * 60_000));
+      const diagnostic = returnedBeforeReminder === "diagnostic";
+      const reply = diagnostic ? "Le message affiché est « connexion expirée ». Comment reconnecter la feuille ?" : "Merci, je regarde et je reviens vers vous.";
+      const before = (await readCase(caseId))!, returnId = randomUUID();
+      await f.db.insert(savMessages).values({ id: returnId, threadId: mail.threadId, mailboxId: (await f.db.select().from(savMailboxes))[0]!.id, direction: "inbound", fromEmail: SENDER,
+        toEmails: [SUPPORT], subject: "Re: Google Sheet vide", bodyCiphertext: encryptSavPayload({ text: reply, headers: { "message-id": "<retour@exemple.invalid>" } }),
+        receivedAt: new Date(), gmailMessageId: `gm-${returnId}` });
+      const returned = await recordCustomerReturn({ route: "continue", reason: "open_case_v2_owner", caseId, expectedVersion: before.version, ticketId: progress!.ticketId!,
+        threadId: mail.threadId, messageId: returnId, gmailMessageId: `gm-${returnId}`, receivedAt: new Date().toISOString(),
+        admission: { policy: null, qualification: { ...before.admission!.qualification, requests: before.admission!.qualification.requests.map(row => ({ ...row, provenance: smartSupportProvenance(new Date().toISOString()) })) } } });
+      expect(returned.admission).toBe("readmitted");
+      if (diagnostic) {
+        const answer = "Ouvrez l'onglet Intégrations puis reconnectez Google Sheets.";
+        const script: SmartScript = { ...questionScript, understand: payload => ({ output: smartReading({ needs: [{ id: "n1", ask: "reconnecter la feuille",
+          alreadyDone: [], theme: "intégrations", search: "Google Sheets", requestIds: (payload as { caseRequests: { id: string }[] }).caseRequests.map(row => row.id) }] }) }),
+          decide: { output: smartGoodDecision({ reply: answer, facts: [{ sentence: answer, needId: "n1",
+            type: "fait_limova", sourceKind: "fiche", cardId: CARD.id, version: "v2", excerpt: answer }] }) } };
+        expect(await runCaseInvestigationRuntime(caseId, v2(env, script, reply).deps)).toMatchObject({ outcome: "accepted" });
+        expect(await passCaseInvestigationToReplyPlan(caseId, plan)).toMatchObject({ status: "queued" });
+        const answers = (await caseEffects(caseId)).filter(effect => effect.replyKey.startsWith("reply:") && effect.id !== question!.id);
+        expect(answers).toHaveLength(1);
+        expect(decryptSavPayload<CaseEffectPayload>(answers[0]!.payloadCiphertext).proposal.text).toContain(answer);
+        await receipt(answers[0]!, env);
+        expect(await readCase(caseId)).toMatchObject({ owner: "agent" });
+        return;
+      }
+      const second = v2(env, waitScript, reply);
+      expect(await runCaseInvestigationRuntime(caseId, second.deps)).toMatchObject({ outcome: "accepted", closure: null });
+      const calls = second.calls.length;
+      expect(calls).toBeGreaterThan(0);
+      await runCaseInvestigationRuntime(caseId, second.deps);
+      expect(second.calls).toHaveLength(calls);
+      expect(await readCase(caseId)).toMatchObject({ owner: "agent", phase: "queued", body: { waiting: null } });
+      vi.setSystemTime(due);
+      for (let tick = 0; tick < 2; tick++)
+        await reconcileCaseJ2({ env, deadlineMs: Date.now() + 60_000, network: net.network, sendNow: null });
+      expect((await caseEffects(caseId)).filter(effect => effect.replyKey.startsWith("reply:")).map(effect => effect.id)).toEqual([question!.id]);
+      expect((await listCaseEvents(caseId)).filter(event => event.direction === "agent_outbound")).toHaveLength(1);
+      expect(await readCase(caseId)).toMatchObject({ owner: "agent", phase: "queued" });
+      return;
+    }
     vi.setSystemTime(due);
     const j2 = await reconcileCaseJ2({ env, deadlineMs: Date.now() + 60_000, network: net.network, sendNow: null });
     if (env.SAV_V2_J2_BATCH === undefined) {

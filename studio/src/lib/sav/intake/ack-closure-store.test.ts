@@ -116,7 +116,7 @@ describe("recovery sweep", () => {
 });
 
 it.each(["new", "stage_confirmed"])("December recovery never closes or annotates an old acknowledgement (%s)", async phase => {
-  const cutoff = new Date("2026-12-04T07:19:17Z");
+  const cutoff = new Date("2026-12-04T07:19:17.968Z");
   const th = await thread();
   const mail = await message(th.id, "inbound", "Merci", new Date(cutoff.getTime() - 1));
   await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",

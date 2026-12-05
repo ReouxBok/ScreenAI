@@ -2,29 +2,19 @@ import { and, eq, sql, type SQLWrapper } from "drizzle-orm";
 import type { CaseTx } from "./cases/case-store";
 import { auditLogs, savCases, savCaseEffectExecutions, savMessages } from "@/db/schema";
 
-export const SAV_RECOVERY_CUTOFF = "2026-12-04T07:19:17Z";
+export const SAV_RECOVERY_CUTOFF = "2026-12-04T07:19:17.968Z";
 export const SAV_RECOVERY_REASON = "mis de côté : avant la pause";
 
-// The previous binary committed the audit and the setting together. Its setting.updated_at
-// is the exact setAt. audit.created_at, however, defaults to the database transaction clock.
+// Pause history exposes milliseconds, while PostgreSQL can store microseconds.
 const pauseTransition = sql`${auditLogs.action} = 'sav_agent_pause_set'
   and ${auditLogs.entityType} = 'sav_agent_pause' and ${auditLogs.entityId} = 'intake'
   and ${auditLogs.technicalMetadata}->>'previousLevel' = 'running'
-  and ${auditLogs.technicalMetadata}->>'nextLevel' in ('actions_paused', 'fully_paused')
-  and (${auditLogs.createdAt} = ${SAV_RECOVERY_CUTOFF}::timestamptz
-    or exists (select 1 from sav.sync_state setting where setting.key = 'sav-agent-pause.v1:intake'
-      and setting.updated_at = ${SAV_RECOVERY_CUTOFF}::timestamptz and setting.xmin = "audit_logs".xmin)
-    or exists (select 1 from public.audit_logs change where change.action = 'sav_agent_pause_set'
-      and change.entity_type = 'sav_agent_pause' and change.entity_id = 'intake'
-      and change.technical_metadata->>'priorRecoveryPauseId' = ${auditLogs.id}::text))`;
-
-export async function recoveryPauseId(db: Pick<CaseTx, "select">) {
-  const [transition] = await db.select({ id: auditLogs.id }).from(auditLogs).where(pauseTransition).limit(1);
-  return transition?.id;
-}
+  and ${auditLogs.technicalMetadata}->>'nextLevel' = 'actions_paused'
+  and date_trunc('milliseconds', ${auditLogs.createdAt}) = ${SAV_RECOVERY_CUTOFF}::timestamptz`;
 
 export async function recoveryPauseRecorded(db: Pick<CaseTx, "select">) {
-  return Boolean(await recoveryPauseId(db));
+  const [transition] = await db.select({ id: auditLogs.id }).from(auditLogs).where(pauseTransition).limit(1);
+  return Boolean(transition);
 }
 
 export const recoveryResumeSql = sql`(select min(resume.created_at) from public.audit_logs resume

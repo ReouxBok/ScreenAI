@@ -167,7 +167,7 @@ describe("live", () => {
   beforeEach(() => { vi.stubEnv("SAV_APP_TICKETS_MODE", "live"); });
 
   it("December recovery never assigns an older app ticket, including on a second pass", async () => {
-    const cutoff = Date.parse("2026-12-04T07:19:17Z");
+    const cutoff = Date.parse("2026-12-04T07:19:17.968Z");
     const [pause] = await database.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
       actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date(cutoff) }).returning();
     try {

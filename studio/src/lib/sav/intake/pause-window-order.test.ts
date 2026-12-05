@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
+import { seedDecemberPause } from "../../../../test/sav-december-pause";
 import { createSavTestDb } from "../../../../test/sav-db";
 import { auditLogs, savMailboxes, savMessages, savSyncState, savThreads, savIntakeRuns } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown, staff: { id: "a", email: "admin@exemple.invalid", role: "admin", active: true } }));
@@ -73,41 +74,39 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
 describe("ordre du stock après une pause (SAV-211 D)", () => {
   it.each([
+    { offset: 0, previousLevel: "running", nextLevel: "fully_paused" },
     { offset: 1, previousLevel: "running", nextLevel: "actions_paused" },
     { offset: 0, previousLevel: "fully_paused", nextLevel: "actions_paused" },
     { offset: 0, previousLevel: "actions_paused", nextLevel: "running" },
   ])("la coupure exige la transition exacte ($offset, $previousLevel, $nextLevel)", async transition => {
-    const cutoff = Date.parse("2026-12-04T07:19:17Z");
+    const cutoff = Date.parse("2026-12-04T07:19:17.968Z");
     await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
       actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: transition.previousLevel, nextLevel: transition.nextLevel },
       createdAt: new Date(cutoff + transition.offset) });
     expect(await queuedAt(new Date(cutoff - HOUR))).toBeTruthy();
   });
 
-  it("December recovery uses the setAt of the same transaction when the two clocks differ, even after resume", async () => {
+  it("reconnaît la milliseconde affichée même si PostgreSQL conserve des microsecondes", async () => {
+    await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+      actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
+      createdAt: sql`'2026-12-04T07:19:17.968731Z'::timestamptz` });
+    expect(await queuedAt(new Date("2026-12-04T07:19:17.967Z"))).toBeNull();
+  });
+
+  it("Astra audit de production historique puis reprise : quatre anciens mails sont écartés", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const cutoff = Date.parse("2026-12-04T07:19:17Z");
-    vi.setSystemTime(cutoff);
-    // Previous binary: one transaction, application setAt and database transaction-start time.
-    await f.db.transaction(async tx => {
-      await tx.insert(savSyncState).values({ key: "sav-agent-pause.v1:intake", status: "active", updatedAt: new Date(cutoff),
-        cursor: encryptSavPayload({ revision: "sav-agent-pause.v1", agent: "intake", level: "actions_paused", setBy: "fixture@example.invalid",
-          setAt: new Date(cutoff).toISOString(), reason: "Synthetic December pause" }) });
-      await tx.insert(auditLogs).values({ actorEmail: "fixture@example.invalid", action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
-        technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date(cutoff - 3) });
-    });
-    const [pause] = await f.db.select().from(auditLogs);
-    expect(pause.createdAt.getTime()).not.toBe(cutoff);
-    expect(await queuedAt(new Date(cutoff - HOUR))).toBeNull();
-    vi.setSystemTime(cutoff + DAY);
-    await setSavAgentPause({ agent: "intake", level: "running", reason: "Synthetic resume" });
-    expect(await queuedAt(new Date(cutoff - HOUR))).toBeNull();
-    expect((await f.db.select().from(auditLogs)).map(row => row.technicalMetadata.priorRecoveryPauseId)).toContain(pause.id);
+    const cutoff = Date.parse("2026-12-04T07:19:17.968Z");
+    await seedDecemberPause(f.db);
+    await pauseAt(cutoff + 2 * DAY, "running");
+    const { november } = await weekend(cutoff);
+    expect(november).toEqual([null, null, null, null]);
+    expect(await queuedAt(new Date(cutoff - 1))).toBeNull();
+    expect(await queuedAt(new Date(cutoff))).toBeTruthy();
   });
 
   it("quatre mails avant la coupure restent de côté et les quatre de la pause passent par ordre d’arrivée", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const cutoff = Date.parse("2026-12-04T07:19:17Z");
+    const cutoff = Date.parse("2026-12-04T07:19:17.968Z");
     await pauseAt(cutoff, "actions_paused");
     const { november, during } = await weekend(cutoff);
     expect(november).toEqual([null, null, null, null]);
@@ -119,7 +118,7 @@ describe("ordre du stock après une pause (SAV-211 D)", () => {
 
   it.each(["file des mails", "choix console", "reprise attribution", "relance J+2", "entrée du modèle"])("parcours indépendant : %s", async entry => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const cutoff = Date.parse("2026-12-04T07:19:17Z"), old = new Date(cutoff - HOUR);
+    const cutoff = Date.parse("2026-12-04T07:19:17.968Z"), old = new Date(cutoff - HOUR);
     const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: randomUUID(), customerEmail: "demo@example.invalid" }).returning();
     const [message] = await f.db.insert(savMessages).values({ mailboxId, threadId: thread.id, gmailMessageId: randomUUID(), direction: "inbound",
       fromEmail: "demo@example.invalid", toEmails: ["support@example.invalid"], receivedAt: old, createdAt: old,
@@ -177,7 +176,7 @@ describe("ordre du stock après une pause (SAV-211 D)", () => {
 
   it("uses the timer creation even when the case and the question predate the pause", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const cutoff = Date.parse("2026-12-04T07:19:17Z"), old = new Date(cutoff - HOUR);
+    const cutoff = Date.parse("2026-12-04T07:19:17.968Z"), old = new Date(cutoff - HOUR);
     await pauseAt(cutoff, "actions_paused");
     const [dossier] = await f.db.insert(savCases).values({ ticketId: "5700001", threadIds: [], owner: "agent", admissionTarget: "agent",
       phase: "awaiting_customer", contractRevision: SAV_CASE_CONTRACT_REVISION, payloadCiphertext: encryptSavPayload(emptyCaseBody()), createdAt: old }).returning();

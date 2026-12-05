@@ -52,11 +52,11 @@ it("calculates median and nearest-rank p90", () => {
 it("lists only case identifiers born before the recovery cutoff, within the requested window", async () => {
   await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
     actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
-    createdAt: new Date("2026-12-04T07:19:17Z") });
+    createdAt: new Date("2026-12-04T07:19:17.968Z") });
   await f.db.insert(auditLogs).values({ action: "sav_ack_close_not_applied", actorEmail: "fixture@example.invalid", entityType: "sav_message", entityId: "synthetic",
     createdAt: new Date("2026-12-04T09:00:00Z"), technicalMetadata: { reason: "mis de côté : avant la pause" } });
-  const prior = await fixture({ createdAt: new Date("2026-12-04T07:19:16.999Z") });
-  await fixture({ createdAt: new Date("2026-12-04T07:19:17Z") });
+  const prior = await fixture({ createdAt: new Date("2026-12-04T07:19:17.967Z") });
+  await fixture({ createdAt: new Date("2026-12-04T07:19:17.968Z") });
   const result = await run({ from: "2026-12-04T00:00:00Z", until: "2026-12-05T00:00:00Z" });
   expect(result.beforeRecoveryCutoff).toEqual({ count: 1, ids: [prior.caseId] });
   expect(result.parkedOperations).toEqual({ count: 1, byFamily: { sav_ack_close_not_applied: 1 } });
