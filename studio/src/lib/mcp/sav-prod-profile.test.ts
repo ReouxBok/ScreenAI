@@ -12,7 +12,7 @@ describe("production settings profile", () => {
   it("keeps out of the catalogue section only settings get_sav_flags does not report (once reported, move them to flags)", () => {
     const catalogue = new Set<string>(readSavFlags({}, "production").map(flag => flag.name));
     const outside = Object.keys(SAV_PROD_PROFILE.outOfCatalogue).filter(name => !name.startsWith("_"));
-    expect(outside.length).toBeGreaterThan(0);
+    // 05/12 : tous les réglages lus par le code sont désormais dans get_sav_flags ; la section peut être vide.
     for (const name of outside) expect(catalogue.has(name)).toBe(false);
   });
 
