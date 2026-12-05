@@ -94,6 +94,15 @@ describe("HubSpot handoff note: a short narrative (exact texts)", () => {
     }
   });
 
+  it("describes a refused credential request without copying the rejected text or its identifiers", () => {
+    const { facts } = note("decision_refused", body());
+    const text = handoffNoteText({ ...facts, summary: facts.summary!, missingInformation: [
+      "La décision demande un code, un mot de passe ou un jeton : c'est interdit. (syn-internal-123)",
+    ] });
+    expect(text).toContain("la réponse demande une information confidentielle");
+    expect(text).not.toMatch(/syn-internal|syn-model|Vérifier le compte/);
+  });
+
   it("one note per handoff: same interaction id and same text on every call (same business keys, same marker); none without a synthesis", () => {
     const { facts } = note("repeated_failure", withTrials("failed"));
     const first = handoffNoteOf(facts, AT(9)), again = handoffNoteOf(facts, AT(9));

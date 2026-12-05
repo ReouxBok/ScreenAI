@@ -1,4 +1,4 @@
-import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
+import { storeFinalReplyRefusal } from "./case-final-refusal-store";
 import { finalizeSmartTransfer } from "./case-smart-transfer-store";
 import { lockCaseForWrite } from "./case-store";
 import { savSharedSpendAvailable } from "../shared-spend";

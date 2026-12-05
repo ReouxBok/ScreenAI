@@ -93,7 +93,8 @@ export function readCaseReplyDisclosure(text: string): CaseReplyDisclosure | nul
     const footer = `\n\n${savReplyFooter(language, mode)}`;
     if (!text.endsWith(footer)) continue;
     const body = text.slice(0, -footer.length);
-    if (!body.trim() || cleanSavModelDraft(body) !== body.trim()) return null;
+    // Human approval uses the canonical editor format. Smart automated replies keep the exact reviewed body.
+    if (!body.trim() || cleanSavModelDraft(body) !== (mode === "manual_reviewed" ? body : body.trim())) return null;
     return { mode, language };
   }
   return null;

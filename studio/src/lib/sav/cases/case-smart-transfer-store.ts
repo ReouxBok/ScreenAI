@@ -1,8 +1,9 @@
+import { refusalNoteReasons } from "./case-refusal-note";
 import { replyTextHash } from "./smart/smart-reply-form";
 import "server-only";
 import { and, eq, ne } from "drizzle-orm";
 import { savIntakeEffects } from "@/db/schema";
-import { archiveFinalRefusal, type RecordedReply } from "./smart/smart-refusal-store";
+import { archiveFinalRefusal, type RecordedReply } from "./case-final-refusal-store";
 import { requireDb } from "@/db";
 import { judgeCurrentTicketOwner, readCaseTicketId, type CaseTicketOwnerPort } from "./case-ticket-owner";
 import { lockCaseForWrite, listCaseEvents, readCase, recordSmartTeamTask, transitionCaseOwner, updateCaseRecord, type CaseTx } from "./case-store";
@@ -77,7 +78,7 @@ export async function finalizeSmartTransfer(tx: CaseTx, proposal: RecordedReply,
   const sourceRef = events.find(row => caseReplyTriggerOf([row], `in:${row.id}`) === proposal.triggerEventId)?.sourceRef
     ?? { type: "hubspot_object" as const, id: snapshot.ticketId };
   const note = sent && transfer ? [transfer.note, ...transfer.parts.map(part => part.need)].join("\n").slice(0, 2400)
-    : refusal ? `La réponse de l'Agent SAV n'a pas été envoyée (${refusal}). Reprendre la demande du client.` : "La réponse de l'Agent SAV n'a pas été envoyée. Reprendre le message et prévenir le client par e-mail.";
+    : refusal ? `La réponse de l'Agent SAV n'a pas été envoyée (${refusalNoteReasons([refusal])[0] ?? "la réponse préparée doit être vérifiée"}). Reprendre la demande du client.` : "La réponse de l'Agent SAV n'a pas été envoyée. Reprendre le message et prévenir le client par e-mail.";
   const humanIntervened = events.some(event => event.caseVersion > decisionVersion &&
     (event.kind === "human_command" || event.direction === "human_outbound" ||
       event.kind === "owner_changed" && (event.detail?.transition === "human_takeover" || event.detail?.transition === "hand_back" || (event.detail?.actor as { type?: string } | undefined)?.type === "human")));

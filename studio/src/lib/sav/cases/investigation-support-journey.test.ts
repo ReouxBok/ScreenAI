@@ -234,9 +234,10 @@ describe("what the model does not get: absent, stale or unreachable knowledge, s
     const EXPIRED = card("k-expired", "k-expired-v1", { validUntil: "2026-01-01" });
     kb.cards = [{ match: /connexion/i, card: LOGIN }, { match: /connexion/i, card: EXPIRED }];
     const { c } = await accessCase("gm-sj-stale");
-    // Run 1: a proposal missing the access link, then a technical failure: the proposal is stored, not recorded.
-    const first = await investigate(c.caseId, [answerWith(refOf(LOGIN), { link: "" })]);
-    expect(first.report).toMatchObject({ status: "technical_wait", modelCalls: 2 });
+    // A preflight failure pauses the rewrite before the provider is called. The stored proposal must be checked again on resume.
+    const first = await investigate(c.caseId, [answerWith(refOf(LOGIN), { link: "" }), () => ({ status: "input_rejected",
+      diagnostic: { stage: "preflight", code: "input_too_large", networkAttempted: false } })]);
+    expect(first.report).toMatchObject({ status: "technical_wait", modelCalls: 1 });
     expect(first.calls[0]!.knowledge.map(row => row.id)).toEqual(["k-login"]);
     // The card is republished in a new version before the next run.
     const LOGIN2 = card("k-login", "k-login-v2");
@@ -244,7 +245,7 @@ describe("what the model does not get: absent, stale or unreachable knowledge, s
     kb.revision = "kb-r2";
     const second = await investigate(c.caseId, [answerWith(refOf(LOGIN2))]);
     expect(second.calls[0]!.feedback.map(row => row.code).sort()).toEqual(["access_link_missing", "knowledge_revision_mismatch", "knowledge_revision_mismatch"]);
-    expect(second.report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 3 });
+    expect(second.report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 2 });
     expect([...first.calls, ...second.calls].flatMap(call => call.knowledge.map(row => row.id))).not.toContain("k-expired");
     expect((await latestRecord(c.caseId, await lastInputKey(c.caseId)))!.decision).toMatchObject({ knowledgeRevision: "kb-r2", knowledge: [refOf(LOGIN2)] });
   });

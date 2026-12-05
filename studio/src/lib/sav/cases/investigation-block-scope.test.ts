@@ -160,13 +160,13 @@ describe("(e, runner) a block's case is checked against ITS scope; a block with 
     expect(kb.searches).toBe(0);
   });
 
-  it("the block's scope never lets its case cite Access's source, nor the model move it to `access`", async () => {
+  it.each(["access_source_out_of_scope", "pilot_family_out_of_scope"] as const)("the block refuses %s before accepting a corrected proposal", async code => {
     const c = await relayedCase("gm-blk-widget-cross", [{ family: "usage", blockId: "syn-widget", about: "Configurer le widget synthétique et la connexion." }]);
-    const { report, calls } = await investigate(c, [answerWith(refOf(LOGIN), "usage"), answerWith(refOf(WIDGET), "access"), answerWith(refOf(WIDGET), "usage")], BOTH_ENV);
+    const { report, calls } = await investigate(c, [code === "access_source_out_of_scope" ? answerWith(refOf(LOGIN), "usage") : answerWith(refOf(WIDGET), "access"), answerWith(refOf(WIDGET), "usage")], BOTH_ENV);
     const feedback = (index: number) => calls[index]!.feedback.map(row => [row.code, row.path, row.detail]);
-    expect(feedback(1)).toContainEqual(["access_source_out_of_scope", "nextAction.steps.0.knowledge", LOGIN.id]);
-    expect(feedback(2)).toContainEqual(["pilot_family_out_of_scope", "understanding.requests.0.family", "access"]);
-    expect(report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 3 });
+    expect(feedback(1)).toContainEqual(code === "access_source_out_of_scope"
+      ? [code, "nextAction.steps.0.knowledge", LOGIN.id] : [code, "understanding.requests.0.family", "access"]);
+    expect(report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 2 });
   });
 });
 

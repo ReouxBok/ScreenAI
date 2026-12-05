@@ -255,7 +255,8 @@ describe("incident 26/11 du fournisseur au validateur, relance avant transfert a
     const out = await smartCaseDecisionProvider({ model: brain.model, env: () => ({ SAV_V2_ENTRY_SMART: "on", SAV_V2_SMART_NO_REPEAT: "on" }), now: () => new Date("2026-11-26T10:55:00Z"),
       maxInputBytes: () => 200_000, sentReplies: async () => [{ at: "2026-11-26T10:49:00Z", text: TURN1 }] })(request());
     if (out.result.status !== "ok") throw new Error(out.result.status);
-    expect(out.result.output).toMatchObject({ nextAction: { kind: "handoff", reason: "diagnosis_out_of_tools" } });
+    expect(out.result.output).toMatchObject({ nextAction: { kind: "handoff", reason: "repeated_failure" } });
+    expect(out.result.output).not.toHaveProperty("reply");
     const { context, validation } = validate(out.result.output);
     expect(context.smartNoRepeat).toBe(true);
     expect(validation).toMatchObject({ outcome: "accepted", decision: { nextAction: { kind: "handoff" } } });

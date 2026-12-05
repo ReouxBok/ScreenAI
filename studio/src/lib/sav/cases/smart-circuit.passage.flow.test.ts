@@ -2193,7 +2193,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.transport).toEqual([]);
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
     expect(result.snapshot?.owner).toBe("human");
-    expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("correction illisible (empty response)");
+    expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("correction illisible car la nouvelle réponse était vide");
   });
 
   it.each(["completeness", "announcedTransfers"] as const)("transmet le dernier jugement absent : %s", async field => {
@@ -2211,7 +2211,8 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.transport).toEqual([]);
     const received = await teamReceives(result.mail.caseId);
     expect(received.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });
-    expect(received.noteTexts.join(" ")).toContain(`jugement absent : ${field}`);
+    expect(received.noteTexts.join(" ")).toContain(field === "completeness" ? "La vérification manque pour déterminer si la réponse est complète"
+      : "La vérification manque pour déterminer si les transferts annoncés correspondent aux demandes transmises");
     expect(received.noteTexts.join(" ")).not.toContain("promise");
   });
 
@@ -2221,7 +2222,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(result.calls).toEqual(["understand"]);
     const received = await teamReceives(result.mail.caseId);
     expect(received.snapshot).toMatchObject({ owner: "human", phase: "handoff_pending" });
-    expect(received.noteTexts.join(" ")).toContain("jugement absent : transferThanks");
+    expect(received.noteTexts.join(" ")).toContain("La vérification manque pour déterminer si le client remercie pour un transfert");
   });
 
   it("réécrit une seule fois une liste vide déclarée complète et envoie les étapes corrigées", async () => {
@@ -2267,7 +2268,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(counts.brain.filter(kind => kind === "decide" || kind === "correct")).toEqual(["decide", "decide"]);
     const received = await teamReceives(mail.caseId);
     expect(received.snapshot.owner).toBe("human");
-    expect(received.noteTexts.join(" ")).toContain("decide:deadline");
+    expect(received.noteTexts.join(" ")).toContain("le délai de rédaction de la nouvelle réponse a été dépassé");
     expect(received.outbound).toEqual([]);
   });
 
@@ -2279,8 +2280,13 @@ describe("SAV-212 matrice des effets", () => {
     const result = await turn(1, SHEET_TEXT, { ...SCRIPT, decide: { output: diagnostic() }, verify: invalid,
       correct: { output: diagnostic() }, reverify: invalid });
     const note = (await teamReceives(result.mail.caseId)).noteTexts.join(" ");
-    expect(note).toContain(`jugement invalide : ${field}`);
-    expect(note).not.toContain("jugement absent");
+    const expected = {
+      completeness: "la réponse est complète", announcedTransfers: "les transferts annoncés correspondent aux demandes transmises",
+      verdict: "la réponse peut être envoyée", problems: "les problèmes de la réponse ont été identifiés",
+      asksForProvidedInformation: "la réponse tient compte des informations déjà fournies",
+    };
+    expect(note).toContain(`La vérification est illisible pour déterminer si ${expected[field]}`);
+    expect(note).not.toContain("La vérification manque");
     expect(result.transport).toEqual([]);
   });
 
@@ -2370,7 +2376,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(received.snapshot.owner).toBe("human");
     if (owner === "v2") {
       expect(received.patches).toEqual([{ hs_pipeline_stage: "1", hubspot_owner_id: "" }]);
-      expect(received.noteTexts).toEqual([expect.stringContaining("ai_notice_missing")]);
+      expect(received.noteTexts).toEqual([expect.stringContaining("la mention sur l’aide de l’IA manque ou est incorrecte")]);
     } else {
       expect(received.patches).toEqual([]);
       expect(received.properties).toMatchObject({ hs_pipeline_stage: "2", hubspot_owner_id: "55555" });
@@ -2439,7 +2445,9 @@ describe("SAV-212 matrice des effets", () => {
       correct: { output: diagnostic() }, verify: { output: review }, reverify: { output: review } }, { attachment: true });
     expect(result.transport).toEqual([]);
     expect(result.calls.filter(call => call === "decide" || call === "correct")).toHaveLength(2);
-    expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain(`jugement absent : ${field}`);
+    expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain(field === "providedInformation"
+      ? "La vérification manque pour déterminer si les informations déjà fournies ont été identifiées"
+      : "La vérification manque pour déterminer si la réponse tient compte des informations déjà fournies");
   });
 
   cells("humanRequested", [0, 1], async situation => {
@@ -2761,7 +2769,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(after).toMatchObject({ state: "refused", reason: reason === "no_need" ? "SAV_CASE_EFFECT_CANCELLED_LEGACY_REPLY" : "SAV_CASE_EFFECT_CANCELLED_JUGEMENT_ABSENT_COMPLETENESS" });
     if (reason === "no_need") expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("Relance J+2 préparée par l’ancienne version");
     else {
-      expect(await readCase(result.mail.caseId)).toMatchObject({ phase: "handoff_pending", body: { handoff: { smartTransfer: { note: expect.stringContaining("jugement absent : completeness") } } } });
+      expect(await readCase(result.mail.caseId)).toMatchObject({ phase: "handoff_pending", body: { handoff: { smartTransfer: { note: expect.stringContaining("La vérification manque pour déterminer si la réponse est complète") } } } });
       expect((await readSmartRefusals(result.mail.caseId)).drafts).toEqual(expect.arrayContaining([
         expect.objectContaining({ body: "1. 2. 3.", problems: [{ code: "jugement absent : completeness", sentence: "1. 2. 3." }] }),
         expect.objectContaining({ body: "Avez-vous pu lire notre réponse ?", problems: [{ code: "origine_jugement absent : completeness", sentence: "1. 2. 3." }] })]));

@@ -9,7 +9,6 @@ import {
   runCaseInvestigation, SAV_CASE_INVESTIGATION_MAX_CALLS,
   type CaseInvestigationModelRequest, type CaseInvestigationModelResult, type CaseInvestigationPorts, type CaseInvestigationProgress, type CaseInvestigationRecord,
 } from "./investigation-runner";
-import { listCaseInvestigationWaits } from "./investigation-waits";
 
 /*
  * Access-request journey, local and off: mail -> admitted case -> knowledge -> targeted question -> answer ->
@@ -136,7 +135,7 @@ function humanSendsDraft(store: FakeCaseStore, id: string, trial?: { id: string;
 afterEach(() => vi.unstubAllGlobals());
 
 describe("V2 access-request journey (local, off, simulated transport)", () => {
-  it("goes from the first mail to a soft closure, never repeating a failed step or known information, with no network", async () => {
+  it.each(["repeated_failed_procedure", "question_already_answered"] as const)("goes from the first mail to a soft closure after correcting %s, with no network", async code => {
     const network = vi.fn(); vi.stubGlobal("fetch", network);
     const store = new FakeCaseStore();
     store.append("inbound_confirmed", "customer_inbound", { type: "email", id: "m1" }, "Bonjour, je n'arrive plus à me connecter à mon espace.");
@@ -148,8 +147,7 @@ describe("V2 access-request journey (local, off, simulated transport)", () => {
     expect(first.calls[0]).toMatchObject({ inputKey: "in:e1", subjectKey: "sav-case:case-1:in:e1", knowledge: [expect.objectContaining({ id: "k-reset" }), expect.objectContaining({ id: "k-browser" })] });
     humanSendsDraft(store, "a1", { id: "t1", knowledge: RESET });
 
-    // 2. The customer tried it, it failed, and gave the login error. The model first proposes the same step again,
-    //    then asks for the error already given: both refused with their codes, the third proposal is accepted.
+    // 2. One refused proposal, then a valid correction on the same input.
     const failed = store.append("inbound_confirmed", "customer_inbound", { type: "email", id: "m2" }, "J'ai réinitialisé, ça ne marche toujours pas : « session expirée ».");
     store.body.trials[0] = { ...store.body.trials[0], outcome: "failed", resultAt: failed.occurredAt };
     store.body.facts.push({ id: "f1", text: "Message affiché : session expirée.", source: { type: "email", id: "m2" }, at: failed.occurredAt, key: "login_error", kind: "customer_statement" });
@@ -157,11 +155,11 @@ describe("V2 access-request journey (local, off, simulated transport)", () => {
     // no human validation. (A message no rule qualifies goes to the team instead: runner and store tests.)
     store.rules = "admit";
     const v = store.version + 1;
-    const second = await investigate(store, [ok(answer(v, RESET)), ok(ask(v, "login_error")), ok(answer(v, BROWSER))]);
-    expect(second.report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 3 });
-    expect(second.calls.map(call => call.feedback.map(row => row.code))).toEqual([[], ["repeated_failed_procedure"], ["question_already_answered"]]);
+    const second = await investigate(store, [ok(code === "repeated_failed_procedure" ? answer(v, RESET) : ask(v, "login_error")), ok(answer(v, BROWSER))]);
+    expect(second.report).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 2 });
+    expect(second.calls.map(call => call.feedback.map(row => row.code))).toEqual([[], [code]]);
     expect(second.calls.every(call => call.subjectKey === `sav-case:case-1:in:${failed.id}`)).toBe(true);
-    expect(second.records[0].attempts.map(row => row.result === "validated" && row.codes)).toEqual([["repeated_failed_procedure"], ["question_already_answered"], []]);
+    expect(second.records[0].attempts.map(row => row.result === "validated" && row.codes)).toEqual([[code], []]);
     humanSendsDraft(store, "a2", { id: "t2", knowledge: BROWSER });
 
     // 3. "Merci, ça remarche": the quote is checked in the mail, then a second reading tells resolved from a transfer thanks.
@@ -230,8 +228,10 @@ describe("V2 access-request journey (local, off, simulated transport)", () => {
     const refused = await investigate(store, [ok(askingPassword(v)), ok(askingPassword(v)), ok(ask(v, "login_error"))]);
     expect(refused.report).toMatchObject({ status: "recorded", outcome: "needs_review", modelCalls: 2, refusal: { kind: "forbidden_action" } });
     const stored = readCaseInvestigationProgress(store.journal, "in:e1");
-    expect(stored.state === "found" && listCaseInvestigationWaits([{ caseId: "case-1", inputKey: "in:e1", progress: stored.record.progress }], store.now))
-      .toEqual([expect.objectContaining({ reason: "decision_refused", needsPerson: true })]);
+    expect(stored).toMatchObject({ state: "found", record: {
+      decision: { refusalHandoff: { reason: "decision_refused", refusals: 2, codes: expect.arrayContaining(["credential_requested"]) } },
+      progress: { waiting: null },
+    } });
     // The team takes it, then gives it back: a new budget of 3 calls; the first one is uncertain and is never re-sent.
     store.owner = "human"; store.append("outbound_observed", "human_outbound", { type: "email", id: "h1" });
     expect((await investigate(store, [])).report).toMatchObject({ status: "skipped", reason: "not_agent_owned" });

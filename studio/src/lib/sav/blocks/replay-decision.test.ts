@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SavRetrievalBackend, SavRetrievalCandidate } from "../request-retrieval";
-import { SAV_CASE_ACCESS_URL, SAV_CASE_TEAM_PART_MENTION } from "../cases/decision-contract";
+import { SAV_CASE_ACCESS_URL } from "../cases/decision-contract";
 import { SAV_REPLY_NOTICE } from "../reply-format";
 import type { SavBlockDraft } from "./block-attribution";
 import type { SavReplayItem } from "./block-replay";
@@ -187,7 +187,7 @@ describe("phase 1b replay: budget", () => {
 });
 
 describe("phase 1b replay: multi-request, refusals, determinism", () => {
-  it("a multi-request mail gets ONE combined reply: every covered request answered, the team's part named by the server's fixed sentence", async () => {
+  it("a multi-request mail gets ONE combined reply: every covered request answered, the model names the team's part once", async () => {
     const { report } = await run([{ kind: "phrase", id: "multi", text: `${login} Et comment exporter mes données ?`, requests: [
       { text: "Je n'arrive pas à me connecter à mon compte" }, { text: "Le lien de connexion reçu ne s'ouvre pas" }, { text: "Comment exporter mes données ?", family: "other", team: true }] }]);
     const decision = report.items[0]!.decision;
@@ -195,8 +195,9 @@ describe("phase 1b replay: multi-request, refusals, determinism", () => {
     const detail = decision.detail!;
     expect(detail).toMatchObject({ outcome: "accepted", action: "answer", modelCalls: 1 });
     expect(detail.requests.map(row => [row.id, row.status, row.action])).toEqual([["r1", "open", "answer"], ["r2", "open", "answer"], ["r3", "handed_off", "team_part"]]);
-    expect(detail.reply!.draft.trimEnd().endsWith(SAV_CASE_TEAM_PART_MENTION)).toBe(true);
-    expect(detail.reply!.text.split(SAV_CASE_TEAM_PART_MENTION)).toHaveLength(2);
+    const mention = "Notre équipe reprendra les autres points de votre message.";
+    expect(detail.reply!.draft.endsWith(mention)).toBe(true);
+    expect(detail.reply!.text.split(mention)).toHaveLength(2);
   });
 
   it("surfaces the validator's refusals with their reasons; refused twice, the mail goes to the team", async () => {

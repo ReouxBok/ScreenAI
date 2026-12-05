@@ -1,3 +1,4 @@
+import { refusalNoteReasons } from "./case-refusal-note";
 // V2 human handoff notice (local, OFF): the PURE part. When V2 has taken a case, investigated it and its accepted decision is to hand the case to the team,
 // the team gets ONE Slack notice per handoff, in one template for every kind of ticket. Nothing here reads, sends or writes: it decides WHETHER a stored case
 // holds such a final decision (the only trigger), WHAT the notice says (from the stored decision and the CRM facts a caller verified, never from a mail),
@@ -656,8 +657,9 @@ export function handoffNoteText(facts: Pick<HandoffNoticeFacts, "reason" | "need
   const files = summary.received ? summary.received.files.length + summary.received.omitted : summary.transmitted.attachments;
   if (files) lines.push(`Il a joint ${files === 1 ? "un fichier" : `${files} fichiers`} à ses messages.`);
   // Review Astra: « le problème persiste » already says the solutions did not suffice; the reason is not repeated.
-  if (reason === "decision_refused" && facts.expectedIntervention) {
-    lines.push(endSentence(sanitizeNoticeText([facts.expectedIntervention, ...(facts.missingInformation ?? [])].join(" "), 500)));
+  if (reason === "decision_refused") {
+    const reasons = refusalNoteReasons([facts.expectedIntervention ?? "", ...(facts.missingInformation ?? [])]);
+    lines.push(reasons.length ? endSentence(reasons.join(" ; ")) : NOTE_REASON_SENTENCES.decision_refused);
   } else if (!(reason === "repeated_failure" && last?.outcome === "failed")) lines.push(NOTE_REASON_SENTENCES[reason]);
   if (reason === "smart_sensitive_task") lines.push("Cette tâche concerne uniquement la demande sensible indiquée.");
   else if (reason !== "smart_customer_notice") lines.push(reason === "outside_active_blocks" ? "Je passe cette partie de la demande à l'équipe." : "Je passe le dossier à l'équipe.");
