@@ -4,7 +4,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { desc, eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { createSavTestDb } from "../../../../test/sav-db";
 import { auditLogs, savMailboxes, savMessages, savSyncState, savThreads, savIntakeRuns } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown, staff: { id: "a", email: "admin@exemple.invalid", role: "admin", active: true } }));
@@ -13,6 +13,11 @@ vi.mock("./execution-policy", async importOriginal => ({ ...await importOriginal
 import { encryptSavPayload } from "../crypto";
 import { intakeRuntimeHash, savIntakeRuntimeConfig, type IntakeRuntimeConfig } from "./runtime-contract";
 import { catchupSavIntake, enqueueSavIntakeMessage, pendingSavIntakeRuns } from "./runtime-store";
+import { consumeIntakeHumanEvent } from "./human-worker";
+import { fireCaseTimer, claimCaseForDecision } from "../cases/case-store";
+import { emptyCaseBody, SAV_CASE_CONTRACT_REVISION } from "../cases/case-types";
+import { recordCaseAfterConfirmedIntake } from "../cases/intake-boundary";
+import { savCases, savCaseTimers, savIntakeHumanEvents, savIntakeEffects, savIntakeModelCalls } from "@/db/schema";
 import { setSavAgentPause } from "./agent-pause-admin";
 import { readSavAgentPauseWindow } from "./agent-pause";
 
@@ -48,23 +53,128 @@ const order = async (now = new Date()) => (await pendingSavIntakeRuns(config, no
 /** The pause administration with a controlled clock: the audit rows take that time too. */
 async function pauseAt(at: number, level: "fully_paused" | "actions_paused" | "running") {
   vi.setSystemTime(at);
-  await setSavAgentPause({ agent: "intake", level, reason: "Pause fictive du week-end" });
-  // The database stamps the audit row with the real clock, later than every simulated instant: the newest row is this one.
-  const [last] = await f.db.select({ id: auditLogs.id }).from(auditLogs).where(eq(auditLogs.action, "sav_agent_pause_set")).orderBy(desc(auditLogs.createdAt)).limit(1);
+  const reason = `Pause fictive ${at}`;
+  await setSavAgentPause({ agent: "intake", level, reason });
+  // The SQL clock is independent of the simulated application clock.
+  const [last] = await f.db.select({ id: auditLogs.id }).from(auditLogs).where(sql`${auditLogs.technicalMetadata}->>'reason' = ${reason}`);
   await f.db.update(auditLogs).set({ createdAt: new Date(at) }).where(eq(auditLogs.id, last!.id));
 }
 
 beforeAll(async () => { f = await createSavTestDb(); state.db = f.db; }, 30_000);
 afterAll(async () => { await f?.client.close(); });
 beforeEach(async () => {
+
   vi.stubEnv("SAV_ENCRYPTION_KEY_V1", KEY);
-  await f.client.exec("TRUNCATE sav.intake_model_calls, sav.mailboxes CASCADE; TRUNCATE public.audit_logs; DELETE FROM sav.sync_state WHERE key LIKE 'sav-agent-pause%'");
+  await f.client.exec("TRUNCATE sav.cases, sav.intake_model_calls, sav.mailboxes CASCADE; TRUNCATE public.audit_logs; DELETE FROM sav.sync_state WHERE key LIKE 'sav-agent-pause%' OR key LIKE 'sav-recovery-%' OR key LIKE 'sav-v2-owner-handover:%'");
   mailboxId = (await f.db.insert(savMailboxes).values({ email: "support@exemple.invalid" }).returning())[0].id;
   config = runtime();
 });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
 describe("ordre du stock après une pause (SAV-211 D)", () => {
+  it.each([
+    { offset: 1, previousLevel: "running", nextLevel: "actions_paused" },
+    { offset: 0, previousLevel: "fully_paused", nextLevel: "actions_paused" },
+    { offset: 0, previousLevel: "actions_paused", nextLevel: "running" },
+  ])("la coupure exige la transition exacte ($offset, $previousLevel, $nextLevel)", async transition => {
+    const cutoff = Date.parse("2026-12-04T07:19:17Z");
+    await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+      actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: transition.previousLevel, nextLevel: transition.nextLevel },
+      createdAt: new Date(cutoff + transition.offset) });
+    expect(await queuedAt(new Date(cutoff - HOUR))).toBeTruthy();
+  });
+
+  it("December recovery uses the setAt of the same transaction when the two clocks differ, even after resume", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const cutoff = Date.parse("2026-12-04T07:19:17Z");
+    vi.setSystemTime(cutoff);
+    // Previous binary: one transaction, application setAt and database transaction-start time.
+    await f.db.transaction(async tx => {
+      await tx.insert(savSyncState).values({ key: "sav-agent-pause.v1:intake", status: "active", updatedAt: new Date(cutoff),
+        cursor: encryptSavPayload({ revision: "sav-agent-pause.v1", agent: "intake", level: "actions_paused", setBy: "fixture@example.invalid",
+          setAt: new Date(cutoff).toISOString(), reason: "Synthetic December pause" }) });
+      await tx.insert(auditLogs).values({ actorEmail: "fixture@example.invalid", action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+        technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date(cutoff - 3) });
+    });
+    const [pause] = await f.db.select().from(auditLogs);
+    expect(pause.createdAt.getTime()).not.toBe(cutoff);
+    expect(await queuedAt(new Date(cutoff - HOUR))).toBeNull();
+    vi.setSystemTime(cutoff + DAY);
+    await setSavAgentPause({ agent: "intake", level: "running", reason: "Synthetic resume" });
+    expect(await queuedAt(new Date(cutoff - HOUR))).toBeNull();
+    expect((await f.db.select().from(auditLogs)).map(row => row.technicalMetadata.priorRecoveryPauseId)).toContain(pause.id);
+  });
+
+  it("quatre mails avant la coupure restent de côté et les quatre de la pause passent par ordre d’arrivée", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const cutoff = Date.parse("2026-12-04T07:19:17Z");
+    await pauseAt(cutoff, "actions_paused");
+    const { november, during } = await weekend(cutoff);
+    expect(november).toEqual([null, null, null, null]);
+    await pauseAt(cutoff + 5 * HOUR, "running");
+    expect(await order()).toEqual(during);
+    expect(new Set(during).size).toBe(4);
+    expect(during).not.toContain(null);
+  });
+
+  it.each(["file des mails", "choix console", "reprise attribution", "relance J+2", "entrée du modèle"])("parcours indépendant : %s", async entry => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const cutoff = Date.parse("2026-12-04T07:19:17Z"), old = new Date(cutoff - HOUR);
+    const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: randomUUID(), customerEmail: "demo@example.invalid" }).returning();
+    const [message] = await f.db.insert(savMessages).values({ mailboxId, threadId: thread.id, gmailMessageId: randomUUID(), direction: "inbound",
+      fromEmail: "demo@example.invalid", toEmails: ["support@example.invalid"], receivedAt: old, createdAt: old,
+      bodyCiphertext: encryptSavPayload({ text: "Test", headers: {}, attachments: [] }) }).returning();
+    const [parent] = await f.db.insert(savIntakeRuns).values({ threadId: thread.id, messageId: message.id, version: 1, configHash: config.configHash,
+      policyHash: config.policyHash, payloadCiphertext: encryptSavPayload({}), createdAt: old }).returning();
+    const [choice] = await f.db.insert(savIntakeHumanEvents).values({ commandKey: randomUUID(), threadId: thread.id, messageId: message.id,
+      parentRunId: parent.id, parentVersion: 1, baseConfigHash: config.configHash, sourceHash: "synthetic", kind: "classify",
+      payloadCiphertext: encryptSavPayload({}), createdAt: old }).returning();
+    const [dossier] = await f.db.insert(savCases).values({ ticketId: "5700001", threadIds: [thread.id], owner: "agent", admissionTarget: "agent", phase: "awaiting_customer",
+      contractRevision: SAV_CASE_CONTRACT_REVISION, payloadCiphertext: encryptSavPayload(emptyCaseBody()), createdAt: old }).returning();
+    const [timer] = await f.db.insert(savCaseTimers).values({ id: randomUUID(), key: randomUUID(), caseId: dossier.id, questionEffectId: randomUUID(),
+      scheduledAtCaseVersion: 1, createdAt: old, sentAt: old, dueAt: new Date(cutoff + 2 * DAY) }).returning();
+    const marker = `sav-v2-owner-handover:${dossier.ticketId}`;
+    await f.db.insert(savSyncState).values({ key: marker, cursor: "synthetic", status: "pending", startedAt: old, updatedAt: old, processedCount: 2 });
+    await pauseAt(cutoff, "actions_paused");
+    await pauseAt(cutoff + DAY, "running");
+    expect((await f.db.select().from(savCaseTimers).where(eq(savCaseTimers.id, timer.id)))[0].state).toBe("scheduled");
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider call"));
+    try {
+      if (entry === "file des mails") {
+        expect(await enqueueSavIntakeMessage(message.id, config)).toBeNull();
+        expect((await f.db.select().from(savMessages).where(eq(savMessages.id, message.id)))[0].analysisStatus).toBe("before_recovery_cutoff");
+      } else if (entry === "choix console") {
+        const reader = vi.fn(() => { throw Error("Unexpected CRM read"); });
+        await consumeIntakeHumanEvent(choice.id, config, { findContactsByEmail: reader, directAssociations: reader, getContact: reader, ticketsForContact: reader, ticketHistory: reader });
+        expect(reader).not.toHaveBeenCalled();
+        expect((await f.db.select().from(savIntakeHumanEvents).where(eq(savIntakeHumanEvents.id, choice.id)))[0]).toMatchObject({ state: "before_recovery_cutoff", readAttempts: 0 });
+      } else if (entry === "reprise attribution") {
+        const { runSavOwnerHandover } = await import("../cases/owner-handover");
+        await runSavOwnerHandover({ ticketId: dossier.ticketId, ownerTransitionKey: "synthetic", observedAt: old.toISOString() },
+          { deadlineMs: Date.now() + 60_000, env: { VERCEL_ENV: "production", SAV_V2_OWNER_HANDOVER: "on", SAV_CASE_RECORDING: "on", SAV_V2_ENTRY: "on" } });
+        expect((await f.db.select().from(savSyncState).where(eq(savSyncState.key, marker)))[0]).toMatchObject({ status: "ignored", lastError: "mis de côté : avant la pause" });
+      } else if (entry === "entrée du modèle") {
+        const upstream = vi.fn(async () => null);
+        for (const setting of ["off", "on"]) {
+          vi.stubEnv("SAV_V2_UNIFIED_ENTRY", setting);
+          expect(await recordCaseAfterConfirmedIntake(message.id, { env: { SAV_CASE_RECORDING: "on" }, readProgress: upstream }))
+            .toEqual({ skipped: "before_recovery_cutoff" });
+        }
+        expect(upstream).not.toHaveBeenCalled();
+        vi.stubEnv("SAV_CASE_RECORDING", "on");
+        expect(await claimCaseForDecision({ caseId: dossier.id, expectedVersion: 1, holder: "synthetic", currentPolicyRevision: null, ttlSeconds: 60 }))
+          .toMatchObject({ claimed: false, reason: "before_recovery_cutoff" });
+      } else {
+        vi.stubEnv("SAV_CASE_RECORDING", "on");
+        expect(await fireCaseTimer({ timerId: timer.id, now: new Date(cutoff + 3 * DAY) })).toMatchObject({ fired: false, reason: "before_recovery_cutoff" });
+        expect((await f.db.select().from(savCaseTimers).where(eq(savCaseTimers.id, timer.id)))[0].state).toBe("cancelled");
+      }
+      expect(fetch).not.toHaveBeenCalled();
+      expect(await f.db.select().from(savIntakeEffects)).toHaveLength(0);
+      expect(await f.db.select().from(savIntakeModelCalls)).toHaveLength(0);
+    } finally { fetch.mockRestore(); }
+  });
+
   it("without any pause: the plain 6 h window, the older mail goes after the stock slot (unchanged)", async () => {
     const t = Date.now() - 3 * DAY, { november, during } = await weekend(t);
     // Received 2 to 3 days ago: neither batch is recent; the stock is least recently examined first.

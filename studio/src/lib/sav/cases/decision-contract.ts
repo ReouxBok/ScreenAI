@@ -82,8 +82,10 @@ export const caseDecisionModelProposalSchema = z.object({
   }).strict(),
   nextAction: nextActionSchema,
   reply: z.object({
-    text: text(6000), citations: z.array(caseDecisionKnowledgeRefSchema).max(10),
+    text: z.string().max(6000).refine(value => !!value.trim()), citations: z.array(caseDecisionKnowledgeRefSchema).max(10),
     impossibilityClaims: z.array(z.object({ requestId: id, statement: text(600), knowledge: caseDecisionKnowledgeRefSchema }).strict()).max(5),
+    finalReview: z.object({ completeness: z.enum(["complete", "incomplete"]), text: z.string().max(8000) }).strict().optional(),
+    transferVerdict: z.enum(["matches", "mismatch"]).optional(),
     accountAdvice: z.enum(["none", "existing_account_access", "new_subscription", "new_account"]),
   }).strict().optional(),
 }).strict();
@@ -91,6 +93,12 @@ const [askAction, answerAction, resolutionAction, handoffAction, observeAction] 
 const smartAutonomySchema = z.object({
   revision: z.literal("sav-smart-autonomy.v2"),
   noNeed: z.literal(true).optional(),
+  transferThanks: z.literal(true).optional(),
+  rewritten: z.literal(true).optional(), // Historical progress.
+  refusalsUsed: z.number().int().min(0).max(2).optional(),
+  completeness: z.literal("complete").optional(),
+  reviewedTextHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  silentHandoff: z.literal(true).optional(),
   source: z.enum(["client", "diagnostic", "academy"]).optional(),
   liveBindings: z.array(knowledgeRefSchema.extend({ requestIds: ids(6, 1) })).max(6).optional(),
   transfer: z.object({
@@ -164,6 +172,7 @@ export type CaseDecisionValidationContext = {
   questions: Array<{ id: string; factKeys: string[]; askedAt: string; answeredBy: CaseDecisionSourceRef | null; text?: string }>;
   /** 26/11: set only with `SAV_V2_SMART_NO_REPEAT=on` on a case admitted by the smart entry (absent: main's shape). A question followed by a customer mail is then
    * answered, and the server's re-ask before a hand-over never restates it (`ask-before-handoff.ts`). */
+  reviewBlockReply?: boolean;
   smartNoRepeat?: true;
   smartAutonomy?: true;
   trials: Array<{ id: string; requestId: string; knowledge: CaseDecisionKnowledgeRef; askedAt: string; outcome: CaseTrial["outcome"]; resultAt: string | null }>;
@@ -206,6 +215,8 @@ export const SAV_CASE_ACCESS_URL = "https://new.limova.ai";
 
 export const caseDecisionRejectionLabels = {
   context_invalid: "Contexte de validation incohérent : la décision ne peut pas être vérifiée.",
+  correction_unavailable: "La réécriture demandée est indisponible.",
+  transfer_verdict_missing: "Le modèle n’a pas vérifié la concordance entre les transferts annoncés et les transferts prévus.",
   proposal_schema_invalid: "La décision proposée ne respecte pas le format attendu.",
   too_many_questions: "Le mail proposé dépasse la limite de 5 questions : aucun envoi autorisé.",
   case_version_stale: "Le dossier a changé depuis la lecture : la décision porte sur une version périmée.",

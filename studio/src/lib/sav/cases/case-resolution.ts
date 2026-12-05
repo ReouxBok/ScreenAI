@@ -18,7 +18,6 @@ import { SAV_CASE_INVESTIGATION_RECORD_KIND, readCaseInvestigationProgress } fro
 import { listCaseEvents, lockCaseForWrite, readCase, updateCaseRecord } from "./case-store";
 import type { CaseBody, CaseEvent } from "./case-types";
 import { smartCloseEnabled } from "./case-terminal-reply";
-import { caseReplyTriggerOf } from "./investigation-intent";
 import { readCaseTicketStageConfig } from "./customer-return";
 
 /** Events after the decision that make it no longer the final word. */
@@ -85,10 +84,6 @@ export async function applyProvenResolution(input: ResolutionPorts & Readonly<{ 
   const smartClosure = decision.validation.decision.smartClosure;
   if (smartClosure) {
     if (!smartCloseEnabled(input.env())) return no("smart_close_off");
-    const trigger = caseReplyTriggerOf(events, inputKey);
-    if (smartClosure === "acknowledge" && (!trigger || !events.some(event => event.caseVersion > read.caseVersion &&
-      event.direction === "agent_outbound" && event.detail?.smartClosure === true && event.detail.triggerEventId === trigger)))
-      return no("closing_reply_unconfirmed");
   }
   // Already ended on this proof: only the ticket stage may still be missing.
   const ended = snapshot.phase === "resolved" && snapshot.body.cycle.endedBy === "resolved";

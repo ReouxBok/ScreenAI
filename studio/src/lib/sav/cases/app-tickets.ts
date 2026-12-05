@@ -1,4 +1,5 @@
 import "server-only";
+import { beforeSavRecoveryCutoff, SAV_RECOVERY_REASON } from "../recovery-cutoff";
 import { and, asc, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
@@ -246,6 +247,11 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
   let row = await readRow(key);
   if (row && !(PENDING as readonly string[]).includes(row.status)) return "seen";
   const previous = parse(detailSchema, row?.cursor) ?? { v: 1 as const, ...(createdAt === undefined ? {} : { createdAt }) };
+  const born = previous.createdAt ?? createdAt ?? row?.startedAt?.getTime();
+  if (mode === "live" && born !== undefined && await beforeSavRecoveryCutoff(new Date(born), requireDb())) {
+    await writeRow(key, row, "before_recovery_cutoff", previous, row?.processedCount ?? 0, context.clock(), SAV_RECOVERY_REASON);
+    return "before_recovery_cutoff";
+  }
   if (row?.status === "assigned" && previous.transition) return enterAssigned(context, key, row, previous);
 
   let ticket: AppTicketRead;

@@ -1,3 +1,4 @@
+import { beforeSavRecoveryCutoff, caseBeforeRecovery } from "../recovery-cutoff";
 import { currentCaseMail } from "./current-case-mail";
 import { enterCase, type IntakeProgress } from "./case-entry";
 import { smartAutonomyEnabled, smartQualifiedSensitivePart } from "./smart/smart-autonomy";
@@ -121,7 +122,8 @@ async function ownerReadProof(input: { ticketId: string; messageId: string; admi
   catch (error) { if (deps.ownerHandover) throw error; return "pending"; }
   // SAV-190: admitted (decided just above), no owner at all: Setup takes it with its right. A failure leaves the case waiting, as before.
   // Never on a person's assignment (`deps.ownerHandover`): there the reader turns « owner changed » (a person, maybe) into null, never an empty ticket.
-  if (reading === null && !input.manual && !deps.ownerHandover && deps.claimUnownedTicket) reading = await deps.claimUnownedTicket(ticketId, deps.readCreatedTicketOwner).catch(() => null);
+  if (reading === null && !input.manual && !deps.ownerHandover && deps.claimUnownedTicket
+    && !(current && await caseBeforeRecovery(requireDb(), current.caseId, { messageId: input.messageId }))) reading = await deps.claimUnownedTicket(ticketId, deps.readCreatedTicketOwner).catch(() => null);
   input.onReading?.(reading);
   return reading === ownerId ? { kind: "hubspot_owner_read", messageId: input.messageId, ticketId, ownerId, ...(input.manual ? { handover: "manual" as const } : {}) } : "pending";
 }
@@ -327,7 +329,7 @@ export async function readIntakeAcknowledgement(messageId: string): Promise<Inta
 }
 
 export type CaseRelayResult =
-  | { skipped: "recording_off" | "intake_not_confirmed" | "source_missing" | "no_case_for_thread" | "thread_case_ambiguous" | "before_case" | "customer_return_wait" | "customer_return_not_consumed"
+  | { skipped: "before_recovery_cutoff" | "recording_off" | "intake_not_confirmed" | "source_missing" | "no_case_for_thread" | "thread_case_ambiguous" | "before_case" | "customer_return_wait" | "customer_return_not_consumed"
       | "owner_handover_off" | "owner_handover_out_of_scope" | "owner_handover_not_attributed" | "owner_handover_ticket_mismatch" | "owner_handover_no_v1_execution" }
   | { caseId: string; version: number; created: boolean; appended: boolean; owner: string; relay: CaseRelayProof["kind"] | "v2_customer_return";
       admission: { target: string; reasons: string[] } | null; existingTicket?: SavV2ExistingTicketOwnerRule };
@@ -342,6 +344,8 @@ export type CaseRelayResult =
 export async function recordCaseAfterConfirmedIntake(messageId: string, deps: CaseBoundaryDeps = {}): Promise<CaseRelayResult> {
   if (!savCaseRecordingEnabled(deps.env)) return { skipped: "recording_off" };
   if (deps.ownerHandover && !savV2OwnerHandoverEnabled(deps.env)) return { skipped: "owner_handover_off" };
+  const [message] = await requireDb().select({ receivedAt: savMessages.receivedAt }).from(savMessages).where(eq(savMessages.id, messageId));
+  if (message && await beforeSavRecoveryCutoff(message.receivedAt, requireDb())) return { skipped: "before_recovery_cutoff" };
   const readProgress = deps.readProgress ?? (await import("../intake/executor")).readIntakeExecutionProgress;
   const progress = await readProgress(messageId);
   return enterCase({ kind: "relay", messageId, progress, ownerTicket: deps.ownerHandover?.ticketId, ports: {
@@ -384,6 +388,7 @@ export async function relayOwnerHandoverMail(messageId: string, qualification: C
   if (!savV2OwnerHandoverEnabled(deps.env)) return { skipped: "owner_handover_off" };
   const [message] = await requireDb().select().from(savMessages).where(eq(savMessages.id, messageId));
   if (!message || message.direction !== "inbound" || !message.gmailMessageId) return { skipped: "source_missing" };
+  if (await beforeSavRecoveryCutoff(message.receivedAt, requireDb())) return { skipped: "before_recovery_cutoff" };
   const request = ownerHandoverMailRequest(message.gmailMessageId);
   if (qualification.requests.some(row => row.requestId !== request.requestId)) throw Error("SAV_CASE_QUALIFICATION_REQUEST_UNKNOWN");
   // SAV-117 review P1B: a smart-entry reading is decided without the historical admission policy, which is not read for it (an unreadable one blocks nothing).

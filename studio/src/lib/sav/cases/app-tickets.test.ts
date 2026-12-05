@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { eq, like } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
-import { savSyncState } from "@/db/schema";
+import { auditLogs, savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { APP_TICKET_DEFAULT_SUBJECT, appTicketCategoryGated, appTicketReplySubject, savAppTicketsMode, savAppTicketsSourceTypes } from "./app-tickets-config";
 import {
@@ -165,6 +165,20 @@ describe("shadow", () => {
 
 describe("live", () => {
   beforeEach(() => { vi.stubEnv("SAV_APP_TICKETS_MODE", "live"); });
+
+  it("December recovery never assigns an older app ticket, including on a second pass", async () => {
+    const cutoff = Date.parse("2026-12-04T07:19:17Z");
+    const [pause] = await database.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+      actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date(cutoff) }).returning();
+    try {
+      const old = ticket({ categories: technical, createdAt: cutoff - 1 });
+      const crm = hubspot([old]);
+      for (let pass = 0; pass < 2; pass++) await reconcileSavAppTickets({ ...crm.deps, now: () => new Date(cutoff + 60_000) });
+      expect(crm.assign).not.toHaveBeenCalled();
+      expect(crm.enter).not.toHaveBeenCalled();
+      expect(await row("live", old.id)).toMatchObject({ status: "before_recovery_cutoff", lastError: "mis de côté : avant la pause" });
+    } finally { await database.db.delete(auditLogs).where(eq(auditLogs.id, pause.id)); }
+  });
 
   it("does nothing, not even a search, without the app's source types", async () => {
     vi.stubEnv("SAV_APP_TICKETS_SOURCE_TYPES", "");

@@ -123,7 +123,7 @@ export async function executeSavIntakeWake(runId: string, deps: SavIntakeWakeDep
       }
       if (executionId) {
         const pass = await executeIntakePass(executionId, options) as { state?: string; skipped?: string; reason?: string };
-        result = pass.skipped ? { state: "waiting", reason: pass.skipped } : { state: pass.state ?? "waiting", ...(pass.reason ? { reason: pass.reason } : {}) };
+        result = pass.skipped === "before_recovery_cutoff" ? { state: "refused", reason: pass.skipped } : pass.skipped ? { state: "waiting", reason: pass.skipped } : { state: pass.state ?? "waiting", ...(pass.reason ? { reason: pass.reason } : {}) };
         if (pass.state === "confirmed") await relayToCase(run.messageId, env(), deps.v2ImmediateDeadlineMs);
       }
     }

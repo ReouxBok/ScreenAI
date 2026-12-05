@@ -1,5 +1,6 @@
 import { unifiedCaseEntryOn } from "./smart-entry-switch";
 import { currentCaseMail } from "./current-case-mail";
+import type { SmartRefusal } from "./smart/smart-refusal-store";
 import { caseDecisionProposalSchema } from "./decision-contract";
 import type { CaseModelTransportDiagnostic } from "./investigation-transport-diagnostic";
 import { assessSavKnowledgeValidity, savRetrievalCardSizeFixOn, savRetrievalModelCard, type SavRetrievalCandidate } from "../request-retrieval";
@@ -9,8 +10,8 @@ import { caseAccessScopeStamp, caseStampBlockId, readCaseAccessScope, type CaseA
 import { caseAdmissionStatus } from "./admission-policy";
 import { caseOpenBlockId, caseOpenBlockIds, caseRequestBlockId } from "./case-blocks";
 import { caseSmartSupportOpen, SAV_SMART_SUPPORT_STAMP } from "./smart-support-scope";
-import type { CaseDecisionBlockScopes, CaseDecisionRejection, CaseDecisionValidation } from "./decision-contract";
-import { caseDecisionRefusalKinds, caseDecisionRefusalQualityOnly, classifyCaseDecisionRefusal, type CaseDecisionRefusal, type CaseDecisionRefusalKind } from "./decision-recovery";
+import type { CaseDecisionProposal, CaseDecisionBlockScopes, CaseDecisionRejection, CaseDecisionValidation } from "./decision-contract";
+import { caseDecisionRefusalKinds, classifyCaseDecisionRefusal, type CaseDecisionRefusal, type CaseDecisionRefusalKind } from "./decision-recovery";
 import { caseModelLoginHistory, validateCaseDecision } from "./decision-validator";
 import { caseClosureItems, caseClosurePlan, type CaseClosureCheck, type CaseClosureItem, type CaseClosurePlan } from "./investigation-closure";
 import { caseCallSignal, type CaseCallSignal, type CaseCallSignalConfig } from "./investigation-call-signal";
@@ -74,6 +75,8 @@ export type CaseInvestigationModelRequest = {
   /** Internal ledger receipt only; never serialized into the model payload. Also binds an empty incident read. */
   temporaryIncidentContext?: { fingerprint: string; applicable: boolean };
   /** Codes, paths and our own fixed labels of the previous rejections; never free text from the model. */
+  reviewBlockReply?: boolean;
+  refusalsUsed?: number;
   feedback: Array<Pick<CaseDecisionRejection, "code" | "label" | "path" | "detail"> & { kind: CaseDecisionRefusalKind }>;
   /** `resolution_check` only: the requests the decision closes, with the quoted customer words. */
   closure: CaseClosureItem[];
@@ -99,9 +102,9 @@ export type CaseInvestigationRevisions = { rules: string; playbookId: string; mo
 
 /** One line per model call, kept so that a refusal recovered by a correction stays measurable. */
 export type CaseInvestigationAttempt =
-  | { call: number; result: "validated"; outcome: CaseDecisionValidation["outcome"]; kinds: CaseDecisionRefusalKind[]; codes: string[] }
+  | { call: number; result: "validated"; outcome: CaseDecisionValidation["outcome"]; kinds: CaseDecisionRefusalKind[]; codes: string[]; refusalsUsed?: number }
   | { call: number; result: "checked"; plan: CaseClosurePlan }
-  | { call: number; result: "failed"; purpose: CaseInvestigationCallPurpose; uncertain: boolean; diagnostic?: CaseModelTransportDiagnostic };
+  | { call: number; result: "failed"; refusalsUsed?: number; purpose: CaseInvestigationCallPurpose; uncertain: boolean; diagnostic?: CaseModelTransportDiagnostic };
 
 /**
  * Why an investigation is not progressing. `usage_uncertain`: the last call may have run at the provider,
@@ -185,10 +188,10 @@ export const SAV_CASE_REFUSAL_HANDOFF_REASON = "decision_refused" as const;
  * Whether a recorded refusal hands the case to the team: refused at least twice for this input. A stale read (the case moved: re-read, not a
  * failure) never does; a technical one is never recorded. Read from the stored attempts, so a resumed run counts the refusals of earlier runs.
  */
-export function caseRefusalHandoff(refusal: CaseDecisionRefusal | null, attempts: readonly CaseInvestigationAttempt[]): CaseInvestigationRecord["refusalHandoff"] | undefined {
+export function caseRefusalHandoff(refusal: CaseDecisionRefusal | null, attempts: readonly CaseInvestigationAttempt[], exhausted = false): CaseInvestigationRecord["refusalHandoff"] | undefined {
   if (!refusal || refusal.kind === "stale" || refusal.kind === "technical") return undefined;
-  const refusals = attempts.filter(row => row.result === "validated" && row.outcome === "needs_review").length;
-  return refusals >= SAV_CASE_REFUSALS_BEFORE_HANDOFF ? { reason: SAV_CASE_REFUSAL_HANDOFF_REASON, refusals, codes: [...refusal.codes] } : undefined;
+  const refusals = attempts.findLast(row => row.result !== "checked")?.refusalsUsed ?? attempts.filter(row => row.result === "validated" && row.outcome === "needs_review").length;
+  return refusals >= SAV_CASE_REFUSALS_BEFORE_HANDOFF || exhausted ? { reason: SAV_CASE_REFUSAL_HANDOFF_REASON, refusals, codes: [...refusal.codes] } : undefined;
 }
 
 export type CaseInvestigationPauseLevel = "running" | "actions_paused" | "fully_paused";
@@ -197,6 +200,8 @@ export const caseInvestigationAnalysisAllowed = (level: string) => level === "ru
 const analysisAllowed = caseInvestigationAnalysisAllowed;
 
 export type CaseInvestigationPorts = {
+  handOffLegacyDraft?(snapshot: CaseSnapshot, events: readonly CaseEvent[], inputKey: string): Promise<boolean>;
+  refused?: (draft: SmartRefusal) => Promise<void>;
   /** Knowledge scope used for validity, as for intake retrieval. */
   scope: { locale: string; audience: string };
   /**
@@ -285,12 +290,6 @@ export type CaseInvestigationPorts = {
   smartSupport?(): boolean;
   smartAutonomy?(): boolean;
   /**
-   * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`, read at each run): for a smart case under autonomy whose last proposal stays refused for quality reasons
-   * only, the fixed first-contact question (`smartFirstContactQuestion`), validated like any proposal; null (flag off, not a first contact, something it
-   * would drop): today's ending. Absent: today's ending.
-   */
-  smartFirstContactQuestion?(input: { snapshot: CaseSnapshot; events: readonly CaseEvent[]; customerContext?: CaseCustomerContext; refused: unknown }): unknown;
-  /**
    * Scope-first knowledge (11/11): the block's scope sources the search did not return, read at their exact version (the knowledge base's
    * active version only; the runner keeps a card only if it is that exact version and valid now). Absent: only retrieved scope cards are sent.
    */
@@ -326,7 +325,7 @@ export type CaseInvestigationOwnerStop = { reason: "ticket_owner_human" | "ticke
 export type CaseInvestigationSkipReason = CaseInvestigationGateReason | "no_customer_input" | CaseInvestigationOwnerStop["reason"] | "pilot_family_not_access" | "access_scope_missing"
   /** Treatment blocks (11/11): the case's block (other than Access) has no valid scope for the policy in force, or one of another family. */
   | "block_scope_missing"
-  | "admission_not_current_input";
+  | "admission_not_current_input" | "legacy_reply_handed_off";
 
 /** Fail closed: only a read that answers the V2 owner lets the run go on. */
 export async function ticketOwnerStop(ports: Pick<CaseInvestigationPorts, "readTicketOwner">, snapshot: CaseSnapshot): Promise<CaseInvestigationOwnerStop | null> {
@@ -471,6 +470,8 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     }
   }
 
+  if (smartCase && !actionsPaused && await ports.handOffLegacyDraft?.(snapshot, events, inputKey))
+    return { status: "skipped", caseId, caseVersion, reason: "legacy_reply_handed_off", modelCalls: 0 };
   const lease = await ports.claim(caseId, caseVersion);
   if ("refused" in lease) {
     if (lease.refused === "paused") return { status: "paused", caseId, modelCalls: 0 };
@@ -486,6 +487,10 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const prior = await ports.progress.load(caseId, inputKey);
     let modelCalls = prior?.modelCalls ?? 0;
     const attempts = [...(prior?.attempts ?? [])];
+    if (smartCase && !actionsPaused && prior?.recordedOn === null && prior.waiting?.reason === "technical_exhausted") {
+      await ports.progress.save(caseId, inputKey, prior);
+      return { status: "technical_exhausted", caseId, caseVersion, modelCalls };
+    }
     if (prior?.waiting?.reason === "usage_uncertain") return { status: "usage_uncertain", caseId, caseVersion, modelCalls };
     // A wait keeps the time it started, so a case retried every hour still shows how long it has been stuck.
     const wait = (reason: CaseInvestigationWaitReason, extra: Pick<CaseInvestigationWait, "problem" | "embeddingCalls" | "diagnostic" | "temporaryIncidentProblem"> = {}): CaseInvestigationWait =>
@@ -706,6 +711,10 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const save = (waiting: CaseInvestigationWait | null) => ports.progress.save(caseId, inputKey, { modelCalls, attempts, waiting, proposal, last: validation ?? null, closure, recordedOn });
 
     // One call through the single model port: pause read first, a deferral consumes nothing, a failure is stored as a wait.
+    const previousAttempt = attempts.findLast(row => row.result !== "checked");
+    // Older progress has one entry per validator call and the last smart proposal records its internal rewrite.
+    let refusalsUsed = previousAttempt?.refusalsUsed ?? (attempts.filter(row => row.result === "validated" && row.outcome === "needs_review").length
+      + Number((proposal?.output as CaseDecisionProposal | null)?.smartAutonomy?.rewritten === true));
     const dispatch = async (purpose: CaseInvestigationCallPurpose, feedback: CaseInvestigationModelRequest["feedback"], items: CaseClosureItem[]): Promise<Dispatched> => {
       // The pause is read before every call, not only at the start: a full pause set mid-investigation stops the next
       // call; an actions pause lets it run and marks the decision.
@@ -724,7 +733,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       const result = await ports.callModel({ purpose, caseId, caseVersion, inputKey, call, subjectKey, callKey: `${subjectKey}:call${call}`, caseBudgetKey: `sav-case:${caseId}`, snapshot, events, knowledge, coverage, customerReportedLogin, ...(customerContext ? { customerContext } : {}), feedback, closure: items,
         ...(blockScopes ? { requestBlocks: blockScopes.requestBlocks } : {}),
         ...(temporaryIncidents?.entries.length ? { temporaryIncidents } : {}),
-        ...(temporaryIncidents ? { temporaryIncidentContext: { fingerprint: temporaryIncidents.fingerprint, applicable: temporaryIncidents.entries.length > 0 } } : {}) });
+        ...(temporaryIncidents ? { temporaryIncidentContext: { fingerprint: temporaryIncidents.fingerprint, applicable: temporaryIncidents.entries.length > 0 } } : {}), refusalsUsed, reviewBlockReply: decisionContext.reviewBlockReply });
       if (result.status === "input_rejected") {
         await save(wait("technical_wait", { diagnostic: result.diagnostic }));
         return { stop: { status: "technical_wait", caseId, caseVersion, modelCalls } };
@@ -751,18 +760,31 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
         return { stop: { status: "knowledge_requeue", caseId, caseVersion, searchedRevision: "incident_context_unproven", currentRevision: incidentFingerprint ?? null, modelCalls } };
       }
       if (result.status === "ok") { if (liveSearch) await adoptLiveCards([...liveSearch.take(`${subjectKey}:call${call}`), ...smartProposalKnowledgeRefs(result.output)], result.output); return { output: result.output }; }
-      attempts.push({ call, result: "failed", purpose, uncertain: result.uncertain, ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) });
+      const failure: Extract<CaseInvestigationAttempt, { result: "failed" }> = {
+        call, result: "failed", purpose, uncertain: result.uncertain, refusalsUsed, ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}),
+      };
+      attempts.push(failure);
       // The last allowed call failed after a proposal: that proposal is the result, recorded below.
-      if (!result.uncertain && call >= SAV_CASE_INVESTIGATION_MAX_CALLS && validation) { await save(null); return { lastCallFailed: true }; }
+      if (!result.uncertain && validation && (call >= SAV_CASE_INVESTIGATION_MAX_CALLS || refusalsUsed > 0)) {
+        if (purpose === "decision" && validation.outcome === "needs_review") {
+          refusalsUsed++;
+          validation = { ...validation, rejections: [{ code: "correction_unavailable", label: "La réécriture demandée est indisponible.",
+            path: "reply", detail: result.diagnostic?.code ?? "correction indisponible" }] };
+          failure.refusalsUsed = refusalsUsed;
+        }
+        await save(null);
+        return { lastCallFailed: true };
+      }
       const status = result.uncertain ? "usage_uncertain" : call < SAV_CASE_INVESTIGATION_MAX_CALLS ? "technical_wait" : "technical_exhausted";
       await save(wait(status, result.diagnostic ? { diagnostic: result.diagnostic } : {}));
       return { stop: { status, caseId, caseVersion, modelCalls } };
     };
 
+    // A rejected validated proposal, including one read on wake, consumes the same allowance as the brain's rewrite.
     // A correctable refusal gets a bounded correction call with its exact codes; a case-level stop gets none.
     while (modelCalls < SAV_CASE_INVESTIGATION_MAX_CALLS && validation?.outcome !== "accepted" &&
       (validation === undefined || refusal()?.correctable || decisionContext.smartAutonomy && refusal()?.kind !== "technical") &&
-      !sameRefusalTwice(attempts)) {
+      refusalsUsed < SAV_CASE_REFUSALS_BEFORE_HANDOFF) {
       const current = validation?.outcome === "needs_review" ? validation.rejections : [];
       const feedback = current.map(({ code, label, path, detail }) => ({ code, label, path, ...(detail === undefined ? {} : { detail }), kind: caseDecisionRefusalKinds[code] }));
       const sent = await dispatch("decision", feedback, []);
@@ -772,7 +794,16 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       validation = validate(proposal);
       closure = null;
       const latest = refusal();
-      attempts.push({ call: modelCalls, result: "validated", outcome: validation.outcome, kinds: latest?.kinds ?? [], codes: latest?.codes ?? [] });
+      const brain = (sent.output as CaseDecisionProposal | null)?.smartAutonomy;
+      refusalsUsed = Math.max(refusalsUsed, brain?.refusalsUsed ?? Number(brain?.rewritten === true)) + Number(validation.outcome === "needs_review");
+      attempts.push({ call: modelCalls, result: "validated", refusalsUsed, outcome: validation.outcome, kinds: latest?.kinds ?? [], codes: latest?.codes ?? [] });
+      if (decisionContext.smartAutonomy && validation.outcome === "needs_review" && ports.refused) {
+        const reply = (sent.output as Partial<CaseDecisionProposal> | null)?.reply?.text;
+        if (typeof reply === "string") await ports.refused({ caseId, inputKey, call: modelCalls, pass: refusalsUsed, body: reply,
+          control: "validateur", next: refusalsUsed >= SAV_CASE_REFUSALS_BEFORE_HANDOFF || modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS ? "equipe" : "reecriture",
+          problems: validation.rejections.map(row => ({ code: row.detail ?? row.code, sentence: row.path === "reply.text" ? reply : "" })),
+          sources: knowledge.map(card => ({ cardId: card.id, version: card.contentVersionId })) });
+      }
       await save(null);
     }
     // Every allowed call failed technically: visible as such, never retried in silence nor turned into a team need.
@@ -801,24 +832,12 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     if (!current || current.snapshot.version !== caseVersion)
       return { status: "stale_requeue", caseId, caseVersion, currentVersion: current?.snapshot.version ?? null, modelCalls };
 
-    let decided = validation, refused = refusal();
+    const decided = validation, refused = refusal();
     // Our own read failed (a message text could not be read): a technical wait, retried on the stored proposal at no
     // call cost, never a team need. Nothing is recorded as a decision.
     if (refused?.kind === "technical") {
       await save(wait("technical_wait"));
       return { status: "technical_wait", caseId, caseVersion, modelCalls };
-    }
-    // 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): a first contact never ends with the team for a quality refusal: the fixed diagnostic question, if the
-    // validator accepts it. A safety refusal, or a question it refuses too, keeps today's ending.
-    let firstContactQuestion = false;
-    if (refused && smartCase && decisionContext.smartAutonomy && ports.smartFirstContactQuestion && caseDecisionRefusalQualityOnly(refused.codes)) {
-      const output = ports.smartFirstContactQuestion({ snapshot, events, ...(customerContext ? { customerContext } : {}), refused: proposal?.output });
-      const stored = output ? { output, proposedOn: caseVersion } : null;
-      const checked = stored ? validate(stored) : null;
-      if (stored && checked?.outcome === "accepted") {
-        proposal = stored; validation = decided = checked; refused = null; closure = null; firstContactQuestion = true;
-        await save(null);
-      }
     }
     // Last check before the decision becomes a proposal: the calls and the proposal stay in the progress, nothing is recorded.
     const ownerStop = await ticketOwnerStop(ports, current.snapshot);
@@ -830,13 +849,11 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const sensitiveFoundByModel = refused?.codes.includes("sensitive_requires_human") ?? false;
     // Measured on the journal read at the start plus this run's own calls: a flag for the team, decided after the fact.
     const callSignal = caseCallSignal(events, ports.now(), ports.callSignal, modelCalls - (prior?.modelCalls ?? 0));
-    const refusalHandoff = caseRefusalHandoff(refused, attempts) ??
-      (decisionContext.smartAutonomy && refused && refused.kind !== "stale" && modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS
-        ? { reason: SAV_CASE_REFUSAL_HANDOFF_REASON, refusals: attempts.filter(row => row.result === "validated" && row.outcome === "needs_review").length,
-          codes: [...refused.codes] } : undefined);
+    const refusalHandoff = caseRefusalHandoff(refused, attempts, attempts.at(-1)?.result === "failed" && refusalsUsed > 0 ||
+      Boolean(decisionContext.smartAutonomy && modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS));
     await ports.record({
       caseId, caseVersion, inputKey, leaseToken: lease.token, mode: "observe", validation: decided, refusal: refused, closure,
-      flags: { sensitiveFoundByModel, learningExcluded: sensitiveFoundByModel, sameRefusalRepeated, ...(firstContactQuestion ? { firstContactQuestion: true as const } : {}) }, attempts, modelCalls,
+      flags: { sensitiveFoundByModel, learningExcluded: sensitiveFoundByModel, sameRefusalRepeated }, attempts, modelCalls,
       revisions: await ports.revisions(), knowledge: knowledge.map(card => ({ knowledgeId: card.id, contentVersionId: card.contentVersionId })),
       knowledgeRevision: selection.revision, coverage: (scoped ? caseScopedRecordCoverage(scoped) : coverage)?.map(({ requestId, status, knowledge: refs, limitations }) => ({ requestId, status, knowledge: refs, limitations: [...limitations] })) ?? null, actionsPaused, callSignal,
       ...(temporaryIncidents ? { temporaryIncidents } : {}),
@@ -848,7 +865,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     // A refused decision is never left with the agent: it stays listed until the team takes it. Refused twice, the store hands it to the team
     // when it persists this record (`refusalHandoff`), and the team notice follows (`case-handoff-notice.ts`).
     recordedOn = caseVersion;
-    await save(refused ? wait("decision_refused") : null);
+    await save(refused && !refusalHandoff ? wait("decision_refused") : null);
     return { status: "recorded", caseId, caseVersion, outcome: decided.outcome, refusal: refused, closure: closure?.plan ?? null, modelCalls, actionsPaused, callSignal };
   } finally {
     await ports.release(caseId, lease.token);

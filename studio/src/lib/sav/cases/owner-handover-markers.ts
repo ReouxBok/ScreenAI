@@ -1,4 +1,5 @@
 import "server-only";
+import { beforeSavRecoveryCutoffSql, SAV_RECOVERY_REASON } from "../recovery-cutoff";
 import { and, asc, eq, gte, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savSyncState } from "@/db/schema";
@@ -132,10 +133,14 @@ export function ownerHandoverFromMarker(row: Marker): OwnerHandoverTransition {
 
 export async function claimOwnerHandover(input: OwnerHandoverTransition, now: Date) {
   return await requireDb().transaction(async tx => {
+    const sameTransition = and(eq(savSyncState.key, PREFIX + input.ticketId), eq(savSyncState.cursor, input.ownerTransitionKey),
+      eq(savSyncState.startedAt, new Date(input.observedAt)), dueMarkers(now));
+    const parked = await tx.update(savSyncState).set({ status: "ignored", lastError: SAV_RECOVERY_REASON, updatedAt: now })
+      .where(and(sameTransition, beforeSavRecoveryCutoffSql(savSyncState.startedAt))).returning({ key: savSyncState.key });
+    if (parked.length) return null;
     const [claimed] = await tx.update(savSyncState).set({
       status: "running", processedCount: sql`${savSyncState.processedCount} + 1`, updatedAt: now,
-    }).where(and(eq(savSyncState.key, PREFIX + input.ticketId), eq(savSyncState.cursor, input.ownerTransitionKey),
-      eq(savSyncState.startedAt, new Date(input.observedAt)), dueMarkers(now))).returning();
+    }).where(sameTransition).returning();
     if (claimed) await stampOwnerHandover(tx, claimed.key);
     return claimed ?? null;
   });
@@ -195,7 +200,7 @@ export async function stampOwnerHandover(tx: Pick<CaseTx, "execute">, key: strin
 /** The markers `main` left (no stamp for their transition), unfinished, from `floor`: SQL condition. */
 function legacyUnfinished(now: Date, floor: Date) {
   const finished = OWNER_HANDOVER_LEGACY_FINISHED.map(ownerHandoverOutcome);
-  return and(sql`${savSyncState.key} like ${PREFIX + "%"}`, gte(savSyncState.startedAt, floor), sql`${savSyncState.status} <> 'ignored'`,
+  return and(sql`${savSyncState.key} like ${PREFIX + "%"}`, gte(savSyncState.startedAt, floor), sql`not (${beforeSavRecoveryCutoffSql(savSyncState.startedAt)})`, sql`${savSyncState.status} <> 'ignored'`,
     // The outer row named in full: inside the subquery an unqualified column would be the stamp's own.
     sql`not exists (select 1 from sav.sync_state g where g.key = ${GENERATION_PREFIX} || substr(sav.sync_state.key, ${KEY_START}) and g.cursor = ${fingerprint("sav.sync_state")})`,
     // A claim of `main` still running is left to its lease.

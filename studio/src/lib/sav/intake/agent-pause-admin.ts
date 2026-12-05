@@ -1,4 +1,5 @@
 import "server-only";
+import { recoveryPauseId, SAV_RECOVERY_CUTOFF } from "../recovery-cutoff";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
@@ -26,12 +27,15 @@ export async function setSavAgentPause(raw: unknown): Promise<SavAgentPause> {
     const state = await readSavAgentPause(tx, input.agent), previous = state.invalid ? "invalid" : state.level;
     if (input.expectedLevel !== undefined && state.level !== input.expectedLevel
       || input.expectedSetAt !== undefined && (state.setting?.setAt ?? null) !== input.expectedSetAt) throw Error("SAV_AGENT_PAUSE_CHANGED");
+    // Keep the exact originating transition identifiable after the current setting is replaced.
+    const priorRecoveryPauseId = state.setting && previous !== "running" && Date.parse(state.setting.setAt) === Date.parse(SAV_RECOVERY_CUTOFF)
+      ? await recoveryPauseId(tx) : undefined;
     const next: SavAgentPause = { revision: SAV_AGENT_PAUSE_REVISION, agent: input.agent, level: input.level, setBy: staff.email, setAt: new Date().toISOString(), reason: input.reason };
     const values = { key: savAgentPauseKey(input.agent), cursor: encryptSavPayload(next), status: "active", updatedAt: new Date(next.setAt) };
     await tx.insert(savSyncState).values(values).onConflictDoUpdate({ target: savSyncState.key, set: values });
     await recordPauseWindow(tx, state, next);
     await tx.insert(auditLogs).values({ actorEmail: staff.email, ...AUDIT, entityId: input.agent,
-      technicalMetadata: { previousLevel: previous, nextLevel: input.level, reason: input.reason } });
+      technicalMetadata: { previousLevel: previous, nextLevel: input.level, reason: input.reason, ...(priorRecoveryPauseId ? { priorRecoveryPauseId } : {}) } });
     return next;
   });
 }

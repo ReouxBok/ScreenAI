@@ -61,8 +61,17 @@ export const caseReplyEditableBody = (text: string, options: Readonly<{ layout?:
  * is re-rendered with exactly one, so preparing twice, or again in the other language, never stacks. `unknown` reads as French, like the shared format.
  * `automated` keeps the shared "sent automatically by an AI, may contain errors, reply to continue" notice; the human-validation path never uses it (see `finalize…`).
  */
+export function reviewedReplyBody(text: string): string {
+  for (const language of LANGUAGES) for (const mode of MODES) {
+    const suffix = `\n\n${savReplyFooter(language, mode)}`;
+    if (text.endsWith(suffix)) return text.slice(0, -suffix.length);
+  }
+  return text;
+}
+
 export function prepareCaseReplyText(draft: string, language: CaseReplyLanguage | "unknown", mode: CaseReplyAiMode, purpose?: CaseReplyPurpose,
-  options: Readonly<{ layout?: boolean }> = {}): string {
+  options: Readonly<{ layout?: boolean; reviewed?: boolean }> = {}): string {
+  if (options.reviewed) return `${draft}\n\n${savReplyFooter(language, mode)}`;
   const body = caseReplyBody(draft, options.layout !== false);
   if (!body) throw new Error("SAV_REPLY_EMPTY");
   // ONE follow-up per reply (Ugo 11/11): a `question` reply IS its follow-up (the tracked question, which J2 follows), so the standard line is not stacked after it.
@@ -84,8 +93,8 @@ export function readCaseReplyDisclosure(text: string): CaseReplyDisclosure | nul
     const footer = `\n\n${savReplyFooter(language, mode)}`;
     if (!text.endsWith(footer)) continue;
     const body = text.slice(0, -footer.length);
-    if (!body.trim() || cleanSavModelDraft(body) !== body) return null;
-    return renderSavOutboundReply(text, language, mode) === text ? { mode, language } : null;
+    if (!body.trim() || cleanSavModelDraft(body) !== body.trim()) return null;
+    return { mode, language };
   }
   return null;
 }

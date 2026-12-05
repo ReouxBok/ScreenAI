@@ -41,14 +41,10 @@ const A06 = "J’ai déjà essayé le bon lien et la bonne adresse e-mail, mais 
 const A08 = `${A06} J’ai aussi déjà vérifié les spams et les courriers indésirables, il n’y a rien.`;
 
 describe("login-code reply: the authorized version speaks, the customer's checks are kept", () => {
-  it("current version (official link, no spam step): first reply gives the link and never the spam folder", () => {
-    const text = textOf(validateCaseDecision(proposal(), context(login(CURRENT), FIRST), now));
-    expect(text).toContain("Voici le lien de connexion : https://new.limova.ai.");
-    expect(text).not.toMatch(/spam|indésirable/i);
-  });
-  it("future SYN version with the spam step: the same first reply adds the spam folder advice", () => {
-    const text = textOf(validateCaseDecision(proposal(), context(login(FUTURE), FIRST), now));
-    expect(text).toContain("pensez à vérifier le dossier « Spams » ou « Courriers indésirables »");
+  it.each([CURRENT, FUTURE])("conserve le texte proposé quelle que soit la version de la fiche", version => {
+    const draft = proposal();
+    const text = textOf(validateCaseDecision(draft, context(login(version), FIRST), now));
+    expect(text).toBe(draft.reply.text);
   });
   it("A06 on the current version: acknowledges link and address, asks only what is displayed, no spam advice", () => {
     const result = validateCaseDecision(proposal(), context(login(CURRENT), A06), now), text = textOf(result);
@@ -80,7 +76,9 @@ describe("login-code reply: the authorized version speaks, the customer's checks
       expect(text).not.toContain("Voici le lien de connexion");
     }
     const io = login({ content: CURRENT.content.replace("new.limova.ai", "new.limova.io"), steps: CURRENT.steps.map(step => step.replace("new.limova.ai", "new.limova.io")) });
-    const result = validateCaseDecision(proposal(), context(io, FIRST), now);
+    const draft = proposal();
+    draft.reply.text = "Connectez-vous sur https://new.limova.io";
+    const result = validateCaseDecision(draft, context(io, FIRST), now);
     expect(result.outcome).toBe("needs_review");
     expect(result.outcome === "needs_review" && result.rejections.map(row => row.code)).toContain("access_link_invalid");
   });
@@ -209,7 +207,7 @@ describe("login blockage once the card's checks are done (A09)", () => {
     // The template no longer closes with its own invitation: the standard line is the ONE follow-up, so the customer is asked once.
     it("a plain first mail still gets the procedure, with ONE invitation to say what happened (the standard line, never a second one)", () => {
       const text = textOf(validateCaseDecision(proposal(), context(relayed(), FIRST), now));
-      expect(text).toContain("Voici le lien de connexion");
+      expect(text).toBe(proposal().reply.text);
       expect(text).not.toMatch(/restez bloqu|dites-moi simplement|à quelle étape/);
       // Validated by a person: the standard line is the one invitation.
       const reviewed = prepareCaseReplyText(text, "fr", "manual_reviewed", "answer");
@@ -225,7 +223,7 @@ describe("login blockage once the card's checks are done (A09)", () => {
     });
     it("the screen's words without any check told: the procedure, never asking what is displayed again", () => {
       const text = textOf(validateCaseDecision(proposal(), context(relayed(), "Bonjour, je n’arrive pas à me connecter. L’écran affiche l’erreur « identifiant introuvable »."), now));
-      expect(text).toContain("Voici le lien de connexion");
+      expect(text).toBe(proposal().reply.text);
       expect(text).not.toMatch(/restez bloqu|dites-moi simplement|à quelle étape/); // the standard line is the only follow-up (11/11)
       expect(text).not.toContain("ce qui s’affiche");
     });
@@ -426,8 +424,8 @@ describe("login blockage once the card's checks are done (A09)", () => {
     const RESTART = "Ouvrez l’email d’invitation reçu sur l’adresse invitée. Cliquez sur le bouton de l’invitation dans cet email. https://new.limova.ai";
     const codes = (result: CaseDecisionValidation) => result.outcome === "needs_review" ? result.rejections.map(row => row.code) : [];
 
-    it("the card's own steps are sent once, verbatim, as a first reply", () => {
-      expect(textOf(validateCaseDecision(reply("Procédure. https://new.limova.ai"), { ...syn([OPEN]) }, now))).toContain("Cliquez sur le bouton de l’invitation dans cet email.");
+    it("la première réponse conserve la rédaction proposée par le modèle", () => {
+      expect(textOf(validateCaseDecision(reply("Procédure. https://new.limova.ai"), { ...syn([OPEN]) }, now))).toBe("Procédure. https://new.limova.ai");
     });
     it("sent, then « Toujours rien. »: the same steps are refused for correction, and the login template never fires", () => {
       const result = validateCaseDecision(reply(RESTART), syn([OPEN, "Toujours rien."], sent), now);
@@ -516,7 +514,7 @@ describe("Q3 — accès persistant : historique, spams, capture, puis relais", (
   });
   it("premier mail avec une capture annoncée : la procédure, sans demander ce qui s'affiche", () => {
     const text = accepted(validateCaseDecision(proposal(), context(relayed(), `${FIRST} ${CAPTURE}`), now)).reply!.text;
-    expect(text).toContain("Voici le lien de connexion");
+    expect(text).toBe(proposal().reply.text);
     expect(text).not.toContain("ce qui s’affiche");
   });
   it("historique signé : la signature (nom, téléphone) ne fausse ni les vérifications ni le rappel", () => {

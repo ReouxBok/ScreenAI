@@ -1,3 +1,5 @@
+import { replyTextHash } from "../smart/smart-reply-form";
+import { prepareCaseReplyText } from "../case-reply-outbound";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../../test/sav-db";
@@ -184,12 +186,15 @@ function decisionModel(kind: "answer" | "team" | "partial" = "answer") {
     if (kind === "team") return { status: "ok" as const, output: { caseVersion: request.snapshot.version, understanding,
       nextAction: { kind: "handoff", reason: "sensitive_request", requestIds: [open[0]!.id], report: { need: "Contestation d’un prélèvement.", expected: null, observed: null,
         trialIds: [], hypotheses: [], missingInformation: [], expectedIntervention: "Vérifier le paiement.", knowledge: [] } } } };
+    const text = kind === "partial" ? `${FIRST_MAIL}\n\n${SMART_PARTIAL_TRANSFER_MENTION}` : FIRST_MAIL;
     return { status: "ok" as const, output: { caseVersion: request.snapshot.version, understanding,
       nextAction: { kind: "answer", requestIds: [open[0]!.id], steps: [{ text: "Relancer l’export depuis l’onglet Intégrations.", knowledge: ref }], expectedResult: "L’export se remplit." },
-      reply: { text: kind === "partial" ? `${FIRST_MAIL}\n\n${SMART_PARTIAL_TRANSFER_MENTION}` : FIRST_MAIL, citations: [ref], impossibilityClaims: [], accountAdvice: "none" },
-      ...(kind === "partial" ? { smartAutonomy: { revision: "sav-smart-autonomy.v2", transfer: {
+      reply: { text, citations: [ref], impossibilityClaims: [], accountAdvice: "none" },
+      ...(process.env.SAV_V2_SMART_AUTONOMY === "on" ? { smartAutonomy: { revision: "sav-smart-autonomy.v2",
+        completeness: "complete", reviewedTextHash: replyTextHash(prepareCaseReplyText(text, "fr", "automated", undefined, { reviewed: true })),
+        ...(kind === "partial" ? { transfer: {
         parts: [{ requestIds: [], reason: "blocked", need: "Vérifier le second problème d'export." }], note: "Contrôler la tâche d'export."
-      } } } : {}),
+      } } : {}) } } : {}),
     } };
   };
   return { provider, requests };

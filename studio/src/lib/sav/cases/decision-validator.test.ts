@@ -52,6 +52,13 @@ const codes = (result: CaseDecisionValidation) => result.outcome === "needs_revi
 const run = (input: unknown, ctx: Context = context()) => validateCaseDecision(input, ctx, now);
 const accepted = (input: unknown, ctx?: Context) => { const result = run(input, ctx); expect(codes(result)).toEqual([]); expect(result.outcome).toBe("accepted"); return result; };
 
+it("une mention de transfert manquante est refusée sans ajout au brouillon", () => {
+  const draft = proposal(ask(), { reply: reply("Quel résultat obtenez-vous ?") });
+  expect(run(draft, context({ teamParts: [{ id: "r2" }] }))).toMatchObject({
+    outcome: "needs_review", rejections: [{ path: "reply.transferVerdict", code: "transfer_verdict_missing" }],
+  });
+});
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe("login closure requires the customer's whole, latest positive statement", () => {
@@ -669,7 +676,8 @@ describe("SAV-6 purity", () => {
     const imports = (file: string) => [...readFileSync(path.join(dir, file), "utf8").matchAll(/from "([^"]+)"/g)].map(match => match[1]).sort();
     // `../message-context`: the shared, pure split of a mail into the customer's own words and what they quote (nothing behind it but the schema library).
     // SAV-97: the exclude-only kernel (pure phrases on OUR reply text) and the switch (pure env read), nothing else behind them but the sensitive word list.
-    expect(imports("decision-validator.ts")).toEqual(["../message-context", "../request-retrieval", "./access-skill/access-skill-kernel", "./access-skill/access-skill-mode", "./ask-before-handoff", "./decision-contract", "./investigation-access-scope", "./restored-access", "./smart/smart-autonomy", "./temporary-knowledge-promise"]);
+    expect(imports("smart/smart-reply-form.ts")).toEqual(["node:crypto"]);
+    expect(imports("decision-validator.ts")).toEqual(["../message-context", "../request-retrieval", "./access-skill/access-skill-kernel", "./access-skill/access-skill-mode", "./ask-before-handoff", "./case-reply-outbound", "./decision-contract", "./investigation-access-scope", "./restored-access", "./smart/smart-reply-form", "./temporary-knowledge-promise"]);
     expect(imports("temporary-knowledge-promise.ts")).toEqual([]);
     expect(imports("access-skill/access-skill-kernel.ts")).toEqual(["../sensitive-words"]);
     expect(imports("access-skill/access-skill-mode.ts")).toEqual([]);

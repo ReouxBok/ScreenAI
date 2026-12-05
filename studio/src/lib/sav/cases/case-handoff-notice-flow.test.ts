@@ -936,8 +936,53 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
     const u = understood(request.snapshot), cited = refOf(LOGIN);
     return { status: "ok", output: { caseVersion: request.snapshot.version, understanding: u,
       nextAction: { kind: "answer", requestIds: u.requests.map(row => row.id), steps: [{ text: "Suivre la fiche citée.", knowledge: cited }], expectedResult: "La connexion fonctionne." },
-      reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche.`, citations: [cited], impossibilityClaims: [], accountAdvice: "none" } } };
+      reply: { text: `Bonjour, voici la marche à suivre depuis ${ACCESS} : suivre la fiche. Notre service technique prend en charge votre deuxième demande et vous recontactera.`, transferVerdict: "matches", citations: [cited], impossibilityClaims: [], accountAdvice: "none" } } };
   };
+
+  it("compte deux refus différents pour le même mail", async () => {
+    const ticketId = String(++ticketSeq), threadId = randomUUID();
+    await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `gmail-${threadId}`, customerEmail: CUSTOMER });
+    crmReading = () => goodCrm(ticketId);
+    kb.cards = [LOGIN];
+    const c = await twoPartMail(ticketId, threadId, "syn-distinct");
+    const mismatch: Answer = request => {
+      const row = answerAll(request);
+      if (row.status !== "ok") throw Error("Décision de fixture manquante");
+      const draft = row.output as import("./decision-contract").CaseDecisionProposal;
+      draft.reply!.transferVerdict = "mismatch";
+      if (request.call === 2) draft.caseVersion++;
+      return row;
+    };
+    const report = await investigate(c.caseId, [mismatch, mismatch, answerAll], { keepAdmission: true });
+    expect(report).toMatchObject({ status: "recorded", modelCalls: 2, refusal: { codes: ["case_version_stale"] } });
+    expect(await readCase(c.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    await pass();
+    expect(posts()).toHaveLength(1);
+    expect(JSON.stringify(posts())).not.toContain("team_part_transfer_mismatch");
+  });
+
+  it.each(["verdict absent", "correction indisponible"])("transfère le mail après une seule correction : %s", async variant => {
+    const ticketId = String(++ticketSeq), threadId = randomUUID();
+    await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `gmail-${threadId}`, customerEmail: CUSTOMER });
+    crmReading = () => goodCrm(ticketId);
+    kb.cards = [LOGIN];
+    const c = await twoPartMail(ticketId, threadId, "syn-verdict");
+    const noVerdict: Answer = request => {
+      const result = answerAll(request);
+      if (result.status !== "ok") throw Error("Réponse de fixture manquante");
+      const proposal = result.output as import("./decision-contract").CaseDecisionProposal;
+      delete proposal.reply!.transferVerdict;
+      return result;
+    };
+    const report = await investigate(c.caseId, variant === "verdict absent" ? [noVerdict, noVerdict] : [noVerdict], { keepAdmission: true });
+    expect(report).toMatchObject({ status: "recorded", modelCalls: 2 });
+    expect(await readCase(c.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    await pass(); await pass();
+    expect(posts()).toHaveLength(1);
+    expect(messageOf()).toContain(variant === "verdict absent" ? "la concordance entre les transferts annoncés et les transferts prévus" : "réécriture demandée est indisponible");
+    expect((await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, c.caseId)))
+      .map(row => row.replyKey.split(":")[0])).toEqual(["handoff-notice"]);
+  });
 
   it("counter-review n°2: mail 1 answered with its partial notice queued, then mail 2 reaches the bound: mail 1's partial notice leaves as is, ONE whole-mail notice for mail 2", async () => {
     const ticketId = String(++ticketSeq), threadId = randomUUID();
@@ -985,7 +1030,7 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
     expect(c.body.openRequests.map(row => row.status)).toEqual(["open", "handed_off"]);
     crmReading = () => goodCrm(ticketId); kb.cards = [LOGIN];
     // The agent answers its part; the hook queues the partial "team part" notice.
-    expect(await investigate(c.caseId, [answer], { keepAdmission: true })).toMatchObject({ status: "recorded", outcome: "accepted" });
+    expect(await investigate(c.caseId, [answerAll], { keepAdmission: true })).toMatchObject({ status: "recorded", outcome: "accepted" });
     const queued = (await noticeRows()).filter(row => row.caseId === c.caseId);
     expect(queued).toHaveLength(1);
     // The team part could not be noticed until the bound: the whole mail goes to the team.

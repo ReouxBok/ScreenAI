@@ -1,15 +1,18 @@
+import { smartReplyOrOriginProblem } from "./smart/smart-reply-final";
+import { smartReadingForTrigger } from "./smart-no-need";
 // SAV-10 (pole C), INTEGRATION PATCH: the driver that lets the EXISTING executor (`intake/executor.ts::executeIntakePass`) run the effects of a case.
 // There is one executor and one ledger (`sav.intake_effects`): this file only says what is different for a case execution —
 // where the parent row lives, what is checked before every marker, what is recorded once the reply is confirmed — and never sends, marks,
 // acknowledges or verifies anything itself. Not wired to any route, cron or action: OFF until `SAV_CASE_EFFECTS=supervised` AND a person approved a payload.
 import "server-only";
+import { parkCaseEffect } from "../recovery-cutoff";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
-import { finalizeSmartTransfer, smartReplySensitiveTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
+import { handoffRefusedReply, finalizeSmartTransfer, smartReplySensitiveTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
 import { closeAfterConfirmedJ2 } from "./j2-confirmed-closure";
 import { isTerminalReply, smartCloseEnabled, terminalReplyEnabled } from "./case-terminal-reply";
 import { j2AutoGate } from "./j2-auto-reminder";
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNull, lte, ne, notLike, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, notLike, or } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCases, savIntakeEffects } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
@@ -28,7 +31,7 @@ import { recordCaseComponentOutcome } from "./case-component-outcome";
 import { enqueueCaseHandoffStage } from "./case-handoff-stage";
 import { caseHandoffStageEnabled, caseTicketStageKey } from "./customer-return";
 import { TICKET_STAGE_KEY_PREFIX } from "./case-ticket-stage";
-import { lockCaseForWrite } from "./case-store";
+import { lockCaseForWrite, readCase } from "./case-store";
 import { caseReplyNoteEnabled, caseReplySummaryWithStage, isCaseReplySummary, type CaseReplySummaryStage } from "./case-reply-summary-note";
 import {
   caseNoteAssociationKey, caseNoteKey, caseRecipientCheck, caseReplyKey, checkCaseReplyApproval, decideCaseEffect, readCaseEffectsMode, SAV_CASE_EFFECT_PERMISSIONS,
@@ -36,12 +39,13 @@ import {
 } from "./case-effects";
 import { readCaseReplyFacts } from "./case-reply-facts";
 import { accessSkillSendProblem } from "./access-skill/access-skill-send-fence";
-import { smartSendProblem } from "./smart/smart-send-fence";
+import { smartAdmission, smartSendProblem } from "./smart/smart-send-fence";
 import { smartSwitchProblem } from "./smart-support-scope";
-import { caseReplyEditableBody } from "./case-reply-outbound";
-import { caseReplyStoredTextProblem, caseReplyTextProblemForBasis } from "./case-reply-mode";
+import { caseReplyEditableBody, reviewedReplyBody } from "./case-reply-outbound";
+import { caseReplyModeForBasis, caseReplyStoredTextProblem, caseReplyTextProblemForBasis } from "./case-reply-mode";
+import { handoffLegacyExecution } from "./legacy-reply-handoff";
 import { judgeCurrentTicketOwner, readCaseTicketId, type CaseOwnerRefusal, type CaseTicketOwnerPort } from "./case-ticket-owner";
-import { findCaseReplySituationTakerForExecution } from "./case-reply-situation";
+import { findCaseReplySituationTaker, findCaseReplySituationTakerForExecution } from "./case-reply-situation";
 import { savCaseReplyValidations } from "./case-reply-validation-table";
 import type { CaseEffectPayload } from "./case-reply-store";
 
@@ -118,6 +122,13 @@ async function commitReceipt(
       const verified = typeof ack.sentAt === "string" ? new Date(ack.sentAt) : null;
       const sentAt = verified && Number.isFinite(verified.getTime()) && verified.getTime() >= reply.dispatchedAt.getTime() - 60_000 && verified.getTime() <= reply.dispatchedAt.getTime() + 600_000 ? verified : reply.dispatchedAt;
       const receipt = { proposal, effectId: reply.id, gmailMessageId: ack.id, gmailThreadId: ack.threadId, sentAt, currentPolicyRevision };
+      if (!smartReply?.transfer && !isTerminalReply(proposal.purpose) && await smartReadingForTrigger(tx, proposal.caseId, proposal.triggerEventId)) {
+        // An old Gmail receipt proves the mail left. It creates no customer wait or reminder for a mail already read as resolved.
+        await recordConfirmedCaseReply(receipt, { tx, outboundOnly: true });
+        if (owned.leaseUntil <= new Date()) return fault("LEASE_LOST");
+        await conclude(tx, reply);
+        return reply;
+      }
       const outcome = smartReply?.transfer
         ? await recordConfirmedCaseReply(receipt, { tx, outboundOnly: true })
         : await recordConfirmedCaseReply(receipt, { tx, contextualJ2: env().SAV_V2_J2_CONTEXTUAL === "on" });
@@ -217,6 +228,12 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     if (phase === "reply" && smartReplySensitiveTransfer(payload.smartReply)) return fault("CANCELLED_SENSITIVE_REQUEST");
     if (phase === "reply" && isTerminalReply(proposal.purpose) && !terminalReplyEnabled(deps.env(), proposal.purpose, proposal.text)) return fault("HOLD_EFFECTS_OFF");
     const facts = await readCaseReplyFacts(tx, proposal, policyRevision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
+    if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "legacy_questionnaire") return fault("CANCELLED_LEGACY_REPLY");
+    if (phase === "reply" && !facts.admission.admitted && facts.admission.reason === "no_need") return fault("CANCELLED_NO_NEED");
+    if (phase === "reply" && (payload.smartReply || smartAutonomyEnabled(deps.env())) && smartAdmission(facts.admissionRecord as Parameters<typeof smartAdmission>[0])) {
+      const problem = await smartReplyOrOriginProblem(tx, payload);
+      if (problem) return fault(problem);
+    }
     if (phase === "reply" && (payload.smartReply || proposal.purpose === "handoff")) {
       const manual = await customerNoticeWithTeamState(tx, proposal.caseId, proposal.triggerEventId);
       if (manual === "confirmed") return fault("CANCELLED_CUSTOMER_NOTICE_WITH_TEAM");
@@ -232,6 +249,11 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
     const scoped = await savV2QualificationCaseAllowed(deps.env(), proposal.caseId, new Date(), tx);
     if (!scoped.allowed) return fault(QUALIFICATION_HOLD.has(scoped.reason) ? "HOLD_QUALIFICATION_SCOPE" : "CANCELLED_QUALIFICATION_SCOPE");
     const { check, approval } = await durableApproval(tx, lease, payload);
+    if (phase === "reply" && smartAutonomyEnabled(deps.env()) && caseReplyModeForBasis(approval?.basis) === "automated" &&
+        !smartAdmission(facts.admissionRecord as Parameters<typeof smartAdmission>[0])) {
+      const problem = await smartReplyOrOriginProblem(tx, payload);
+      if (problem) return fault(problem);
+    }
     // Under the same lock as the marker: the mention of the text must be the one the PERSISTED basis allows (a falsified or swapped basis, or a text under the wrong authority, never reaches a marker).
     if (phase === "reply" && check === "ok" && caseReplyTextProblemForBasis(proposal.text, approval?.basis)) return fault("CANCELLED_AI_NOTICE");
     // SAV-97: a case the Access skill admitted is answered only under the same switch, revision and pinned prompt; with the switch `on`, our own text never
@@ -369,7 +391,15 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
       const payload = payloads.get(lease)!;
       // SAV-92: the PERSISTED basis of the approval, read again here (the correction basis is the only one that lets a person's text differ from the decision's).
       const [stored] = await requireDb().select({ basis: savCaseReplyValidations.authorizationBasis }).from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, payload.validationId));
-      if (await deps.pilotProvenance(payload.proposal, { basis: stored?.basis ?? null })) return refuseNewWork(lease, "HOLD_PROVENANCE_UNPROVEN");
+      if (await deps.pilotProvenance(payload.proposal, { basis: stored?.basis ?? null })) {
+        const reading = await smartReadingForTrigger(requireDb(), payload.proposal.caseId, payload.proposal.triggerEventId);
+        if (reading === "legacy_questionnaire") return refuseNewWork(lease, "CANCELLED_LEGACY_REPLY");
+        if (reading === "no_need")
+          return refuseNewWork(lease, "CANCELLED_NO_NEED");
+        const problem = await smartReplyOrOriginProblem(requireDb(), payload);
+        if (problem && (payload.smartReply || smartAutonomyEnabled(deps.env())) && smartAdmission((await readCase(payload.proposal.caseId))?.admission)) return refuseNewWork(lease, problem);
+        return refuseNewWork(lease, "HOLD_PROVENANCE_UNPROVEN");
+      }
     }
     await localFenceAfterRead(lease);
   }
@@ -402,14 +432,15 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
 
   const driver: PassDriver = {
     async claim(executionId) {
-      return requireDb().transaction(async (tx): Promise<{ lease: ExecutionLease } | { blocked: "occupied" }> => {
+      return requireDb().transaction(async (tx): Promise<{ lease: ExecutionLease } | { blocked: "occupied" | "before_recovery_cutoff" }> => {
         const now = new Date();
         const [row] = await tx.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, executionId)).for("update");
         if (!row || row.state === "confirmed" || row.state === "refused" || row.leaseUntil && row.leaseUntil > now) return { blocked: "occupied" };
+        const payload = payloadOf(row);
+        if (await parkCaseEffect(tx, row, { messageId: payload.proposal.inboundMessageId, version: payload.proposal.caseVersion })) return { blocked: "before_recovery_cutoff" };
         const token = randomUUID();
         const [claimed] = await tx.update(savCaseEffectExecutions).set({ leaseToken: token, leaseUntil: new Date(now.getTime() + LEASE_MS), state: "running", updatedAt: now })
           .where(eq(savCaseEffectExecutions.id, executionId)).returning();
-        const payload = payloadOf(claimed);
         // The ledger primitives only read `row.id` / `row.threadId` / `row.messageId` and `payload.keys`; the rest is not a V1 execution.
         const lease: ExecutionLease = {
           row: { id: claimed.id, threadId: claimed.threadId, messageId: payload.proposal.inboundMessageId, policyId: claimed.policyId, policyHash: claimed.policyHash } as unknown as Execution,
@@ -519,15 +550,20 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
         }).where(and(eq(savCaseEffectExecutions.id, lease.row.id), eq(savCaseEffectExecutions.leaseToken, lease.token))).returning({ id: savCaseEffectExecutions.id });
         if (row && cancelled) {
           const payload = payloads.get(lease);
-          if (payload?.smartReply) {
+          const code = reason === "SAV_CASE_EFFECT_CANCELLED_JUGEMENT_ABSENT_COMPLETENESS" ? "jugement absent : completeness" : reason.slice("SAV_CASE_EFFECT_CANCELLED_".length).toLowerCase();
+          // A duplicate or superseded execution can be cancelled while the valid reply for that mail is still queued.
+          // Only a refusal of the reply itself transfers its customer case.
+          const refusedText = ["jugement absent : completeness", "texte_modifie", "texte_incomplet", "legacy_reply"].includes(code);
+          if (payload && refusedText) {
             const { proposal } = payload;
-            const [engaged] = await tx.select({ id: savIntakeEffects.id }).from(savIntakeEffects).where(and(
-              eq(savIntakeEffects.businessKey, caseReplyKey(proposal.caseId, proposal.triggerEventId)), ne(savIntakeEffects.state, "planned"),
-            )).limit(1);
-            if (!engaged) {
-              await lockCaseForWrite(tx, proposal.caseId);
-              await finalizeSmartTransfer(tx, proposal, payload.smartReply, false, reason.endsWith("_OWNER_HUMAN"));
-            }
+            await handoffRefusedReply(tx, proposal, payload.smartReply ?? { inputKey: proposal.triggerEventId, decisionVersion: proposal.caseVersion },
+              code, reviewedReplyBody(proposal.text));
+          } else if (payload?.smartReply && !["no_need", "situation_taken", "new_input"].includes(code)) {
+            const { proposal } = payload;
+            const replacement = code === "approval_revoked" && await findCaseReplySituationTaker(tx, {
+              caseId: proposal.caseId, triggerEventId: proposal.triggerEventId, replyKey: caseReplyKey(proposal.caseId, proposal.triggerEventId), scope: "queue",
+            });
+            if (!replacement) await handoffRefusedReply(tx, proposal, payload.smartReply, code, reviewedReplyBody(proposal.text), code === "owner_human");
           }
         }
         await executionJournal(tx, lease.row.id, row ? (cancelled ? "case_effect_cancelled" : "pass_waiting") : "obsolete_pass", { state, reason });
@@ -542,9 +578,13 @@ export function createCaseEffectDriver(deps: CaseEffectDriverDeps): PassDriver {
  * nothing else is read. A person owning the ticket ends an execution that has no claim holder and nothing in flight for good (`CANCELLED_OWNER_HUMAN`, a conditional write that
  * leaves a claimed or running execution alone); every other refusal only skips it for now. Nothing here sends, resets or releases anything.
  */
-export async function ownerBeforeClaim(executionId: string, port: CaseTicketOwnerPort | null | undefined): Promise<Readonly<{ ok: true }> | Readonly<{ ok: false; code: CaseOwnerRefusal; ended: boolean }>> {
+export async function ownerBeforeClaim(executionId: string, port: CaseTicketOwnerPort | null | undefined): Promise<Readonly<{ ok: true }> | Readonly<{ ok: false; code: CaseOwnerRefusal | "legacy_reply"; ended: boolean }>> {
   const [execution] = await requireDb().select({ caseId: savCaseEffectExecutions.caseId }).from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, executionId));
   const verdict = execution ? await judgeCurrentTicketOwner(port, await readCaseTicketId(execution.caseId)) : { ok: false as const, code: "owner_ticket_invalid" as const };
+  if (verdict.ok || verdict.code === "owner_human") {
+    const disposition = await handoffLegacyExecution(executionId, verdict.ok);
+    if (disposition) return { ok: false, code: disposition === "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN" ? "owner_human" : "legacy_reply", ended: true };
+  }
   if (verdict.ok) return verdict;
   if (verdict.code !== "owner_human") return { ...verdict, ended: false };
   const ended = await requireDb().transaction(async tx => {
@@ -557,8 +597,7 @@ export async function ownerBeforeClaim(executionId: string, port: CaseTicketOwne
       .where(eq(savCaseEffectExecutions.id, executionId));
     const payload = payloadOf(row);
     if (payload.smartReply) {
-      await lockCaseForWrite(tx, payload.proposal.caseId);
-      await finalizeSmartTransfer(tx, payload.proposal, payload.smartReply, false, true);
+      await handoffRefusedReply(tx, payload.proposal, payload.smartReply, "owner_human", reviewedReplyBody(payload.proposal.text), true);
     }
     await executionJournal(tx, executionId, "case_effect_cancelled", { state: "refused", reason: "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN", beforeClaim: true });
     return true;

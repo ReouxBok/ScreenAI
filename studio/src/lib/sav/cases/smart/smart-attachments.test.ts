@@ -29,7 +29,7 @@ const CARD = { id: "fiche-connexion", contentVersionId: "v3", title: "Se connect
   content: "Pour vous connecter, utilisez l'adresse e-mail de votre invitation. Si le code n'arrive pas, vérifiez le dossier des indésirables.", resolution: { steps: ["Ouvrir la page"] },
   availability: { active: true, published: true, indexed: true, archived: false, aiEnabled: true, locale: "fr-FR", audience: "support" } } as SavRetrievalCandidate;
 const SNAPSHOT = { contractRevision: SAV_CASE_CONTRACT_REVISION, caseId: "case-img", ticketId: "t-img", threadIds: ["th-img"], version: 2, owner: "agent", phase: "queued", sensitivity: "none",
-  createdAt: "2026-11-26T07:00:00Z", updatedAt: "2026-11-26T07:00:00Z", admissionInputVersion: 1, admission: { admission: "smart_support" },
+  createdAt: "2026-11-26T07:00:00Z", updatedAt: "2026-11-26T07:00:00Z", admissionInputVersion: 1, admission: { admission: "smart_support", qualification: { requests: [{ requestId: "r1", provenance: { kind: "rule" } }] } },
   body: { ...emptyCaseBody(), openRequests: [{ id: "r1", family: "other", status: "open", openedAt: "2026-11-26T07:00:00Z" }] } } as unknown as CaseSnapshot;
 const MAIL: CaseEvent = { id: "e1", caseId: "case-img", kind: "inbound_confirmed", dedupeKey: "inbound:m1", caseVersion: 1, direction: "customer_inbound",
   occurredAt: "2026-11-26T07:00:00Z", sourceRef: { type: "email", id: "m1" }, detail: null, createdAt: "2026-11-26T07:00:00Z" };
@@ -339,7 +339,7 @@ it("SAV-163 continues the investigation with the screenshot the customer sends b
   expect(smartCaseWantsAttachments(env, SNAPSHOT)).toBe(true);
   const view = contextWith([file("capture.png", ok("received"), "Erreur fictive E-123")]);
   const brain = brainOf({
-    understand: { output: smartReading() },
+    understand: { output: smartReading({ providedInformation: [{ id: "pj1", information: "Erreur fictive E-123" }] }) },
     decide: payload => {
       expect(payload).toHaveProperty("customerContext");
       return { output: smartGoodDecision({ outcome: "ask", reply: "À quelle étape s'affiche l'erreur montrée ?", facts: [],

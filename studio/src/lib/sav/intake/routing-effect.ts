@@ -54,6 +54,7 @@ export type IntakeRoutingGmail = Readonly<{
   archiveMessage?(mailboxEmail: string, gmailMessageId: string, signal: AbortSignal): Promise<boolean>;
 }>;
 export type IntakeRoutingDeps = Readonly<{
+  beforePause?: (receivedAt: string) => Promise<boolean>;
   env: () => Record<string, string | undefined>;
   /** Throws when V1's execution authority is not valid, lacks `route_intake_mail`, or the agent is paused. */
   authority: () => Promise<void>;
@@ -121,6 +122,7 @@ async function routeOwned(messageId: string, deps: IntakeRoutingDeps, signal: Ab
   let live: IntakeRoutingLiveFacts | null;
   try { live = await deps.readFacts(messageId); } catch (error) { return failed(codeOf(error), false); }
   if (!live) return final("not_applied", { reason: "facts_missing" });
+  if (await deps.beforePause?.(live.source.receivedAt)) return final("not_applied", { reason: "mis de côté : avant la pause" });
   const stored = live.stored;
   if (!stored || stored.mode !== "live" || stored.action === "keep") return final("not_applied", { reason: stored ? stored.reason ?? "not_routed" : "decision_missing" });
   // Facts re-read now: a newer mail, a ticket, a person, a V2 case or an external completion since the analysis cancels the routing.

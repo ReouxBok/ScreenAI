@@ -1,5 +1,6 @@
 import { readSavExternalCompletion, savIntakeCloseCancelsStaleCommandsEnabled } from "../external-completion";
 import "server-only";
+import { beforeSavRecoveryCutoff, SAV_RECOVERY_REASON } from "../recovery-cutoff";
 import { intakeConfigForRun } from "./run-binding";
 import { intakeInputWithAttachments, prepareIntakeAttachments, finishIntakeAttachmentRead } from "./attachments";
 import { randomUUID } from "node:crypto";
@@ -176,6 +177,12 @@ export async function consumeIntakeHumanEvent(id: string, config: IntakeRuntimeC
     const [parent] = await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, event.parentRunId));
     const [thread] = await tx.select().from(savThreads).where(eq(savThreads.id, event.threadId)).for("update");
     const [message] = await tx.select().from(savMessages).where(eq(savMessages.id, event.messageId));
+    if (message && await beforeSavRecoveryCutoff(new Date(Math.min(message.receivedAt.getTime(), event.createdAt.getTime())), tx)) {
+      await tx.update(savIntakeHumanEvents).set({ state: "before_recovery_cutoff", leaseToken: null, leaseUntil: null }).where(eq(savIntakeHumanEvents.id, id));
+      if (parent) await tx.insert(savIntakeJournal).values({ runId: parent.id, kind: "before_recovery_cutoff",
+        payloadCiphertext: encryptSavPayload({ eventId: event.id, reason: SAV_RECOVERY_REASON }) });
+      return { paused: "before_recovery_cutoff" };
+    }
     // Same checks in the same order as before; the named cause only feeds the log below.
     const waitingCause = !parent?.isCurrent ? "parent_not_current" : thread?.aiPaused ? "thread_paused" : !message ? "message_missing"
       : await readSavExternalCompletion(message, tx) ? "external_completion" : !await intakeRunConfigurationBound(parent, config, tx, event.id) ? "configuration_unbound"

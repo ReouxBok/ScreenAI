@@ -71,6 +71,7 @@ export type CaseReplyDraftInput = Readonly<{
    * mention. The right to send under either is the persisted authorization basis written by `decideCaseReply` (`case-reply-mode.ts`); this field grants nothing and the
    * proposal stays `proposed`. Any other value is refused (`validation_invalid`): there is one word for it, `automated`.
    */
+  reviewed?: boolean;
   validation?: "human" | "automated";
 }>;
 
@@ -117,7 +118,8 @@ export async function proposeCaseReplyFromDraft(input: CaseReplyDraftInput, deps
     ...(input.reply.procedures?.length ? { procedures: input.reply.procedures } : {}),
   };
   // `automated` is formatting only: the shared preparer is called with the mode (UX's guidance), not the human-only finalizer. No right comes out of it.
-  const proposal = input.validation === "automated" ? { ...draft, text: prepareCaseReplyText(draft.text, language.language, "automated", draft.purpose) } : finalizeCaseReplyProposal(draft, { language: language.language, validation: "human" });
+  const proposal = input.reviewed ? { ...draft, text: prepareCaseReplyText(draft.text, language.language, input.validation === "automated" ? "automated" : "manual_reviewed", draft.purpose, { reviewed: true }) }
+    : input.validation === "automated" ? { ...draft, text: prepareCaseReplyText(draft.text, language.language, "automated", draft.purpose) } : finalizeCaseReplyProposal(draft, { language: language.language, validation: "human" });
   const submitted = await submitCaseReplyProposal(proposal, deps);
   if (!submitted.ok) return no(submitted.code, submitted.detail);
   // SAV-94: a reply stored before the layout pass is the stored row as it is: its hash is returned, never the hash of a re-formatted text.
@@ -295,7 +297,7 @@ export async function runCaseEffectsPass(deps: CaseRuntimeDeps): Promise<CaseRun
     if (Date.now() >= deps.deadlineMs) break; // no NEW send is started past the budget; a marker already written is only verified by the next pass
     // Before the claim (which decrypts the sealed payload): the ticket's current owner, from minimal identifiers. A refusal skips this execution; a person owning the ticket ends it.
     const owner = await ownerBeforeClaim(executionId, deps.readTicketOwner);
-    if (!owner.ok) { supervised.push({ executionId, state: owner.ended ? "refused" : "skipped", reason: owner.ended ? "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN" : `SAV_CASE_EFFECT_HOLD_${owner.code.toUpperCase()}` }); continue; }
+    if (!owner.ok) { supervised.push({ executionId, state: owner.ended ? "refused" : "skipped", reason: owner.ended ? (owner.code === "legacy_reply" ? "SAV_CASE_EFFECT_CANCELLED_LEGACY_REPLY" : "SAV_CASE_EFFECT_CANCELLED_OWNER_HUMAN") : `SAV_CASE_EFFECT_HOLD_${owner.code.toUpperCase()}` }); continue; }
     const options: ExecutionOptions = { config, ...context, env: deps.env, adapters: deps.adapters, signal: AbortSignal.timeout(Math.max(1, deps.deadlineMs - Date.now())) };
     await executeIntakePass(executionId, options, {}, createCaseEffectDriver(deps));
     const [row] = await db.select({ state: savCaseEffectExecutions.state, reason: savCaseEffectExecutions.reason }).from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, executionId));

@@ -2799,3 +2799,84 @@ it.each([["finance", 1], ["finance", 15], ["cancellation", 1], ["cancellation", 
         ]);
     },
 );
+
+it.each([true, false])("December pause, old execution %s: counts actual provider writes across two wakes", async old => {
+    p.setContacts([]);
+    const row = await admission();
+  await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+    actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
+    createdAt: new Date("2026-12-04T07:19:17Z") });
+    p.calls.length = 0;
+    if (old) await f.db.update(savIntakeExecutions).set({ createdAt: new Date("2026-12-04T07:19:16Z") }).where(eq(savIntakeExecutions.id, row.id));
+    const wake = await import("./event-pipeline");
+    await wake.executeSavIntakeWake(runId, { env: () => ({ ...environment, SAV_INTAKE_EVENT_DISPATCH: "on" }), adapters: options.adapters });
+    await executeIntakePass(row.id, options);
+    expect(p.calls.filter(call => call.path === "gmail/messages/send")).toHaveLength(old ? 0 : 1);
+    if (old) {
+        expect(p.calls.filter(call => ["PATCH", "PUT", "DELETE"].includes(call.method) || call.method === "POST" && !call.path.endsWith("/search"))).toEqual([]);
+        const [parked] = await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id));
+        expect(parked.state).toBe("refused");
+        expect(decryptSavPayload(parked.payloadCiphertext)).toMatchObject({ reason: "mis de côté : avant la pause" });
+        expect((await f.db.select().from(savIntakeEffectJournal)).filter(event => event.kind === "before_recovery_cutoff")).toHaveLength(1);
+    }
+});
+
+it("December pause: two customer emails on one thread yield one identification email for the last message", async () => {
+    p.setContacts([]);
+    await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+        actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date("2026-12-04T07:19:17Z") });
+    await f.db.update(savMessages).set({ bodyCiphertext: encryptSavPayload({ text: "The first request mentions calendar synchronisation.", headers: {}, attachments: [] }) })
+        .where(eq(savMessages.id, messageId));
+    const latest = await storedMessage();
+    p.setGmail(latest.gmailMessageId!, "gmail-thread");
+    expect(await enqueueSavIntakeMessage(messageId, options.runtime)).toBeNull();
+    const id = await observed(latest.id);
+    const [run] = await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, id));
+    const input = decryptSavPayload<{ input: { conversation: { data: { id: string; currentText: string }[] } } }>(run.payloadCiphertext).input;
+    expect(input.conversation.data).toContainEqual(expect.objectContaining({ id: messageId, currentText: expect.stringContaining("The first request mentions calendar synchronisation.") }));
+    const row = await admitIntakeExecution(id, options);
+    expect(await executeIntakePass(row!.id, options)).toMatchObject({ state: "confirmed" });
+    await executeIntakePass(row!.id, options);
+    expect(p.calls.filter(call => call.path === "gmail/messages/send")).toHaveLength(1);
+});
+
+it("December pause: an uncertain ticket creation can leave the team without any verified ticket ID", async () => {
+    const row = await admission();
+    expect(await executeIntakePass(row.id, options, { afterMarker: async () => { throw Error("CRASH"); } })).toMatchObject({ state: "uncertain" });
+    const [effect] = await getExecutionEffects(row.id);
+    expect(effect.kind).toBe("ticket_create");
+    expect(effect.ackCiphertext).toBeNull();
+    const intent = decryptSavPayload<EffectIntent>(effect.intentCiphertext);
+    expect(await options.adapters.verify(intent, null, effect.dispatchedAt!, options.signal)).toEqual({ confirmed: false, attributed: false });
+    expect(row.ticketId).toBeNull();
+    expect(p.calls.filter(call => call.method === "POST" && call.path.endsWith("/tickets"))).toHaveLength(0);
+    const cutoff = new Date("2026-12-04T07:19:17Z");
+    await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+        actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: cutoff });
+    await f.db.update(savIntakeExecutions).set({ createdAt: new Date(cutoff.getTime() - 1) }).where(eq(savIntakeExecutions.id, row.id));
+    const newer = await storedMessage();
+    p.setGmail(newer.gmailMessageId!, "gmail-thread");
+    const fresh = await observed(newer.id);
+    await expect(admitIntakeExecution(fresh, options)).rejects.toThrow("SAV_INTAKE_EXECUTION_SCOPE_OCCUPIED");
+    const { v2DailyReport } = await import("../cases/v2-daily-report");
+    const report = await v2DailyReport({ from: newer.receivedAt.toISOString(), until: new Date(newer.receivedAt.getTime() + 1000).toISOString() });
+    expect(report.newMailOnUncertainThread).toEqual({ count: 1 });
+});
+
+it("December recovery re-reads the source of a pause mail with an older analysis and identifies once", async () => {
+    const previous = await observed(messageId);
+    await f.db.update(savIntakeRuns).set({ configHash: "a1".repeat(32) }).where(eq(savIntakeRuns.id,previous));
+    const pause = { action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: "fixture@example.invalid" };
+    await f.db.insert(auditLogs).values([
+      { ...pause, technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date("2026-12-04T07:19:17Z") },
+      { ...pause, technicalMetadata: { previousLevel: "actions_paused", nextLevel: "running" }, createdAt: new Date(Date.now() + 1) },
+    ]);
+    p.setContacts([]);
+    const fresh = await observed(messageId);
+    expect(fresh).not.toBe(previous);
+    expect((await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id,previous)))[0]).toMatchObject({ state: "superseded", isCurrent: false });
+    const row = (await admitIntakeExecution(fresh, options))!;
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
+    await executeIntakePass(row.id, options);
+    expect(p.calls.filter(c => c.path === "gmail/messages/send")).toHaveLength(1);
+});

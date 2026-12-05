@@ -42,6 +42,7 @@ export function pendingHandoffReply(snapshot: CaseSnapshot, events: readonly Cas
 
 /** The trigger of the hand-over reply the agent may still send (`inbound:<mail>`), or null when no hand-over reply is allowed now. SAV-92 (17/11): also read by the hand-over stage. */
 export function handoffReplyTrigger(snapshot: CaseSnapshot, events: readonly CaseEvent[], env?: Readonly<Record<string, string | undefined>>, text?: string): string | null {
+  if (snapshot.body.handoff?.smartTransfer?.sent === false) return null;
   if (snapshot.sensitivity !== "none" || snapshot.body.openRequests.some(row => isSensitiveCaseFamily(row.family)) || !snapshot.body.handoff || !(snapshot.owner === "human" && snapshot.phase === "handoff_pending" && !snapshot.body.handoff.humanSince)) return null;
   const trigger = handoffNoticeTrigger(snapshot, events);
   if (!trigger.ok) return null;
@@ -51,6 +52,7 @@ export function handoffReplyTrigger(snapshot: CaseSnapshot, events: readonly Cas
   if (events.some(e => e.caseVersion > read.caseVersion && (e.direction === "human_outbound" || e.kind === "inbound_confirmed"))) return null;
   const id = trigger.inputKey.slice(trigger.inputKey.indexOf(":") + 1), at = events.findIndex(e => e.id === id);
   const proposal = read.record.decision.validation.decision;
+  if (proposal.smartAutonomy?.noNeed || proposal.smartAutonomy?.silentHandoff) return null;
   const modelNotice = env && smartAutonomyEnabled(env) && proposal.smartAutonomy && proposal.reply?.text;
   if (env && !modelNotice && !closingHandoffReplyEnabled(env)) return null;
   if (at < 0 || (!modelNotice && !agentRepliedBefore(events, trigger.inputKey))) return null;

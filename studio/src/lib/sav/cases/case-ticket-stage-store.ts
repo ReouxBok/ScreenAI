@@ -8,6 +8,7 @@
 //              marker) through the existing case note effect, only under `SAV_V2_REPLY_NOTE=on` and `append_case_note`, behind the same guard as the stage.
 // Nothing here is called by a route, a cron or an action. OFF until `SAV_V2_TICKET_STAGES=on` AND the execution policy grants `set_case_ticket_stage`.
 import "server-only";
+import { parkCaseEffect } from "../recovery-cutoff";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, gt, inArray, isNull, like, lt, lte, notExists, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -271,15 +272,16 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
 
   const driver: PassDriver = {
     async claim(executionId) {
-      return requireDb().transaction(async (tx): Promise<{ lease: ExecutionLease } | { blocked: "occupied" }> => {
+      return requireDb().transaction(async (tx): Promise<{ lease: ExecutionLease } | { blocked: "occupied" | "before_recovery_cutoff" }> => {
         const now = new Date();
         const [row] = await tx.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.id, executionId)).for("update");
         // Only a stage is claimed here: a reply or a notice has its own driver and a payload this one cannot read.
         if (!row || !row.replyKey.startsWith(TICKET_STAGE_KEY_PREFIX) || row.state === "confirmed" || row.state === "refused" || row.leaseUntil && row.leaseUntil > now) return { blocked: "occupied" };
+        const payload = payloadOf(row);
+        if (await parkCaseEffect(tx, row, { version: "caseVersion" in payload.trigger ? payload.trigger.caseVersion : undefined })) return { blocked: "before_recovery_cutoff" };
         const token = randomUUID();
         const [claimed] = await tx.update(savCaseEffectExecutions).set({ leaseToken: token, leaseUntil: new Date(now.getTime() + LEASE_MS), state: "running", updatedAt: now })
           .where(eq(savCaseEffectExecutions.id, executionId)).returning();
-        const payload = payloadOf(claimed);
         const lease: ExecutionLease = {
           row: { id: claimed.id, threadId: claimed.threadId, messageId: claimed.caseId, policyId: claimed.policyId, policyHash: claimed.policyHash } as unknown as Execution,
           token, payload: { keys: [] } as unknown as ExecutionPayload,

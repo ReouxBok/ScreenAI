@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { createSavTestDb } from "../../../../test/sav-db";
-import { savMailboxes, savMessages, savThreads, savIntakeRuns, savIntakeJournal } from "@/db/schema";
+import { auditLogs, savMailboxes, savMessages, savThreads, savIntakeRuns, savIntakeJournal } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
 import { encryptSavPayload, decryptSavPayload } from "../crypto";
@@ -163,4 +163,21 @@ describe("an older message stored with a future provider date (review P1)", () =
     // The raw provider date is never rewritten.
     expect((await f.db.select().from(savMessages).where(eq(savMessages.id, old.id)))[0].receivedAt.getTime()).toBeGreaterThan(Date.now());
   });
+});
+
+it("after the December pause only the newest mail is analysed, with the text of both messages", async () => {
+  await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+    actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
+    createdAt: new Date("2026-12-04T07:19:17Z") });
+  const firstAt = new Date(Date.now() - 300);
+  const old = await stored(firstAt, firstAt, "Le premier incident concerne mon agenda partagé.");
+  const reply = await stored();
+  await catchupSavIntake(config);
+  const runs = await f.db.select().from(savIntakeRuns);
+  expect(runs.map(run => run.messageId)).toEqual([reply.id]);
+  const model = provider(reply.id);
+  await analyseSavIntakeRuntime(runs[0]!.id, config, { env: () => environment, network: model.network });
+  expect(model.calls()).toBe(1);
+  expect(model.sent[0]).toContain("mon agenda partagé");
+  expect(JSON.stringify(await savIntakeSourceSnapshot(f.db as never, reply, new Date()))).toContain(old.id);
 });

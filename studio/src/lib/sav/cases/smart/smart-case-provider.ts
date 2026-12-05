@@ -1,19 +1,19 @@
 import { currentCaseMail } from "../current-case-mail";
+import type { storeSmartRefusal } from "./smart-refusal-store";
 import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../request-retrieval";
-import { caseRequestSearchText, type CaseEvent, type CaseSnapshot } from "../case-types";
+import { caseRequestSearchText, caseTeamPartRequests, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
-import { SMART_CLOSING_REPLY, smartCloseEnabled } from "./smart-close";
+import { smartCloseEnabled } from "./smart-close";
 import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory,
-  caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContext, type CaseCustomerEarlierMail } from "../investigation-customer-context";
+  caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerEarlierMail } from "../investigation-customer-context";
 import { SAV_SMART_MAIL_MAX_CHARS, smartMailChars, smartMask } from "./smart-net";
-import { caseReplyEditableBody } from "../case-reply-outbound";
 import { smartAutonomyEnabled } from "./smart-autonomy";
 import { smartUnwrapOutput } from "./smart-contract";
 import { SAV_CASE_LEXICAL_RECALL } from "../investigation-knowledge";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
 import type { CaseV2ModelTransport, CaseV2SpendUsage } from "../investigation-v2-spend";
 import { SAV_SMART_ENTRY_ADMISSION, savV2EntrySmartOn } from "../smart-entry-switch";
-import { runSmartTurn, smartSafeQuestionFallback, SAV_SMART_THREAD_MESSAGES, type SmartKnowledgePort, type SmartThreadMessage, type SmartTurnInput, type SmartTurnPorts, type SmartTurnResult } from "./smart-agent";
+import { runSmartTurn, SAV_SMART_THREAD_MESSAGES, type SmartKnowledgePort, type SmartThreadMessage, type SmartTurnInput, type SmartTurnPorts, type SmartTurnResult } from "./smart-agent";
 import { SAV_SMART_ATTACHMENT_TRACE_CODES, smartAttachmentInventory, smartCaseAttachments, type SmartFilesBudget } from "./smart-attachments";
 import type { SmartSource } from "./smart-checks";
 import type { SmartFact, SmartTeamNote } from "./smart-contract";
@@ -87,27 +87,7 @@ export function smartCustomerReplied(events: readonly CaseEvent[]): boolean {
   return ours.length > 0 && events.some(event => event.direction === "customer_inbound" && ours.some(out => out.caseVersion < event.caseVersion));
 }
 
-/*
- * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): on a first contact (the customer has not answered us yet), the circuit's last resort when the validator still
- * refuses the brain's draft for a quality reason: the fixed diagnostic question, one per open request, without the capture line when a readable image was
- * received. Null when it would drop something: a reply already received, a sensitive case or request, a sensitive or blocked part to transfer, a
- * commercial part to forward, or more than five open requests. The validator checks it like any proposal.
- */
-export function smartFirstContactQuestion(input: Readonly<{ snapshot: CaseSnapshot; events: readonly CaseEvent[]; customerContext?: CaseCustomerContext; refused: unknown }>): CaseDecisionProposal | null {
-  const { snapshot, events } = input, open = openRequests(snapshot);
-  if (smartCustomerReplied(events) || snapshot.owner !== "agent" || snapshot.sensitivity !== "none" || !open.length || open.length > 5) return null;
-  if (snapshot.body.openRequests.some(row => isSensitiveCaseFamily(row.family))) return null;
-  const refused = typeof input.refused === "object" && input.refused !== null ? input.refused as { commercialPart?: unknown; smartAutonomy?: { transfer?: unknown } } : null;
-  if (refused?.commercialPart || refused?.smartAutonomy?.transfer) return null;
-  const captureShown = input.customerContext?.attachments?.files.some(file => file.kind === "image" && file.part !== null) ?? false;
-  const text = smartSafeQuestionFallback(captureShown);
-  return {
-    caseVersion: snapshot.version, smartAutonomy: { revision: "sav-smart-autonomy.v2" },
-    understanding: { requests: open.map(row => ({ id: row.id, summary: cut(caseRequestSearchText(row) || "Demande du client", 600) || "Demande du client", family: row.family, status: "open" as const })), newFacts: [] },
-    reply: { text, citations: [], impossibilityClaims: [], accountAdvice: "none" },
-    nextAction: { kind: "ask", questions: open.map(row => ({ text: cut(text, 600), requestId: row.id, reducesUncertainty: "Préciser la situation du client avant de répondre.", seeks: [{ kind: "other" as const }] })) },
-  };
-}
+
 
 /** `SmartTurnInput` from the circuit's request: the latest customer mail, the thread before it, the memory derived from the case. Null: no mail to read. */
 export function smartTurnInputFromCase(request: CaseInvestigationModelRequest, options: Readonly<{ answeredByLaterMail?: boolean; autonomy?: boolean }> = {}): SmartTurnInput | null {
@@ -158,14 +138,6 @@ export function smartModelWithFeedback(model: SmartModelPort, feedback: CaseInve
 }
 
 const cut = (value: string, max: number) => value.trim().slice(0, max);
-/** The team note of a thank-you / confirmation mail without request (PR #339 review). Fixed words, the brain's proposed courtesy text when there is one. */
-export const SMART_COURTESY_NEED = "Message de remerciement / confirmation, aucune demande.";
-export const smartCourtesyNote = (proposed: string | null): SmartTeamNote => ({
-  raison: "other", besoin: SMART_COURTESY_NEED,
-  compris: proposed ? cut(`Réponse de courtoisie proposée par l'assistant (non envoyée) : ${proposed}`, 800) : "Aucune réponse proposée par l'assistant.",
-  verifie: [], essaye: [], hypotheses: [],
-  prochaineVerification: "Rien à traiter : clore le dossier ou répondre par une formule de politesse.", ditAuClient: null,
-});
 const HANDOFF_REASON: Readonly<Record<string, Extract<CaseDecisionProposal["nextAction"], { kind: "handoff" }>["reason"]>> = {
   wants_human: "explicit_human_request", sensitive: "sensitive_request", no_source: "knowledge_missing", pas_de_progres: "repeated_failure", trop_d_echanges: "repeated_failure",
 };
@@ -205,6 +177,10 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const open = openRequests(request.snapshot), decision = result.decision;
   const autonomy = closureOptions?.autonomy === true;
   const autonomyStamp = autonomy ? { smartAutonomy: { revision: "sav-smart-autonomy.v2" as const,
+    ...(result.reasons.includes("thanks_for_transfer") ? { transferThanks: true as const } : {}),
+    ...(result.reviewedTextHash ? { completeness: "complete" as const, reviewedTextHash: result.reviewedTextHash } : {}),
+    ...(result.refusalsUsed ? { refusalsUsed: result.refusalsUsed } : {}),
+    ...(result.reasons.includes("refused_after_correction") ? { silentHandoff: true as const } : {}),
     ...(result.reasons.includes("understand:no_need") ? { noNeed: true as const } : {}) } } : {};
   const handoff = (reason: Extract<CaseDecisionProposal["nextAction"], { kind: "handoff" }>["reason"], note = result.teamNote) =>
     ({ ...smartHandoffProposal(request, { reason, note, noteText: result.teamNoteText, cited: result.sources }), ...autonomyStamp,
@@ -222,19 +198,15 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
     const closure = result.reading?.closure;
     if (closure?.kind !== "close" || !options.source || !open.length || open.length > 6) return handoff("diagnosis_out_of_tools");
     return {
-      caseVersion: request.snapshot.version, understanding, ...autonomyStamp, smartClosure: options.silent ? "silent" : "acknowledge",
+      caseVersion: request.snapshot.version, understanding, ...autonomyStamp, smartClosure: "silent",
       nextAction: { kind: "confirm_resolution", requestIds: open.map(row => row.id),
         evidence: open.map(row => ({ requestId: row.id, source: options.source!, trialId: null, quote: closure.quote })) },
     };
   }
   if (result.outcome === "team_sensitive") return handoff("sensitive_request");
-  const noteReason = (result.teamNote?.raison && HANDOFF_REASON[result.teamNote.raison]) || "diagnosis_out_of_tools";
+  const noteReason = result.reasons.includes("refused_after_correction") ? "repeated_failure" : (result.teamNote?.raison && HANDOFF_REASON[result.teamNote.raison]) || "diagnosis_out_of_tools";
   if (result.outcome !== "reply" && result.outcome !== "ask") return handoff(noteReason);
-  const text = decision?.reply?.trim();
-  // PR #339 review: a thank-you or a confirmation without request (the brain's courtesy reply, `understand:no_need`) still goes to the team in production (the
-  // circuit has no closing outcome, Ugo decides later between closing silently, a polite reply or the team), but its note says what it is, never « aucune
-  // fiche retrouvée ». The proposed courtesy text is given to the team, not sent.
-  if (result.reasons.includes("understand:no_need") && !result.reading?.needs.length) return handoff("diagnosis_out_of_tools", smartCourtesyNote(text ?? null));
+  const text = decision?.reply;
   // 26/11 (`SAV_V2_SMART_COMMERCIAL_FORWARD`): the turn says every other need is answered or asked; its commercial needs are the only ones handed and
   // leave with the proposal (`commercialPart`), forwarded to sales by the reply passage. Without it, one handed need still hands the whole mail over.
   const commercial = result.commercialForward ? new Set((result.reading?.needs ?? []).filter(need => need.commercial === true).map(need => need.id)) : null;
@@ -267,7 +239,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const known = (cardId: string | null, version: string | null) => request.knowledge.some(card => card.id === cardId && card.contentVersionId === version);
   const cited = [...new Map(decision.facts.filter(fact => fact.sourceKind === "fiche" && known(fact.cardId, fact.version))
     .map(fact => [`${fact.cardId}:${fact.version}`, { knowledgeId: fact.cardId!, contentVersionId: fact.version!, sentence: stepText(fact) }])).values()];
-  const reply = { text: cut(text, 6000), citations: cited.slice(0, 10).map(({ knowledgeId, contentVersionId }) => ({ knowledgeId, contentVersionId })), impossibilityClaims: [], accountAdvice: "none" as const };
+  const reply = { text, ...(autonomy && caseTeamPartRequests(request.snapshot).length && (result.verdicts.second ?? result.verdicts.first)?.verdict === "conforme" ? { transferVerdict: "matches" as const } : {}), citations: cited.slice(0, 10).map(({ knowledgeId, contentVersionId }) => ({ knowledgeId, contentVersionId })), impossibilityClaims: [], accountAdvice: "none" as const };
   if (result.outcome === "ask") {
     const question = cut(decision.memory.question || text, 600);
     return { caseVersion: request.snapshot.version, understanding, reply, ...commercialPart, ...stamp,
@@ -276,7 +248,7 @@ export function smartProposalFromTurn(result: SmartTurnResult, request: Pick<Cas
   const source = decision.facts.some(fact => fact.sourceKind === "academy") ? "academy" as const
     : decision.facts.some(fact => fact.type === "dit_par_le_client") ? "client" as const
       : decision.facts.some(fact => fact.type === "conseil" && fact.sourceKind === "diagnostic") ? "diagnostic" as const : null;
-  if (autonomy && !cited.length && !source) return null;
+  if (autonomy && !cited.length && !source) return handoff("knowledge_missing", null);
   if (!autonomy && !cited.length) return handoff("knowledge_missing", result.teamNote ?? { raison: "no_source", besoin: cut(text, 600) || "Réponse sans fiche retrouvée", compris: "", verifie: [], essaye: [], hypotheses: [],
     prochaineVerification: "La réponse proposée ne s'appuie sur aucune fiche retrouvée par le circuit : vérifier et répondre.", ditAuClient: null });
   return { caseVersion: request.snapshot.version, understanding, reply, ...commercialPart, ...stamp,
@@ -307,6 +279,7 @@ export type SmartCaseProviderDeps = Readonly<{
    * texts, checks, verdicts, calls). Called after the turn; its failure or slowness (bounded) never changes the turn's result.
    */
   trace?: SmartCaseTraceSink;
+  refused?: typeof storeSmartRefusal;
   /**
    * Smart images: the model, the token allowance of the files one call may carry and the turn's reservation (production: `SAV_V2_MODEL`,
    * `smartAttachmentTokenRoom`, `smartFilesBudget`). Read only for a context the reader granted (`SAV_V2_SMART_ATTACHMENT_IMAGES=on`, smart case);
@@ -470,7 +443,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const handoffUnreadInput = async (cause: SmartUnreadCause, turn: SmartTurnResult | null = null) => {
       const output: CaseDecisionProposal = {
         ...smartHandoffProposal(request, { reason: "evidence_inaccessible", note: null, noteText: smartUnreadNote(cause) }),
-        smartAutonomy: { revision: "sav-smart-autonomy.v2" },
+        smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true },
       };
       await recordSmartTrace(deps.trace, () => buildSmartCaseTrace({ request, result: turn, proposal: output, searches, at: deps.now(),
         unread: "chars" in cause ? `${cause.code}:${cause.chars}` : "count" in cause ? `${cause.code}:${cause.count}` : cause.code }));
@@ -509,16 +482,35 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const live = deps.liveSearch && savV2SmartLiveSearchOn(deps.env())
       ? smartLiveKnowledge({ circuit, circuitCards: request.knowledge, search: noRepeat ? smartLiveSearchWithGuidance(deps.liveSearch(request)) : deps.liveSearch(request) }) : null;
     const knowledge = live?.port ?? circuit;
+    const refusalWriteFailed = new Error("SAV_SMART_REFUSAL_WRITE_FAILED");
+    let refusedPass = 0;
     const result = await runSmartTurn({ ...input, ...(unansweredEarlier.length ? { unansweredEarlier } : {}) }, {
-      model: smartModelWithFeedback(deps.model, request.feedback), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
+      ...(deps.refused ? { refused: async draft => {
+        try {
+          await deps.refused!({ ...draft, caseId: request.caseId, inputKey: request.inputKey, call: request.call }, deps.now(), autonomy && draft.next === "reecriture");
+        } catch (error) {
+          if (!autonomy || draft.next !== "reecriture") throw error;
+          refusedPass = draft.pass;
+          throw refusalWriteFailed;
+        }
+      } } : {}),
+      refusalsUsed: autonomy ? request.refusalsUsed ?? Number(request.feedback.length > 0) : 0, model: smartModelWithFeedback(deps.model, request.feedback), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
       today: deps.now().toISOString().slice(0, 10), recordOwn: true, ...(deps.academy ? { academy: deps.academy } : {}), ...(deps.maxExchanges ? { maxExchanges: deps.maxExchanges } : {}),
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
       ...(smartCommercialForwardOn(deps.env()) ? { commercialForward: true } : {}),
       ...(close ? { smartClose: true } : {}), ...investigateFirst,
-      ...(autonomy ? { autonomy: true, caseRequests: request.snapshot.body.openRequests.map(row => ({
+      ...(autonomy ? { autonomy: true, requiredTeamParts: caseTeamPartRequests(request.snapshot).map(row => ({ requestIds: [row.id], need: caseRequestSearchText(row) || row.summary })), caseRequests: request.snapshot.body.openRequests.map(row => ({
         id: row.id, summary: caseRequestSearchText(row) || row.summary, family: row.family, status: row.status === "handed_off" && isSensitiveCaseFamily(row.family) ? "open" : row.status,
       })) } : {}),
+    }).catch(error => {
+      if (error !== refusalWriteFailed) throw error;
+      return null;
     });
+    if (!result) {
+      const output = smartHandoffProposal(request, { reason: "repeated_failure", note: null,
+        noteText: "La réécriture n’a pas démarré car le refus n’a pas pu être enregistré." });
+      return { result: { status: "ok", output: { ...output, smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true, refusalsUsed: refusedPass } } }, usage: null };
+    }
     deps.observe?.(result);
     if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") && result.reasons.includes("input:too_long")) {
       const chars = smartMailChars(input.ownMail ?? input.body);
@@ -532,13 +524,8 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const found = live?.found() ?? [], seen = found.length ? { ...request, knowledge: [...request.knowledge, ...found] } : request;
     if (found.length) deps.liveFound?.(request.callKey, found.map(card => ({ knowledgeId: card.id, contentVersionId: card.contentVersionId })));
     const latest = close && result.outcome === "close" ? currentCaseMail(request.events) : undefined;
-    const priorOutbound = latest ? request.events.findLast(event => event.direction === "agent_outbound" && event.caseVersion < latest.caseVersion) : undefined;
-    const lastWasClosing = priorOutbound?.detail?.smartClosure === true;
-    const lastSent = latest && !lastWasClosing ? (noRepeat?.sent ?? await readSentReplies(deps.sentReplies, request.caseId)).at(-1) : undefined;
-    const silent = lastWasClosing || Boolean(lastSent && lastSent.at && latest && Date.parse(lastSent.at) <= Date.parse(latest.occurredAt)
-      && (lastSent.text === SMART_CLOSING_REPLY || caseReplyEditableBody(lastSent.text) === SMART_CLOSING_REPLY));
     const usage = smartTurnUsage(result);
-    let proposal = smartProposalFromTurn(result, seen, close || autonomy ? { source: latest?.sourceRef, silent, autonomy } : undefined);
+    let proposal = smartProposalFromTurn(result, seen, { source: latest?.sourceRef, silent: true, autonomy });
     if (proposal?.smartAutonomy && found.length) {
       const open = openRequests(request.snapshot);
       const liveBindings = found.flatMap(card => {

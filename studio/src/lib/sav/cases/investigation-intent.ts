@@ -1,7 +1,7 @@
 import { currentCaseMail } from "./current-case-mail";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { createHash } from "node:crypto";
-import { CLOSING_REPLY, HANDOFF_REPLY, SMART_CLOSING_REPLY, agentRepliedBefore, closingHandoffReplyEnabled, smartCloseEnabled } from "./case-terminal-reply";
+import { CLOSING_REPLY, HANDOFF_REPLY, agentRepliedBefore, closingHandoffReplyEnabled } from "./case-terminal-reply";
 import { isSensitiveCaseFamily } from "./decision-contract";
 import type { CaseEvent, KnowledgeRef } from "./case-types";
 import { inboundInteractionId, type CaseReplyProposal } from "./case-effects";
@@ -49,7 +49,9 @@ export type CaseDecisionDraft = {
   /** SAV-92 (multi-block): every block scope the decision was validated under; each must still be the one in force. */
   blockScopes?: CaseAccessScopeStamp[];
   /** 26/11 (smart brain, `SAV_V2_SMART_COMMERCIAL_FORWARD`): the commercial asks an answer or a question leaves out, to forward to sales before it is proposed. */
+  hasTeamParts?: boolean;
   commercialPart?: Readonly<{ asks: readonly string[] }>;
+  reviewedBlockReply?: true;
   smartAutonomy?: CaseDecisionProposal["smartAutonomy"];
 };
 
@@ -80,16 +82,12 @@ export function caseDecisionDraft(caseId: string, stored: CaseInvestigationStore
   const triggerEventId = caseReplyTriggerOf(events, stored.inputKey);
   const terminal = closingHandoffReplyEnabled(env) && !decision.actionsPaused && !proposal.understanding.requests.some(row => isSensitiveCaseFamily(row.family));
   const autonomy = proposal.smartAutonomy && smartAutonomyEnabled(env);
-  if (proposal.smartAutonomy && !autonomy && (proposal.smartAutonomy.source || proposal.smartAutonomy.transfer || action.kind === "handoff"))
+  if (proposal.smartClosure || proposal.smartAutonomy?.noNeed) replyLimit = "no_reply";
+  else if (proposal.smartAutonomy?.silentHandoff && action.kind === "handoff") replyLimit = "no_reply";
+  else if (proposal.smartAutonomy && !autonomy && (proposal.smartAutonomy.source || proposal.smartAutonomy.transfer || action.kind === "handoff"))
     replyLimit = "no_reply";
   else if (autonomy && action.kind === "handoff" && !decision.actionsPaused && proposal.reply && action.reason !== "sensitive_request")
     reply = { purpose: "handoff", text: proposal.reply.text };
-  else if (proposal.smartClosure) {
-    if (proposal.smartClosure === "acknowledge" && smartCloseEnabled(env) && !decision.actionsPaused &&
-        action.kind === "confirm_resolution" && decision.closure?.plan === "soft_close" && decision.closure.reason === "checked")
-      reply = { purpose: "closing", text: SMART_CLOSING_REPLY };
-    else replyLimit = "no_reply";
-  }
   else if (terminal && action.kind === "confirm_resolution" && decision.closure?.plan === "soft_close" && decision.closure.reason === "checked")
     reply = { purpose: "closing", text: CLOSING_REPLY };
   else if (terminal && action.kind === "handoff" && action.reason !== "sensitive_request") {
@@ -146,7 +144,9 @@ export function caseDecisionDraft(caseId: string, stored: CaseInvestigationStore
   return { caseId, inputKey: stored.inputKey, triggerEventId, decidedOn: decision.caseVersion,
     decisionContract: decision.validation.contractRevision, reply, replyLimit, noteText: caseDecisionNoteText(proposal.nextAction, decision.knowledge),
     citations: reply && (reply.purpose === "closing" || reply.purpose === "handoff") ? [] : proposal.reply ? [...proposal.reply.citations] : [], shownSources: reply && (reply.purpose === "closing" || reply.purpose === "handoff") ? [] : caseShownSources(proposal), decidedWhileActionsPaused: decision.actionsPaused, ...(stamp ? { accessScope: stamp } : {}),
+    ...(decision.teamParts?.length ? { hasTeamParts: true } : {}),
     ...(blockStamps ? { blockScopes: blockStamps } : {}),
+    ...(proposal.reply?.finalReview ? { reviewedBlockReply: true as const } : {}),
     ...(autonomy ? { smartAutonomy: proposal.smartAutonomy } : {}),
     ...(proposal.commercialPart && reply && (reply.purpose === "answer" || reply.purpose === "question") ? { commercialPart: { asks: [...proposal.commercialPart.asks] } } : {}) };
 }

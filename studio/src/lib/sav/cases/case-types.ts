@@ -165,7 +165,7 @@ export const caseBodySchema = z.object({
   trials: z.array(caseTrialSchema).max(200),
   waiting: z.object({ kind: z.enum(["customer", "team", "technical"]), since: at, dueAt: at.optional(), reasonCode: ref, timerId: ref.optional() }).strict().nullable(),
   handoff: z.object({ reason: ref, slackThread: ref.optional(), postedEffect: ref.optional(), humanSince: at.optional(),
-    smartTransfer: z.object({ inputKey: ref, decisionVersion: z.number().int().positive(), note: z.string().min(1).max(2400), sent: z.boolean() }).strict().optional(),
+    smartTransfer: z.object({ legacy: z.literal(true).optional(), inputKey: ref, decisionVersion: z.number().int().positive(), note: z.string().min(1).max(2400), sent: z.boolean() }).strict().optional(),
   }).strict().nullable(),
   cycle: z.object({ number: z.number().int().min(1), endedBy: z.enum(["resolved", "closed_no_reply", "handoff"]).optional() }).strict(),
   /** Revisions behind the last accepted decision; null until a decision exists. */
@@ -496,6 +496,7 @@ export type CaseClaim = { caseId: string; token: string; version: number; holder
  * burst of mails is analysed once. Product decision by Ugo, 27/10: 5 minutes. */
 export const SAV_CASE_INBOUND_SETTLE_SECONDS = 300;
 export const SAV_CASE_CLAIM_REFUSALS = [
+  "before_recovery_cutoff",
   "owner_not_agent", "no_admission", "not_admitted", "input_newer", "policy_missing", "policy_changed", "claimed_elsewhere", "agent_paused", "inbound_settling",
 ] as const;
 export type CaseClaimRefusal = typeof SAV_CASE_CLAIM_REFUSALS[number];

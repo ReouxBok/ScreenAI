@@ -24,7 +24,6 @@ import { decideCaseReply, submitCaseReplyProposal } from "./case-reply-store";
 import type { CaseReplyAuthorizer } from "./case-reply-validation";
 import { listCaseEvents, readCase } from "./case-store";
 import { caseTeamPartRequests, type CaseAdmissionQualification, type CaseSnapshot, type KnowledgeRef } from "./case-types";
-import { SAV_CASE_TEAM_PART_MENTION } from "./decision-contract";
 import { recordCaseAfterConfirmedIntake } from "./intake-boundary";
 import { caseCallLedgerAdapter } from "./investigation-call-ledger";
 import { caseDecisionDraft } from "./investigation-intent";
@@ -117,11 +116,12 @@ const backend: SavRetrievalBackend = { readRevision: async () => "kb-r1",
 /** The synthetic model: ONE decision answering every open request, each step on its own block's card, in ONE reply. `cross`: the routine's step cites Access's card. */
 const answer = (cross = false) => (request: CaseInvestigationModelRequest) => {
   const snapshot: CaseSnapshot = request.snapshot, open = snapshot.body.openRequests.filter(row => row.status === "open");
+  const mention = snapshot.body.openRequests.some(row => row.status === "handed_off") ? `\n\nNotre service technique prend en charge votre deuxième demande et vous recontactera.` : "";
   const cardOf = (family: string) => family === "access" || cross ? refOf(LOGIN) : refOf(ROUTINE_CARD);
   return { status: "ok" as const, output: { caseVersion: snapshot.version,
     understanding: { requests: open.map(row => ({ id: row.id, summary: "Demande du client.", family: row.family, status: "open" })), newFacts: [] },
     nextAction: { kind: "answer", requestIds: open.map(row => row.id), steps: open.map(row => ({ text: "Suivre la fiche citée.", knowledge: cardOf(row.family) })), expectedResult: "Tout fonctionne." },
-    reply: { text: `Bonjour, pour la connexion, depuis ${ACCESS} : suivez la fiche. Pour la routine : suivez sa fiche.`,
+    reply: { transferVerdict: "matches", text: `Bonjour, pour la connexion, depuis ${ACCESS} : suivez la fiche. Pour la routine : suivez sa fiche.${mention}`,
       citations: [...new Map(open.map(row => cardOf(row.family)).map(ref => [ref.knowledgeId, ref])).values()], impossibilityClaims: [], accountAdvice: "none" } } };
 };
 
@@ -201,7 +201,7 @@ describe("the owner's example: each request to its block, ONE decision, ONE repl
     // ONE reply proposal for the customer's mail, carrying the team mention, under both scopes in force; a second text for the same mail is refused.
     const events = await listCaseEvents(mail.caseId);
     const draft = caseDecisionDraft(mail.caseId, record, events, { accessScope: ACCESS_STAMP, blockScopes: [ACCESS_STAMP, ROUTINE_STAMP] })!;
-    expect(draft.reply!.text.endsWith(`\n\n${SAV_CASE_TEAM_PART_MENTION}`)).toBe(true);
+    expect(draft.reply!.text.endsWith(`\n\nNotre service technique prend en charge votre deuxième demande et vous recontactera.`)).toBe(true);
     const proposal: CaseReplyProposal = { caseId: mail.caseId, caseVersion: (await readCase(mail.caseId))!.version, triggerEventId: draft.triggerEventId!, inboundMessageId: mail.messageId,
       recipient: SENDER, subject: "Vos questions", ...draft.reply!, text: finalReplyText(draft.reply!.text) };
     expect(proposal.triggerEventId).toBe(`inbound:${mail.gmail}`);

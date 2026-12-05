@@ -162,14 +162,14 @@ export type HandoffNoticeTrigger = Readonly<{
 }> | Readonly<{ ok: false; why: HandoffTriggerRefusal }>;
 
 /** The handoff a twice-refused decision stands for: requests, observed facts and trials as stored, refusal labels as written by our validator. */
-function refusedHandoffAction(snapshot: Pick<CaseSnapshot, "body">, rejections: ReadonlyArray<{ label: string }>) {
+function refusedHandoffAction(snapshot: Pick<CaseSnapshot, "body">, rejections: ReadonlyArray<{ label: string; detail?: string }>) {
   const open = snapshot.body.openRequests.filter(row => row.status === "open");
   const need = open.map(row => caseRequestSearchText(row) ?? row.summary).join(" ; ") || "non précisé";
   const observed = snapshot.body.facts.filter(fact => fact.kind === "observed").slice(-3).map(fact => fact.text).join(" ; ") || null;
   return { kind: "handoff" as const, reason: "decision_refused" as const, report: { need, expected: null, observed,
     trialIds: snapshot.body.trials.map(trial => trial.id), hypotheses: [] as string[],
     // Rendered as « Motifs des refus » for this reason (renderHandoffNotice).
-    missingInformation: [...new Set(rejections.map(row => row.label))].slice(0, 5), expectedIntervention: HANDOFF_REFUSED_INTERVENTION } };
+    missingInformation: [...new Set(rejections.map(row => row.detail ? `${row.label} (${row.detail})` : row.label))].slice(0, 5), expectedIntervention: HANDOFF_REFUSED_INTERVENTION } };
 }
 
 /**
@@ -300,7 +300,8 @@ export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ti
   if (events.some(event => event.caseVersion > recordedAtVersion && staleKinds.includes(event.kind) && !readSmartTeamTask(event))) return { ok: false, why: "stale_input" };
   if (!INPUT_KEY.test(inputKey)) return { ok: false, why: "no_record" };
   const { report } = action;
-  return { ok: true, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey, recordedAtVersion, reason: action.reason,
+  const brainRefusal = action.reason === "repeated_failure" && decision.validation.outcome === "accepted" && decision.validation.decision.smartAutonomy?.silentHandoff;
+  return { ok: true, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey, recordedAtVersion, reason: brainRefusal ? "decision_refused" : action.reason,
     report: { need: report.need, expected: report.expected, observed: report.observed, trialIds: report.trialIds, hypotheses: report.hypotheses,
       missingInformation: report.missingInformation, expectedIntervention: report.expectedIntervention } };
 }
@@ -629,7 +630,7 @@ const lowerFirst = (value: string) => value.charAt(0).toLocaleLowerCase("fr") + 
  * files the customer sent, why the case goes to the team. Built from the sealed facts only; never the agent's reply, never an identifier (case, ticket, sheet,
  * model), free text cleaned again. One sentence per line; a link stands last on its line so HubSpot reads it whole. Deterministic for its input.
  */
-export function handoffNoteText(facts: Pick<HandoffNoticeFacts, "reason" | "need"> & Readonly<{ summary: CaseHandoffSummary }>): string {
+export function handoffNoteText(facts: Pick<HandoffNoticeFacts, "reason" | "need"> & Partial<Pick<HandoffNoticeFacts, "expectedIntervention" | "missingInformation">> & Readonly<{ summary: CaseHandoffSummary }>): string {
   const { summary, reason } = facts;
   const lines: string[] = [];
   const problem = summary.problem.text ? sanitizeNoticeText(summary.problem.text, NOTE_LIMITS.problem) : "";
@@ -655,7 +656,9 @@ export function handoffNoteText(facts: Pick<HandoffNoticeFacts, "reason" | "need
   const files = summary.received ? summary.received.files.length + summary.received.omitted : summary.transmitted.attachments;
   if (files) lines.push(`Il a joint ${files === 1 ? "un fichier" : `${files} fichiers`} à ses messages.`);
   // Review Astra: « le problème persiste » already says the solutions did not suffice; the reason is not repeated.
-  if (!(reason === "repeated_failure" && last?.outcome === "failed")) lines.push(NOTE_REASON_SENTENCES[reason]);
+  if (reason === "decision_refused" && facts.expectedIntervention) {
+    lines.push(endSentence(sanitizeNoticeText([facts.expectedIntervention, ...(facts.missingInformation ?? [])].join(" "), 500)));
+  } else if (!(reason === "repeated_failure" && last?.outcome === "failed")) lines.push(NOTE_REASON_SENTENCES[reason]);
   if (reason === "smart_sensitive_task") lines.push("Cette tâche concerne uniquement la demande sensible indiquée.");
   else if (reason !== "smart_customer_notice") lines.push(reason === "outside_active_blocks" ? "Je passe cette partie de la demande à l'équipe." : "Je passe le dossier à l'équipe.");
   return lines.join("\n");

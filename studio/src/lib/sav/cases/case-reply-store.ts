@@ -1,6 +1,7 @@
+import { handoffLegacyDraft } from "./legacy-reply-handoff";
 import { caseReplyEditableBody, prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
 import { sealSmartReplyObligation, type SmartReplyObligation } from "./case-smart-transfer-store";
-import { smartAutonomyEnabled, SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
+import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 // SAV-10 (pole C): the DURABLE human validation of a prepared reply, and its idempotent hand-off to the executor's queue.
 //   submit  -> `proposed`   what the agent prepared, stored exactly as the person will read it (B produces the proposal, this stores it, it never sends it)
 //   decide  -> `approved` | `declined`   a person, authorized by an INJECTED port that refuses by default, for THIS payload, case version and recipient
@@ -158,7 +159,7 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
   const owner = await judgeCurrentTicketOwner(deps.readTicketOwner, ticketId);
   if (!owner.ok) return refuse(owner.code);
   const revision = await deps.currentPolicyRevision();
-  return requireDb().transaction(async (tx): Promise<SubmitCaseReplyResult> => {
+  const result = await requireDb().transaction(async (tx): Promise<SubmitCaseReplyResult> => {
     const facts = await readCaseReplyFacts(tx, requested, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });
     if (facts.caseVersion === null) return refuse("case_unknown");
     if (requested.caseVersion > facts.caseVersion) return refuse("version_unknown");
@@ -196,10 +197,11 @@ export async function submitCaseReplyProposal(requested: CaseReplyProposal, deps
     await tx.update(savCaseReplyValidations).set({ state: "superseded", decidedAt: new Date() })
       .where(and(eq(savCaseReplyValidations.caseId, proposal.caseId), eq(savCaseReplyValidations.state, "proposed")));
     const [created] = await tx.insert(savCaseReplyValidations).values({
-      caseId: proposal.caseId, replyKey, payloadHash, caseVersion: proposal.caseVersion, recipient: lower(proposal.recipient), proposalCiphertext: encryptSavPayload(proposal),
+      caseId: proposal.caseId, replyKey, payloadHash, caseVersion: proposal.caseVersion, recipient: lower(proposal.recipient), proposalCiphertext: encryptSavPayload({ ...proposal, controlVersion: 1 }),
     }).returning({ id: savCaseReplyValidations.id });
     return { ok: true, id: created!.id, created: true, state: "proposed" };
   });
+  return result;
 }
 
 export type DecideCaseReplyResult = Readonly<{ ok: true; id: string; state: CaseReplyValidationState; changed: boolean }> | CaseReplyRefusal;
@@ -255,7 +257,7 @@ export async function decideCaseReply(input: Readonly<{
   if (action === "approve") { const wrongMode = caseReplyTextProblemForBasis(proposal.text, authorization.basis); if (wrongMode) return refuse("proposal_invalid", wrongMode); }
   const revision = action === "approve" ? await deps.currentPolicyRevision() : null;
   try {
-    return await requireDb().transaction(async (tx): Promise<DecideCaseReplyResult> => {
+    const result = await requireDb().transaction(async (tx): Promise<DecideCaseReplyResult> => {
       // Case first, validation second (see the lock order above). An approval reads the facts under that same case lock.
       const facts = action === "approve" ? await readCaseReplyFacts(tx, proposal, revision, { lockCase: true, smartClose: smartCloseEnabled(deps.env()), env: deps.env() }) : null;
       const lockedVersion = facts ? facts.caseVersion : await lockCase(tx, row.caseId);
@@ -274,6 +276,7 @@ export async function decideCaseReply(input: Readonly<{
         .where(and(eq(savCaseReplyValidations.id, validationId), eq(savCaseReplyValidations.state, "proposed")));
       return { ok: true, id: validationId, state: target, changed: true };
     });
+    return result;
   } catch (error) {
     // Two approvals of two payloads of the same trigger: the partial unique index lets exactly one through.
     if (uniqueViolation(error)) return refuse("trigger_already_approved");
@@ -331,10 +334,15 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
   if (!isSupervised(deps)) return refuse("effects_off");
   if (note && (!/^[A-Za-z0-9._@<>=+:-]{1,200}$/.test(note.interactionId) || !note.text.trim() || !Number.isFinite(Date.parse(note.at)))) return refuse("note_invalid");
   // The CRM owner NOW, before an execution exists (outside the transaction; the case of a validation never changes, so it is read unlocked and minimal, nothing decrypted).
-  const [named] = await requireDb().select({ caseId: savCaseReplyValidations.caseId }).from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId));
-  if (!named) return refuse("unknown");
-  const owner = await judgeCurrentTicketOwner(deps.readTicketOwner, await readCaseTicketId(named.caseId));
+  const [approval] = await requireDb().select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId));
+  if (!approval) return refuse("unknown");
+  const owner = await judgeCurrentTicketOwner(deps.readTicketOwner, await readCaseTicketId(approval.caseId));
   if (!owner.ok) return refuse(owner.code);
+  if (approval.state === "approved" && !approval.executionId) {
+    const proposal = proposalOf(approval);
+    if (!proposal.controlVersion && await handoffLegacyDraft(approval.caseId, proposal.triggerEventId, approval.caseVersion, owner.ok))
+      return refuse("legacy_reply_handed_off");
+  }
   // Pilot: the provenance is judged again, outside the transaction: an approved reply whose scope or source changed since is not queued.
   if (deps.pilotProvenance) {
     const [stored] = await requireDb().select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.id, validationId));
@@ -362,10 +370,8 @@ export async function enqueueApprovedCaseReply(input: Readonly<{
     // B-7: the last fence before an execution exists. A situation that another approved reply already queued (or sent) is never queued a second time, even if a database
     // written before the guard holds two approvals for it.
     if (await findCaseReplySituationTaker(tx, { caseId: row.caseId, replyKey: row.replyKey, triggerEventId: proposal.triggerEventId, scope: "queue" })) return refuse("situation_already_answered");
-    const smartReply = await sealSmartReplyObligation(tx, proposal, deps.env());
+    const smartReply = await sealSmartReplyObligation(tx, proposal, deps.env(), row.authorizationBasis === CASE_REPLY_STUDIO_CORRECTION_BASIS);
     if (smartReply?.transfer && !smartAutonomyEnabled(deps.env())) return refuse("effects_off");
-    if (smartAutonomyEnabled(deps.env()) && Boolean(smartReply?.transfer) !== proposal.text.includes(SMART_PARTIAL_TRANSFER_MENTION))
-      return refuse("provenance_unproven", "smart_transfer_mention_unproven");
     if (proposal.ticketSource) {
       if (!savV2NewThreadEnabled(deps.env()) || note) return refuse("effects_off");
       const facts = await readCaseReplyFacts(tx, proposal, await deps.currentPolicyRevision(), { lockCase: false, smartClose: smartCloseEnabled(deps.env()), env: deps.env() });

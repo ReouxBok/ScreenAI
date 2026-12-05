@@ -1,3 +1,5 @@
+import { handoffRefusedSubmission } from "./case-smart-transfer-store";
+import { handoffLegacyDraft } from "./legacy-reply-handoff";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
 import { isTerminalReply, pendingHandoffReply, terminalReplyEnabled, terminalReplyInput } from "./case-terminal-reply";
@@ -8,14 +10,13 @@ import { decryptSavPayload } from "../crypto";
 import { caseAdmissionStatus } from "./admission-policy";
 import { readSavBlockSwitch, savBlockReplyGate } from "./block-switch";
 import { SAV_CASE_ACCESS_BLOCK_ID } from "./case-types";
-import { SAV_CASE_TEAM_PART_MENTION } from "./decision-contract";
 import { enqueueHandoffNotice } from "./case-handoff-notice-store";
 import type { CaseReplyProposal } from "./case-effects";
 import { prepareCaseReplyText, readCaseReplyDisclosure } from "./case-reply-outbound";
 import { decideCaseReply, type CaseReplyStoreDeps } from "./case-reply-store";
 import type { CaseReplyAuthorizer } from "./case-reply-validation";
 import { proposeCaseReplyFromDraft, queueValidatedCaseReply, resolveCaseReplyLanguage, type CaseReplyDraftInput, type CaseReplyLanguageInput } from "./case-runtime-effects";
-import { judgeCurrentTicketOwner } from "./case-ticket-owner";
+import { readCaseTicketId, judgeCurrentTicketOwner } from "./case-ticket-owner";
 import { listCaseEvents, readCase } from "./case-store";
 import { accessAutoReplyAuthorizer } from "./customer-return-store";
 import { readAccessAutoApprovalConfig, type AccessAutoApprovalFacts } from "./customer-return";
@@ -83,7 +84,7 @@ async function latestDraft(caseId: string, provenance: PilotProvenanceDeps, env:
     ...(read.record.decision?.blockScopes ? { blockScopes: scope?.ok && scope.blocks ? scope.blocks.map(caseAccessScopeStamp) : null } : {}) }, env);
   if (!draft) return { draft: null, reason: "decision_not_accepted" } as const;
   const nextAction = read.record.decision?.validation.outcome === "accepted" ? read.record.decision.validation.decision.nextAction.kind : "none";
-  return { draft, nextAction, events, blockId, blockIds, reason: draft.reply ? null : (draft.replyLimit ?? "no_reply") } as const;
+  return { draft, legacyQuestion: read.record.decision?.flags.firstContactQuestion, nextAction, events, blockId, blockIds, reason: draft.reply ? null : (draft.replyLimit ?? "no_reply") } as const;
 }
 
 /**
@@ -161,6 +162,8 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
   const latest = await latestDraft(caseId, deps.provenance, deps.store.env());
   if (!latest.draft) return { status: "no_reply", caseId, reason: latest.reason };
   const { draft } = latest;
+  if (latest.legacyQuestion && draft.triggerEventId && await handoffLegacyDraft(caseId, draft.triggerEventId, draft.decidedOn,
+    (await judgeCurrentTicketOwner(deps.store.readTicketOwner, await readCaseTicketId(caseId))).ok, "Questionnaire préparé par l’ancienne version : à reprendre.")) return { status: "no_reply", caseId, reason: "legacy_reply_handed_off" };
   // Keep the recorded decision and all call history. The entry persists this explicit operator task;
   // restoration of the original scope allows the ordinary idempotent passage to resume.
   if (draft.replyLimit === "access_scope_changed" || draft.replyLimit === "access_scope_unknown")
@@ -181,7 +184,7 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
   }
   // SAV-92 (review of batch 2, finding 1): a reply telling the customer part of the mail went to the team is proposed only once that part's notice is durably
   // queued (same execution ledger, never cancelled by a later mail). Otherwise nothing is proposed: the case waits visibly, no promise without the handoff.
-  if (draft.reply.text.trimEnd().endsWith(SAV_CASE_TEAM_PART_MENTION)) {
+  if (draft.hasTeamParts) {
     const queued = deps.policy ? await enqueueHandoffNotice({ caseId, policy: deps.policy, env: deps.store.env, inputKey: draft.inputKey }).catch(() => null) : null;
     if (!queued?.ok) return { status: "proposal_refused", caseId, code: "team_part_handoff_unavailable", detail: queued ? (queued.why ?? queued.code) : deps.policy ? "notice_unreadable" : "execution_policy_absent" };
   }
@@ -200,7 +203,7 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
   else if (gate.send === "person") reasons.push(gate.code);
   else if (!language) reasons.push("language_human_required");
   else {
-    const text = prepareCaseReplyText(draft.reply.text, language.language, "automated", draft.reply.purpose);
+    const text = prepareCaseReplyText(draft.reply.text, language.language, "automated", draft.reply.purpose, { reviewed: !!(draft.reviewedBlockReply || draft.smartAutonomy?.reviewedTextHash) });
     let proven = false;
     try {
       proven = (await readPilotReplyProvenance({ caseId, triggerEventId: draft.triggerEventId!, purpose: draft.reply.purpose, text }, deps.provenance)).status === "proven";
@@ -223,20 +226,27 @@ export async function passCaseInvestigationToReplyPlan(caseId: string, deps: Cas
   // `automated` is formatting only (CONTRAT-B-C-UX): asked for here after the proofs, never a right; C decides what it stores.
   const input: CaseReplyDraftInput & Readonly<{ validation?: "automated" }> = {
     caseId, triggerEventId: draft.triggerEventId, decidedOn: draft.decidedOn, reply: draft.reply,
-    language: languageInput, ...(auto ? { validation: "automated" as const } : {}),
+    reviewed: !!(draft.reviewedBlockReply || draft.smartAutonomy?.reviewedTextHash), language: languageInput, ...(auto ? { validation: "automated" as const } : {}),
+  };
+  const reply = draft.reply;
+  const refuse = async (code: string, detail?: string): Promise<CaseReplyPassageReport> => {
+    const triggerEventId = draft.triggerEventId ?? draft.inputKey;
+    await handoffRefusedSubmission({ caseId, triggerEventId, caseVersion: draft.decidedOn, purpose: reply.purpose, text: reply.text },
+      draft.inputKey, detail ?? code, deps.store.readTicketOwner);
+    return { status: "proposal_refused", caseId, code, ...(detail ? { detail } : {}) };
   };
   const proposed = await proposeCaseReplyFromDraft(input, deps.store);
-  if (!proposed.ok) return { status: "proposal_refused", caseId, code: proposed.code, ...(proposed.detail ? { detail: proposed.detail } : {}) };
+  if (!proposed.ok) return refuse(proposed.code, proposed.detail);
   const validationId = proposed.validationId;
   if (proposed.state === "proposed") {
     if (!auto || config.mode !== "on") return { status: "awaiting_person", caseId, validationId, reasons };
     const decided = await decideCaseReply({ action: "approve", validationId, approverId: config.approverId, authorizer: caseAccessAutoReplyAuthorizer(deps), deps: deps.store,
       seen: { payloadHash: proposed.payloadHash, caseVersion: proposed.caseVersion, recipient: proposed.recipient } });
-    if (!decided.ok) return { status: "awaiting_person", caseId, validationId, reasons: [decided.code, ...(decided.detail ? [decided.detail] : [])] };
-  } else if (proposed.state !== "approved") return { status: "awaiting_person", caseId, validationId, reasons: [`validation_${proposed.state}`] };
+    if (!decided.ok) return refuse(decided.code, decided.detail);
+  } else if (proposed.state !== "approved") return refuse(`validation_${proposed.state}`);
   if (!deps.policy) return { status: "awaiting_person", caseId, validationId, reasons: ["execution_policy_absent"] };
   const queued = await queueValidatedCaseReply({ validationId, policy: deps.policy, deps: deps.store });
-  if (!queued.ok) return { status: "queue_refused", caseId, validationId, code: queued.code, ...("detail" in queued && queued.detail ? { detail: queued.detail } : {}) };
+  if (!queued.ok) return refuse(queued.code, "detail" in queued ? queued.detail : undefined);
   return { status: "queued", caseId, validationId, executionId: queued.executionId, created: queued.created };
 }
 

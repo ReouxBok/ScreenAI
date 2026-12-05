@@ -12,7 +12,7 @@ vi.mock("../hubspot-transport", async importOriginal => {
   return virtualSavHubspotTransportModule(await importOriginal<typeof import("../hubspot-transport")>());
 });
 vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }));
-import { savCaseEffectExecutions, savCaseReplyValidations, savIntakeEffects, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
+import { auditLogs, savCases, savCaseEffectExecutions, savCaseReplyValidations, savIntakeEffects, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { approveIntakeExecutionPolicy, intakeExecutionConfig, type ExecutionPolicy } from "../intake/execution-policy";
 import { createIntakeExecutorAdapters, type GmailRequest } from "../intake/execution-adapters";
@@ -1507,4 +1507,30 @@ describe("automatic J2 production and sending", () => {
     await run(id);
     expect(sends).toBe(1);
   });
+});
+
+it.each(["cron", "wake"])("December recovery keeps an old triggering email from sending via %s", async entry => {
+  const dossier = await scenario("answer");
+  const { id } = await admit(dossier);
+  const [stamp] = await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+    actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
+    createdAt: new Date("2026-12-04T07:19:17Z") }).returning();
+  try {
+    if (entry === "cron") await pass();
+    else await run(id);
+    expect(sends).toBe(0);
+    expect(counts.dispatch ?? 0).toBe(0);
+    expect(await execution(id)).toMatchObject({ state: "refused", reason: "mis de côté : avant la pause" });
+  } finally { await f.db.delete(auditLogs).where(eq(auditLogs.id, stamp.id)); }
+});
+
+it("December pause: a new inbound on an existing HubSpot ticket retains the old case creation date", async () => {
+  const dossier = await scenario("answer");
+  const old = new Date("2026-12-04T07:19:16Z");
+  await f.db.update(savCases).set({ createdAt: old }).where(eq(savCases.id, dossier.caseId));
+  const result = await openCaseEvent({ ticketId: dossier.ticketId, threadId: dossier.thread.id, admission: ADMITTED,
+    kind: "inbound_confirmed", dedupeKey: caseDedupeKey.inbound("new-pause-mail"), sourceRef: { type: "email", id: "new-pause-mail" },
+    occurredAt: "2026-12-04T07:20:00Z" });
+  expect(result.case.caseId).toBe(dossier.caseId);
+  expect(result.case.createdAt).toBe(old.toISOString());
 });

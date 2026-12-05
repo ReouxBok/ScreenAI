@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SAV_REPLY_NOTICE, SAV_REPLY_SIGNATURE } from "../../reply-format";
+import { savReplyFooter, SAV_REPLY_NOTICE, SAV_REPLY_SIGNATURE } from "../../reply-format";
 import { runSmartTurn, type SmartTurnInput } from "./smart-agent";
 import { smartDecidePrompt, smartUnderstandPrompt, smartVerifyPrompt } from "./smart-prompt";
 import {
@@ -188,11 +188,18 @@ describe("contrôles serveur, relecture et une correction", () => {
     expect(result.replyWithFooter).toBeNull();
   });
   it("témoin : « conforme » avec une liste de problèmes vide (ou absente) reste une réponse, sans correction", async () => {
-    for (const verdict of [{ verdict: "conforme", problems: [] }, { verdict: "conforme" }, { verdict: "conforme", problems: null }]) {
+    for (const verdict of [{ verdict: "conforme", problems: [] }, { verdict: "conforme" }]) {
       const { result, calls } = await run({ understand: { output: smartReading() }, decide: { output: smartGoodDecision() }, verify: { output: verdict } });
       expect(result).toMatchObject({ outcome: "reply", corrected: false });
       expect(calls.map(call => call.kind)).toEqual(["understand", "decide", "verify"]);
     }
+  });
+  it("refuse un jugement conforme dont la liste des problèmes est nulle", async () => {
+    const verdict = { output: { verdict: "conforme", problems: null } };
+    const { result } = await run({ understand: { output: smartReading() }, decide: { output: smartGoodDecision() },
+      verify: verdict, correct: { output: smartGoodDecision() }, reverify: verdict });
+    expect(result.outcome).toBe("handoff");
+    expect(result.replyWithFooter).toBeNull();
   });
   it("promesse de délai, lien hors liste, fiche d'un autre besoin : refusés", async () => {
     const reply = `${SMART_GOOD_REPLY}\n\nNous allons corriger cela sous 48 heures. Voir https://exemple-tiers.invalid/guide ou yonos.com.`;
@@ -235,4 +242,18 @@ describe("pannes et temps", () => {
     expect(down.result.outcome).toBe("handoff");
     expect(down.result.replyWithFooter).toBeNull();
   });
+});
+
+it("la mention de transfert manquante est réécrite par le modèle, sans ajout au brouillon contre-lu", async () => {
+  const scripted = smartScriptedModel({
+    understand: { output: smartReading() }, decide: { output: smartGoodDecision() },
+    verify: { output: { verdict: "non_conforme", problems: [{ code: "need_forgotten", sentence: "Transfert à préciser." }] } },
+    correct: { output: smartGoodDecision({ reply: SMART_GOOD_REPLY + "\n\nUne personne de notre équipe reprend votre autre demande." }) },
+    reverify: { output: { ...SMART_CONFORME, announcedTransfers: ["r2"] } },
+  });
+  const result = await runSmartTurn(MAIL, { model: scripted.model, knowledge: smartStaticKnowledge(), today: "2026-11-20",
+    autonomy: true, maxInputBytes: 100_000, requiredTeamParts: [{ requestIds: ["r2"], need: "Deuxième demande." }] });
+  expect(scripted.calls.find(call => call.kind === "verify")?.payload).toMatchObject({ reply: SMART_GOOD_REPLY + "\n\n" + savReplyFooter("fr", "automated") });
+  expect(result.outcome).toBe("reply");
+  expect(result.decision?.reply).toBe(SMART_GOOD_REPLY + "\n\nUne personne de notre équipe reprend votre autre demande.");
 });

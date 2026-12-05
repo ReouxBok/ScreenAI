@@ -1,3 +1,4 @@
+import { savReplyFooter } from "../reply-format";
 import { temporaryKnowledgeEnabled } from "@/lib/knowledge/temporary-knowledge";
 import { caseAskBeforeHandoffEnabled, SAV_CASE_ASK_BEFORE_HANDOFF_INSTRUCTION } from "./ask-before-handoff";
 import { firstMailSkillInstruction } from "./first-mail/first-mail-skill";
@@ -176,7 +177,7 @@ export const SAV_CASE_CUSTOMER_CONTEXT_INSTRUCTION = [
 ].join("\n");
 
 /** SAV-92 (multi-request mails): sent only when part of the mail is the team's, so every other request keeps its exact wording and body. */
-export const SAV_CASE_TEAM_PARTS_INSTRUCTION = "handedToTeam liste les demandes de ce message confiées à l'équipe humaine (aucun bloc de l'agent ne les couvre) : n'y réponds pas, ne promets rien à leur sujet et ne les mentionne pas ; le serveur ajoute lui-même à ta réponse la phrase qui les signale au client. Ta décision porte uniquement sur openRequests.";
+export const SAV_CASE_TEAM_PARTS_INSTRUCTION = `handedToTeam liste les demandes confiées à l'équipe. Réponds uniquement aux demandes de openRequests. Annonce ces transferts avec tes propres mots. Compare les transferts que ta réponse annonce aux actions prévues et rends reply.transferVerdict = "matches" si elles concordent, "mismatch" sinon.`;
 
 /** Review of batch 2 (finding 5): a request's subject that is the customer's own verified words (multi-request mails) is DATA, kept inside the customer data. */
 /** SAV-92 counter-review of 66e648a: sent ONLY from two open requests (one request keeps the v4 prompt exactly); the validator refuses a reply that leaves one uncovered. */
@@ -223,6 +224,7 @@ export function caseInvestigationPrompt(request: CaseInvestigationModelRequest, 
     ...(request.customerContext ? [SAV_CASE_CUSTOMER_CONTEXT_INSTRUCTION] : []),
     ...(body.openRequests.filter(row => row.status === "open").length >= 2 ? [SAV_CASE_COVER_EVERY_REQUEST_INSTRUCTION] : []),
     ...(requestWords.length ? [SAV_CASE_REQUEST_WORDS_INSTRUCTION] : []),
+    ...(request.reviewBlockReply ? [`Pour toute réponse, relis le texte final composé de reply.text suivi de deux retours à la ligne et de la mention suivante : ${savReplyFooter("fr", "automated")}. Rends reply.finalReview.text identique au texte final relu et reply.finalReview.completeness égal à complete ou incomplete. Vérifie que chaque étape est complète et utilisable.`] : []),
     ...(handedToTeam.length ? [SAV_CASE_TEAM_PARTS_INSTRUCTION] : []),
     ...(request.requestBlocks ? [SAV_CASE_REQUEST_BLOCKS_INSTRUCTION] : []),
     ...(request.customerContext?.evidence ? [SAV_CASE_ATTACHMENTS_INSTRUCTION] : []),
@@ -243,6 +245,7 @@ export function caseInvestigationPrompt(request: CaseInvestigationModelRequest, 
     knowledge: cards, coverage: request.coverage, previousRejections: request.feedback, closure: request.closure,
     ...(request.customerContext ? { customerContext: requestWords.length ? { ...request.customerContext, requestWords } : request.customerContext } : {}),
     ...(requestWords.length && !request.customerContext ? { customerRequestWords: requestWords } : {}),
+    ...(request.reviewBlockReply ? [`Pour toute réponse, relis le texte final composé de reply.text suivi de deux retours à la ligne et de la mention suivante : ${savReplyFooter("fr", "automated")}. Rends reply.finalReview.text identique au texte final relu et reply.finalReview.completeness égal à complete ou incomplete. Vérifie que chaque étape est complète et utilisable.`] : []),
     ...(handedToTeam.length ? { handedToTeam: handedToTeam.map(row => ({ id: row.id, ...(quoted(row) ? { wordsIn: wordsKey } : { subject: caseRequestSearchText(row) }) })) } : {}),
     ...(request.requestBlocks ? { requestBlocks: body.openRequests.filter(row => row.status === "open").map(row => ({ requestId: row.id, blockId: request.requestBlocks![row.id] ?? null,
       knowledge: (request.coverage ?? []).find(cover => cover.requestId === row.id)?.knowledge ?? [] })) } : {}) };
@@ -340,11 +343,11 @@ export function caseGeminiDecisionPreflight(env: () => Env) {
 /** Academy tools are injected by the caller (`getAcademyTools()`), never imported here: the bench reaches this module and must not reach the Academy client. */
 /** `trace` (recording only, injected by the production factory, absent on the bench): the trace of each real smart turn. */
 type SmartLivePorts = Pick<SmartCaseProviderDeps, "liveSearch" | "liveFound">;
-export function caseSmartDecisionProvider(input: Readonly<{ env: () => Env; network?: CaseV2Network; timeoutMs?: number; now?: () => Date; academy?: SmartTurnPorts["academy"]; trace?: SmartCaseTraceSink;
+export function caseSmartDecisionProvider(input: Readonly<{ env: () => Env; network?: CaseV2Network; timeoutMs?: number; now?: () => Date; academy?: SmartTurnPorts["academy"]; trace?: SmartCaseTraceSink; refused?: Parameters<typeof smartCaseDecisionProvider>[0]["refused"];
   sentReplies?: SmartCaseProviderDeps["sentReplies"] } & SmartLivePorts>): CaseV2ModelTransport {
   const now = input.now ?? (() => new Date());
   const provider = smartCaseDecisionProvider({ env: input.env, now, maxInputBytes: () => smartInputCap(input.env(), now()), maxExchanges: smartMaxExchanges(input.env()), ...(input.academy ? { academy: input.academy } : {}),
-    ...(input.trace ? { trace: input.trace } : {}), ...(input.liveSearch ? { liveSearch: input.liveSearch } : {}), ...(input.liveFound ? { liveFound: input.liveFound } : {}),
+    ...(input.refused ? { refused: input.refused } : {}), ...(input.trace ? { trace: input.trace } : {}), ...(input.liveSearch ? { liveSearch: input.liveSearch } : {}), ...(input.liveFound ? { liveFound: input.liveFound } : {}),
     ...(input.sentReplies ? { sentReplies: input.sentReplies } : {}),
     // Smart images: read only for a context the reader granted (`SAV_V2_SMART_ATTACHMENT_IMAGES=on`, smart case).
     attachmentFit: () => ({ model: input.env()[SAV_V2_MODEL_ENV] ?? "", mediaTokens: smartAttachmentTokenRoom(input.env(), now()), budget: smartFilesBudget(input.env(), now()) }),
@@ -352,7 +355,7 @@ export function caseSmartDecisionProvider(input: Readonly<{ env: () => Env; netw
   return request => savKnowledgeRelatedOn() ? withSmartCircuitQuestions(request.knowledge, () => provider(request)) : provider(request);
 }
 
-export function caseGeminiDecisionProvider(input: Readonly<{ env: () => Env; network?: CaseV2Network; timeoutMs?: number; smart?: CaseV2ModelTransport; trace?: SmartCaseTraceSink;
+export function caseGeminiDecisionProvider(input: Readonly<{ env: () => Env; network?: CaseV2Network; timeoutMs?: number; smart?: CaseV2ModelTransport; trace?: SmartCaseTraceSink; refused?: Parameters<typeof smartCaseDecisionProvider>[0]["refused"];
   sentReplies?: SmartCaseProviderDeps["sentReplies"] } & SmartLivePorts>): CaseV2ModelTransport {
   const network = input.network ?? ((url, init) => fetch(url, init));
   let smart = input.smart;

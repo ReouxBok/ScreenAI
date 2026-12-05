@@ -1,4 +1,5 @@
 import "server-only";
+import { beforeSavRecoveryCutoff } from "./recovery-cutoff";
 import { intakeMessageHistorical } from "./intake/launch-boundary";
 import { guardLegacyIntakeOccupation } from "./intake/legacy-occupation";
 import { and, desc, eq } from "drizzle-orm";
@@ -23,6 +24,10 @@ async function loadSavWriteAuthority(actionId: string) {
   const [latest] = await db.select().from(savMessages).where(and(
     eq(savMessages.threadId, thread.id), eq(savMessages.direction, "inbound"),
   )).orderBy(desc(savEffectiveReceivedAt), desc(savMessages.createdAt), desc(savMessages.id)).limit(1);
+  const source = !action.messageId || action.messageId === latest?.id ? latest
+    : (await db.select({ receivedAt: savMessages.receivedAt }).from(savMessages).where(eq(savMessages.id, action.messageId)))[0];
+  if (await beforeSavRecoveryCutoff(new Date(Math.min(action.createdAt.getTime(), source?.receivedAt.getTime() ?? Infinity)), db))
+    throw new Error("SAV_ACTION_BEFORE_RECOVERY_PAUSE");
   const denial = savWriteDenial({
     releaseStage: savReleaseStage(),
     mode: savAutomationMode(), writesDisabled: process.env.SAV_WRITES_DISABLED === "true",

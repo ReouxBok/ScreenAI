@@ -59,6 +59,8 @@ export const caseDecisionRefusalKinds: Record<CaseDecisionRejectionCode, CaseDec
   question_already_pending: "missing_information",
   login_procedure_redundant: "missing_information",
   procedure_step_repeated: "missing_information",
+  correction_unavailable: "repairable_format",
+  transfer_verdict_missing: "repairable_format",
   proposal_schema_invalid: "repairable_format",
   too_many_questions: "repairable_format",
   // The model receives the version it must echo: a mismatch is its error; a real change is caught by the re-read.
@@ -130,7 +132,7 @@ export const caseDecisionRefusalSafety: Record<CaseDecisionRejectionCode, "safet
   impossibility_without_valid_source: "quality", request_resolved_without_evidence: "quality", resolution_evidence_invalid: "quality", other_requests_open: "quality",
   resolution_quote_not_found: "quality", request_not_open: "quality", knowledge_not_valid: "quality", knowledge_conflict: "quality", knowledge_not_linked_to_request: "quality",
   repeated_failed_procedure: "quality", proposal_request_uncovered: "quality", question_already_pending: "quality", login_procedure_redundant: "quality",
-  procedure_step_repeated: "quality", proposal_schema_invalid: "quality", too_many_questions: "quality", case_version_stale: "quality", observe_only_with_reply: "quality",
+  correction_unavailable: "quality", transfer_verdict_missing: "quality", procedure_step_repeated: "quality", proposal_schema_invalid: "quality", too_many_questions: "quality", case_version_stale: "quality", observe_only_with_reply: "quality",
   request_reference_unknown: "quality", request_duplicate: "quality", open_request_omitted: "quality", source_reference_unknown: "quality",
   customer_statement_as_observed: "quality", knowledge_reference_unknown: "quality", knowledge_revision_mismatch: "quality", knowledge_superseded: "quality",
   question_already_answered: "quality", new_fact_reference_invalid: "quality", access_link_missing: "quality", handoff_report_reference_invalid: "quality",

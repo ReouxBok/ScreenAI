@@ -2,6 +2,7 @@
 // own records only (its accepted plan and analysis of the mail, the stored thread, its sensitive dossier rule), the authority is V1's execution policy
 // with its own right `close_acknowledged_ticket`. Two entry points: the targeted wake after V1's projection, and a bounded recovery sweep.
 import "server-only";
+import { beforeSavRecoveryCutoffSql } from "../recovery-cutoff";
 import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { randomUUID } from "node:crypto";
@@ -125,7 +126,14 @@ export async function readAckClosureFacts(messageId: string): Promise<AckClosure
 }
 
 export function ackClosureDeps(env: () => Record<string, string | undefined> = () => process.env, network: typeof fetch = fetch): AckClosureDeps {
-  return { env, authority: () => ackClosureAuthority(env()), readFacts: readAckClosureFacts, store: ackClosureAuditStore, hubspot: createAckClosureHubspot({ network, env }) };
+  const beforePause = async (messageId: string) => {
+    const source = sql`least(${savMessages.receivedAt}, (select min(c.created_at) from sav.cases c
+      where c.ticket_id = ${savThreads.hubspotTicketId} or ${savMessages.threadId} = any(c.thread_ids)))`;
+    const parked = await requireDb().select({ id: savMessages.id }).from(savMessages).innerJoin(savThreads, eq(savThreads.id, savMessages.threadId))
+      .where(and(eq(savMessages.id, messageId), beforeSavRecoveryCutoffSql(source)));
+    return parked.length > 0;
+  };
+  return { env, beforePause, authority: () => ackClosureAuthority(env()), readFacts: readAckClosureFacts, store: ackClosureAuditStore, hubspot: createAckClosureHubspot({ network, env }) };
 }
 
 /** Targeted entry after V1's projection of a mail. Never throws; nothing at all unless `SAV_ACK_CLOSE=on`. */

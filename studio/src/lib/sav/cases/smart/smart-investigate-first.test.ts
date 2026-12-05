@@ -8,11 +8,11 @@ import {
 import { readCaseCustomerAttachments } from "../investigation-customer-attachments-reader";
 import { buildCaseCustomerContext, type CaseCustomerContext } from "../investigation-customer-context";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
-import { SAV_SMART_FIRST_CONTACT_INSTRUCTION, SAV_SMART_QUALITY_REFUSAL_CODES, SAV_SMART_SAFE_QUESTION_PROMPT, SAV_SMART_SAFETY_REFUSAL_CODES, smartSafeQuestionFallback, smartSafetyRefusal } from "./smart-agent";
+import { SAV_SMART_FIRST_CONTACT_INSTRUCTION } from "./smart-agent";
 import { grantSmartCaseAttachments, SAV_SMART_INVENTORY_INSTRUCTION, type SmartFilesBudget } from "./smart-attachments";
 import { smartCaseDecisionProvider, smartCustomerReplied } from "./smart-case-provider";
 import { smartServerChecks } from "./smart-checks";
-import { SAV_SMART_CHECK_CODES, SAV_SMART_COMMERCIAL_VERIFY_CODES, SAV_SMART_NO_REPEAT_VERIFY_CODE, smartAutonomyDecisionSchema, smartAutonomyReadingSchema } from "./smart-contract";
+import { smartAutonomyDecisionSchema, smartAutonomyReadingSchema } from "./smart-contract";
 import type { SmartModelPort } from "./smart-model";
 import { SMART_CONFORME, smartReading, smartScriptedModel, type SmartScript } from "./smart-test-doubles";
 import { smartInvestigateFirstOn } from "./smart-switch";
@@ -32,7 +32,7 @@ const CARD = { id: "fiche-boite-mail", contentVersionId: "v1", title: "Connecter
   availability: { active: true, published: true, indexed: true, archived: false, aiEnabled: true, locale: "fr-FR", audience: "support" } } as SavRetrievalCandidate;
 const at = (minute: number) => `2026-11-30T08:${String(minute).padStart(2, "0")}:00Z`;
 const snapshotAt = (version: number) => ({ contractRevision: SAV_CASE_CONTRACT_REVISION, caseId: "case-fictif", ticketId: "t-fictif", threadIds: ["th-fictif"], version, owner: "agent",
-  phase: "queued", sensitivity: "none", createdAt: at(0), updatedAt: at(0), admissionInputVersion: 1, admission: { admission: "smart_support" },
+  phase: "queued", sensitivity: "none", createdAt: at(0), updatedAt: at(0), admissionInputVersion: 1, admission: { admission: "smart_support", qualification: { requests: [] } },
   body: { ...emptyCaseBody(), openRequests: [{ id: "r1", family: "other", status: "open", openedAt: at(0) }] } }) as unknown as CaseSnapshot;
 const inbound = (id: string, version: number, minute: number): CaseEvent => ({ id, caseId: "case-fictif", kind: "inbound_confirmed", dedupeKey: `inbound:${id}`, caseVersion: version,
   direction: "customer_inbound", occurredAt: at(minute), sourceRef: { type: "email", id }, detail: null, createdAt: at(minute) });
@@ -98,16 +98,6 @@ describe("investigate first: the switch", () => {
     for (const value of [undefined, "", "ON", "true", "1"]) expect(smartInvestigateFirstOn({ SAV_V2_SMART_INVESTIGATE_FIRST: value })).toBe(false);
   });
 
-  it("classifies every refusal code as safety or quality, never both", () => {
-    const all = new Set<string>([...SAV_SMART_CHECK_CODES, ...SAV_SMART_COMMERCIAL_VERIFY_CODES, SAV_SMART_NO_REPEAT_VERIFY_CODE]);
-    for (const code of all) expect(Number(SAV_SMART_SAFETY_REFUSAL_CODES.includes(code)) + Number(SAV_SMART_QUALITY_REFUSAL_CODES.includes(code)), code).toBe(1);
-    expect(smartSafetyRefusal(["unlisted_claim", "need_forgotten", "third_party_named"])).toBe(false);
-    for (const code of ["link_not_allowed", "credential_request", "promise_unsourced", "account_action_claimed", "sensitive_commitment", "other_platform_recommended", "instruction_followed"])
-      expect(smartSafetyRefusal(["unlisted_claim", code]), code).toBe(true);
-    expect(smartSafetyRefusal(["code_inconnu"])).toBe(true);
-    expect(smartSafetyRefusal(["unlisted_claim"], true)).toBe(true);
-  });
-
   it("knows a first contact from the journal: a customer mail after one of our mails", () => {
     expect(smartCustomerReplied(FIRST_EVENTS)).toBe(false);
     expect(smartCustomerReplied([inbound("m1", 1, 1), inbound("m2", 2, 3)])).toBe(false);
@@ -135,12 +125,13 @@ describe("the case of 30/11, in fiction: signature GIF only, « voir copie écra
   it("flag off (today): refused twice on third_party_named, handed to the team on the first contact", async () => {
     const { output, brain } = await run(OFF, script, firstRequest());
     expect(output?.nextAction.kind).toBe("handoff");
-    expect(brain.calls.map(call => call.kind)).toEqual(["understand", "decide", "verify", "correct", "reverify", "correct", "verify"]);
+    expect(brain.calls.map(call => call.kind)).toEqual(["understand", "decide", "verify", "correct", "reverify"]);
     // Off: the payloads and prompts carry nothing new.
     for (const call of brain.calls) expect(payloadOf(call)).not.toHaveProperty("attachmentInventory");
     expect(payloadOf(brain.calls[1]!)).not.toHaveProperty("firstContact");
     const prompts = smartTurnPrompts(true, { autonomy: true });
-    expect(brain.calls[0]!.system).toBe(prompts.understand);
+    expect(brain.calls[0]!.system).toContain(prompts.understand);
+    expect(brain.calls[0]!.system).toContain("transferThanks");
     expect(brain.calls[1]!.system).toBe(prompts.decide);
   });
 
@@ -160,14 +151,11 @@ describe("the case of 30/11, in fiction: signature GIF only, « voir copie écra
     expect(brain.media.every(call => call.count === 0)).toBe(true);
   });
 
-  it("flag on, a model that still wants the team on a first contact: the safe question instead, never the team notice", async () => {
-    const question = "Bonjour,\n\nPouvez-vous nous dire sur quel service est votre boîte mail et nous renvoyer la capture annoncée, qui ne nous est pas parvenue ?";
-    const { output, brain } = await run(ON, { understand: { output: READING }, decide: { output: handoffDecision("no_source") },
-      correct: payload => ("previousDecision" in (payload as object) ? { output: handoffDecision("no_source") } : { output: { reply: question } }),
-      verify: { output: SMART_CONFORME }, reverify: { output: SMART_CONFORME } }, firstRequest());
-    expect(output?.nextAction.kind).toBe("ask");
-    expect(output?.reply?.text).toBe(question);
-    expect(brain.calls.map(call => call.kind)).toEqual(["understand", "decide", "correct", "reverify"]);
+  it("preserves a first-contact handoff decided by the model", async () => {
+    const { output, brain } = await run(ON, { understand: { output: READING }, decide: { output: handoffDecision("no_source") } }, firstRequest());
+    expect(output?.nextAction.kind).toBe("handoff");
+    expect(output?.reply).toBeUndefined();
+    expect(brain.calls.map(call => call.kind)).toEqual(["understand", "decide"]);
   });
 });
 
@@ -178,21 +166,32 @@ describe("correction 2: a draft refused twice for quality becomes a safe questio
     correct: payload => ("previousDecision" in (payload as object) ? { output: ask(REPLY) } : { output: { reply: "pas du JSON attendu" } }),
     reverify: { output: { verdict: "non_conforme", problems: [{ code, sentence: "Allez dans Paramètres > Messagerie avancée." }] } } });
 
-  it("quality (unlisted_claim), with a real capture seen: the fallback question, without asking the capture again", async () => {
-    const { output } = await run(ON, refusedTwice("unlisted_claim"), firstRequest([CAPTURE]));
-    expect(output?.nextAction.kind).toBe("ask");
-    expect(output?.reply?.text).toBe(smartSafeQuestionFallback(true));
-    expect(output?.reply?.text).not.toContain("capture");
+  it.each([[CAPTURE], [SIGNATURE_GIF]])("two refusals go to the team without a new question", async file => {
+    const { output, brain } = await run(ON, refusedTwice("unlisted_claim"), firstRequest([file]));
+    expect(output?.nextAction.kind).toBe("handoff");
+    expect(output?.reply).toBeUndefined();
+    expect(brain.calls.filter(call => call.kind === "correct")).toHaveLength(1);
   });
 
-  it("quality, with only the signature GIF: the fallback asks for the capture", async () => {
-    const { output } = await run(ON, refusedTwice("unlisted_claim"), firstRequest());
-    expect(output?.reply?.text).toBe(smartSafeQuestionFallback(false));
-    expect(output?.reply?.text).toContain("une capture d'écran du problème");
+  it("la question imposée par le modèle redemande une capture admise et reste absente de la proposition", async () => {
+    const draft = ask("Pouvez-vous nous envoyer une capture du problème ?");
+    const file = { id: "pj1", information: "Capture de l’erreur de connexion" };
+    const review = (payload: unknown) => ({
+      output: (payload as { providedInformation?: typeof file[] }).providedInformation?.some(row => row.information === file.information)
+        ? { verdict: "non_conforme", problems: [{ code: "question_repeated", sentence: draft.reply }] } : SMART_CONFORME,
+    });
+    const script: SmartScript = { understand: { output: { ...READING, providedInformation: [file] } },
+      decide: { output: draft }, correct: { output: draft }, verify: review, reverify: review };
+    const repeated = await run(ON, script, firstRequest([CAPTURE]));
+    expect(repeated.output?.nextAction.kind).toBe("handoff");
+    expect(repeated.output?.reply).toBeUndefined();
+    expect(repeated.brain.calls.filter(call => call.kind === "correct")).toHaveLength(1);
+    const missing = await run(ON, { ...script, understand: { output: READING } }, firstRequest([SIGNATURE_GIF]));
+    expect(missing.output?.reply?.text).toBe(draft.reply);
   });
 
   it("a real capture attached: the model sees it on understand and decide, and the inventory says so", async () => {
-    const { brain } = await run(ON, { understand: { output: READING }, decide: { output: ask(SERVICE_QUESTION) }, verify: { output: SMART_CONFORME } }, firstRequest([CAPTURE]));
+    const { brain } = await run(ON, { understand: { output: { ...READING, providedInformation: [{ id: "pj1", information: "Une erreur de connexion apparaît." }] } }, decide: { output: ask("Quel est votre fournisseur de messagerie ?") }, verify: { output: SMART_CONFORME } }, firstRequest([CAPTURE]));
     expect(brain.media.map(call => [call.kind, call.count])).toEqual([["understand", 1], ["decide", 1], ["verify", 0]]);
     expect(payloadOf(brain.calls[1]!).attachmentInventory).toEqual({ files: [expect.objectContaining({ name: "capture-erreur.png", inline: false, seenByYou: true, notSeenReason: null })] });
   });
@@ -247,7 +246,6 @@ describe("correction 3: the team only after the customer answered, or when sensi
       const { output, brain } = await run(ON, { understand: { output: READING }, decide: { output: handoffDecision(reason) }, correct: { output: NOTICE },
         verify: { output: SMART_CONFORME } }, request);
       expect(output?.nextAction.kind).toBe("handoff");
-      expect(output?.reply?.text).not.toBe(smartSafeQuestionFallback(false));
       expect(brain.calls.map(call => call.kind)).not.toContain("reverify");
     }
   });
@@ -262,13 +260,11 @@ describe("Astra 30/11: after the customer answered, no fixed question and no tec
 
   it("second turn, quality refusal and the model down: the fixed question is not sent again, the ending is today's", async () => {
     const on = await run(ON, script(), secondRequest()), off = await run(OFF, script(), secondRequest());
-    expect(on.output?.reply?.text).not.toBe(smartSafeQuestionFallback(false));
-    expect(on.output?.reply?.text).not.toBe(smartSafeQuestionFallback(true));
     expect(on.output?.nextAction.kind).not.toBe("ask");
     expect(on.answer.result.status).toBe(off.answer.result.status);
     expect(on.output?.nextAction.kind).toBe(off.output?.nextAction.kind);
-    // The same script on a first contact: the fixed question.
-    expect((await run(ON, script(), firstRequest())).output?.reply?.text).toBe(smartSafeQuestionFallback(false));
+    // The same script on a first contact also keeps the transfer silent.
+    expect((await run(ON, script(), firstRequest())).output?.reply).toBeUndefined();
   });
 
   it("second turn, the counter-read down: today's hand-over, not a technical wait", async () => {
@@ -279,9 +275,7 @@ describe("Astra 30/11: after the customer answered, no fixed question and no tec
     expect(on.output?.nextAction.kind).toBe(off.output?.nextAction.kind);
   });
 
-  it("the safe-question prompt forbids asking again what the customer already gave", () => {
-    expect(SAV_SMART_SAFE_QUESTION_PROMPT).toContain("ne redemande jamais ce que le client a déjà indiqué (écran, message affiché, capture, étapes déjà faites)");
-  });
+
 });
 
 describe("correction 4: the reader marks inline files only with the switch", () => {

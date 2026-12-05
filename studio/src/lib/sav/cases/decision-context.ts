@@ -94,6 +94,7 @@ export function buildCaseDecisionContext(input: CaseDecisionContextInput): CaseD
     // SAV-92: only when part of the mail is the team's, so every other context keeps its exact shape.
     ...(teamParts.length ? { teamParts: teamParts.map(row => ({ id: row.id })) } : {}),
     ...((autonomy || smartNoRepeatOn(process.env) && snapshot.admission?.admission === SAV_SMART_ENTRY_ADMISSION) ? { smartNoRepeat: true as const } : {}),
+    ...(input.smartAutonomy && !autonomy ? { reviewBlockReply: true } : {}),
     ...(autonomy ? { smartAutonomy: true as const } : {}),
   } };
 }

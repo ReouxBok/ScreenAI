@@ -1,6 +1,8 @@
+import { caseBeforeRecovery, SAV_RECOVERY_REASON } from "../recovery-cutoff";
 import { currentCaseMail } from "./current-case-mail";
 import { readOperationalCases, type OperationalCase } from "./case-operational-state";
 import { savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
+import { smartReadingForTrigger } from "./smart-no-need";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
 import { smartCloseEnabled } from "./case-terminal-reply";
@@ -881,6 +883,8 @@ export async function claimCaseForDecision(input: {
     const row = await lockedCase(tx, input.caseId);
     if (row.version !== input.expectedVersion) throw new CaseVersionStaleError(row.version);
     const current = toSnapshot(row);
+    if (await caseBeforeRecovery(tx, row.id, { version: row.version }))
+      return { claimed: false, reason: "before_recovery_cutoff", case: current };
     const admission = caseAdmissionStatus(current, input.currentPolicyRevision);
     if (!admission.admitted) return { claimed: false, reason: admission.reason, case: current };
     // Pilot access (3/11): the console pauses the intake agent, which no V2 row mirrors. The stricter of the two
@@ -945,8 +949,8 @@ export async function recordCaseObservation(input: { caseId: string; claimToken:
     const [done] = await tx.update(savCases).set({ ...NO_CLAIM, ...(next ? { phase: next.phase, payloadCiphertext: encryptSavPayload(next.body) } : {}) })
       .where(and(eq(savCases.id, row.id), eq(savCases.version, appended.row.version))).returning();
     if (!done) throw new CaseVersionStaleError(appended.row.version);
-    if (next && smartCloseEnabled(process.env) && smartAdmission(current.admission) && current.phase === "queued"
-        && current.body.waiting?.kind === "customer" && current.body.waiting.timerId && !next.body.waiting && !hasMultiQuestionWait(current.body))
+    if (next && smartAdmission(current.admission) && current.phase === "queued"
+        && current.body.waiting?.kind === "customer" && current.body.waiting.timerId && !next.body.waiting)
       await cancelScheduledTimers(tx, row.id, "customer_inbound");
     return { replayed: false, applied: !reason, reason, case: toSnapshot(done) };
   });
@@ -958,7 +962,7 @@ function toTimer(row: TimerRow): CaseTimer {
     state: member(SAV_CASE_TIMER_STATES, row.state), scheduledAtCaseVersion: row.scheduledAtCaseVersion, firedAt: row.firedAt?.toISOString() ?? null,
     cancelledAt: row.cancelledAt?.toISOString() ?? null, cancelReason: optionalMember(SAV_CASE_TIMER_CANCEL_REASONS, row.cancelReason) };
 }
-export type ScheduleTimerRefusal = "owner_not_agent" | "no_admission" | "not_admitted" | "input_newer" | "policy_missing" | "policy_changed" | "question_unknown" | "inbound_after_question";
+export type ScheduleTimerRefusal = "before_recovery_cutoff" | "owner_not_agent" | "no_admission" | "not_admitted" | "input_newer" | "policy_missing" | "policy_changed" | "question_unknown" | "inbound_after_question";
 /** J2 for one question the agent really sent (SAV-8 computes `dueAt`, never recomputed
  * here). The timer, the case's `waiting.timerId` and the phase are written together, and a
  * customer message received since the question means no timer. An existing key is returned
@@ -977,6 +981,10 @@ export async function scheduleCaseTimer(input: {
   return withCaseTx(tx, async tx => {
     const row = await lockedCase(tx, input.caseId);
     const key = caseTimerKey(row.id, timer.questionEffectId);
+    if (await caseBeforeRecovery(tx, row.id, { version: input.answeredVersion ?? input.expectedVersion, createdAt: new Date(timer.sentAt) })) {
+      await tx.insert(savSyncState).values({ key: `sav-recovery-j2:plan:${key}`, status: "cancelled", lastError: SAV_RECOVERY_REASON }).onConflictDoNothing();
+      return { scheduled: false, existing: null, reason: "before_recovery_cutoff" };
+    }
     const [existing] = await tx.select().from(savCaseTimers).where(eq(savCaseTimers.key, key));
     if (existing) return { scheduled: false, existing: toTimer(existing), reason: "already_exists" };
     if (row.version !== input.expectedVersion) throw new CaseVersionStaleError(row.version);
@@ -1015,7 +1023,18 @@ export async function fireCaseTimer(input: { timerId: string; now?: Date }) {
     const row = await lockedCase(tx, head.caseId);
     const [timer] = await tx.select().from(savCaseTimers).where(eq(savCaseTimers.id, input.timerId)).for("update");
     if (timer!.state !== "scheduled" || timer!.dueAt > now) return { fired: false, timer: toTimer(timer!), version: row.version };
+    if (await caseBeforeRecovery(tx, row.id, { version: timer!.scheduledAtCaseVersion, createdAt: timer!.sentAt })) {
+      const [cancelled] = await tx.update(savCaseTimers).set({ state: "cancelled", cancelReason: "admission_withdrawn", cancelledAt: now })
+        .where(eq(savCaseTimers.id, timer!.id)).returning();
+      await tx.insert(savSyncState).values({ key: `sav-recovery-j2:${timer!.id}`, status: "cancelled", lastError: SAV_RECOVERY_REASON }).onConflictDoNothing();
+      return { fired: false, reason: "before_recovery_cutoff" as const, timer: toTimer(cancelled!), version: row.version };
+    }
     if (row.owner === "system_hold") return { fired: false, reason: "case_on_hold" as const, timer: toTimer(timer!), version: row.version };
+    if (await smartReadingForTrigger(tx, head.caseId, `timer:${timer!.id}`)) {
+      const [cancelled] = await tx.update(savCaseTimers).set({ state: "cancelled", cancelReason: "customer_inbound", cancelledAt: now })
+        .where(eq(savCaseTimers.id, timer!.id)).returning();
+      return { fired: false, timer: toTimer(cancelled!), version: row.version };
+    }
     const [fired] = await tx.update(savCaseTimers).set({ state: "fired", firedAt: now }).where(and(eq(savCaseTimers.id, timer!.id), eq(savCaseTimers.state, "scheduled"))).returning();
     const appended = await appendLocked(tx, row, validEvent({ kind: "timer_fired", dedupeKey: caseDedupeKey.timer(timer!.id), sourceRef: { type: "timer", id: timer!.id },
       occurredAt: now.toISOString(), detail: { questionEffectId: timer!.questionEffectId, dueAt: timer!.dueAt.toISOString() } }));

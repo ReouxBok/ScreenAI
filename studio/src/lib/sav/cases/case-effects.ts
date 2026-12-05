@@ -49,6 +49,7 @@ export type CaseReplyPurpose = "question" | "answer" | "reminder" | "closing" | 
  * `inboundMessageId` is the stored message (not a quoted address) whose sender is the recipient: the last qualified inbound of the thread.
  */
 export type CaseReplyProposal = Readonly<{
+  controlVersion?: 1;
   caseId: string;
   caseVersion: number;
   triggerEventId: string;

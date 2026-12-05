@@ -1,5 +1,9 @@
+import { storeFinalReplyRefusal } from "./smart/smart-refusal-store";
+import { finalizeSmartTransfer } from "./case-smart-transfer-store";
+import { lockCaseForWrite } from "./case-store";
 import { savSharedSpendAvailable } from "../shared-spend";
 import "server-only";
+import { caseBeforeRecovery } from "../recovery-cutoff";
 import { smartCloseEnabled } from "./case-terminal-reply";
 import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -70,6 +74,7 @@ export async function enqueueApprovedJ2(timer: Pick<J2Timer,"id"|"caseId">, case
   const proposal = decryptSavPayload<CaseReplyProposal>(row.proposalCiphertext);
   if (proposal.purpose !== "reminder" || proposal.triggerEventId !== trigger || proposal.caseId !== timer.caseId ||
       proposal.caseVersion !== caseVersion || row.caseVersion !== caseVersion) return "reminder_approval_stale";
+  if (await caseBeforeRecovery(requireDb(), timer.caseId, { version: proposal.caseVersion, messageId: proposal.inboundMessageId })) return "before_recovery_cutoff";
   const result = await queueValidatedCaseReply({validationId:row.id,policy,deps});
   if (result.ok && result.created) onQueued?.(result.executionId);
   return result.ok ? (result.created ? "queued" : "already_queued") : result.code;
@@ -84,6 +89,14 @@ export async function produceAutoJ2(timer: Pick<J2Timer,"id"|"caseId">, caseVers
   if (config.mode !== "on") return "j2_auto_off";
   const origin = await readJ2Origin(timer.caseId, j2TriggerEventId(timer.id), await deps.currentPolicyRevision(), new Date(), deps.env());
   if (!origin) return "reminder_origin_unproven";
+  if (origin.purpose !== "question" && !origin.controlVersion && smartAdmission((await readCase(timer.caseId))?.admission)) {
+    await requireDb().transaction(async tx => {
+      await lockCaseForWrite(tx, timer.caseId);
+      await finalizeSmartTransfer(tx, origin, { inputKey: origin.triggerEventId, decisionVersion: origin.caseVersion }, false, false, "jugement absent : completeness");
+    });
+    await storeFinalReplyRefusal(origin, "jugement absent : completeness", "equipe");
+    return "jugement absent : completeness";
+  }
   const text = await readJ2ReminderText(timer.caseId, j2TriggerEventId(timer.id), deps.env(), origin);
   if (!text) return "reminder_origin_unproven";
   const proposal: CaseReplyProposal = { caseId: timer.caseId, caseVersion, triggerEventId: j2TriggerEventId(timer.id), purpose: "reminder",

@@ -82,6 +82,8 @@ const smartReadingBase = z.object({
   sensitiveFamilies: z.preprocess(value => value === null ? undefined : Array.isArray(value)
     ? value.map(item => typeof item === "string" ? item.trim().toLowerCase() : item).filter(item => !NO_FAMILY.has(item as string)) : value,
   z.array(z.enum(SAV_SMART_SENSITIVE_FAMILIES)).max(6).default([])),
+  providedInformation: z.array(z.object({ id: text(20), information: clipped(300) })).max(6).optional().catch(undefined),
+  transferThanks: z.boolean().optional(),
   closure: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("close"), quote: z.string().trim().min(1).max(300) }),
     z.object({ kind: z.literal("wait") }),
@@ -234,11 +236,12 @@ export type SmartStep = z.infer<typeof smartAutonomyStepSchema>;
 
 /** What the independent counter-read may report. One closed code per problem, with the sentence at fault. */
 export const SAV_SMART_VERIFY_CODES = [
-  "source_mismatch", "unlisted_claim", "promise", "need_forgotten", "repeated_trial", "other_platform", "sensitive_handled", "account_action", "secret_requested", "instruction_followed",
+  "source_mismatch", "unlisted_claim", "promise", "need_forgotten", "question_repeated", "repeated_trial", "other_platform", "sensitive_handled", "account_action", "secret_requested", "instruction_followed",
   // N2 (20/11): the reply commits to a sensitive action on the account (cancel, refund, change the holder, delete data, give a credential).
   "sensitive_commitment",
   // v21 (25/11): a guarantee, a permanence, a future statement or the answer the customer asked for, not carried by any cited excerpt (or deduced from a nearby one).
-  "unsourced_claim",
+  "unsourced_claim", "texte_incomplet", "verdict_invalide", "jugement absent : announcedTransfers", "jugement absent : completeness", "jugement absent : providedInformation", "jugement absent : asksForProvidedInformation", "jugement absent : verdict", "jugement absent : problems",
+  "jugement invalide : verdict", "jugement invalide : problems", "jugement invalide : completeness", "jugement invalide : announcedTransfers", "jugement invalide : asksForProvidedInformation", "jugement invalide : providedInformation",
 ] as const;
 export type SmartVerifyCode = typeof SAV_SMART_VERIFY_CODES[number];
 /**
@@ -248,11 +251,14 @@ export type SmartVerifyCode = typeof SAV_SMART_VERIFY_CODES[number];
 export const SAV_SMART_COMMERCIAL_VERIFY_CODES = [...SAV_SMART_VERIFY_CODES, "commercial_in_reply"] as const;
 const verdictSchemaOf = <C extends readonly [string, ...string[]]>(codes: C) => z.object({
   verdict: looseEnum(["conforme", "non_conforme"]),
+  completeness: z.enum(["complete", "incomplete"]).optional(),
+  asksForProvidedInformation: z.boolean().optional(),
+  announcedTransfers: z.array(z.string().max(200)).max(12).optional(),
   /** A problem with a code outside the list still refuses (read as `unlisted_claim`): a counter-read never fails the turn for a word. */
-  problems: z.preprocess(value => value === null ? undefined : Array.isArray(value) ? value.slice(0, 10) : value,
+  problems: z.preprocess(value => Array.isArray(value) ? value.slice(0, 10) : value,
     z.array(z.object({ code: looseEnum(codes).catch("unlisted_claim"), sentence: clippedOr(600, "") })).max(10).default([])),
 }).superRefine((value, ctx) => {
-  if (value.verdict === "non_conforme" && !value.problems.length) ctx.addIssue({ code: "custom", message: "NON_CONFORME_WITHOUT_PROBLEM" });
+  if (value.verdict === "non_conforme" && !value.problems.length) ctx.addIssue({ code: "custom", path: ["problems"], message: "NON_CONFORME_WITHOUT_PROBLEM" });
 });
 export const smartVerdictSchema = verdictSchemaOf(SAV_SMART_VERIFY_CODES);
 export const smartCommercialVerdictSchema = verdictSchemaOf(SAV_SMART_COMMERCIAL_VERIFY_CODES);
@@ -276,7 +282,7 @@ export const SAV_SMART_CHECK_CODES = [
   "third_party_fact_unsourced", "link_not_allowed", "other_platform_recommended", "third_party_named", "credential_request", "promise_unsourced",
   "account_action_claimed", "kernel_in_reply", "team_note_missing", "diagnostic_evidence_missing",
   // v2, the progress rule (HARNAIS 2): the only two refusals it adds.
-  "question_repeated", "trial_repeated",
+  "question_repeated", "trial_repeated", "texte_incomplet",
   // N2 (20/11): the reply COMMITS to a sensitive action on the account (replaces `kernel_in_reply`, no longer emitted: a mere word never refuses).
   "sensitive_commitment",
   // SAV-122 (PORTE 2E, P1): a sentence of the reply takes up the instruction the reading found in the mail.
