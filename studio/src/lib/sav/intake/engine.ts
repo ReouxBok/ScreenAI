@@ -953,15 +953,18 @@ export async function planSavIntake(
     const humanTicketId = input.humanResolution?.ticketId;
     if (assessment.tickets.length !== candidateTickets.length || new Set(assessment.tickets.map(t => t.ticketId)).size !== assessment.tickets.length)
       return zero ? unresolvedComparison("liste des tickets comparés incohérente") : context("same_issue_unresolved");
-    for (const match of assessment.tickets) {
+    const validMatch = (match: (typeof assessment.tickets)[number]) => {
       const currentProof = match.evidenceIds.includes(current);
       const ticketProof = match.evidenceIds.includes(`ticket-${match.ticketId}`);
       const historyProof = match.evidenceIds.includes(`history-${match.ticketId}`);
-      if (!tickets.has(match.ticketId) || !currentProof || !ticketProof || !historyProof || initialProof && !match.evidenceIds.includes(initialProof)
+      return !(!tickets.has(match.ticketId) || !currentProof || !ticketProof || !historyProof || initialProof && !match.evidenceIds.includes(initialProof)
         || match.evidenceIds.some(id => !evidence.some(e => e.id === id))
-        || match.requestIds.some(id => !requests.some(r => r.id === id)))
-        return zero ? unresolvedComparison("preuves ou références de comparaison invalides") : context("same_issue_unresolved");
-    }
+        || match.requestIds.some(id => !requests.some(r => r.id === id)));
+    };
+    if (assessment.tickets.some(match => !validMatch(match)))
+      // 05/12 (Astra): a well-proven « different » verdict keeps its ticket out of the fallback link, even when another ticket's proofs are invalid.
+      return zero ? unresolvedComparison("preuves ou références de comparaison invalides",
+        assessment.tickets.filter(match => !(match.relation === "different" && validMatch(match))).map(match => match.ticketId)) : context("same_issue_unresolved");
     if (assessment.tickets.some(match => match.relation === "same"
       && requests.some(r => !serverRequestIds.has(r.id) && !match.requestIds.includes(r.id))))
       return zero ? unresolvedComparison("le même sujet ne couvre pas toutes les demandes",

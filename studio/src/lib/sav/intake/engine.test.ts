@@ -1285,6 +1285,20 @@ describe("SAV-164 intake decisions", () => {
     expectFallbackLink(await f.run(), "201", "relation partielle");
   });
 
+  it("comparison fallback keeps a well-proven different ticket out when another ticket's proofs are invalid", async () => {
+    const f = intake();
+    f.tickets.push(ticket("201"), ticket("202", { createdAt: "2026-10-02T00:00:00Z" }));
+    f.matches["202"] = "different";
+    f.policy.toValidate = zero;
+    const assess = f.adapters.assessIssues;
+    f.adapters.assessIssues = async (...args) => {
+      const result = await assess(...args);
+      return { ...result, tickets: result.tickets.map(match => match.ticketId === "201"
+        ? { ...match, evidenceIds: match.evidenceIds.filter(id => id !== "history-201") } : match) };
+    };
+    expectFallbackLink(await f.run(), "201", "preuves ou références de comparaison invalides");
+  });
+
   it("comparison fallback links the newest ticket when the investigation is incomplete", async () => {
     const f = intake();
     f.tickets.push(ticket("201"), ticket("202", { createdAt: "2026-10-02T00:00:00Z" }));
