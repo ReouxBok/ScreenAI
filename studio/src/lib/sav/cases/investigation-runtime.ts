@@ -1,5 +1,4 @@
 import { readSmartRefusals, storeSmartRefusal } from "./smart/smart-refusal-store";
-import { smartHandoffProposal } from "./smart/smart-case-provider";
 import { markSavCaseCallDispatched, releaseSavCaseCall, reserveSavCaseCall, settleSavCaseCall } from "./case-calls";
 import { caseBudgetedKnowledge, type CaseEmbeddingSpendPort, type CaseEmbeddingTransport, type CaseKnowledgeVectorSearch } from "./investigation-budgeted-retrieval";
 import { caseCallLedgerAdapter, type CaseCallLedgerAdapterOptions, type CaseCallLedgerPort } from "./investigation-call-ledger";
@@ -83,16 +82,12 @@ export async function runCaseInvestigationRuntime(caseId: string, deps: CaseInve
     })(snapshot, context),
     callModel: async request => {
       const result = await callModel(request);
-      if (result.status !== "failed" || request.purpose !== "decision" || !deps.smartAutonomy?.()) return result;
+      if (result.status !== "failed" || result.pendingReview || request.purpose !== "decision" || !deps.smartAutonomy?.()) return result;
       // A crashed provider may never return its counter. Its refusal was committed before dispatching the rewrite.
       const { drafts } = await readSmartRefusals(request.caseId);
       const refusal = drafts.findLast(row => row.inputKey === request.inputKey && row.call === request.call && row.next === "reecriture");
       if (!refusal) return result;
-      const cause = refusal.problems.map(problem => problem.code).join(", ");
-      return { status: "ok", output: {
-        ...smartHandoffProposal(request, { reason: "repeated_failure", note: null, noteText: `Réécriture interrompue après le refus : ${cause}.` }),
-        smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true, refusalsUsed: refusal.pass },
-      } };
+      return { ...result, pendingReview: { draft: refusal.body, refusalCodes: refusal.problems.map(problem => problem.code), refusalsUsed: refusal.pass } };
     },
   });
   // The freshness check of the budgeted search reads the case the same way the runner does.

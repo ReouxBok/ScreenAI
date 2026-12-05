@@ -3,7 +3,7 @@
 export const controlMatrix = {
   unusableCorrection: [null, "team", null, null],
   falseModelApproval: [null, "team", null, null],
-  interruptedRewrite: [null, "team", null, null],
+  interruptedRewrite: [null, "technicalWaitThenRetry", null, null],
   transferThanks: [null, null, "team", null],
   signedQuestion: ["reply", null, null, null],
   invalidDisclosure: ["correctOrTransfer", null, null, null],

@@ -47,6 +47,7 @@ const progressSchema = z.object({
     .refine(wait => wait.diagnostic === undefined || ["technical_wait", "usage_uncertain", "technical_exhausted"].includes(wait.reason), "diagnostic")
     .nullable(),
   proposal: z.object({ output: z.unknown(), proposedOn: count, temporaryIncidentFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().nullable(),
+  pendingReview: z.object({ draft: z.string().max(6000), refusalCodes: z.array(z.string()), refusalsUsed: count }).strict().optional(),
   last: z.unknown(),
   closure: closureSchema.nullable(),
   recordedOn: count.nullable(),

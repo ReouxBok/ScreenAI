@@ -49,6 +49,8 @@ export type CaseInvestigationMode = "off" | "observe";
 export type CaseInvestigationCallPurpose = "decision" | "resolution_check";
 
 /** What the model adapter receives: the case read, the knowledge, and the rejections of the previous call. */
+type PendingReview = { draft: string; refusalCodes: string[]; refusalsUsed: number };
+
 export type CaseInvestigationModelRequest = {
   purpose: CaseInvestigationCallPurpose;
   caseId: string; caseVersion: number; inputKey: string; call: number;
@@ -77,6 +79,7 @@ export type CaseInvestigationModelRequest = {
   /** Codes, paths and our own fixed labels of the previous rejections; never free text from the model. */
   reviewBlockReply?: boolean;
   refusalsUsed?: number;
+  pendingReview?: PendingReview;
   feedback: Array<Pick<CaseDecisionRejection, "code" | "label" | "path" | "detail"> & { kind: CaseDecisionRefusalKind }>;
   /** `resolution_check` only: the requests the decision closes, with the quoted customer words. */
   closure: CaseClosureItem[];
@@ -90,7 +93,7 @@ export type CaseInvestigationModelResult =
   | { status: "ok"; output: unknown }
   | { status: "context_unproven" }
   /** `uncertain`: the provider may have run it; it is verified, never repeated. */
-  | { status: "failed"; uncertain: boolean; diagnostic?: CaseModelTransportDiagnostic }
+  | { status: "failed"; uncertain: boolean; diagnostic?: CaseModelTransportDiagnostic; pendingReview?: PendingReview }
   | { status: "input_rejected"; diagnostic: CaseModelTransportDiagnostic }
   /** The shared ledger already holds every call allowed for this subject (calls whose results were lost in a
    * crash): nothing was dispatched, and no further call is possible for this input. */
@@ -129,6 +132,7 @@ export type CaseInvestigationProgress = {
   waiting: CaseInvestigationWait | null;
   /** Last model proposal and the version it was made on: re-validated on every run, never trusted as is. */
   proposal: { output: unknown; proposedOn: number; temporaryIncidentFingerprint?: string } | null;
+  pendingReview?: PendingReview;
   last: CaseDecisionValidation | null;
   /** Second reading of the accepted closure, so that it is not paid twice. */
   closure: CaseClosureCheck | null;
@@ -498,6 +502,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     // The stored progress is kept as is (proposal, calls); after a recorded decision nothing is written over it.
     const keep = async (waiting: CaseInvestigationWait) => {
       if (prior?.recordedOn == null) await ports.progress.save(caseId, inputKey, { modelCalls, attempts, waiting,
+        ...(prior?.pendingReview ? { pendingReview: prior.pendingReview } : {}),
         proposal: prior?.proposal ?? null, last: prior?.last ?? null, closure: prior?.closure ?? null, recordedOn: null });
     };
     // SAV-92: read before the search, whose second query is the customer's own words. A failed read never stops the case.
@@ -707,8 +712,9 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     if (prior?.recordedOn != null && validation)
       return { status: "already_recorded", caseId, caseVersion, recordedOn: prior.recordedOn, outcome: validation.outcome, modelCalls };
     const refusal = () => validation?.outcome === "needs_review" ? classifyCaseDecisionRefusal(validation.rejections) : null;
+    let pendingReview = prior?.pendingReview;
     let recordedOn: number | null = null;
-    const save = (waiting: CaseInvestigationWait | null) => ports.progress.save(caseId, inputKey, { modelCalls, attempts, waiting, proposal, last: validation ?? null, closure, recordedOn });
+    const save = (waiting: CaseInvestigationWait | null) => ports.progress.save(caseId, inputKey, { modelCalls, attempts, waiting, proposal, ...(pendingReview ? { pendingReview } : {}), last: validation ?? null, closure, recordedOn });
 
     // One call through the single model port: pause read first, a deferral consumes nothing, a failure is stored as a wait.
     const previousAttempt = attempts.findLast(row => row.result !== "checked");
@@ -733,7 +739,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       const result = await ports.callModel({ purpose, caseId, caseVersion, inputKey, call, subjectKey, callKey: `${subjectKey}:call${call}`, caseBudgetKey: `sav-case:${caseId}`, snapshot, events, knowledge, coverage, customerReportedLogin, ...(customerContext ? { customerContext } : {}), feedback, closure: items,
         ...(blockScopes ? { requestBlocks: blockScopes.requestBlocks } : {}),
         ...(temporaryIncidents?.entries.length ? { temporaryIncidents } : {}),
-        ...(temporaryIncidents ? { temporaryIncidentContext: { fingerprint: temporaryIncidents.fingerprint, applicable: temporaryIncidents.entries.length > 0 } } : {}), refusalsUsed, reviewBlockReply: decisionContext.reviewBlockReply });
+        ...(temporaryIncidents ? { temporaryIncidentContext: { fingerprint: temporaryIncidents.fingerprint, applicable: temporaryIncidents.entries.length > 0 } } : {}), refusalsUsed, ...(pendingReview ? { pendingReview } : {}), reviewBlockReply: decisionContext.reviewBlockReply });
       if (result.status === "input_rejected") {
         await save(wait("technical_wait", { diagnostic: result.diagnostic }));
         return { stop: { status: "technical_wait", caseId, caseVersion, modelCalls } };
@@ -749,6 +755,10 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       // The ledger is the authority on calls spent: the local count catches up, nothing is paid again.
       if (result.status === "subject_exhausted") {
         modelCalls = SAV_CASE_INVESTIGATION_MAX_CALLS;
+        if (purpose === "decision" && (pendingReview || validation?.outcome === "needs_review")) {
+          await save(wait("technical_wait"));
+          return { stop: { status: "technical_wait", caseId, caseVersion, modelCalls } };
+        }
         if (validation) { await save(null); return { lastCallFailed: true }; }
         await save(wait("technical_exhausted"));
         return { stop: { status: "technical_exhausted", caseId, caseVersion, modelCalls } };
@@ -760,18 +770,17 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
         return { stop: { status: "knowledge_requeue", caseId, caseVersion, searchedRevision: "incident_context_unproven", currentRevision: incidentFingerprint ?? null, modelCalls } };
       }
       if (result.status === "ok") { if (liveSearch) await adoptLiveCards([...liveSearch.take(`${subjectKey}:call${call}`), ...smartProposalKnowledgeRefs(result.output)], result.output); return { output: result.output }; }
-      const failure: Extract<CaseInvestigationAttempt, { result: "failed" }> = {
-        call, result: "failed", purpose, uncertain: result.uncertain, refusalsUsed, ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}),
-      };
-      attempts.push(failure);
-      // The last allowed call failed after a proposal: that proposal is the result, recorded below.
+      if (result.pendingReview) {
+        pendingReview = result.pendingReview;
+        refusalsUsed = Math.max(refusalsUsed, result.pendingReview.refusalsUsed);
+      }
+      attempts.push({ call, result: "failed", purpose, uncertain: result.uncertain, refusalsUsed,
+        ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) });
+      if (purpose === "decision" && (pendingReview || validation?.outcome === "needs_review")) {
+        await save(wait("technical_wait", result.diagnostic ? { diagnostic: result.diagnostic } : {}));
+        return { stop: { status: "technical_wait", caseId, caseVersion, modelCalls } };
+      }
       if (!result.uncertain && validation && (call >= SAV_CASE_INVESTIGATION_MAX_CALLS || refusalsUsed > 0)) {
-        if (purpose === "decision" && validation.outcome === "needs_review") {
-          refusalsUsed++;
-          validation = { ...validation, rejections: [{ code: "correction_unavailable", label: "La réécriture demandée est indisponible.",
-            path: "reply", detail: result.diagnostic?.code ?? "correction indisponible" }] };
-          failure.refusalsUsed = refusalsUsed;
-        }
         await save(null);
         return { lastCallFailed: true };
       }
@@ -790,6 +799,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       const sent = await dispatch("decision", feedback, []);
       if ("stop" in sent) return sent.stop;
       if ("lastCallFailed" in sent) break;
+      pendingReview = undefined;
       proposal = { output: sent.output, proposedOn: caseVersion, ...(incidentFingerprint ? { temporaryIncidentFingerprint: incidentFingerprint } : {}) };
       validation = validate(proposal);
       closure = null;
@@ -800,11 +810,16 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       if (decisionContext.smartAutonomy && validation.outcome === "needs_review" && ports.refused) {
         const reply = (sent.output as Partial<CaseDecisionProposal> | null)?.reply?.text;
         if (typeof reply === "string") await ports.refused({ caseId, inputKey, call: modelCalls, pass: refusalsUsed, body: reply,
-          control: "validateur", next: refusalsUsed >= SAV_CASE_REFUSALS_BEFORE_HANDOFF || modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS ? "equipe" : "reecriture",
+          control: "validateur", next: refusalsUsed >= SAV_CASE_REFUSALS_BEFORE_HANDOFF ? "equipe" : "reecriture",
           problems: validation.rejections.map(row => ({ code: row.detail ?? row.code, sentence: row.path === "reply.text" ? reply : "" })),
           sources: knowledge.map(card => ({ cardId: card.id, version: card.contentVersionId })) });
       }
       await save(null);
+    }
+    if (modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS && refusalsUsed < SAV_CASE_REFUSALS_BEFORE_HANDOFF &&
+        (pendingReview || validation?.outcome === "needs_review" && (prior?.waiting?.reason === "technical_wait" || attempts.some(row => row.result === "failed")))) {
+      await save(wait("technical_wait"));
+      return { status: "technical_wait", caseId, caseVersion, modelCalls };
     }
     // Every allowed call failed technically: visible as such, never retried in silence nor turned into a team need.
     if (!validation) {

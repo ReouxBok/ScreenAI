@@ -130,11 +130,11 @@ export function smartCaseKnowledge(request: Pick<CaseInvestigationModelRequest, 
 }
 
 /** A validator refusal, given to the brain as failed server checks in its decide and correct payloads (codes and our own labels only). */
-export function smartModelWithFeedback(model: SmartModelPort, feedback: CaseInvestigationModelRequest["feedback"]): SmartModelPort {
-  if (!feedback.length) return model;
+export function smartModelWithFeedback(model: SmartModelPort, feedback: CaseInvestigationModelRequest["feedback"], pendingReview?: CaseInvestigationModelRequest["pendingReview"]): SmartModelPort {
+  if (!feedback.length && !pendingReview) return model;
   const serverRefusals = feedback.map(row => ({ code: row.code, label: row.label }));
   return call => model(call.kind === "decide" || call.kind === "correct"
-    ? { ...call, payload: { ...(call.payload as Record<string, unknown>), serverRefusals } } : call);
+    ? { ...call, payload: { ...(call.payload as Record<string, unknown>), serverRefusals, ...(pendingReview ? { previousDraft: pendingReview.draft, previousRefusalCodes: pendingReview.refusalCodes } : {}) } } : call);
 }
 
 const cut = (value: string, max: number) => value.trim().slice(0, max);
@@ -494,7 +494,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
           throw refusalWriteFailed;
         }
       } } : {}),
-      refusalsUsed: autonomy ? request.refusalsUsed ?? Number(request.feedback.length > 0) : 0, model: smartModelWithFeedback(deps.model, request.feedback), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
+      refusalsUsed: autonomy ? request.refusalsUsed ?? Number(request.feedback.length > 0) : 0, model: smartModelWithFeedback(deps.model, request.feedback, request.pendingReview), knowledge: deps.trace ? traceSmartKnowledge(knowledge, searches, { query: Boolean(live) }) : knowledge, maxInputBytes: cap, ...(noRepeat ? { noRepeat } : {}),
       today: deps.now().toISOString().slice(0, 10), recordOwn: true, ...(deps.academy ? { academy: deps.academy } : {}), ...(deps.maxExchanges ? { maxExchanges: deps.maxExchanges } : {}),
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
       ...(smartCommercialForwardOn(deps.env()) ? { commercialForward: true } : {}),
@@ -517,7 +517,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       return handoffUnreadInput(chars > SAV_SMART_MAIL_MAX_CHARS ? { code: "mail_too_long", chars } : { code: "subject_too_long", chars }, result);
     }
     if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") &&
-        (result.reasons.includes("decide:input_too_large") || result.calls.some(call => call.problem === "input_too_large"))) return handoffUnreadInput({ code: "input_too_large" }, result);
+        (result.reasons.includes("decide:input_too_large") || result.calls.some(call => call.problem === "input_too_large" && !["correct", "verify", "reverify"].includes(call.kind)))) return handoffUnreadInput({ code: "input_too_large" }, result);
     if (close && ((result.outcome === "close" && !earlierUnansweredMails(request)) || (result.outcome === "wait" && !completeMail)))
       return { result: incompleteMail, usage: smartTurnUsage(result) };
     // Live search (26/11): the cards a live search found are known to the proposal (citable, titles) and given to the runner, which proves them before validating.
@@ -540,7 +540,13 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     const attachments = files ? { admitted: files.trace.admitted, sentWith: result.attachments?.sentWith ?? [],
       refused: [...files.trace.refused, ...(result.attachments?.dropped ?? [])].slice(0, SAV_SMART_ATTACHMENT_TRACE_CODES) } : null;
     await recordSmartTrace(deps.trace, () => buildSmartCaseTrace({ request: seen, result, proposal, searches, at: deps.now(), ...(attachments ? { attachments } : {}) }));
-    if (!proposal) return { result: { status: "failed", uncertain: result.calls.some(call => call.uncertain),
+    if (!proposal) return { result: { status: "failed",
+      ...(autonomy && (result.refusalsUsed || result.calls.some(call => ["verify", "reverify", "correct"].includes(call.kind)))
+        ? { pendingReview: { draft: result.decision?.reply ?? request.pendingReview?.draft ?? "",
+          refusalCodes: [...new Set([...(request.pendingReview?.refusalCodes ?? []), ...(result.checks.first ?? []),
+            ...(result.verdicts.first?.problems.map(problem => problem.code) ?? [])])],
+          refusalsUsed: result.refusalsUsed ?? 0 } } : {}),
+      uncertain: result.calls.some(call => call.uncertain),
       diagnostic: { stage: "content", code: "empty_response", networkAttempted: result.calls.some(call => call.sent) } }, usage };
     return { result: { status: "ok", output: proposal }, usage };
   };

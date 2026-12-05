@@ -1,3 +1,4 @@
+import { readOperationalCases } from "./case-operational-state";
 import { savReplyFooter } from "../reply-format";
 import { readSmartRefusals, storeSmartRefusal } from "./smart/smart-refusal-store";
 import { threadlessSmartFirstMail } from "./app-tickets-config";
@@ -2078,7 +2079,7 @@ describe("SAV-212 matrice des effets", () => {
     expect(rows.flat().filter(cell => cell !== null)).toHaveLength(61);
   });
 
-  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; currentApproval?: boolean; completeness?: "complete"; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; beforePassage?: boolean; validator?: "quality" | "safety" } = {}) {
+  async function turn(situation: number, text: string, script: SmartScript, options: { historicalBody?: string; currentApproval?: boolean; completeness?: "complete"; reviewedTextHash?: string; attachment?: boolean; previousUnreadable?: boolean; cards?: SavRetrievalCandidate[]; stored?: boolean; retryReview?: boolean; beforePassage?: boolean; validator?: "quality" | "safety" } = {}) {
     const mail = await smartMail({ text: situation === 1 || options.previousUnreadable ? SHEET_TEXT : text, verifiedBody: true });
     if (options.previousUnreadable) {
       await f.db.update(savMessages).set({ bodyCiphertext: "illisible-fictif" }).where(eq(savMessages.threadId, mail.threadId));
@@ -2101,13 +2102,20 @@ describe("SAV-212 matrice des effets", () => {
       };
     }
     const reader = caseCustomerContextReader({ env: () => env });
-    const report = await runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: async (snapshot, events) => {
+    const run = () => runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: async (snapshot, events) => {
       const context = await reader(snapshot, events);
       return options.attachment ? grantSmartCaseAttachments(withCaseCustomerAttachments(context, buildCaseCustomerAttachments([{
         message: "latest", filename: "IMG_0123.png", mimeType: "image/png", size: 20200, reading: null,
         media: { ok: true, value: { hash: "synthetic", bytes: Buffer.from("fixture"), mimeType: "image/png", pages: null } },
       }])), true) : context;
     } });
+    if (options.retryReview) {
+      const before = await rows(mail.caseId);
+      expect(await run()).toMatchObject({ status: "technical_wait" });
+      expect(await rows(mail.caseId)).toEqual(before);
+      expect((await readCase(mail.caseId))?.owner).toBe("agent");
+    }
+    const report = await run();
     expect(report).toMatchObject({ status: "recorded" });
     const authority = await handoffPolicy();
     const settings = { ...authority.env, ...env, SAV_CASE_EFFECTS: "supervised", SAV_V2_J2_AUTO: "on", SAV_V2_J2_CONTEXTUAL: "on" };
@@ -2189,11 +2197,11 @@ describe("SAV-212 matrice des effets", () => {
 
   cells("unusableCorrection", [1], async situation => {
     const result = await turn(situation, SHEET_TEXT, { ...SCRIPT, verify: refused("need_forgotten"),
-      correct: [{ fail: "empty_response" }, { output: { reply: "Une personne reprend votre demande." } }] });
+      correct: [{ fail: "empty_response" }, { output: { reply: "Une personne reprend votre demande." } }] }, { retryReview: true });
     expect(result.transport).toEqual([]);
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
     expect(result.snapshot?.owner).toBe("human");
-    expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("correction illisible car la nouvelle réponse était vide");
+    expect(new Set((await readSmartRefusals(result.mail.caseId)).drafts.map(row => row.pass))).toEqual(new Set([1, 2]));
   });
 
   it.each(["completeness", "announcedTransfers"] as const)("transmet le dernier jugement absent : %s", async field => {
@@ -2262,14 +2270,55 @@ describe("SAV-212 matrice des effets", () => {
       decide: [{ output: "sortie invalide" }, { deadline: true }, { output: diagnostic() }],
       verify: refused("need_forgotten"), correct: { output: diagnostic() }, reverify: { output: SMART_CONFORME } } });
     const step = () => runCaseInvestigationRuntime(mail.caseId, { ...deps, customerContext: caseCustomerContextReader({ env: () => env }) });
-    await step();
-    await step();
+    expect(await step()).toMatchObject({ status: "technical_wait" });
+    expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
     expect(persistedBeforeRewrite).toBe(1);
-    expect(counts.brain.filter(kind => kind === "decide" || kind === "correct")).toEqual(["decide", "decide"]);
+    expect(await step()).toMatchObject({ status: "recorded" });
+    expect(counts.brain.filter(kind => kind === "decide" || kind === "correct")).toEqual(["decide", "decide", "decide"]);
     const received = await teamReceives(mail.caseId);
     expect(received.snapshot.owner).toBe("human");
-    expect(received.noteTexts.join(" ")).toContain("le délai de rédaction de la nouvelle réponse a été dépassé");
     expect(received.outbound).toEqual([]);
+  });
+
+  it.each(["correct", "verify", "reverify"] as const)("reprend après une panne de %s et envoie une seule réponse", async stage => {
+    const outage = { fail: "provider_unavailable" };
+    let reads = 0, decisions = 0;
+    const result = await turn(0, SHEET_TEXT, { ...SCRIPT, decide: payload => {
+      if (++decisions === 2) expect(payload).toMatchObject({ previousDraft: DIAGNOSTIC,
+        previousRefusalCodes: stage === "verify" ? [] : expect.arrayContaining(["need_forgotten"]) });
+      return { output: diagnostic() };
+    },
+      verify: () => {
+        if (++reads > 1) return { output: SMART_CONFORME };
+        if (stage === "verify") throw Error("SYNTHETIC_PROVIDER_DOWN");
+        return refused("need_forgotten");
+      },
+      correct: stage === "correct" ? outage : { output: diagnostic() }, reverify: outage,
+    }, { retryReview: true });
+    await result.send();
+    expect(result.transport).toEqual([DIAGNOSTIC]);
+    expect(result.snapshot?.owner).toBe("agent");
+    const { drafts } = await readSmartRefusals(result.mail.caseId);
+    expect(drafts.map(row => row.pass)).toEqual(stage === "verify" ? [] : [1]);
+  });
+
+  it("affiche la panne de contre-lecture après une heure active et garde le dossier", async () => {
+    const mail = await smartMail({ text: SHEET_TEXT, verifiedBody: true });
+    const { deps } = wiring({ env, script: { ...SCRIPT, decide: { output: diagnostic() }, verify: { fail: "envelope_invalid", uncertain: true } } });
+    let now = deps.now().getTime();
+    deps.now = () => new Date(now);
+    const run = () => runCaseInvestigationRuntime(mail.caseId, deps);
+    expect(await run()).toMatchObject({ status: "technical_wait", modelCalls: 1 });
+    now += 3_600_001;
+    for (const modelCalls of [2, 3, 3]) expect(await run()).toMatchObject({ status: "technical_wait", modelCalls });
+    const events = await listCaseEvents(mail.caseId);
+    const saved = readCaseInvestigationProgress(events, latestInvestigationInput(events)!);
+    expect(saved.state === "found" && saved.record.progress).toMatchObject({ pendingReview: { draft: DIAGNOSTIC, refusalsUsed: 0 },
+      attempts: [1, 2, 3].map(call => ({ call, refusalsUsed: 0 })) });
+    const view = await readOperationalCases(f.db as never, [mail.caseId], now);
+    expect(view.get(mail.caseId)).toMatchObject({ state: "failed", reason: "technical_wait", clock: { overdue: true } });
+    expect((await readCase(mail.caseId))?.owner).toBe("agent");
+    expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
   });
 
   it.each([

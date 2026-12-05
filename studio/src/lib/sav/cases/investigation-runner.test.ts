@@ -329,9 +329,9 @@ describe("SAV-7 operational waits are not business exclusions", () => {
     expect(await runCaseInvestigation("case-1", "observe", crashed.ports)).toEqual({ status: "technical_exhausted", caseId: "case-1", caseVersion: 2, modelCalls: SAV_CASE_INVESTIGATION_MAX_CALLS });
     expect(crashed.records).toEqual([]);
     expect(crashed.progress.get("case-1:in:e1")?.waiting?.reason).toBe("technical_exhausted");
-    // With a proposal already validated, that proposal is the result: no further call is attempted.
+    // A refused draft stays pending when the ledger prevents its correction.
     const corrected = fake({ owner: "v2", model: [ok(askingPassword()), { status: "subject_exhausted" }, ok(ask())] });
-    expect(await runCaseInvestigation("case-1", "observe", corrected.ports)).toMatchObject({ status: "recorded", outcome: "needs_review", modelCalls: SAV_CASE_INVESTIGATION_MAX_CALLS });
+    expect(await runCaseInvestigation("case-1", "observe", corrected.ports)).toMatchObject({ status: "technical_wait", modelCalls: SAV_CASE_INVESTIGATION_MAX_CALLS });
     expect(corrected.calls).toHaveLength(2);
   });
   it("never repeats a call whose usage is uncertain, and does not retry a failed one itself", async () => {
@@ -598,14 +598,14 @@ describe("V2 acceptance: refusals stay distinct and useful", () => {
 });
 
 describe("V2 acceptance: resumption never replays a call or a reservation", () => {
-  it("a failed correction ends the input without a third reservation", async () => {
+  it("a failed correction keeps the draft for the next reservation", async () => {
     const progress = new Map<string, CaseInvestigationProgress>();
     const first = fake({ owner: "v2", progress, model: [ok(askingPassword()), { status: "failed", uncertain: false }] });
-    expect(await runCaseInvestigation("case-1", "observe", first.ports)).toMatchObject({ status: "recorded", modelCalls: 2 });
+    expect(await runCaseInvestigation("case-1", "observe", first.ports)).toMatchObject({ status: "technical_wait", modelCalls: 2 });
     expect(first.calls[1].feedback.map(row => row.code)).toContain("credential_requested");
     const second = fake({ owner: "v2", progress, model: [ok(ask())] });
-    expect(await runCaseInvestigation("case-1", "observe", second.ports)).toMatchObject({ status: "already_recorded", modelCalls: 2 });
-    expect(second.calls).toEqual([]);
+    expect(await runCaseInvestigation("case-1", "observe", second.ports)).toMatchObject({ status: "recorded", outcome: "accepted", modelCalls: 3 });
+    expect(second.calls.map(call => [call.call, call.refusalsUsed])).toEqual([[3, 1]]);
   });
   it("makes no call at all while a previous call is uncertain (verify only, no reset)", async () => {
     const progress = new Map<string, CaseInvestigationProgress>();

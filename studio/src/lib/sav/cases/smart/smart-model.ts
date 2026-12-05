@@ -85,8 +85,13 @@ export function smartReadJson(text: string): Readonly<{ ok: true; value: unknown
   return { ok: true, value: read.value, form };
 }
 /** V2's reader of a Gemini answer, with the smart agent's JSON reading (above); a refused text says its form: `output_json_invalid:<form>`. */
-export function smartWireResponse(json: unknown): AccessSkillWireResult {
+export function smartWireResponse(json: unknown, review = false): AccessSkillWireResult {
   const read = readAccessSkillWireResponse(json);
+  if (review && read.status === "failed" && read.problem === "empty_response") {
+    const candidate = (json as { candidates?: Array<{ finishReason?: string; content?: { parts?: { text?: string }[] } }> })?.candidates?.[0];
+    if (candidate?.finishReason === "STOP" && candidate.content?.parts?.some(part => typeof part.text === "string"))
+      return { ...read, problem: "output_json_invalid:empty" };
+  }
   if (read.status === "ok" || read.problem !== "output_json_invalid") return read;
   const text = ((json as { candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }> }).candidates?.[0]?.content?.parts ?? [])
     .map(part => typeof part.text === "string" ? part.text : "").join("");
@@ -178,7 +183,7 @@ export function smartPrices(env: Env) {
 
 /** V2's transport for one call, no budget: refused before sending when the key, model, policy or byte cap says no. */
 export function smartGeminiModel(deps: AccessSkillDeps & Readonly<{ callTimeoutMs?: () => number }>): SmartModelPort {
-  return async ({ system, payload, temperature, media }) => {
+  return async ({ kind, system, payload, temperature, media }) => {
     const env = deps.env(), cap = smartInputCap(env, deps.now());
     let inputBytes = 0;
     // Smart images: the text body is measured and bounded exactly as before (cap and policy `maxInputBytes`); the admitted files are appended to
@@ -188,7 +193,7 @@ export function smartGeminiModel(deps: AccessSkillDeps & Readonly<{ callTimeoutM
       const body = smartWireBody(system, payload, maxOutputTokens, temperature, env[SAV_V2_MODEL_ENV] ?? "");
       inputBytes = Buffer.byteLength(body, "utf8");
       return body;
-    }, smartWireResponse);
+    }, json => smartWireResponse(json, kind === "verify" || kind === "reverify"));
     if (!prepared.ok) return { status: "failed", problem: prepared.call.status === "failed" ? prepared.call.problem : "skipped", uncertain: false, usage: null, inputBytes, sent: false };
     if (cap === null) return { status: "failed", problem: "cap_invalid", uncertain: false, usage: null, inputBytes, sent: false };
     if (inputBytes > cap) return { status: "failed", problem: "input_too_large", uncertain: false, usage: null, inputBytes, sent: false };

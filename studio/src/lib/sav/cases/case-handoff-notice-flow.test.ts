@@ -975,11 +975,18 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
       return result;
     };
     const report = await investigate(c.caseId, variant === "verdict absent" ? [noVerdict, noVerdict] : [noVerdict], { keepAdmission: true });
+    if (variant === "correction indisponible") {
+      expect(report).toMatchObject({ status: "technical_wait", modelCalls: 2 });
+      expect((await readCase(c.caseId))?.owner).toBe("agent");
+      await pass(); await pass();
+      expect(posts()).toHaveLength(0);
+      return;
+    }
     expect(report).toMatchObject({ status: "recorded", modelCalls: 2 });
     expect(await readCase(c.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
     await pass(); await pass();
     expect(posts()).toHaveLength(1);
-    expect(messageOf()).toContain(variant === "verdict absent" ? "la concordance entre les transferts annoncés et les transferts prévus" : "réécriture demandée est indisponible");
+    expect(messageOf()).toContain("la concordance entre les transferts annoncés et les transferts prévus");
     expect((await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, c.caseId)))
       .map(row => row.replyKey.split(":")[0])).toEqual(["handoff-notice"]);
   });

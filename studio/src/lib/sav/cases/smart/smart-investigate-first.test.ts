@@ -233,10 +233,13 @@ describe("correction 3: the team only after the customer answered, or when sensi
     expect(output?.nextAction.kind).toBe("handoff");
   });
 
-  it("a technical failure of the counter-read waits (no proposal) instead of handing over; off, it hands over", async () => {
+  it("first contact keeps its draft during a counter-read outage with either investigation setting", async () => {
     const script: SmartScript = { understand: { output: READING }, decide: { output: ask(SERVICE_QUESTION) }, verify: { fail: "network" }, correct: { output: NOTICE } };
-    expect((await run(ON, script, firstRequest())).answer.result.status).toBe("failed");
-    expect((await run(OFF, script, firstRequest())).output?.nextAction.kind).toBe("handoff");
+    for (const settings of [ON, OFF]) {
+      const first = await run(settings, script, firstRequest());
+      expect(first.answer.result).toMatchObject({ status: "failed", pendingReview: { draft: SERVICE_QUESTION, refusalsUsed: 0 } });
+      expect(first.output).toBeNull();
+    }
   });
 
   it("Astra 30/11: an action on the account or a documented bug on the first contact still goes to the team", async () => {
@@ -251,7 +254,7 @@ describe("correction 3: the team only after the customer answered, or when sensi
   });
 });
 
-describe("Astra 30/11: after the customer answered, no fixed question and no technical wait in place of today's ending", () => {
+describe("after a customer reply: quality refusals and technical outages", () => {
   const REPLY = "Bonjour,\n\nAllez dans Paramètres > Messagerie avancée et cochez « IMAP forcé ».";
   const refused = { output: { verdict: "non_conforme", problems: [{ code: "unlisted_claim", sentence: "Allez dans Paramètres > Messagerie avancée." }] } };
   // The correction comes back refused; the model's safe question (no `previousDecision`) fails: the model is down.
@@ -267,12 +270,13 @@ describe("Astra 30/11: after the customer answered, no fixed question and no tec
     expect((await run(ON, script(), firstRequest())).output?.reply).toBeUndefined();
   });
 
-  it("second turn, the counter-read down: today's hand-over, not a technical wait", async () => {
+  it("a second-turn counter-read outage preserves the draft and refusal count", async () => {
     const down: SmartScript = { understand: { output: READING }, decide: { output: ask(SERVICE_QUESTION) }, verify: { fail: "network" }, correct: { output: NOTICE } };
     const on = await run(ON, down, secondRequest()), off = await run(OFF, down, secondRequest());
-    expect(on.answer.result.status).toBe("ok");
-    expect(on.output?.nextAction.kind).toBe("handoff");
-    expect(on.output?.nextAction.kind).toBe(off.output?.nextAction.kind);
+    for (const result of [on, off]) {
+      expect(result.answer.result).toMatchObject({ status: "failed", pendingReview: { draft: SERVICE_QUESTION, refusalsUsed: 0 } });
+      expect(result.output).toBeNull();
+    }
   });
 
 

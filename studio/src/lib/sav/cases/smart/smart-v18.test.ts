@@ -54,6 +54,12 @@ describe("2. décision illisible après la nouvelle tentative : lecture toléran
     expect(multiple.status).toBe("failed");
     expect(multiple).not.toHaveProperty("lenient");
   });
+  it("distingue une contre-lecture vide terminée par le modèle d'une enveloppe fournisseur sans réponse", () => {
+    const empty = { candidates: [{ finishReason: "STOP", content: { parts: [{ text: "" }] } }] };
+    expect(smartWireResponse(empty, true)).toMatchObject({ status: "failed", problem: "output_json_invalid:empty" });
+    expect(smartWireResponse({ candidates: [] }, true)).toMatchObject({ status: "failed", problem: "empty_response" });
+    expect(smartWireResponse(null, true)).toMatchObject({ status: "failed", problem: "envelope_invalid" });
+  });
   const lenientDecide = (lenient: unknown) => (model: SmartModelPort): SmartModelPort => async call => call.kind === "decide"
     ? { status: "failed", problem: "output_json_invalid:unbalanced", uncertain: false, usage: null, inputBytes: 10, sent: true, lenient }
     : model(call);

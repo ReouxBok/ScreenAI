@@ -1,5 +1,5 @@
 import type { CaseModelTransportDiagnostic } from "./investigation-transport-diagnostic";
-import type { CaseInvestigationModelRequest, CaseInvestigationPorts } from "./investigation-runner";
+import type { CaseInvestigationModelResult, CaseInvestigationModelRequest, CaseInvestigationPorts } from "./investigation-runner";
 import { decryptSavPayload, encryptSavPayload, savContentHash } from "../crypto";
 
 const RECEIPT = "sav-incident-call.v1";
@@ -39,7 +39,7 @@ type Reservation =
   | { status: "uncertain" }
   | { status: "busy"; retryAt: string }
   | { status: "subject_exhausted" };
-type ProviderResult = { status: "ok"; output: unknown } | { status: "failed"; uncertain: boolean; diagnostic?: CaseModelTransportDiagnostic };
+type ProviderResult = Extract<CaseInvestigationModelResult, { status: "ok" | "failed" }>;
 
 /** Pole A's `case-calls.ts` functions, by shape. */
 export type CaseCallLedgerPort = {

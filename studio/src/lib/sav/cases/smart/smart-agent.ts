@@ -269,13 +269,6 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const caseRequests = autonomy && ports.caseRequests ? { caseRequests: ports.caseRequests } : {};
 
   const end = (outcome: SmartTurnOutcome, reasons: readonly string[], extra: Readonly<{ sensitiveStop?: "net" | "understand"; replyWithFooter?: string | null; note?: SmartTeamNote | null; noteText?: string | null }> = {}): SmartTurnResult => {
-    if (autonomy && refusalsUsed > 0 && (outcome === "failed" || outcome === "interrupted")) {
-      const cause = reasons.at(-1) ?? outcome;
-      outcome = "handoff";
-      reasons = [...reasons, "refused_after_correction"];
-      extra = { note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }),
-        prochaineVerification: `Réécriture interrompue (${cause}).` } };
-    }
     // The memory: merged on every ending that read the mail (a failure or an interruption leaves it unchanged: the mail will be replayed).
     const merged = outcome === "failed" || outcome === "interrupted" ? { memory: memoryBefore, progressed: false }
       : smartMergeMemory({ memory: memoryBefore, reading, latestCustomerText, recordOwn: Boolean(ports.recordOwn) && outcome !== "team_sensitive",
@@ -330,6 +323,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       const explained = await call("correct",
         'Rédige uniquement l’avis qui prévient le client que l’équipe reprend le dossier. Aucun conseil, fait, délai ou promesse. JSON : {"reply":"..."}.',
         { reason, ...(problems.length ? { problems } : {}) }, 0.2);
+      if (explained.status === "failed" && !explained.problem.startsWith("output_json_invalid"))
+        return end("failed", [...reasons, `correct:${explained.problem}`]);
       const raw = explained.status === "ok" ? smartUnwrapOutput(explained.output) : null;
       const reply = raw && typeof raw === "object" && "reply" in raw && typeof raw.reply === "string" ? raw.reply.trim() : "";
       const checked = decisionSchema.safeParse({
@@ -346,6 +341,10 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
         const verified = await call(problems.length ? "reverify" : "verify",
           `Vérifie que cet avis indique uniquement le transfert sans conseil, fait, tarif, promesse ou délai. ${completenessInstruction} Rends verdict, problems et completeness.`,
           { reply: text }, 0);
+        if (verified.status === "failed" && !verified.problem.startsWith("output_json_invalid")) {
+          decision = checked.data;
+          return end("failed", [...reasons, `verify:${verified.problem}`]);
+        }
         const reviewed = verified.status === "ok" ? judgeFinalReply(verified.output, text) : null;
         problems = reviewed?.problems ?? [{ code: verified.status === "failed" ? verified.problem : "avis_non_verifie", sentence: reply }];
         if (!problems.length && reviewed?.verdict.ok && reviewed.verdict.value.verdict === "conforme") {
@@ -362,7 +361,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   };
   const call = async (kind: Exclude<SmartCallKind, "embed">, system: string, payload: unknown, temperature: number, withFiles = false): Promise<SmartCallResult> => {
     const media = withFiles && files ? files.media : null;
-    const result = await ports.model({ kind, system, payload, temperature, ...(media ? { media } : {}) });
+    let result: SmartCallResult;
+    try {
+      result = await ports.model({ kind, system, payload, temperature, ...(media ? { media } : {}) });
+    } catch (error) {
+      if (!autonomy || (!refusalsUsed && !["verify", "reverify", "correct"].includes(kind))) throw error;
+      result = { status: "failed", problem: "network_failed", uncertain: true, sent: true, usage: null, inputBytes: 0 };
+    }
     calls.push({ kind, status: result.status, problem: result.status === "failed" ? result.problem : null, inputBytes: result.inputBytes,
       uncertain: result.status === "failed" && result.uncertain, sent: result.status === "ok" || result.sent, usage: result.usage, ...(media ? { media: media.length } : {}) });
     return result;
@@ -609,8 +614,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
         ...(fact.sentence.trim() ? { sentence: fact.sentence } : {}) })),
       ...(reading!.instructionText ? { injectedInstruction: reading!.instructionText } : {}), ...(noRepeat ? { alreadySent: noRepeat.view } : {}),
     }, 0);
-    if (read.status === "failed") return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
-    const { verdict, problems, problem, fields } = judgeFinalReply(read.output, reviewText ?? "");
+    if (read.status === "failed" && !(autonomy && read.problem.startsWith("output_json_invalid"))) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
+    const { verdict, problems, problem, fields } = judgeFinalReply(read.status === "ok" ? read.output : undefined, reviewText ?? "");
     if (autonomy) {
       if (current.outcome !== "handoff") {
         const announced = verdict.ok ? verdict.value.announcedTransfers : undefined;
@@ -660,15 +665,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       control: "contre_lecture", problems: result.verdict.problems.length ? result.verdict.problems : [{ code: "non_conforme", sentence: "" }] });
   };
   const first = await review(decision, "verify");
+  if (first.failed === "deadline") return end("interrupted", [...reasons, "verify:deadline"]);
+  if (autonomy && first.failed) return end("failed", [...reasons, first.failed]);
   if (refused(first)) {
     refusalsUsed++;
     await remember(first, decision, refusalsUsed, refusalsUsed >= 2 ? "equipe" : "reecriture");
   }
   checks.first = first.codes; verdicts.first = first.verdict;
-  if (first.failed === "deadline") return end("interrupted", [...reasons, "verify:deadline"]);
-  // 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): on a first contact, a technical failure of the counter-read waits and is retried (the circuit's technical
-  // wait), never hands over. After a reply of the customer: today's ending (Astra 30/11).
-  if (first.failed && firstTurn) return end("failed", [...reasons, first.failed, ...first.codes.map(code => `check:${code}`)]);
   if (first.failed) return handoff([...reasons, first.failed, ...first.codes.map(code => `check:${code}`)], "panne");
   if (!refused(first)) return autonomy && decision.outcome === "handoff" && !decision.reply?.trim() && (!firstTurn || decision.handoffReason === "wants_human" || decision.handoffReason === "upset")
     ? handoff(reasons, decision.teamNote?.raison ?? "other") : accepted(decision);
@@ -686,6 +689,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   }
   corrected = true;
   const fixed = await call("correct", filesNoted(correctPrompt, SAV_SMART_FILES_FACTS_NOTE), { ...textOnly(lastPayload), ...filesSummary(), tools: [], lastStep: true, previousDecision: decision, problems }, 0.3);
+  if (autonomy && fixed.status === "failed" && !fixed.problem.startsWith("output_json_invalid")) return end("failed", [...reasons, `correct:${fixed.problem}`]);
   const output = fixed.status === "ok" ? smartUnwrapOutput(fixed.output) : null;
   const parsedFix = parseSmartOutput(decisionSchema, output && typeof output === "object" && "decision" in output ? output.decision : output);
   if (!parsedFix.ok) {
@@ -695,6 +699,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   }
   decision = gate.mustHandOff && parsedFix.value.outcome !== "handoff" ? forceHandoff(parsedFix.value, "trop_d_echanges") : bind(parsedFix.value);
   const second = await review(decision, "reverify");
+  if (autonomy && second.failed) return end("failed", [...reasons, second.failed === "deadline" ? "reverify:deadline" : second.failed]);
   if (refused(second) || second.failed) {
     refusalsUsed++;
     await remember(second, decision, refusalsUsed, "equipe");
