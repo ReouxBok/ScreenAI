@@ -200,13 +200,11 @@ describe("rule 3 bis: a high-confidence archive class whose support only came fr
     expect(plan.decision.requests.every(request => request.kind === "other")).toBe(true);
     expect(archiveRouting(plan, f.input.message, notification)).toMatchObject({ action: "archive", class: "notification_auto" });
   });
-  it("keeps every safe-archive guard: a customer signal, a known sender or a medium confidence keep today's ticket", async () => {
+  it("keeps every safe-archive guard: a customer signal or a known sender keeps the mail as a ticket", async () => {
     const signal = fixture(["unknown"], { ...notification, customerSignal: true }); delete signal.contacts["101"]; signal.policy.toValidate = zeroOn;
-    expect((await signal.run()).decision.disposition.kind).not.toBe("collect_context");
+    expect((await signal.run()).decision.disposition.kind).toBe("sender_ticket");
     const known = fixture(["unknown"], notification); known.policy.toValidate = zeroOn;
     expect((await known.run()).decision.disposition.kind).toBe("ticket");
-    const medium = fixture(["unknown"], { ...notification, confidence: "medium" }); delete medium.contacts["101"]; medium.policy.toValidate = zeroOn;
-    expect((await medium.run()).decision.disposition.kind).not.toBe("collect_context");
   });
   it("a real typed support request keeps its ticket whatever the archive class", async () => {
     const f = fixture(["support"], notification);
@@ -266,6 +264,31 @@ describe("rule 4: candidature, prospect, investor to Sacha; partnership to Natha
     expect((await reply.run()).decision.disposition.kind).toBe("ticket");
     const shadow = fixture(["other"], route("candidature")); shadow.policy.toValidate = { zeroToValidate: true, identifyAndRoute: true, threadTicketId: null };
     expect((await shadow.run()).decision.disposition.kind).toBe("ticket");
+  });
+});
+
+describe("an unknown sender whose mail is kept instead of forwarded or archived", () => {
+  it.each([
+    ["candidature", "other", "medium", zeroOn, "Candidature pour un stage"],
+    ["lead_commercial", "unknown", "medium", zeroOn, "Demande de démonstration"],
+    ["investisseur", "other", "medium", zeroOn, "Proposition d’investissement"],
+    ["partenariat", "commercial", "medium", zeroOn, "Proposition de partenariat"],
+    ["notification_auto", "unknown", "medium", zeroOn, "Alerte de connexion"],
+    ["demarchage", "other", "medium", zeroOn, "Offre de prestation"],
+    ["candidature", "other", "high", { ...zeroOn, liveRouting: undefined }, "Candidature spontanée"],
+    ["phishing", "support", "low", zeroOn, "Demande suspecte à examiner"],
+  ] as const)("%s typed %s with %s confidence creates an unassigned ticket with the model title", async (cls, kind, confidence, toValidate, title) => {
+    const model = { ...route(cls, confidence), customerSignal: false, customerSignalQuote: "Texte synthétique" };
+    const f = fixture([kind], model);
+    delete f.contacts["101"];
+    f.policy.toValidate = toValidate;
+    f.analysis.ticketSummary!.title = title;
+
+    const plan = await f.run();
+    expect(plan.decision.disposition.kind).toBe("sender_ticket");
+    expect(plan.newTicket).toMatchObject({ title, contactId: null, stage: "new", owner: "leave_unassigned" });
+    expect(plan.steps.map(step => step.mutation)).toEqual(["create_ticket", "associate_email", "append_ticket_note"]);
+    expect(routingOf(plan, model).action).toBe("keep");
   });
 });
 
