@@ -31,20 +31,21 @@ function env(mailbox: string, extra: Record<string, string> = {}) {
     SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ mailboxId: mailbox, receivedAfter: new Date(Date.now() - 3600_000).toISOString(), createdAfter: new Date(Date.now() - 1000).toISOString(),
       expiresAt: new Date(Date.now() + 3600_000).toISOString(), codeRevision: "a".repeat(40), policyHash: intakeRuntimeHash(policy), resourcesHash: intakeRuntimeHash(resources), maxNanoUsd: 3_000_000_000, maxCalls: 30 }) };
 }
-async function stored(subject: string) {
+async function stored(subject: string, text = TEXT) {
   const [m] = await f.db.insert(savMessages).values({ mailboxId, threadId, direction: "inbound", fromEmail: "offres@exemple.invalid", toEmails: ["support@exemple.invalid"],
-    subject, gmailMessageId: randomUUID(), bodyCiphertext: encryptSavPayload({ text: TEXT, attachments: [], headers: {} }),
+    subject, gmailMessageId: randomUUID(), bodyCiphertext: encryptSavPayload({ text, attachments: [], headers: {} }),
     receivedAt: new Date(), createdAt: new Date(), analysisStatus: "pending" }).returning();
   return m;
 }
-/** Synthetic Gemini (current pipeline: no request, a demarchage class without customer signal) and a HubSpot without any contact. */
-function provider(messageId: string, summaryTitle?: string) {
+/** Synthetic Gemini (a promotional newsletter by default) and a HubSpot without any contact. */
+function provider(messageId: string, options: { summaryTitle?: string; analysis?: Record<string, unknown> } = {}) {
   const crm = vi.fn();
   const network = vi.fn(async (url: Parameters<typeof fetch>[0]) => {
     if (String(url).startsWith("https://generativelanguage.googleapis.com/")) {
-      const answer = { messageId, nature: "newsletter", requests: [],
-        ...(summaryTitle ? { ticketSummary: { title: summaryTitle, description: TEXT } } : {}),
+      const analysis = options.analysis ?? { nature: "newsletter", requests: [],
         routing: { class: "demarchage", confidence: "high", justification: "Offre promotionnelle.", customerSignal: false, customerSignalQuote: "Pour ne plus recevoir nos offres" } };
+      const answer = { messageId, ...analysis,
+        ...(options.summaryTitle ? { ticketSummary: { title: options.summaryTitle, description: TEXT } } : {}) };
       return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(answer) }] } }], usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 60, thoughtsTokenCount: 0, totalTokenCount: 360 } });
     }
     if (String(url).startsWith("https://api.hubapi.com/")) { crm(String(url)); return Response.json({ total: 0, results: [] }); }
@@ -102,7 +103,7 @@ it.each([[500, 500], [503, 503], [500, 401], [500, 403]])("SAV-164 retries HubSp
     const m = await stored("Demande synthétique");
     const runId = (await enqueueSavIntakeMessage(m.id, config))!;
     const title = "Incident lors de la synchronisation avec le nouvel agenda";
-    const semantic = provider(m.id, title);
+    const semantic = provider(m.id, { summaryTitle: title });
     let reads = 0;
     const network: typeof fetch = url => String(url).startsWith("https://api.hubapi.com/")
       ? Promise.resolve(new Response("", { status: ++reads < 3 ? firstStatus : finalStatus })) : semantic.network(url);
@@ -137,9 +138,10 @@ it("retries a provider outage for an unknown sender in zero mode before planning
   try {
     const environment = env(mailboxId, { SAV_INTAKE_ZERO_TO_VALIDATE: "on", SAV_INTAKE_IDENTIFY_AND_ROUTE: "on" });
     const config = savIntakeRuntimeConfig(environment)!;
-    const m = await stored("Demande synthétique");
+    const m = await stored("Demande d’aide", "Bonjour, pouvez-vous m’aider ?");
     const runId = (await enqueueSavIntakeMessage(m.id, config))!;
-    const recovered = provider(m.id);
+    const recovered = provider(m.id, { analysis: { nature: "indeterminate", requests: [],
+      routing: { class: "unknown", confidence: "medium", justification: "Le message ne précise pas la demande." } } });
     let failed = false;
     const network: typeof fetch = async url => {
       if (!failed && String(url).startsWith("https://generativelanguage.googleapis.com/")) {

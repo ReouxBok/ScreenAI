@@ -9,7 +9,7 @@ import { SAV_ACK_TICKET_NOTE_VERSION, savAckTicketNote, type SavAckTicketOutcome
 import { savEvidenceContains } from "../evidence-text";
 import { savIntakeAccountConflict, savIntakeDeclaredAccount } from "./registration-declaration";
 import { intakeCrmTransientFailure } from "./read-recovery";
-import { SAV_INTAKE_ROUTING_ARCHIVED } from "./routing-rules";
+import { SAV_INTAKE_ROUTING_ARCHIVED, SAV_INTAKE_ROUTING_RECIPIENTS } from "./routing-rules";
 import { savIntakeDecideTicketChoice, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
 import {
   intakeMessageSchema, intakeContactSchema, intakeAssociationSchema, intakeTicketSchema, intakeHistorySchema,
@@ -643,7 +643,11 @@ export async function planSavIntake(
         requests = [];
         return context("classification_incomplete");
       }
-      if (zero && (!identifyAndRoute || classification === "finance" || classification === "cancellation"))
+      // Outside routing classes stay with the team if the mail was not forwarded or archived, regardless of confidence.
+      const proposedClass = analysis.routing?.class;
+      const outsideRouting = proposedClass !== undefined
+        && (SAV_INTAKE_ROUTING_RECIPIENTS[proposedClass] !== undefined || SAV_INTAKE_ROUTING_ARCHIVED.includes(proposedClass));
+      if (zero && (!identifyAndRoute || classification === "finance" || classification === "cancellation" || outsideRouting))
         return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
       if (threadCommercial) return context("contact_lookup_incomplete", "request_scope_uncertain");
       // SAV-128: never an identification email in answer to a thank-you (the thread's ticket was identified before).
