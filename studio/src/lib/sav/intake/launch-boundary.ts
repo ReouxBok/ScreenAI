@@ -1,4 +1,5 @@
 import "server-only";
+import { beforeSavRecoveryCutoff, beforeSavRecoveryCutoffSql } from "../recovery-cutoff";
 import { eq, sql, type SQLWrapper } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
@@ -24,9 +25,9 @@ export async function intakeLaunchMatches(config: IntakeRuntimeConfig, db: Reade
     && Date.parse(launch.createdAfter) === Date.parse(config.createdAfter);
 }
 export function historicalMessageSql() {
-  return sql`exists(select 1 from sav.sync_state launch where launch.key='sav-intake-launch:' || ${savMessages.mailboxId}::text
+  return sql`(${beforeSavRecoveryCutoffSql(savMessages.receivedAt)} or exists(select 1 from sav.sync_state launch where launch.key='sav-intake-launch:' || ${savMessages.mailboxId}::text
     and launch.status='intake_launch_v1' and ((${savMessages.receivedAt} <= (launch.cursor::jsonb->>'receivedAfter')::timestamptz)
-      or (${savMessages.createdAt} <= (launch.cursor::jsonb->>'createdAfter')::timestamptz)))`;
+      or (${savMessages.createdAt} <= (launch.cursor::jsonb->>'createdAfter')::timestamptz))))`;
 }
 export async function intakeMessageHistorical(messageId: string) {
   if (!await intakeConsoleInstalled()) return false;
@@ -76,7 +77,7 @@ export async function parkLaunchedIntakeMessage(messageId: string) {
     if (!message || message.direction!=="inbound") return null;
     const launch=await readIntakeLaunch(message.mailboxId,tx);
     if (!launch) return null;
-    if (message.receivedAt.getTime()<=Date.parse(launch.receivedAfter)||message.createdAt.getTime()<=Date.parse(launch.createdAfter)) return {archived:true as const};
+    if (await beforeSavRecoveryCutoff(message.receivedAt, tx)||message.receivedAt.getTime()<=Date.parse(launch.receivedAfter)||message.createdAt.getTime()<=Date.parse(launch.createdAfter)) return {archived:true as const};
     await tx.select({id:savThreads.id}).from(savThreads).where(eq(savThreads.id,message.threadId)).for("update");
     // CAS never steals an already started legacy decision/action. Such workers
     // must be stopped for rollout; their existing evidence remains untouched.

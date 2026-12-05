@@ -42,6 +42,7 @@ export type AckClosureDeps = Readonly<{
   env: () => Record<string, string | undefined>;
   /** Throws when V1's execution authority is not valid, lacks the closure right, or the agent is paused. */
   authority: () => Promise<void>;
+  beforePause?: (messageId: string) => Promise<boolean>;
   readFacts: (messageId: string) => Promise<AckClosureFacts | null>;
   store: AckClosureStore;
   hubspot: AckClosureHubspot;
@@ -81,6 +82,7 @@ async function closeOwned(messageId: string, deps: AckClosureDeps, signal: Abort
   };
   // A note whose POST may have happened is never posted again: a person checks it.
   if (steps.includes("note_dispatched")) return final("uncertain", { reason: "note_outcome_unknown" });
+  if (await deps.beforePause?.(messageId)) return final("not_applied", { reason: "mis de côté : avant la pause" });
   const touched = steps.includes("stage_confirmed") || steps.includes("stage_dispatched");
   const read = async (id: string) => { try { return await deps.hubspot.readTicket(id, signal); } catch { return null; } };
   /** An unreadable ticket: one more attempt, bounded; the last one ends the message for a person (after a dispatch) or for good (before). */

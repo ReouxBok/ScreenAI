@@ -1,6 +1,6 @@
 /** SAV-139: the safe-archive facts through the real runtime and routing store (shadow): the sender's HubSpot answer is kept in the plan, the mail's
  * subject reaches the product veto, and the live re-read finds the same facts. Fictional data only. */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
@@ -21,25 +21,31 @@ const KEY = "synthetic-intake-runtime-encryption-key";
 const TEXT = "Black Friday : -40 % sur nos formations. Pour ne plus recevoir nos offres, cliquez ici.";
 let f: Awaited<ReturnType<typeof createSavTestDb>>, mailboxId: string, threadId: string;
 function env(mailbox: string, extra: Record<string, string> = {}) {
-  const policy = { relationRevision: "synthetic-no-associations", admittedRelations: [], resources: {} };
+  const text = "Pouvez-vous indiquer votre adresse d’inscription ?";
+  const identification = { resourceId: "synthetic-identification", revisionId: "v1", sha256: createHash("sha256").update(text).digest("hex") };
+  const resources = extra.SAV_INTAKE_IDENTIFY_AND_ROUTE === "on"
+    ? [{ resource: identification, text, approvalId: "synthetic-approval", approvedBy: "fixture", approvedAt: new Date(Date.now() - 1000).toISOString(), status: "approved" }] : [];
+  const policy = { relationRevision: "synthetic-no-associations", admittedRelations: [], resources: resources.length ? { identification } : {} };
   return { SAV_INTAKE_RUNTIME_MODE: "observe", SAV_CODE_REVISION: "a".repeat(40), SAV_AI_MODEL: "gemini-3.6-flash", SAV_GEMINI_API_KEY: "fake-model", HUBSPOT_ACCESS_TOKEN: "fake-crm",
-    SAV_ENCRYPTION_KEY_V1: KEY, SAV_INTAKE_RUNTIME_POLICY: JSON.stringify(policy), SAV_INTAKE_RUNTIME_RESOURCES: "[]", ...extra,
+    SAV_ENCRYPTION_KEY_V1: KEY, SAV_INTAKE_RUNTIME_POLICY: JSON.stringify(policy), SAV_INTAKE_RUNTIME_RESOURCES: JSON.stringify(resources), ...extra,
     SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ mailboxId: mailbox, receivedAfter: new Date(Date.now() - 3600_000).toISOString(), createdAfter: new Date(Date.now() - 1000).toISOString(),
-      expiresAt: new Date(Date.now() + 3600_000).toISOString(), codeRevision: "a".repeat(40), policyHash: intakeRuntimeHash(policy), resourcesHash: intakeRuntimeHash([]), maxNanoUsd: 3_000_000_000, maxCalls: 30 }) };
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(), codeRevision: "a".repeat(40), policyHash: intakeRuntimeHash(policy), resourcesHash: intakeRuntimeHash(resources), maxNanoUsd: 3_000_000_000, maxCalls: 30 }) };
 }
-async function stored(subject: string) {
+async function stored(subject: string, text = TEXT) {
   const [m] = await f.db.insert(savMessages).values({ mailboxId, threadId, direction: "inbound", fromEmail: "offres@exemple.invalid", toEmails: ["support@exemple.invalid"],
-    subject, gmailMessageId: randomUUID(), bodyCiphertext: encryptSavPayload({ text: TEXT, attachments: [], headers: {} }),
+    subject, gmailMessageId: randomUUID(), bodyCiphertext: encryptSavPayload({ text, attachments: [], headers: {} }),
     receivedAt: new Date(), createdAt: new Date(), analysisStatus: "pending" }).returning();
   return m;
 }
-/** Synthetic Gemini (current pipeline: no request, a demarchage class without customer signal) and a HubSpot without any contact. */
-function provider(messageId: string) {
+/** Synthetic Gemini (a promotional newsletter by default) and a HubSpot without any contact. */
+function provider(messageId: string, options: { summaryTitle?: string; analysis?: Record<string, unknown> } = {}) {
   const crm = vi.fn();
   const network = vi.fn(async (url: Parameters<typeof fetch>[0]) => {
     if (String(url).startsWith("https://generativelanguage.googleapis.com/")) {
-      const answer = { messageId, nature: "newsletter", requests: [],
+      const analysis = options.analysis ?? { nature: "newsletter", requests: [],
         routing: { class: "demarchage", confidence: "high", justification: "Offre promotionnelle.", customerSignal: false, customerSignalQuote: "Pour ne plus recevoir nos offres" } };
+      const answer = { messageId, ...analysis,
+        ...(options.summaryTitle ? { ticketSummary: { title: options.summaryTitle, description: TEXT } } : {}) };
       return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(answer) }] } }], usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 60, thoughtsTokenCount: 0, totalTokenCount: 360 } });
     }
     if (String(url).startsWith("https://api.hubapi.com/")) { crm(String(url)); return Response.json({ total: 0, results: [] }); }
@@ -96,7 +102,8 @@ it.each([[500, 500], [503, 503], [500, 401], [500, 403]])("SAV-164 retries HubSp
     const environment = env(mailboxId, { SAV_INTAKE_ZERO_TO_VALIDATE: "on" }), config = savIntakeRuntimeConfig(environment)!;
     const m = await stored("Demande synthétique");
     const runId = (await enqueueSavIntakeMessage(m.id, config))!;
-    const semantic = provider(m.id);
+    const title = "Incident lors de la synchronisation avec le nouvel agenda";
+    const semantic = provider(m.id, { summaryTitle: title });
     let reads = 0;
     const network: typeof fetch = url => String(url).startsWith("https://api.hubapi.com/")
       ? Promise.resolve(new Response("", { status: ++reads < 3 ? firstStatus : finalStatus })) : semantic.network(url);
@@ -117,11 +124,47 @@ it.each([[500, 500], [503, 503], [500, 401], [500, 403]])("SAV-164 retries HubSp
     if (finalStatus >= 500) {
       expect(third).toMatchObject({ state: "observed", retryAt: undefined });
       expect(payload.plan?.decision.disposition).toMatchObject({ kind: "sender_ticket" });
+      expect(payload.plan?.newTicket?.title).toBe(title);
       expect(payload.plan?.noteText).toContain("après trois échecs");
     } else {
       expect(third).toMatchObject({ state: "waiting", retryAt: undefined });
       expect(payload.plan?.decision.disposition).toMatchObject({ kind: "collect_context", reasons: expect.arrayContaining(["contact_lookup_failed"]) });
     }
+  } finally { vi.useRealTimers(); }
+});
+
+it("retries a provider outage for an unknown sender in zero mode before planning identification", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const environment = env(mailboxId, { SAV_INTAKE_ZERO_TO_VALIDATE: "on", SAV_INTAKE_IDENTIFY_AND_ROUTE: "on" });
+    const config = savIntakeRuntimeConfig(environment)!;
+    const m = await stored("Demande d’aide", "Bonjour, pouvez-vous m’aider ?");
+    const runId = (await enqueueSavIntakeMessage(m.id, config))!;
+    const recovered = provider(m.id, { analysis: { nature: "indeterminate", requests: [],
+      routing: { class: "unknown", confidence: "medium", justification: "Le message ne précise pas la demande." } } });
+    let failed = false;
+    const network: typeof fetch = async url => {
+      if (!failed && String(url).startsWith("https://generativelanguage.googleapis.com/")) {
+        failed = true;
+        return new Response("{}", { status: 429 });
+      }
+      return recovered.network(url);
+    };
+    const first = await analyseSavIntakeRuntime(runId, config, { env: () => environment, network });
+    expect(first).toMatchObject({ state: "waiting", retryAt: expect.any(String) });
+    const waiting = (await readSavIntakeCurrent(threadId, config))!.payload.plan!;
+    expect(waiting.decision.disposition).toMatchObject({ kind: "collect_context", reasons: ["classification_incomplete"] });
+    expect(waiting.steps).toEqual([]);
+    expect(waiting.newTicket).toBeUndefined();
+    expect(await pendingSavIntakeRuns(config)).not.toContainEqual({ id: runId });
+    if (!("retryAt" in first) || !first.retryAt) throw Error("MISSING_MODEL_RETRY");
+    vi.setSystemTime(new Date(first.retryAt).getTime() + 1000);
+    expect(await pendingSavIntakeRuns(config)).toContainEqual({ id: runId });
+    expect(await analyseSavIntakeRuntime(runId, config, { env: () => environment, network })).toMatchObject({ state: "observed" });
+    const plan = (await readSavIntakeCurrent(threadId, config))!.payload.plan!;
+    expect(plan.decision.disposition).toMatchObject({ kind: "request_identification", reason: "sender_contact_absent" });
+    expect(plan.steps.map(step => step.mutation)).toEqual(["send_identity_template"]);
+    expect(plan.newTicket).toBeUndefined();
   } finally { vi.useRealTimers(); }
 });
 

@@ -3,6 +3,7 @@
 // `route_intake_mail`. Entry points: the decision record (shadow and live, right after the analysis), the targeted wake after V1's projection, and a
 // bounded recovery sweep. The last two do nothing unless `SAV_INTAKE_ROUTING_MODE=live`.
 import "server-only";
+import { beforeSavRecoveryCutoff, mailOnUncertainRecoveryThread } from "../recovery-cutoff";
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -125,6 +126,7 @@ export async function readIntakeRoutingFacts(messageId: string): Promise<IntakeR
     stored,
     facts: { messageId, model, ...(zero ? { zeroToValidate: true } : {}), ...(zero && savIntakeIdentifyAndRouteEnabled() ? { identifyAndRoute: true } : {}), plan: intakeRoutingPlanFacts(payload?.plan), ...(safeArchive ? { safeArchive } : {}),
       thread: { conversationLength: all.length, ticketId: thread.hubspotTicketId ?? null,
+        uncertainRecoveryThread: await mailOnUncertainRecoveryThread(db, messageId),
         humanContext: Boolean(thread.aiPaused || thread.humanRequestedAt || run?.humanChoiceCiphertext || input?.message?.operatorInformation || input?.humanResolution || input?.priorRequestReview),
         // Checked on the analysed mail (its quote headers); a stored routed decision proves it passed.
         quotedReply: stored?.reason === "reply_to_team",
@@ -181,7 +183,7 @@ export function createIntakeRoutingGmail(gmail: GmailRequest = requestSavGmail):
 }
 
 export function intakeRoutingDeps(env: () => Record<string, string | undefined> = () => process.env): IntakeRoutingDeps {
-  return { env, authority: () => intakeRoutingAuthority(env()), readFacts: readIntakeRoutingFacts, store: intakeRoutingAuditStore, gmail: createIntakeRoutingGmail() };
+  return { env, beforePause: at => beforeSavRecoveryCutoff(new Date(at), requireDb()), authority: () => intakeRoutingAuthority(env()), readFacts: readIntakeRoutingFacts, store: intakeRoutingAuditStore, gmail: createIntakeRoutingGmail() };
 }
 
 /** Targeted entry after V1's analysis of a mail. Never throws; nothing at all unless `SAV_INTAKE_ROUTING_MODE=live`. */

@@ -222,19 +222,62 @@ export function caseCustomerCurrentReply(view: CaseCustomerMessageView | null | 
   return view && !view.truncated ? currentReplies.get(view) : undefined;
 }
 
-/** Bound of a latest mail read with its quoted history (`readQuotedHistory`): beyond it the mail stays unreadable, as today. */
+/**
+ * SAV-189 (Ugo, 03/12): with smart autonomy, everything the latest mail quotes is given to the model as DATA, never as an instruction, whatever
+ * `SAV_V2_SMART_READ_QUOTED_HISTORY` says. A clearly marked history (« > », « Le … a écrit : ») stays out of the customer's own text and rides
+ * on the latest view, labelled. It is never cut (Astra STOP, 03/12): a history longer than `SAV_CASE_QUOTED_HISTORY_MAX_CHARS` is not read at all,
+ * `caseCustomerQuotedOverflow` gives its length and the case goes to the team, since a request hidden past the cut could be sensitive.
+ */
+const quotedHistories = new WeakMap<CaseCustomerMessageView, string>();
+export function caseCustomerQuotedHistory(view: CaseCustomerMessageView | null | undefined): string | undefined {
+  return view ? quotedHistories.get(view) : undefined;
+}
+/** SAV-189: the length of the latest mail's history when it is longer than its bound (never read in part); the case is then not read. */
+const quotedOverflows = new WeakMap<CaseCustomerMessageView, number>();
+export function caseCustomerQuotedOverflow(view: CaseCustomerMessageView | null | undefined): number | undefined {
+  return view ? quotedOverflows.get(view) : undefined;
+}
+/**
+ * SAV-189: the customer's own part of the latest mail as the reader recognized it, when its view also carries a history with uncertain attribution
+ * after `SAV_CASE_QUOTED_HISTORY_LABEL`. The 8 000-character bound reads it, never a search for the label in the text (a customer may write it).
+ */
+const ownParts = new WeakMap<CaseCustomerMessageView, string>();
+export function caseCustomerLatestOwnPart(view: CaseCustomerMessageView | null | undefined): string | undefined {
+  return view ? ownParts.get(view) : undefined;
+}
+
+/**
+ * SAV-189: the earlier customer mails of the case, whole (never the 400-character thread view), keyed by Gmail id: the customer's own text, then
+ * the history it quotes, labelled (Astra STOP, 03/12: a request in that history is read too). Own and quoted lengths are given apart, each with
+ * its own bound in the case provider. Only mails whose stored body is proven whole are listed: the provider says the real cause when one is missing.
+ * A history longer than its bound is never read in part: the entry keeps the own text only and `quotedChars` its full length, over the bound.
+ */
+export type CaseCustomerEarlierMail = Readonly<{ text: string; ownChars: number; quotedChars: number }>;
+const earlierWholeMails = new WeakMap<CaseCustomerMessageView, ReadonlyMap<string, CaseCustomerEarlierMail>>();
+export function caseCustomerEarlierWholeMails(view: CaseCustomerMessageView | null | undefined): ReadonlyMap<string, CaseCustomerEarlierMail> | undefined {
+  return view ? earlierWholeMails.get(view) : undefined;
+}
+
+/** Bound of a quoted history read with a mail (`readQuotedHistory`), apart from the 8 000 of the customer's own text: beyond it, nothing is read. */
 export const SAV_CASE_QUOTED_HISTORY_MAX_CHARS = 12_000;
 export const SAV_CASE_QUOTED_HISTORY_LABEL = "[Historique cité dans ce mail : il peut aussi contenir des réponses écrites par le client]";
+/**
+ * The customer's text of a stored mail. With `readQuotedHistory`, `own` and `quoted` are the parts the split recognized, masked, each measured on
+ * its own (Astra, 03/12: 3 000 of text and 9 039 of history are both under their bounds). An uncertain attribution keeps the history inside `text`.
+ * `quotedChars` is the one measure of the history (masked, label and separators excluded), for the latest mail and the earlier ones alike.
+ */
 function strictCustomerText(row: CaseCustomerRawMessage, raw: string, readQuotedHistory = false) {
   const split = splitSavMessageText(raw, { preserveInterleaved: true });
   const own = [split.currentText, split.signatureText].filter(Boolean).join("\n");
   const whole = row.completeBody === true && raw.length <= SAV_MESSAGE_SPLIT_MAX_CHARS;
+  const quoted = readQuotedHistory && whole ? maskCaseCustomerText(split.quotedText ?? "") : "";
+  const overflow = quoted.length > SAV_CASE_QUOTED_HISTORY_MAX_CHARS ? quoted.length : 0;
   if (readQuotedHistory && whole && split.uncertainAttribution === true) {
     // Nothing the customer may have written is hidden: their own part, then the whole history as written, labelled.
     const text = [own, SAV_CASE_QUOTED_HISTORY_LABEL, split.quotedText].filter(Boolean).join("\n\n");
-    return { text, complete: text.length <= SAV_CASE_QUOTED_HISTORY_MAX_CHARS };
+    return { text, own, complete: !overflow, quoted: "", quotedChars: quoted.length, uncertain: true, overflow };
   }
-  return { text: own, complete: whole && split.uncertainAttribution !== true };
+  return { text: own, own, complete: whole && split.uncertainAttribution !== true, quoted: overflow ? "" : quoted, quotedChars: quoted.length, uncertain: false, overflow };
 }
 
 /** Builds the bounded, masked context. Never throws on content: what is unusable is listed in `missing`. */
@@ -258,6 +301,24 @@ export function buildCaseCustomerContext(input: CaseCustomerContextInput): CaseC
     if (latestMessage && strict?.complete && input.fullLatestMessage && input.readQuotedHistory) {
       const currentReply = savMessageTextBeforeReplyAttribution(raw);
       if (currentReply !== undefined) currentReplies.set(latestMessage, maskCaseCustomerText(currentReply));
+    }
+    if (latestMessage && input.fullLatestMessage && input.readQuotedHistory && strict) {
+      if (strict.quoted) quotedHistories.set(latestMessage, strict.quoted);
+      if (strict.overflow) quotedOverflows.set(latestMessage, strict.overflow);
+      if (strict.uncertain) ownParts.set(latestMessage, maskCaseCustomerText(strict.own));
+    }
+    if (latestMessage && input.fullLatestMessage) {
+      const whole = new Map<string, CaseCustomerEarlierMail>();
+      for (const row of ordered.slice(0, latestIndex)) {
+        if (row.direction !== "inbound" || row.text === null || !row.gmailMessageId) continue;
+        const read = strictCustomerText(row, row.text, input.readQuotedHistory === true);
+        if (!read.complete && !read.overflow) continue;
+        const own = maskCaseCustomerText(read.own);
+        // `quotedChars`: the history alone, as the split measured it (Astra r2, 04/12: never our label nor the separators around it).
+        const text = read.overflow ? own : read.quoted ? [own, SAV_CASE_QUOTED_HISTORY_LABEL, read.quoted].join("\n\n") : maskCaseCustomerText(read.text);
+        whole.set(row.gmailMessageId, { text, ownChars: own.length, quotedChars: read.quotedChars });
+      }
+      earlierWholeMails.set(latestMessage, whole);
     }
   }
   if (!latestMessage) missing.add("latest_message_unavailable");

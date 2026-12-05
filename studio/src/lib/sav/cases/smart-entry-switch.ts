@@ -20,6 +20,7 @@
 type Env = Readonly<Record<string, string | undefined>>;
 export const SAV_V2_ENTRY_SMART_ENV = "SAV_V2_ENTRY_SMART";
 export const savV2EntrySmartOn = (env: Env) => env[SAV_V2_ENTRY_SMART_ENV] === "on";
+export const unifiedCaseEntryOn = (env: Env = process.env) => env.SAV_V2_UNIFIED_ENTRY === "on";
 /** 26/11 (`smart/smart-no-repeat.ts`): the brain never resends a reply nor re-asks an answered question. `SAV_V2_SMART_NO_REPEAT=on` is the ONLY value that turns it on. */
 export const SAV_SMART_NO_REPEAT_ENV = "SAV_V2_SMART_NO_REPEAT";
 export const smartNoRepeatOn = (env: Env) => env[SAV_SMART_NO_REPEAT_ENV] === "on";

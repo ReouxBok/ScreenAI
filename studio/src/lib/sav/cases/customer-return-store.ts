@@ -1,3 +1,4 @@
+import { unifiedCaseEntryOn } from "./smart-entry-switch";
 // V2 customer return (LOCAL, OFF): reads the facts of one new inbound mail, routes it with `decideCustomerReturn`, and writes the routes that are V2's
 // (continue, reopen, hand to the team) with `recordCustomerReturn`. Every other route writes nothing: V1's normal intake and relay keep the mail as before.
 // Called by the V2 entry (`v2-entry.ts`) behind its own flag. Reads the database, and the ticket owner through an injected port only when the route needs it (one GET, no write).
@@ -9,7 +10,7 @@ import { decryptSavPayload } from "../crypto";
 import { intakeAutomatedMessage } from "../intake/automated-message";
 import type { ExecutionPayload } from "../intake/execution-types";
 import type { CaseAdmissionInput } from "./admission-policy";
-import { CaseVersionStaleError, listCaseEvents, readCase, recordCustomerReturn, savCaseRecordingEnabled, type CaseTx, type CustomerReturnRecord } from "./case-store";
+import { CaseVersionStaleError, listCaseEvents, caseMailPosition, readCase, recordCustomerReturn, savCaseRecordingEnabled, type CaseTx, type CustomerReturnRecord } from "./case-store";
 import { caseDedupeKey } from "./case-types";
 import {
   customerMailOrder, customerReturnNeedsOwner, decideAccessAutoApproval, decideCustomerReturn, readAccessAutoApprovalConfig,
@@ -123,7 +124,10 @@ export async function readCustomerReturnFacts(messageId: string, deps: CustomerR
     automated: await (deps.readAutomated ?? readAutomated)(message.id),
     acknowledgement: await (deps.readAcknowledgement ?? (async (id: string) => await readIntakeAcknowledgement(id) !== null))(message.id),
     v1Target: await (deps.readV1Target ?? readV1Target)(message.id, current.ticketId),
-    olderThanLatest: !recorded && await olderThanRecorded(message, current.caseId),
+    olderThanLatest: !recorded && (unifiedCaseEntryOn(deps.env)
+      ? (await caseMailPosition(current.caseId, { direction: "customer_inbound", occurredAt: message.receivedAt.toISOString(),
+        sourceRef: { type: "email", id: message.gmailMessageId }, detail: { messageId } })).historical
+      : await olderThanRecorded(message, current.caseId)),
     ownerNow: "unknown", paused: await relayPaused(db),
   };
   return { ...base, facts };

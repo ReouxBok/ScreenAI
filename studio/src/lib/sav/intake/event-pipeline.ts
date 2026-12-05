@@ -86,7 +86,7 @@ async function executionOptions(deps: SavIntakeWakeDeps, runtime: IntakeRuntimeC
   if (!await occupationSchemaInstalled()) return "schema_absent";
   const { policy } = await readIntakeExecutionAuthority(config);
   const adapters = deps.adapters ?? createIntakeExecutorAdapters({ env: environment });
-  return { config, runtime, policy, adapters, env: environment, signal: AbortSignal.timeout(55_000) };
+  return { config, runtime, policy, adapters, env: environment, signal: AbortSignal.timeout(55_000), deadlineMs: Date.now() + 55_000 };
 }
 
 /** Step 2: never calls the model. Observed: admission then one executor pass.
@@ -123,7 +123,7 @@ export async function executeSavIntakeWake(runId: string, deps: SavIntakeWakeDep
       }
       if (executionId) {
         const pass = await executeIntakePass(executionId, options) as { state?: string; skipped?: string; reason?: string };
-        result = pass.skipped ? { state: "waiting", reason: pass.skipped } : { state: pass.state ?? "waiting", ...(pass.reason ? { reason: pass.reason } : {}) };
+        result = pass.skipped === "before_recovery_cutoff" ? { state: "refused", reason: pass.skipped } : pass.skipped ? { state: "waiting", reason: pass.skipped } : { state: pass.state ?? "waiting", ...(pass.reason ? { reason: pass.reason } : {}) };
         if (pass.state === "confirmed") await relayToCase(run.messageId, env(), deps.v2ImmediateDeadlineMs);
       }
     }

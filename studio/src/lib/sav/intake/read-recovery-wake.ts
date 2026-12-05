@@ -6,6 +6,7 @@ import { auditLogs,savIntakeRuns,savThreads,savMessages,savIntakeHumanEvents } f
 import { decryptSavPayload,encryptSavPayload } from "../crypto";
 import { savIntakeRuntimeConfig,type IntakeRuntimePayload } from "./runtime-contract";
 import { readRecoveryDue } from "./read-recovery";
+import { intakeRunBound, intakeRunBoundSql } from "./run-binding";
 import { readRecoveryMarker,writeReadRecoveryMarker } from "./read-recovery-store";
 import { readSavAgentPause,savAgentPauseCode } from "./agent-pause";
 import { processSavIntakeReadRecoveryWorkflow } from "@/workflows/sav-intake-read-recovery";
@@ -20,9 +21,9 @@ export async function readReadRecoveryWake(runId:string,env:Env=process.env,now=
   const [initial]=await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id,runId));if(!initial)return {state:"stopped" as const};
   const [thread]=await tx.select().from(savThreads).where(eq(savThreads.id,initial.threadId)).for("update");
   const [run]=await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id,runId)).for("update");
-  if(!run.isCurrent||run.configHash!==config.configHash)return {state:"stopped" as const};
+  if(!run.isCurrent||!await intakeRunBound(tx,run,config))return {state:"stopped" as const};
   if(run.state==="observed")return {state:"observed" as const};
-  const payload=decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext),r=readRecoveryDue(payload.readRecovery,config,now,true);
+  const payload=decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext),r=readRecoveryDue(payload.readRecovery,{...config,configHash:run.configHash},now,true);
   if(!r)return {state:"stopped" as const};
   const [human]=await tx.select({id:savIntakeHumanEvents.id}).from(savIntakeHumanEvents).where(eq(savIntakeHumanEvents.messageId,run.messageId)).limit(1);
   const [message]=await tx.select().from(savMessages).where(eq(savMessages.id,run.messageId));
@@ -65,7 +66,7 @@ export async function dispatchPendingReadRecoveryWakes(options:Options={}){
  const env=options.env??process.env,now=options.now??new Date();if(env.SAV_INTAKE_EVENT_DISPATCH!=="on")return {started:0};
  const config=savIntakeRuntimeConfig(env);if(!config)return {started:0};
  const rows=await requireDb().select({runId:auditLogs.entityId}).from(auditLogs).where(and(eq(auditLogs.entityType,"sav_intake_read_recovery"),eq(auditLogs.action,"sav_intake_read_recovery"),
-  sql`${auditLogs.technicalMetadata}->>'state' in ('scheduled','claimed') and ${auditLogs.technicalMetadata}->>'configHash'=${config.configHash} and ${auditLogs.technicalMetadata}->>'expiresAt'>${now.toISOString()}
+  sql`${auditLogs.technicalMetadata}->>'state' in ('scheduled','claimed') and ${intakeRunBoundSql(sql`(${auditLogs.technicalMetadata}->>'configHash')`,config)} and ${auditLogs.technicalMetadata}->>'expiresAt'>${now.toISOString()}
     and (case when jsonb_typeof(${auditLogs.technicalMetadata}->'workflowStarts')='number' then (${auditLogs.technicalMetadata}->>'workflowStarts')::numeric<3 else true end)
     and (${auditLogs.technicalMetadata}->>'wakeUntil' is null or ${auditLogs.technicalMetadata}->>'wakeUntil'<=${now.toISOString()})`)).limit(4);
  let started=0;for(const row of rows)if(row.runId&&(await requestReadRecoveryWake(row.runId,options)).started)started++;return {started};

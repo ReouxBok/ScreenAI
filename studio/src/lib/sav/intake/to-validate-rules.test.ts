@@ -290,7 +290,7 @@ describe("SAV-139 engine: « Quelle demande ? » on a real customer mail (part 4
     const plan = await engine({ text: "Bonjour, toujours pareil.", analysis: analysis(null, { class: "support" }, "information"), contacts: [contact()], tickets: [],
       policy: { toValidate: { supportDefault: true, senderLookup: true } } }).run();
     expect(plan.decision.disposition).toMatchObject({ kind: "ticket", target: { operation: "create" } });
-    expect(plan.newTicket?.title).toBe("Message client à qualifier");
+    expect(plan.newTicket?.title).toBe("Bonjour, toujours pareil.");
   });
   it("an unknown sender with an unknown class keeps today's question", async () => {
     expect((await unknownMail({ class: "unknown" }, [])).decision.disposition.kind).toBe("collect_context");

@@ -2,13 +2,15 @@
 // « Waiting for the customer » is queued INSIDE the transaction that records a confirmed reply (so a confirmed reply without its stage cannot exist, and a replay or a
 // recovery returns the same row); « closed » is queued by `case-resolution.ts`. This file depends on no driver: the reply driver calls it from its receipt.
 import "server-only";
-import { and, asc, desc, eq, gt, max } from "drizzle-orm";
-import { savCaseEffectExecutions, savCaseEvents } from "@/db/schema";
-import { encryptSavPayload } from "../crypto";
+import { and, asc, desc, eq, gt, gte, inArray, like, max } from "drizzle-orm";
+import { requireDb } from "@/db";
+import { savCaseEffectExecutions, savCaseEvents, savIntakeEffects } from "@/db/schema";
+import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { ticketHandbackSchemaInstalled } from "./case-schema-v11";
 import { executionJournal, type ExecutionTx } from "../intake/execution-store";
-import { TICKET_STAGE_CONTRACT, type TicketStagePayload } from "./case-ticket-stage";
-import { caseTeamPartRequests, SAV_CASE_ADMISSION_TEAM_REASONS, SAV_CASE_AWAITING_V2_ATTRIBUTION, type CaseSnapshot } from "./case-types";
+import { TICKET_STAGE_CONTRACT, TICKET_STAGE_GENERATION, TICKET_STAGE_LEGACY_CANCELLED, type TicketStagePayload } from "./case-ticket-stage";
+import { caseThreadlessHandoffNoteText } from "./case-reply-summary-note";
+import { caseDedupeKey, caseTeamPartRequests, SAV_CASE_ADMISSION_TEAM_REASONS, SAV_CASE_AWAITING_V2_ATTRIBUTION, SAV_CASE_OWNER_RETURN_COMMAND, type CaseSnapshot } from "./case-types";
 import { caseHandoffStageEnabled, planCaseTicketStage, readCaseTicketStageConfig, type CaseTicketStageTrigger } from "./customer-return";
 
 
@@ -60,6 +62,67 @@ export async function openHandoffVersion(tx: ExecutionTx, snapshot: Pick<CaseSna
   return born?.version;
 }
 
+/** SAV-190: the hand-over at this version is the return of a person's assignment the agent did not take (`returnCaseTicketToTeam`, its command key). */
+async function ownerReturnHandoff(tx: Pick<ExecutionTx, "select">, caseId: string, version: number): Promise<boolean> {
+  const [event] = await tx.select({ key: savCaseEvents.dedupeKey }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.caseVersion, version))).limit(1);
+  return !!event?.key.startsWith(caseDedupeKey.command(SAV_CASE_OWNER_RETURN_COMMAND));
+}
+
+/** SAV-190 r6: the case without mail was opened by a person's assignment to Setup (its stored transition key), not by an app ticket. */
+async function threadlessFromOwnerAssignment(tx: Pick<ExecutionTx, "select">, caseId: string): Promise<boolean> {
+  const [{ readCaseThreadlessSource }, { isOwnerAssignmentKey }] = await Promise.all([import("./case-store"), import("./threadless-guard")]);
+  const source = await readCaseThreadlessSource(tx, caseId);
+  return !!source && isOwnerAssignmentKey(source.ownerTransitionKey);
+}
+
+/**
+ * SAV-190 r8 (review Astra r7, point 2): whether a queued hand-over stage hands back a person's assignment the agent did not take. The flag the queue writes
+ * since r6, or, for a stage queued by `main` (no flag), the same provenance read again on the case: the executor and the report never rely on the flag alone.
+ */
+export async function stageIsOwnerHandBack(db: Pick<ExecutionTx, "select">, caseId: string, threadIds: readonly string[], payload: TicketStagePayload): Promise<boolean> {
+  if (payload.ownerHandBack) return true;
+  if (payload.trigger.kind !== "handoff_recorded" || payload.intent.target !== "handoff") return false;
+  return await ownerReturnHandoff(db, caseId, payload.trigger.caseVersion) || (!threadIds.length && await threadlessFromOwnerAssignment(db, caseId));
+}
+
+/**
+ * SAV-190 r9 (review Astra r8, stopping rule): a hand-back of a person's assignment that `main` queued (no generation) and that nothing has sent yet (every
+ * effect still `planned`, or none) is never run as queued: it is cancelled, with no HubSpot call, and the ticket is evaluated again by the r8 rules. One
+ * effect already sent, acknowledged, uncertain or confirmed: kept, only verified and finished as today (never sent again).
+ */
+export async function legacyHandBackStage(db: Pick<ExecutionTx, "select">, caseId: string, threadIds: readonly string[], payload: TicketStagePayload,
+  effectStates: readonly string[]): Promise<"cancel" | "engaged" | null> {
+  if (payload.generation !== undefined || payload.trigger.kind !== "handoff_recorded" || !await stageIsOwnerHandBack(db, caseId, threadIds, payload)) return null;
+  return effectStates.every(state => state === "planned") ? "cancel" : "engaged";
+}
+
+const OPEN_STAGES = ["pending", "running", "waiting", "uncertain"];
+
+/**
+ * SAV-190 r9: before the ticket's hand-back is planned again, its hand-back stages since the assignment (`since`) are read: one from `main` that sent nothing
+ * is cancelled; any other one open or confirmed (sent by `main`, or this code's) is `engaged`: only verified, never planned a second time.
+ */
+export async function cancelLegacyHandBackStages(caseId: string, threadIds: readonly string[], since: Date, now = new Date()): Promise<{ engaged: boolean }> {
+  const db = requireDb();
+  const rows = await db.select().from(savCaseEffectExecutions).where(and(eq(savCaseEffectExecutions.caseId, caseId),
+    like(savCaseEffectExecutions.replyKey, "case-stage:%:handoff:%"), inArray(savCaseEffectExecutions.state, [...OPEN_STAGES, "confirmed"]),
+    gte(savCaseEffectExecutions.createdAt, since)));
+  let engaged = false;
+  for (const row of rows) {
+    const effects = await db.select({ state: savIntakeEffects.state }).from(savIntakeEffects).where(eq(savIntakeEffects.executionId, row.id));
+    const legacy = row.state === "confirmed" ? null
+      : await legacyHandBackStage(db, caseId, threadIds, decryptSavPayload<TicketStagePayload>(row.payloadCiphertext), effects.map(effect => effect.state));
+    // A pass holding its lease right now holds it too (`HOLD_LEGACY_REEVALUATION`, no call): cancelled all the same, its later write is fenced out.
+    if (legacy !== "cancel") {
+      engaged = true;
+      continue;
+    }
+    await db.update(savCaseEffectExecutions).set({ state: "refused", reason: TICKET_STAGE_LEGACY_CANCELLED, leaseToken: null, leaseUntil: null, updatedAt: now })
+      .where(and(eq(savCaseEffectExecutions.id, row.id), eq(savCaseEffectExecutions.state, row.state)));
+  }
+  return { engaged };
+}
+
 /** A's rule on the facts read in the caller's transaction, exactly as the queue applies it (also read by the reply's summary note, SAV-92 16/11, so the
  * note names only a stage this very rule plans). Null: the key could not be built. Writes nothing. */
 export async function planCaseTicketStageNow(tx: ExecutionTx, input: Readonly<{ snapshot: StageCase; trigger: CaseTicketStageTrigger; env: () => Record<string, string | undefined> }>) {
@@ -99,8 +162,16 @@ export async function enqueueCaseTicketStage(tx: ExecutionTx, input: Readonly<{
   const threadless = input.trigger.kind === "handoff_recorded" && !snapshot.threadIds.length;
   if (!threadId && (!threadless || !await ticketHandbackSchemaInstalled(tx))) return { ok: false, reason: "no_thread" };
   const key = planned.intent.key;
-  const payload: TicketStagePayload = { contract: TICKET_STAGE_CONTRACT, intent: planned.intent, trigger: input.trigger,
+  // SAV-190 (review Astra 03/12, P1-2): a person's assignment the agent did not take, given back on a case WITH mail, leaves the same short note with its reason.
+  const ownerReturn = planned.intent.target === "handoff" && input.trigger.kind === "handoff_recorded" && await ownerReturnHandoff(tx, snapshot.caseId, input.trigger.caseVersion);
+  // SAV-190 r6 (Ugo 04/12): such a hand-back, or the one of a ticket without mail born from a person's assignment (never an app ticket's), writes « Nouveau »
+  // and its note, never the priority.
+  const ownerHandBack = ownerReturn || (threadless && await threadlessFromOwnerAssignment(tx, snapshot.caseId));
+  const ownerReturnNote = ownerReturn && snapshot.threadIds.length && !snapshot.body.handoff?.smartTransfer?.note ? caseThreadlessHandoffNoteText(snapshot.body.handoff?.reason) : undefined;
+  const payload: TicketStagePayload = { contract: TICKET_STAGE_CONTRACT, generation: TICKET_STAGE_GENERATION, intent: planned.intent, trigger: input.trigger,
     ...(planned.intent.target === "handoff" && snapshot.body.handoff?.smartTransfer?.note ? { smartHandoffNote: snapshot.body.handoff.smartTransfer.note } : {}),
+    ...(ownerReturnNote ? { smartHandoffNote: ownerReturnNote } : {}),
+    ...(ownerHandBack ? { ownerHandBack: true as const } : {}),
     ...(planned.intent.target === "closed" && input.smartClosure ? { smartClosure: input.smartClosure } : {}),
     ...(planned.intent.target === "closed" && input.closureFamilies ? { closureFamilies: [...new Set(input.closureFamilies)].slice(0, 20) } : {}) };
   const [created] = await tx.insert(savCaseEffectExecutions).values({

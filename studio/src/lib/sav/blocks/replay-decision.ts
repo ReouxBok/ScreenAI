@@ -1,7 +1,7 @@
 import type { SavRetrievalBackend, SavRetrievalCandidate } from "../request-retrieval";
 import { prepareCaseReplyText, type CaseReplyAiMode } from "../cases/case-reply-outbound";
 import {
-  emptyCaseBody, SAV_CASE_ADMISSION_REVISION, SAV_CASE_CONTRACT_REVISION, SAV_CASE_REQUEST_FAMILIES,
+  caseTeamPartRequests, emptyCaseBody, SAV_CASE_ADMISSION_REVISION, SAV_CASE_CONTRACT_REVISION, SAV_CASE_REQUEST_FAMILIES,
   type CaseAdmissionQualification, type CaseEvent, type CaseRequestFamily, type CaseSnapshot,
 } from "../cases/case-types";
 import { caseDecisionRejectionLabels, SAV_CASE_ACCESS_URL, type CaseDecisionRejection, type CaseDecisionValidation } from "../cases/decision-contract";
@@ -157,6 +157,9 @@ export function savReplayStubProposal(request: CaseInvestigationModelRequest): u
   const open = request.snapshot.body.openRequests.filter(row => row.status === "open");
   const understanding = { requests: open.map(row => ({ id: row.id, summary: row.summary.slice(0, 600), family: row.family, status: "open" as const })), newFacts: [] };
   const link = open.some(row => row.family === "access") ? `\n\nLien de connexion : ${SAV_CASE_ACCESS_URL}` : "";
+  const transferred = caseTeamPartRequests(request.snapshot);
+  const transfer = transferred.length ? "\n\nNotre équipe reprendra les autres points de votre message." : "";
+  const verdict = transferred.length ? { transferVerdict: "matches" } : {};
   const card = request.knowledge[0];
   if (card && open.length) {
     const raw = Array.isArray(card.resolution?.steps) ? (card.resolution!.steps as unknown[]).filter((step): step is string => typeof step === "string" && step.trim().length > 0) : [];
@@ -165,13 +168,13 @@ export function savReplayStubProposal(request: CaseInvestigationModelRequest): u
     const text = `Bonjour,\n\nVoici la marche à suivre (${card.title.slice(0, 200)}) :\n${steps.map((step, index) => `${index + 1}. ${step}`).join("\n")}${link}`;
     return { caseVersion: request.caseVersion, understanding,
       nextAction: { kind: "answer", requestIds: open.map(row => row.id), steps: steps.map(step => ({ text: step, knowledge: ref, newFactIds: [] })), expectedResult: "La demande décrite est résolue." },
-      reply: { text, citations: [ref], impossibilityClaims: [], accountAdvice: "none" } };
+      reply: { text: text + transfer, ...verdict, citations: [ref], impossibilityClaims: [], accountAdvice: "none" } };
   }
   const question = "Pouvez-vous nous décrire précisément ce qui s'affiche à l'écran au moment du blocage ?";
   return { caseVersion: request.caseVersion, understanding,
     // SAV-92 review P2-3: the question covers every open request (the contract allows 4 questions at most).
     nextAction: { kind: "ask", questions: (open.length ? open.slice(0, 4).map(row => row.id) : ["r1"]).map(requestId => ({ text: question, requestId, reducesUncertainty: "Savoir où la demande bloque.", seeks: [{ kind: "observed_result" }] })) },
-    reply: { text: `Bonjour,\n\n${question}${link}`, citations: [], impossibilityClaims: [], accountAdvice: "none" } };
+    reply: { text: `Bonjour,\n\n${question}${link}${transfer}`, ...verdict, citations: [], impossibilityClaims: [], accountAdvice: "none" } };
 }
 
 /** The default model: no network, no cost. `outputs`: a scripted sequence (tests), else the deterministic proposal above. */

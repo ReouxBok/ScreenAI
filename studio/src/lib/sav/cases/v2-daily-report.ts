@@ -1,4 +1,6 @@
+import { unifiedCaseEntryOn } from "./smart-entry-switch";
 import "server-only";
+import { beforeSavRecoveryCutoffSql, recoveryPauseRecorded, uncertainRecoveryThreadSql, SAV_RECOVERY_REASON } from "../recovery-cutoff";
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
@@ -35,8 +37,8 @@ export async function v2DailyReport(raw: z.infer<typeof v2DailyReportInput>) {
   const input = v2DailyReportInput.parse(raw);
   return requireDb().transaction(async tx => {
     // PostgreSQL timestamps have microsecond precision: use an exclusive upper boundary.
-    const cases = await batch<{ id: string; target: string | null; reason: string | null; payload: string }>(tx, sql`
-      select id, admission_target as target, admission_reason as reason, payload_ciphertext as payload
+    const cases = await batch<{ id: string; target: string | null; reason: string | null; payload: string; beforeCutoff: boolean }>(tx, sql`
+      select id, ${beforeSavRecoveryCutoffSql(sql`created_at`)} as "beforeCutoff", admission_target as target, admission_reason as reason, payload_ciphertext as payload
       from sav.cases where created_at >= ${input.from}::timestamptz and created_at < ${input.until}::timestamptz
       order by created_at, id limit ${MAX_CASES + 1}`);
     if (cases.length > MAX_CASES) throw Error("SAV_V2_REPORT_CASE_LIMIT");
@@ -145,7 +147,36 @@ export async function v2DailyReport(raw: z.infer<typeof v2DailyReportInput>) {
       perCase.push({ caseId: c.id, recordedCalls: call?.count ?? 0, dispatchedCalls: call?.dispatched ?? 0,
         estimatedMicroUsd: row.cost.confirmedMicroUsd === null || row.cost.reservedMicroUsd === null ? null : row.cost.confirmedMicroUsd + row.cost.reservedMicroUsd, ...row.cost });
     }
-    return { window: input, observedAt, cohort: 'created_at_[from,until)', coverage: { expected: cases.length, checked: rows.length, complete: true },
+    const preCutoffCaseIds = cases.filter(c => c.beforeCutoff).map(c => c.id);
+    // Distinct new emails, not the number of receipts or occupied keys. This is the current
+    // backlog in the requested arrival window, including rows for which no ticket ID exists.
+    const recovery = await recoveryPauseRecorded(tx);
+    const held = recovery ? await batch<{ count: number }>(tx, sql`
+      select count(*)::int as count from sav.messages m where m.direction = 'inbound'
+        and m.received_at >= ${input.from}::timestamptz and m.received_at < ${input.until}::timestamptz
+        and ${uncertainRecoveryThreadSql(sql`m.id`, "all")}
+      `) : [];
+    // Each unit is an operation parked by one writer. Count receipts in the observation
+    // window, independently from the cohort of cases created during that same window.
+    const parked = recovery ? await batch<{ family: string; count: number }>(tx, sql`
+      select family, count(distinct receipt_id)::int as count from (
+        select 'intake' as family, execution_id::text as receipt_id, created_at as parked_at
+          from sav.intake_effect_journal where kind = 'before_recovery_cutoff'
+        union all select 'case_effect', id::text, updated_at from sav.case_effect_executions
+          where state = 'refused' and reason = ${SAV_RECOVERY_REASON}
+        union all select action, entity_id, created_at from public.audit_logs
+          where action in ('sav_ack_close_not_applied', 'sav_intake_routing_not_applied', 'sav_v2_commercial_forward_not_applied')
+            and technical_metadata->>'reason' = ${SAV_RECOVERY_REASON}
+        union all select 'legacy_action', id::text, updated_at from sav.actions
+          where status = 'cancelled' and error_code = 'SAV_ACTION_BEFORE_RECOVERY_PAUSE'
+        union all select 'console', id::text, created_at from sav.intake_journal where kind = 'before_recovery_cutoff'
+        union all select 'assignment_or_reminder', key, updated_at from sav.sync_state where last_error = ${SAV_RECOVERY_REASON}
+      ) as parked where parked_at >= ${input.from}::timestamptz and parked_at < ${input.until}::timestamptz
+      group by family order by family`) : [];
+    return { ...(recovery ? { beforeRecoveryCutoff: { count: preCutoffCaseIds.length, ids: preCutoffCaseIds },
+        newMailOnUncertainThread: { count: held[0]?.count ?? 0 },
+        parkedOperations: { count: parked.reduce((total, row) => total + row.count, 0), byFamily: Object.fromEntries(parked.map(row => [row.family, row.count])) } } : {}), ...(unifiedCaseEntryOn() ? { overdueActiveCases: rows.filter(row => row.operational?.clock?.overdue).length,
+      clockUnknown: rows.filter(row => row.operational?.clock?.activeMs == null).length } : {}), window: input, observedAt, cohort: 'created_at_[from,until)', coverage: { expected: cases.length, checked: rows.length, complete: true },
       admitted, refusedByReason, admissionUnknown, handedToTeam, repliesSent: sent,
       mailToSend: { ...reportDistribution(mailDelays), unverified: sent - mailDelays.length }, validationToSend: { ...reportDistribution(validationDelays), unverified: sent - validationDelays.length }, overdueWithoutWake, overdueScheduledWakes,
       provenClosures, reopenedSameIncident, stillBlockedReturns: { confirmedFailedTrialMessages: failedTrialReturns, exhaustiveCount: null }, duplicateCycles, repliesWithUnknownCycle: cycleUnknown, crm, perCase,

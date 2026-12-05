@@ -1,3 +1,4 @@
+import { uncertainRecoveryThreadSql, beforeSavRecoveryCutoff, beforeSavRecoveryCutoffSql, recoveryArrivalSql, recoveryResumeSql, recoveryPauseRecorded, SAV_RECOVERY_CUTOFF } from "../recovery-cutoff";
 import { assertSavSharedSpend, SavSharedSpendExhaustedError } from "../shared-spend";
 import type { ExecutionPayload } from "./execution-types";
 import { intakeAutomatedMessage, type IntakeAutomation } from "./automated-message";
@@ -13,7 +14,8 @@ import { reconcileIntakeZeroThoughtUsage } from "./model-usage";
 import { SAV_INTAKE_OPERATIONAL_PROFILE, intakeBlockedByUnsettled, intakeBudgetUsage } from "./budget-profile";
 import { IntakeBudgetExhaustedError, intakeExhaustedLimit } from "./budget-limit";
 import { effectiveIntakeBudgetPins } from "./budget-override";
-import { assertSavAgentAnalysisAllowed, readSavAgentPause, SAV_AGENT_ANALYSIS_PAUSE_CODES } from "./agent-pause";
+import { assertSavAgentAnalysisAllowed, readSavAgentPause, readSavAgentPauseWindow, SAV_AGENT_ANALYSIS_PAUSE_CODES } from "./agent-pause";
+import { intakeRunBoundSql, recordIntakeRoutingKey } from "./run-binding";
 import { intakeLaunchMatches } from "./launch-boundary";
 import { intakeConsoleInstalled } from "./console-capability";
 import { intakeRunConfigurationBound, intakeHumanRefused, intakeHasHumanDecision, intakeRunCandidateContactIds } from "./human-binding";
@@ -56,8 +58,17 @@ function unbilledProviderRow(row: Pick<typeof savIntakeModelCalls.$inferSelect, 
  * and usage that may still settle blocks everything. SAV-92: in the operational profile a
  * definitively uncertain row (intakeCallBlocksDispatch false) stays in the ledger at its reserved
  * price and is followed, like an unbilled rejection, by a new separately reserved row. */
-async function resolveIntakeDispatch(tx: Pick<Tx, "select">, rows: readonly { id: string; messageKey: string; requestHash: string; state: string; chargedNanoUsd: number; payloadCiphertext: string; createdAt: Date }[], messageKey: string, base: string,
+async function resolveIntakeDispatch(tx: Pick<Tx, "select">, rows: readonly { id: string; messageKey: string; requestHash: string; state: string; chargedNanoUsd: number; payloadCiphertext: string; createdAt: Date }[], messageId: string, base: string,
   definitiveUncertaintyFollows = false, now = new Date()) {
+  const messageKey = intakeRuntimeHash(messageId);
+  // A replay of this pause's mail may have a cached analysis predating the resume.
+  // Leave the cache and budget of every other message as they were.
+  const original = rows.find(row => row.messageKey === messageKey && row.requestHash === base);
+  if (original) {
+    const [pauseMail] = await tx.select({ id: savMessages.id }).from(savMessages)
+      .where(and(eq(savMessages.id, messageId), recoveryArrivalSql(savMessages.receivedAt), sql`${original.createdAt.toISOString()}::timestamptz < ${recoveryResumeSql}`));
+    if (pauseMail) base = intakeRuntimeHash({ cutoff: SAV_RECOVERY_CUTOFF, requestHash: base });
+  }
   let hash = base;
   for (let k = 1; k <= SAV_INTAKE_CALL_POLICY.perMessage; k++) {
     const prior = rows.find(row => row.messageKey === messageKey && row.requestHash === hash);
@@ -189,6 +200,7 @@ export async function savIntakeSourceSnapshot(tx: Pick<Tx, "select">, message: t
   return { sourceHash, legacySourceHash, messageSourceHash, threadTicketId: thread?.ticketId ?? null, body: current.body, provenance: new Map(prepared.map(p => [p.message.id, p.provenance])),
     supportMessageIds: prepared.flatMap(p => p.message.direction === "outbound" && p.body.headers?.["x-studio-automation-headers"] === "singleton-v1" && typeof p.body.headers?.["message-id"] === "string" ? [p.body.headers["message-id"].trim()] : []),
     input: { message: current.message, latestInboundMessageId: message.id, mode: "current", now: now.toISOString(), identificationAttemptId: message.id,
+      ...(current.provenance.subject ? { sourceSubject: current.provenance.subject } : {}),
       ...(identificationContinuation ? {previousIdentification,identificationContinuation} : {}),
       conversation: { data: prepared.map(p => p.message).reverse(), status: rows.length > 50 ? "partial" : "complete", observedAt: now.toISOString() } } satisfies EngineInput };
 }
@@ -286,12 +298,22 @@ const eligible = (message: typeof savMessages.$inferSelect, config: IntakeRuntim
 export async function enqueueSavIntakeMessage(messageId: string, config: IntakeRuntimeConfig) {
   return requireDb().transaction(async tx => {
     const [message] = await tx.select().from(savMessages).where(eq(savMessages.id, messageId));
-    if (!await intakeLaunchMatches(config, tx) || !message || !eligible(message, config) || await intakeHumanRefused(messageId, tx)) return null;
+    if (!await intakeLaunchMatches(config, tx) || !message) return null;
+    if (await beforeSavRecoveryCutoff(message.receivedAt, tx)) {
+      await tx.update(savMessages).set({ analysisStatus: "before_recovery_cutoff" }).where(and(eq(savMessages.id, message.id), unclaimedMessage));
+      return null;
+    }
+    if (!eligible(message, config) || await intakeHumanRefused(messageId, tx)) return null;
     await tx.select().from(savThreads).where(eq(savThreads.id, message.threadId)).for("update");
     if ((await latest(tx, message.threadId))?.id !== message.id || await readSavExternalCompletion(message, tx)) return null;
     const [uncommitted] = await tx.select({id:savMessages.id}).from(savMessages).where(and(eq(savMessages.id,message.id),noCommittedExecution));
     if (!uncommitted) return null;
-    const [same] = await tx.select().from(savIntakeRuns).where(and(eq(savIntakeRuns.messageId, message.id), eq(savIntakeRuns.configHash, config.configHash)));
+    // SAV-195: with the switch on, a configuration that creates runs records its routing key, so the next release can bind them.
+    if (config.releaseBinding) await recordIntakeRoutingKey(tx, config.configHash, config.releaseBinding.routingKey);
+    // Switch on (Astra r1): only the current version answers « already queued »; a superseded version bound again by a
+    // return to an earlier routing (A → B → A) must not hide the current one, which then gets a new version and a decision.
+    const [same] = await tx.select().from(savIntakeRuns).where(and(eq(savIntakeRuns.messageId, message.id), intakeRunBoundSql(sql`${savIntakeRuns.configHash}`, config),
+      config.releaseBinding ? eq(savIntakeRuns.isCurrent, true) : undefined));
     if (same) return same.id;
     if (await intakeHasHumanDecision(messageId, tx)) return null;
     const anchor = await releaseReanalysisAnchor(tx, message);
@@ -319,12 +341,32 @@ export async function catchupSavIntake(config: IntakeRuntimeConfig, limit = 4) {
   const completedIds = await listSavExternalCompletionMessageIds(requireDb(), false, config.mailboxId);
   const notCompleted = completedIds.length ? sql`${savMessages.id} not in (${sql.join(completedIds.map(id => sql`${id}::uuid`), sql`, `)})` : undefined;
   const noHuman = await intakeConsoleInstalled() ? sql`not exists(select 1 from sav.intake_human_events h where h.message_id=${savMessages.id})` : undefined;
-  const messages = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.mailboxId, config.mailboxId), eq(savMessages.direction, "inbound"),
+  const queueable = and(sql`not (${beforeSavRecoveryCutoffSql(savMessages.receivedAt)})`, eq(savMessages.mailboxId, config.mailboxId), eq(savMessages.direction, "inbound"),
     gt(savMessages.receivedAt, new Date(config.receivedAfter)), gt(savMessages.createdAt, new Date(config.createdAfter)),
     or(unclaimedMessage, sql`${savMessages.analysisStatus} like 'intake_%'`), noHuman, noCommittedExecution, notCompleted,
-    sql`not exists (select 1 from sav.intake_runs r where r.message_id = ${savMessages.id} and r.config_hash = ${config.configHash})`,
-    sql`not exists (select 1 from sav.messages m where m.thread_id = ${savMessages.threadId} and m.direction = 'inbound' and (least(m.received_at,m.created_at),m.created_at,m.id) > (${savEffectiveReceivedAt},${savMessages.createdAt},${savMessages.id}))`))
-    .orderBy(savMessages.createdAt).limit(Math.min(4, Math.max(1, limit)));
+    sql`not exists (select 1 from sav.intake_runs r where r.message_id = ${savMessages.id} and ${intakeRunBoundSql(sql`r.config_hash`, config)}${config.releaseBinding ? sql` and r.is_current` : sql``})`,
+    sql`not exists (select 1 from sav.messages m where m.thread_id = ${savMessages.threadId} and m.direction = 'inbound' and (least(m.received_at,m.created_at),m.created_at,m.id) > (${savEffectiveReceivedAt},${savMessages.createdAt},${savMessages.id}))`);
+  limit = Math.min(4, Math.max(1, limit));
+  if (await recoveryPauseRecorded(requireDb())) {
+    const oldest = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(queueable, recoveryArrivalSql(savMessages.receivedAt)))
+      .orderBy(savMessages.receivedAt, savMessages.createdAt, savMessages.id).limit(limit);
+    for (const mail of oldest) await enqueueSavIntakeMessage(mail.id, config);
+    if (oldest.length) return oldest.length;
+  }
+  // SAV-211 D (Astra r1, r2): only in the recovery window of a pause, mail of the pause (and of the last 6 h) is queued before the
+  // older stock, newest first, one slot kept for the stock. Outside it, the order of 74aa794f exactly: the oldest four first.
+  const pause = await intakePauseRecentSince(new Date());
+  if (!pause) {
+    const oldest = await requireDb().select({ id: savMessages.id }).from(savMessages).where(queueable).orderBy(savMessages.createdAt).limit(limit);
+    for (const message of oldest) await enqueueSavIntakeMessage(message.id, config);
+    return oldest.length;
+  }
+  const recentSince = await intakeRecentSince(new Date());
+  const recent = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(queueable, sql`${savEffectiveReceivedAt} >= ${recentSince.toISOString()}::timestamptz`))
+    .orderBy(sql`${savEffectiveReceivedAt} desc`, savMessages.createdAt).limit(limit);
+  const stock = await requireDb().select({ id: savMessages.id }).from(savMessages).where(and(queueable, sql`${savEffectiveReceivedAt} < ${recentSince.toISOString()}::timestamptz`))
+    .orderBy(savMessages.createdAt).limit(limit);
+  const messages = [...recent.slice(0, limit - Math.min(stock.length, SAV_INTAKE_DISPATCH_LANES.oldStockSlots)), ...stock].slice(0, limit);
   for (const message of messages) await enqueueSavIntakeMessage(message.id, config);
   return messages.length;
 }
@@ -377,11 +419,11 @@ async function claimOrReserve(id: string, config: IntakeRuntimeConfig, now: Date
       if (run.state !== "waiting" || run.leaseToken !== finished.token || !run.leaseUntil || run.leaseUntil <= new Date()) return null;
     } else if (run.leaseUntil && run.leaseUntil > now) return null;
     const message = await latest(tx, run.threadId);
-    if (!message || message.id !== run.messageId || !eligible(message, config)) {
+    if (!message || message.id !== run.messageId || !eligible(message, config) || await beforeSavRecoveryCutoff(message.receivedAt, tx)) {
       await tx.update(savIntakeRuns).set({ state: "superseded", isCurrent: false, leaseToken: null, leaseUntil: null, freshUntil: null }).where(eq(savIntakeRuns.id, id)); return null;
     }
     if (await readSavExternalCompletion(message, tx)) return null;
-    const [uncommitted] = await tx.select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.id, message.id), noCommittedExecution));
+    const [uncommitted] = await tx.select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.id, message.id), noCommittedExecution, sql`not ${uncertainRecoveryThreadSql(savMessages.id)}`));
     if (!uncommitted) return null;
     const budget = intakeAttemptBudget(run.id, await attemptRows(tx, run.messageId));
     // SAV-88: an open rescue lifts ONLY a lifetime exhaustion, on a version that still has a slot; any other marker still blocks.
@@ -497,8 +539,8 @@ async function assertLease(tx: Tx, lease: IntakeLease, config: IntakeRuntimeConf
   const [run] = await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, lease.run.id)).for("update");
   const message = await latest(tx, lease.run.threadId);
   if (!thread || thread.aiPaused || !run?.isCurrent || run.state !== "analysing" || run.leaseToken !== lease.token || !run.leaseUntil || run.leaseUntil <= now
-    || run.humanChoiceCiphertext !== lease.run.humanChoiceCiphertext || !await intakeRunConfigurationBound(run, config, tx) || Date.parse(config.expiresAt) <= now.getTime() || message?.id !== run.messageId) return fail();
-  const [uncommitted] = await tx.select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.id, message.id), noCommittedExecution));
+    || run.humanChoiceCiphertext !== lease.run.humanChoiceCiphertext || !await intakeRunConfigurationBound(run, config, tx) || Date.parse(config.expiresAt) <= now.getTime() || message?.id !== run.messageId || await beforeSavRecoveryCutoff(message.receivedAt, tx)) return fail();
+  const [uncommitted] = await tx.select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.id, message.id), noCommittedExecution, sql`not ${uncertainRecoveryThreadSql(savMessages.id)}`));
   const snapshot = await savIntakeSourceSnapshot(tx, message, now);
   if (lease.automation && (run.humanChoiceCiphertext || await intakeHasHumanDecision(run.messageId, tx) || intakeRuntimeHash(await priorAutomationReview(tx, snapshot) ?? null) !== intakeRuntimeHash(lease.input.priorRequestReview ?? null))) return fail();
   if (!uncommitted || await readSavExternalCompletion(message, tx) || !intakeSourceMatches(snapshot, lease.sourceHash)) return fail();
@@ -573,6 +615,19 @@ export async function failSavIntakeRun(lease: IntakeLease, payload: IntakeRuntim
     }
   });
 }
+/** SAV-211 D: mail received since the start of a pause still under way, or lifted less than the recent window ago, counts as
+ * recent: after a weekend pause it passes before the older stock instead of after it. Otherwise the plain recent window. */
+async function intakeRecentSince(now: Date) {
+  const plain = new Date(now.getTime() - SAV_INTAKE_DISPATCH_LANES.recentWindowMs);
+  const started = await intakePauseRecentSince(now);
+  return started && started < plain ? started : plain;
+}
+/** SAV-211 D (Astra r2): the start of a pause still under way, or lifted less than the recent window ago; null otherwise. */
+async function intakePauseRecentSince(now: Date) {
+  const window = await readSavAgentPauseWindow(requireDb());
+  if (!window || window.resumedAt && now.getTime() - Date.parse(window.resumedAt) >= SAV_INTAKE_DISPATCH_LANES.recentWindowMs) return null;
+  return new Date(window.startedAt);
+}
 export async function pendingSavIntakeRuns(config: IntakeRuntimeConfig, now = new Date(), schedulingFilter?: ReturnType<typeof sql>, limit: number = SAV_INTAKE_DISPATCH_LANES.normalBatch) {
   limit = Math.max(1, Math.min(SAV_INTAKE_DISPATCH_LANES.catchUpBatch, Math.floor(limit)));
   const completedIds = await listSavExternalCompletionMessageIds(requireDb(), false, config.mailboxId);
@@ -580,10 +635,10 @@ export async function pendingSavIntakeRuns(config: IntakeRuntimeConfig, now = ne
   const noHuman = await intakeConsoleInstalled() ? sql`not exists(select 1 from sav.intake_human_events h where h.message_id=${savIntakeRuns.messageId})` : undefined;
   const recovery = readRecoverySql(sql`${savIntakeRuns.id}`,config,now);
   const legacy = noReadRecoverySql(sql`${savIntakeRuns.id}`);
-  const eligible = and(eq(savIntakeRuns.isCurrent, true), eq(savIntakeRuns.configHash, config.configHash),
+  const eligible = and(sql`exists(select 1 from sav.messages m where m.id = ${savIntakeRuns.messageId} and not (${beforeSavRecoveryCutoffSql(sql`m.received_at`)}))`, eq(savIntakeRuns.isCurrent, true), intakeRunBoundSql(sql`${savIntakeRuns.configHash}`, config),
     // SAV-88: an open rescue lifts only the lifetime exhaustion; the claim re-checks everything under its locks.
     or(sql`not ${intakeActiveBlockSql(sql`${savIntakeRuns.id}`)}`, and(intakeRescueOpenSql(sql`${savIntakeRuns.id}`, sql`${savIntakeRuns.messageId}`), sql`not ${intakeActiveBlockSql(sql`${savIntakeRuns.id}`, SAV_INTAKE_BLOCKING_JOURNAL_KINDS.filter(k => k !== "attempts_exhausted"))}`)),
-    or(and(lt(savIntakeRuns.attempts, 2),legacy), recovery), noHuman, notCompleted, schedulingFilter, noCommittedExecutionFor(sql`${savIntakeRuns.messageId}`), noResumeHoldSql(sql`${savIntakeRuns.id}`, now),
+    or(and(lt(savIntakeRuns.attempts, 2),legacy), recovery), noHuman, notCompleted, schedulingFilter, sql`not ${uncertainRecoveryThreadSql(savIntakeRuns.messageId)}`, noCommittedExecutionFor(sql`${savIntakeRuns.messageId}`), noResumeHoldSql(sql`${savIntakeRuns.id}`, now),
     // Coarse lifetime bound in SQL; the claim applies the full per-version/failed/total policy.
     or(sql`${intakeCountedAttemptsSql(sql`${savIntakeRuns.messageId}`)} < ${SAV_INTAKE_ATTEMPT_POLICY.totalPerMessage}`, recovery, intakeRescueOpenSql(sql`${savIntakeRuns.id}`, sql`${savIntakeRuns.messageId}`)),
     sql`exists (select 1 from sav.threads t where t.id = ${savIntakeRuns.threadId} and not t.ai_paused)`,
@@ -596,22 +651,27 @@ export async function pendingSavIntakeRuns(config: IntakeRuntimeConfig, now = ne
         sql`not ${intakeInFlightCallSql(sql`${savIntakeRuns.messageId}`, now)}`) : undefined));
   // SAV-92 fix 4: recent customer mails first (newest first), then the older stock.
   const receivedAt = sql`(select least(m.received_at, m.created_at) from sav.messages m where m.id = ${savIntakeRuns.messageId})`;
-  const recentSince = sql`${new Date(now.getTime() - SAV_INTAKE_DISPATCH_LANES.recentWindowMs).toISOString()}::timestamptz`;
-  const columns = { id: savIntakeRuns.id, attempts: savIntakeRuns.attempts, payloadCiphertext: savIntakeRuns.payloadCiphertext };
-  const recent = await requireDb().select(columns).from(savIntakeRuns).where(and(eligible, sql`${receivedAt} >= ${recentSince}`))
-    .orderBy(sql`${receivedAt} desc`, savIntakeRuns.createdAt, savIntakeRuns.id).limit(limit);
+  const received = sql`(select m.received_at from sav.messages m where m.id = ${savIntakeRuns.messageId})`;
+  const duringPause = recoveryArrivalSql(received);
+  const recovering = await recoveryPauseRecorded(requireDb()) && (await requireDb().select({ id: savIntakeRuns.id }).from(savIntakeRuns)
+    .where(and(eligible, duringPause)).limit(1)).length > 0;
+  const recentSince = sql`${recovering ? SAV_RECOVERY_CUTOFF : (await intakeRecentSince(now)).toISOString()}::timestamptz`;
+  const columns = { id: savIntakeRuns.id, attempts: savIntakeRuns.attempts, payloadCiphertext: savIntakeRuns.payloadCiphertext, configHash: savIntakeRuns.configHash };
+  const recent = await requireDb().select(columns).from(savIntakeRuns).where(and(eligible, recovering ? duringPause : sql`${receivedAt} >= ${recentSince}`))
+    .orderBy(recovering ? sql`(select m.received_at from sav.messages m where m.id = ${savIntakeRuns.messageId})` : sql`${receivedAt} desc`, savIntakeRuns.createdAt, savIntakeRuns.id).limit(limit);
   // A budget deferral updates the last examination. Rotate the stock slots so
   // deferred mail cannot starve newly arrived model-free receipts.
   const stock = await requireDb().select(columns).from(savIntakeRuns).where(and(eligible, sql`(${receivedAt} is null or ${receivedAt} < ${recentSince})`))
     .orderBy(savIntakeRuns.updatedAt, savIntakeRuns.createdAt, savIntakeRuns.id).limit(limit);
   const due = (rows: typeof recent) => rows.filter(row => {
     try { const payload=decryptSavPayload<IntakeRuntimePayload>(row.payloadCiphertext);
-      return payload.readRecovery ? Boolean(readRecoveryDue(payload.readRecovery,config,now)) : row.attempts<2;
+      // A bound run keeps its own configuration hash (SAV-195): its read retry is judged against it.
+      return payload.readRecovery ? Boolean(readRecoveryDue(payload.readRecovery,{...config,configHash:row.configHash},now)) : row.attempts<2;
     } catch { return false; }
   });
   const fresh = due(recent), old = due(stock);
   // One slot (when the stock has work) is always kept for the older stock: recent mail first, never only recent mail.
-  const head = fresh.slice(0, limit - Math.min(old.length, SAV_INTAKE_DISPATCH_LANES.oldStockSlots));
+  const head = recovering ? fresh : fresh.slice(0, limit - Math.min(old.length, SAV_INTAKE_DISPATCH_LANES.oldStockSlots));
   return [...head, ...old].slice(0, limit).map(({id})=>({id}));
 }
 /** Read-only preflight for a complete comparison batch. This is not a reservation:
@@ -628,7 +688,7 @@ export async function assertSavIntakeCallPlan(messageId: string, config: IntakeR
     if (rows.some(row => operational ? row.messageKey === messageKey && intakeCallBlocksDispatch(row, now) : row.state !== "settled")) throw Error("SAV_INTAKE_RUNTIME_USAGE_UNCERTAIN");
     const own = rows.filter(row => row.messageKey === messageKey);
     // The exact rows the next dispatches will use: cache, unbilled-rejection retry, retry after a definitive uncertainty, or new.
-    const resolved = await Promise.all(hashes.map(h => resolveIntakeDispatch(tx, rows, messageKey, h, operational, now)));
+    const resolved = await Promise.all(hashes.map(h => resolveIntakeDispatch(tx, rows, messageId, h, operational, now)));
     const needed = resolved.filter(r => r.kind === "new").length;
     // The same amounts the dispatches will reserve: each new request at its own size.
     const neededNanoUsd = resolved.reduce((sum, r, i) => r.kind === "new" ? sum + intakeRequestReservation(config.model, sizes?.[i], now, revoked).reservedNanoUsd : sum, 0);
@@ -650,7 +710,7 @@ async function reserveIntakeCall(tx: Tx, run: Run, config: IntakeRuntimeConfig, 
     const rows = await tx.select(budgetColumns).from(savIntakeModelCalls), messageKey = intakeRuntimeHash(run.messageId);
     const { revoked } = budgetRowsValid(rows);
     const operational = config.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE, ledgerNow = new Date();
-    const resolved = await resolveIntakeDispatch(tx, rows, messageKey, requestHash, operational, ledgerNow);
+    const resolved = await resolveIntakeDispatch(tx, rows, run.messageId, requestHash, operational, ledgerNow);
     if (resolved.kind === "cached") return { id: resolved.id, cached: decryptSavPayload<{ json: unknown; metadata: SavGeminiMetadata }>(resolved.resultCiphertext) };
     requestHash = resolved.hash;
     if (rows.some(row => operational ? row.messageKey === messageKey && intakeCallBlocksDispatch(row, ledgerNow) : row.state !== "settled")) throw Error("SAV_INTAKE_RUNTIME_USAGE_UNCERTAIN");
@@ -682,7 +742,7 @@ async function assertHumanAnalysis(tx:Tx, authority:IntakeHumanAnalysisAuthority
     ||event.baseConfigHash!==config.configHash||!await intakeRunConfigurationBound(run,config,tx,event.id))return fail();
   const body=decryptSavPayload<import("./human-binding").HumanEventPayload>(event.payloadCiphertext);
   const [message]=await tx.select().from(savMessages).where(eq(savMessages.id,run.messageId));
-  if(!message||await readSavExternalCompletion(message,tx)||body.parentPayloadHash!==intakeRuntimeHash(decryptSavPayload(run.payloadCiphertext))||body.policyHash!==config.policyHash||body.resourcesHash!==config.resourcesHash
+  if(!message||await beforeSavRecoveryCutoff(message.receivedAt, tx)||await readSavExternalCompletion(message,tx)||body.parentPayloadHash!==intakeRuntimeHash(decryptSavPayload(run.payloadCiphertext))||body.policyHash!==config.policyHash||body.resourcesHash!==config.resourcesHash
     ||!body.reinvestigate&&(body.classification===undefined||body.classification==="other")||(await latest(tx,run.threadId))?.id!==run.messageId
     ||!intakeSourceMatches(await savIntakeSourceSnapshot(tx,message,now),run.sourceHash))return fail();
   return run;
@@ -739,7 +799,7 @@ export async function reconcileConfinedIntakeUsage(config:IntakeRuntimeConfig) {
       const [run]=await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id,row.runId));
       const [thread]=run?await tx.select().from(savThreads).where(eq(savThreads.id,run.threadId)):[];
       const [message]=run?await tx.select().from(savMessages).where(eq(savMessages.id,run.messageId)):[];
-      if(!run||!thread?.aiPaused||!message||message.mailboxId!==config.mailboxId||!eligible(message,config)
+      if(!run||!thread?.aiPaused||!message||message.mailboxId!==config.mailboxId||!eligible(message,config) || await beforeSavRecoveryCutoff(message.receivedAt, tx)
         ||!['uncertain','superseded'].includes(run.state)||run.policyHash!==config.policyHash||row.messageKey!==intakeRuntimeHash(run.messageId))continue;
       const source=decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext).configuration;
       if(source?.codeRevision!=="2483091f858fd3e4c31490c8446278f493f663ba"||source.model!==config.model||source.configHash!==run.configHash

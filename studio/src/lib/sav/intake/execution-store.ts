@@ -1,3 +1,4 @@
+import { beforeSavRecoveryCutoff, SAV_RECOVERY_REASON } from "../recovery-cutoff";
 import { readSavExternalCompletion, listSavExternalCompletionMessageIds } from "../external-completion";
 import "server-only";
 import { SAV_INTAKE_OPERATIONAL_PROFILE, intakeAdmissionUsage } from "./budget-profile";
@@ -244,7 +245,7 @@ export async function admitIntakeExecution(runId: string, options: ExecutionOpti
         return execution;
     });
 }
-export type ExecutionClaimBlock = "occupied" | "crm_recheck_pending" | "crm_review_required";
+export type ExecutionClaimBlock = "before_recovery_cutoff" | "occupied" | "crm_recheck_pending" | "crm_review_required";
 /** The one claim every continuation goes through (cron selector, Workflow wake, tests).
  * A waiting execution under a CRM schedule is claimed only when the durable journal says
  * it is due, checked under the admission lock with the selector's own SQL: a wake is a
@@ -256,6 +257,20 @@ export async function claimExecutionOrBlock(id: string, now = new Date()) {
         const [row] = await tx.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, id)).for("update");
         if (!row || row.state === "confirmed" || row.state === "refused" || row.leaseUntil && row.leaseUntil > now)
             return { blocked: "occupied" };
+        const [mail] = await tx.select({ receivedAt: savMessages.receivedAt }).from(savMessages).where(eq(savMessages.id, row.messageId));
+        if (await beforeSavRecoveryCutoff(mail?.receivedAt ?? row.createdAt, tx)) {
+            const effects = await tx.select().from(savIntakeEffects).where(eq(savIntakeEffects.executionId, id)).for("update");
+            const uncertain = effects.some(effect => effect.state !== "confirmed" &&
+                (effect.state !== "planned" || effect.dispatchedAt || effect.dispatchToken || effect.ackCiphertext));
+            const payload = decryptSavPayload<ExecutionPayload>(row.payloadCiphertext);
+            if (uncertain && payload.reason === SAV_RECOVERY_REASON) return { blocked: "before_recovery_cutoff" };
+            // A previous dispatch can still be reconciled by a person. Its receipt and ownership survive the automatic stop.
+            await tx.update(savIntakeExecutions).set({ state: uncertain ? "uncertain" : "refused", leaseToken: null, leaseUntil: null,
+                updatedAt: now, payloadCiphertext: encryptSavPayload({ ...payload, reason: SAV_RECOVERY_REASON }) }).where(eq(savIntakeExecutions.id, id));
+            if (!uncertain) await releaseKeys(tx, id);
+            await executionJournal(tx, id, "before_recovery_cutoff", { reason: SAV_RECOVERY_REASON, uncertain });
+            return { blocked: "before_recovery_cutoff" };
+        }
         const payload = decryptSavPayload<ExecutionPayload>(row.payloadCiphertext);
         if (row.state === "waiting") {
             const [schedule] = await tx.select({ due: sql<boolean>`${crmRecheckDueSql(sql`${savIntakeExecutions.id}`, sql`${savIntakeExecutions.messageId}`)}` })

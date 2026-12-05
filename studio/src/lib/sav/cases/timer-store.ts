@@ -6,7 +6,8 @@
 // ledger (SAV-10) stay mandatory and separate. Firing is an event, never a permission to send.
 import { and, asc, eq, gte, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
-import { savCaseTimers } from "@/db/schema";
+import { caseBeforeRecovery, SAV_RECOVERY_REASON } from "../recovery-cutoff";
+import { savCaseTimers, savSyncState } from "@/db/schema";
 import { readSavAgentPause, type SavAgentPauseState } from "../intake/agent-pause";
 import { caseAdmissionStatus } from "./admission-policy";
 import { fireCaseTimer, listCaseEvents, listCaseTimers, listDueCaseTimers, readCase, scheduleCaseTimer, type CaseTx } from "./case-store";
@@ -87,6 +88,10 @@ async function allCaseEvents(caseId: string) {
 export async function revalidateJ2Timer(input: Readonly<{ timerId: string; caseId: string; currentPolicyRevision: string | null; now: Date; ports: J2Ports }>): Promise<J2Revalidation | { status: "not_fired" }> {
   const timer = (await listCaseTimers(input.caseId)).find((candidate) => candidate.id === input.timerId);
   if (!timer || timer.state !== "fired") return { status: "not_fired" };
+  if (await caseBeforeRecovery(requireDb(), input.caseId, { timerId: timer.id })) {
+    await requireDb().insert(savSyncState).values({ key: `sav-recovery-j2:${timer.id}`, status: "cancelled", lastError: SAV_RECOVERY_REASON }).onConflictDoNothing();
+    return { status: "obsolete", reasons: ["before_recovery_cutoff"] };
+  }
   const snapshot = await readCase(input.caseId);
   if (!snapshot) return { status: "obsolete", reasons: ["case_mismatch"] };
   const events = await allCaseEvents(input.caseId);

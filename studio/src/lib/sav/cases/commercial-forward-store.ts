@@ -4,6 +4,7 @@
 // agent paused. Entry points: `enqueueCommercialForward` (the V2 reply passage, before it proposes the reply), the targeted run right after it, and a
 // bounded recovery sweep in the reconcile pass. A forward that ends without reaching sales hands the case to the team (`alertCommercialForwardTeam`).
 import "server-only";
+import { beforeSavRecoveryCutoff } from "../recovery-cutoff";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -127,7 +128,8 @@ export async function alertCommercialForwardTeam(key: string) {
 }
 
 export function commercialForwardDeps(env: () => Record<string, string | undefined> = () => process.env, signal?: AbortSignal): CommercialForwardDeps {
-  return { authority: () => commercialForwardAuthority(env()), readFacts: readCommercialForwardFacts, store: commercialForwardAuditStore, gmail: createIntakeRoutingGmail(),
+  return { beforePause: (_key, at) => beforeSavRecoveryCutoff(new Date(at), requireDb()),
+    authority: () => commercialForwardAuthority(env()), readFacts: readCommercialForwardFacts, store: commercialForwardAuditStore, gmail: createIntakeRoutingGmail(),
     alertTeam: alertCommercialForwardTeam, ...(signal ? { signal } : {}) };
 }
 

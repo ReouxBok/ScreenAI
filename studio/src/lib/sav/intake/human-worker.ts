@@ -1,5 +1,7 @@
 import { readSavExternalCompletion, savIntakeCloseCancelsStaleCommandsEnabled } from "../external-completion";
 import "server-only";
+import { beforeSavRecoveryCutoff, SAV_RECOVERY_REASON } from "../recovery-cutoff";
+import { intakeConfigForRun } from "./run-binding";
 import { intakeInputWithAttachments, prepareIntakeAttachments, finishIntakeAttachmentRead } from "./attachments";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
@@ -158,6 +160,13 @@ async function amendExecution(tx: Parameters<typeof admissionLock>[0], event: ty
 export async function consumeIntakeHumanEvent(id: string, config: IntakeRuntimeConfig,
   readers: Pick<IntakeAdapters, "findContactsByEmail" | "directAssociations" | "getContact" | "ticketsForContact" | "ticketHistory">) {
   const token = randomUUID(), now = new Date(), db = requireDb();
+  // SAV-195 (195-3): a command recorded under a configuration bound to today's (switch on) is applied under that original
+  // configuration hash, with today's code and settings; the binding is judged on the hash the command was recorded with.
+  const activeHash = config.configHash;
+  if (config.releaseBinding) {
+    const [recorded] = await db.select({ configHash: savIntakeHumanEvents.baseConfigHash }).from(savIntakeHumanEvents).where(eq(savIntakeHumanEvents.id, id));
+    if (recorded) config = await intakeConfigForRun(db, recorded, config);
+  }
   const claim = await db.transaction(async tx => {
     await admissionLock(tx);
     const [event] = await tx.select().from(savIntakeHumanEvents).where(eq(savIntakeHumanEvents.id, id)).for("update");
@@ -168,6 +177,12 @@ export async function consumeIntakeHumanEvent(id: string, config: IntakeRuntimeC
     const [parent] = await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, event.parentRunId));
     const [thread] = await tx.select().from(savThreads).where(eq(savThreads.id, event.threadId)).for("update");
     const [message] = await tx.select().from(savMessages).where(eq(savMessages.id, event.messageId));
+    if (await beforeSavRecoveryCutoff(event.createdAt, tx)) {
+      await tx.update(savIntakeHumanEvents).set({ state: "before_recovery_cutoff", leaseToken: null, leaseUntil: null }).where(eq(savIntakeHumanEvents.id, id));
+      if (parent) await tx.insert(savIntakeJournal).values({ runId: parent.id, kind: "before_recovery_cutoff",
+        payloadCiphertext: encryptSavPayload({ eventId: event.id, reason: SAV_RECOVERY_REASON }) });
+      return { paused: "before_recovery_cutoff" };
+    }
     // Same checks in the same order as before; the named cause only feeds the log below.
     const waitingCause = !parent?.isCurrent ? "parent_not_current" : thread?.aiPaused ? "thread_paused" : !message ? "message_missing"
       : await readSavExternalCompletion(message, tx) ? "external_completion" : !await intakeRunConfigurationBound(parent, config, tx, event.id) ? "configuration_unbound"
@@ -203,7 +218,7 @@ export async function consumeIntakeHumanEvent(id: string, config: IntakeRuntimeC
     const needsAnalysis=!input.priorRequestReview && Boolean(value.reinvestigate || original.plan?.progress.kind==="qualified_other" && input.humanResolution?.classification!==undefined && input.humanResolution.classification!=="other"
       && (!reusableAnalysis?.ticketSummary || reusableAnalysis.requests.some(r=>r.kind==="other"||r.kind==="unknown")));
     const authority={eventId:id,parentRunId:parent.id,token};
-    const live=async()=>{if(savIntakeRuntimeConfig()?.configHash!==config.configHash||deadline.aborted)return conflict();await assertSavAgentAnalysisAllowed(db);await assertIntakeHumanAnalysis(authority,config);};
+    const live=async()=>{if(savIntakeRuntimeConfig()?.configHash!==activeHash||deadline.aborted)return conflict();await assertSavAgentAnalysisAllowed(db);await assertIntakeHumanAnalysis(authority,config);};
     const dispatcher=needsAnalysis?createIntakeModelDispatcher({config,signal:deadline,live,reserve:(hash,size)=>reserveIntakeHumanCall(authority,config,hash,size),preflight:(hashes,sizes)=>assertSavIntakeCallPlan(parent.messageId,config,hashes,sizes)}):null;
     const semantics: IntakeRuntimePayload["semantics"]=needsAnalysis?{revision:SAV_INTAKE_SEMANTIC_RECORD_REVISION,validatorRevision:SAV_INTAKE_MODEL_REVISION,records:[]}:original.semantics;
     const attachments=value.reinvestigate && !input.priorRequestReview ? await prepareIntakeAttachments({run:parent,token,...snapshot},config.model,live,undefined,{pdf:config.pdfReading===true}) : null;

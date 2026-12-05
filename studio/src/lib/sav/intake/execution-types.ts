@@ -78,6 +78,8 @@ export type EffectIntent = {
     };
     ticketHistory?: import("../ticket-creation-history").TicketCreationHistory;
     expectedOwnerId?: string | null;
+    /** SAV-190 r6 (Ugo 04/12): a hand-back of an assignment the agent did not take writes « Nouveau » (+ note) only, never the priority. Absent: `main`. */
+    keepPriority?: boolean;
     /** `handoff_notify` only: the Slack channel id the notice is posted to (injected configuration, never read by another kind). */
     channel?: string;
     /** SAV-10: what a person validated for a `reply_send` (payload hash, case version, approver). Never read by the adapters. */
@@ -120,4 +122,7 @@ export type ExecutionOptions = {
     env: () => Record<string, string | undefined>;
     adapters: ExecutorAdapters;
     signal: AbortSignal;
+    /** SAV-188: when `signal` expires (ms). Given (V1 cron batch and wake), a marked provider call runs under its own SAV_INTAKE_EFFECT_CALL_MS
+     * signal, never `signal`; `signal` expired between marker and call withdraws the marker. Absent (V2 case drivers), unchanged. */
+    deadlineMs?: number;
 };

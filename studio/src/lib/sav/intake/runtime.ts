@@ -28,6 +28,9 @@ import type { IntakeBudgetLimit } from "./budget-limit";
 import { intakeTransientFailure, SAV_INTAKE_ANALYSIS_TIMING, SAV_INTAKE_DETERMINISTIC_ERRORS, SAV_INTAKE_DISPATCH_LANES } from "./attempt-policy";
 import { readSavAgentPause } from "./agent-pause";
 import { requireDb } from "@/db";
+import { eq } from "drizzle-orm";
+import { savIntakeRuns } from "@/db/schema";
+import { intakeConfigForRun } from "./run-binding";
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
 import { createSavIntakeSemanticReaders, type IntakeValidatedEvidence } from "./model-readers";
 import { savAckClosureEnabled } from "./ack-closure-rules";
@@ -60,6 +63,12 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     acknowledgementTicket?: typeof import("./ack-ticket-store").intakeAcknowledgementTicketFact } = {}) {
   const env = deps.env ?? (() => process.env), network = deps.network ?? fetch;
   const held: { cause?: Parameters<typeof intakeResumeHoldReason>[0] } = {};
+  // SAV-195: a run bound to today's configuration (switch on) is worked under its own configuration hash.
+  const activeHash = config.configHash;
+  if (config.releaseBinding) {
+    const [run] = await requireDb().select({ configHash: savIntakeRuns.configHash }).from(savIntakeRuns).where(eq(savIntakeRuns.id, runId));
+    if (run) config = await intakeConfigForRun(requireDb(), run, config);
+  }
   const lease = await claimSavIntakeRun(runId, config, new Date(), {
     probe: (proof, check) => probeIntakeResumeForRun(proof, { env, network, check }), onHold: cause => { held.cause = cause; },
   });
@@ -86,7 +95,7 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
   if (lease.recoveringRead && previous.requestQuotes) payload.requestQuotes = structuredClone(previous.requestQuotes);
   const live = async () => {
     const current = savIntakeRuntimeConfig(env());
-    if (!current || current.configHash !== config.configHash || controller.signal.aborted) throw Error("SAV_INTAKE_RUNTIME_CONTEXT_CHANGED");
+    if (!current || current.configHash !== activeHash || controller.signal.aborted) throw Error("SAV_INTAKE_RUNTIME_CONTEXT_CHANGED");
     await assertSavIntakeLease(lease, current);
     if(payload.other&&!intakeOtherQualificationFresh(payload.other,env().SAV_INTAKE_OTHER_RULES_JSON))throw Error("SAV_INTAKE_OTHER_AUTHORITY_EXPIRED");
   };

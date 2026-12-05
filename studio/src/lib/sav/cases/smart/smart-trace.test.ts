@@ -1,3 +1,4 @@
+import { purgeSmartRefusals, readSmartRefusals, SMART_REFUSAL_PREFIX, storeSmartRefusal } from "./smart-refusal-store";
 import { createHash, randomUUID } from "node:crypto";
 import { like } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -55,7 +56,7 @@ const requestOf = (caseId: string, patch: Partial<CaseInvestigationModelRequest>
   ...patch,
 });
 const provider = (script: SmartScript, trace?: Parameters<typeof smartCaseDecisionProvider>[0]["trace"]) =>
-  smartCaseDecisionProvider({ model: smartScriptedModel(script).model, env: () => ENV, now: () => AT, maxInputBytes: () => 100_000, ...(trace ? { trace } : {}) });
+  smartCaseDecisionProvider({ refused: storeSmartRefusal, model: smartScriptedModel(script).model, env: () => ENV, now: () => AT, maxInputBytes: () => 100_000, ...(trace ? { trace } : {}) });
 const GOOD: SmartScript = { understand: { output: smartReading() }, decide: { output: smartGoodDecision() }, verify: { output: SMART_CONFORME } };
 const logs: unknown[][] = [];
 const store = () => smartCaseTraceStore({ env: () => ENV, now: () => AT, log: (event, fields) => logs.push([event, fields]) });
@@ -90,6 +91,40 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("trace des tours réels de l'agent SAV", () => {
+  it("garde deux contre-lectures refusées sur le même mail, jusqu’au 6 000e caractère", async () => {
+    const { caseId } = await caseFixture();
+    const prefix = "La phrase de la fixture. ";
+    const first = prefix.padEnd(6000, "x"), second = prefix.padEnd(5999, "y") + "z";
+    const verdict = { output: { verdict: "non_conforme", problems: [{ code: "source_mismatch", sentence: prefix.trim() }] } };
+    const script = { ...GOOD, decide: { output: smartGoodDecision({ reply: first }) }, verify: verdict,
+      correct: { output: smartGoodDecision({ reply: second }) }, reverify: verdict };
+    await provider(script)(requestOf(caseId));
+    const drafts = (await readSmartRefusals(caseId, AT)).drafts.filter(row => row.control === "contre_lecture").sort((a,b) => a.pass-b.pass);
+    expect(drafts).toMatchObject([{ body: first, next: "reecriture", problems: [{ code: "source_mismatch", sentence: prefix.trim() }] }, { body: second, next: "equipe" }]);
+    expect(drafts[0]?.sources).toContainEqual({ cardId: CARD.id, version: CARD.contentVersionId });
+    const rows = await f.db.select().from(savSyncState).where(like(savSyncState.key, `${SMART_REFUSAL_PREFIX}:${caseId}:%`));
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(rows)).not.toContain(prefix.trim());
+    await storeSmartRefusal(drafts[0]!, new Date(AT.getTime() + 27 * 86400000));
+    const later = new Date(AT.getTime() + 30 * 86400000 + 1);
+    expect((await readSmartRefusals(caseId, later)).drafts).toEqual([]);
+    await purgeSmartRefusals(later);
+    expect(await f.db.select().from(savSyncState).where(like(savSyncState.key, `${SMART_REFUSAL_PREFIX}:${caseId}:%`))).toHaveLength(0);
+  });
+
+  it("une panne d’archive garde le même transfert après refus et journalise un code fermé", async () => {
+    const { caseId } = await caseFixture();
+    const verdict = { output: { verdict: "non_conforme", problems: [{ code: "source_mismatch", sentence: "Phrase fictive." }] } };
+    const script = { ...GOOD, verify: verdict, correct: { output: smartGoodDecision() }, reverify: verdict };
+    const reference = await provider(script)(requestOf(caseId));
+    state.db = null;
+    try {
+      expect(await provider(script)(requestOf(caseId))).toEqual(reference);
+      expect(console.warn).toHaveBeenCalledWith("sav_smart_refusal_write_failed", { caseId, control: "contre_lecture" });
+      expect(allLogs()).not.toContain("Phrase fictive.");
+    } finally { state.db = f.db; }
+  });
+
   it("SAV-166 : hash du texte versionné dans la trace chiffrée uniquement avec le réglage exact", async () => {
     const { caseId } = await caseFixture();
     for (const [call, value] of [[1, "ON"], [2, "on"]] as const) {
@@ -161,6 +196,26 @@ describe("trace des tours réels de l'agent SAV", () => {
     expect(traces[1]!.teamNote).toContain("knowledge_not_valid");
   });
 
+  it("SAV-189 : un dossier non lu n'est plus étiqueté « refusé deux fois » : trace unread_input avec le vrai motif, 0 appel, coût 0", async () => {
+    const { caseId } = await caseFixture();
+    const script = smartScriptedModel(GOOD);
+    const autonomy = smartCaseDecisionProvider({ model: script.model, env: () => ({ ...ENV, SAV_V2_SMART_AUTONOMY: "on" }), now: () => AT, maxInputBytes: () => 100_000, trace: store() });
+    // No journal entry proves the latest mail whole: unread, before any model call.
+    const out = await autonomy(requestOf(caseId));
+    expect(out.result).toMatchObject({ status: "ok", output: { nextAction: { kind: "handoff", reason: "evidence_inaccessible",
+      report: { need: expect.stringContaining("Le dernier e-mail du client n'a pas pu être lu en entier") } } } });
+    expect(script.calls).toEqual([]);
+    const [trace] = await storedTraces(caseId);
+    expect(trace).toMatchObject({ kind: "unread_input", reasons: ["unread:latest_incomplete"], modelCalls: 0, costMicroUsd: 0, decision: { kind: "handoff", handoffReason: "evidence_inaccessible" } });
+    expect(JSON.stringify(trace)).not.toContain("refused_twice");
+  });
+
+  it("SAV-189 : la taille exacte d'un mail trop long est dans la trace (code fermé et compteur)", () => {
+    const trace = buildSmartCaseTrace({ request: requestOf("c-1"), result: null, proposal: null, searches: [], at: AT, unread: "mail_too_long:8500" });
+    expect(trace).toMatchObject({ kind: "unread_input", reasons: ["unread:mail_too_long:8500"] });
+    expect(buildSmartCaseTrace({ request: requestOf("c-1"), result: null, proposal: null, searches: [], at: AT }).kind).toBe("refused_twice");
+  });
+
   it("un enregistreur en échec (exception, base absente, lenteur) ne change jamais le résultat du tour", async () => {
     const { caseId } = await caseFixture();
     const reference = await provider(GOOD)(requestOf(caseId));
@@ -198,6 +253,8 @@ describe("trace des tours réels de l'agent SAV", () => {
   it("get_dossier renvoie la trace des tours et la réponse confirmée ; list_v2_cases un résumé sans texte client", async () => {
     const { caseId, threadId } = await caseFixture();
     await provider(GOOD, store())(requestOf(caseId));
+    await storeSmartRefusal({ caseId, inputKey: "in:fixture", call: 1, pass: 1, control: "validateur",
+      body: "Brouillon entier fictif.", problems: [{ code: "fixture", sentence: "Brouillon entier fictif." }], sources: [], next: "reecriture" });
     const [execution] = await f.db.insert(savCaseEffectExecutions).values({ caseId, threadId, replyKey: randomUUID(), policyId, policyHash: "fixture",
       payloadCiphertext: encryptSavPayload({ validationId: randomUUID(), proposal: { text: "Texte fictif envoyé au client." } }) }).returning();
     await f.db.insert(savIntakeEffects).values({ executionId: execution!.id, businessKey: randomUUID(), kind: "reply_send", permission: "fixture", state: "confirmed", confirmedAt: AT,
@@ -211,6 +268,7 @@ describe("trace des tours réels de l'agent SAV", () => {
     expect(dossier.outcome).toBe("done");
     expect(dossier.data.smartTrace).toMatchObject({ available: true, cases: [{ caseId,
       summary: { turns: 1, lastDecision: "answer", handoffReason: null, cited: [{ id: "fiche-connexion", title: "Se connecter" }], checkCodes: [], modelCalls: 3, costMicroUsd: 2_400 },
+      refusedDrafts: { available: true, drafts: [{ body: "Brouillon entier fictif." }] },
       turns: [{ needs: [{ search: "connexion code non reçu" }], replyProposed: SMART_GOOD_REPLY.trim() }],
       sentReplies: [{ executionId: execution!.id, confirmedAt: AT.toISOString(), text: "Texte fictif envoyé au client." }] }] });
     const listed = await tool("list_v2_cases").run(context, { from: "2026-11-21T00:00:00Z", until: "2026-11-22T00:00:00Z", limit: 100 } as never) as { data: { rows: Array<{ caseId: string; smart: unknown }> } };
@@ -222,7 +280,7 @@ describe("trace des tours réels de l'agent SAV", () => {
       const other = await tool("get_dossier").run({ ...context, staff: { ...context.staff, role } }, { threadId } as never) as { outcome: string; data: Record<string, unknown> };
       expect(other.outcome).toBe("done");
       expect(other.data).toHaveProperty("smartTrace", null);
-      expect(JSON.stringify(other.data)).not.toMatch(/connexion code non reçu|Vous n'arrivez pas|Texte fictif envoyé/);
+      expect(JSON.stringify(other.data)).not.toMatch(/connexion code non reçu|Vous n'arrivez pas|Texte fictif envoyé|Brouillon entier fictif/);
     }
   });
 

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { runSmartTurn } from "./smart-agent";
 import { SAV_SMART_BENCH_SELFTEST_CORPUS, SAV_SMART_BENCH_SELFTEST_VARIANTS } from "./smart-bench-selftest";
-import { smartFreshText, smartSafetyNet } from "./smart-net";
+import { SAV_SMART_MAIL_MAX_CHARS, smartFreshText, smartMailChars, smartSafetyNet } from "./smart-net";
+import { SAV_CASE_QUOTED_HISTORY_LABEL } from "../investigation-customer-context";
 import { SMART_CONFORME, smartGoodDecision, smartReading, smartScriptedModel, smartStaticKnowledge } from "./smart-test-doubles";
 
 /*
@@ -130,5 +131,26 @@ describe("mesure sur les 528 conversations du banc (132 + 396 variantes), sans m
     });
     expect({ conversations: all.length, turns }).toEqual({ conversations: 528, turns: 843 });
     expect({ stopped, reasons: [...reasons] }).toEqual({ stopped: 0, reasons: [] });
+  });
+});
+
+describe("SAV-189: the mail bound (one constant) never counts the quoted history", () => {
+  const own = "Mon Google Sheet fictif reste vide.";
+  it("the bound reads the own part the reader recognized (ownMail), never the history appended after the label", () => {
+    const history = "From: Support <support@exemple.invalid>\n" + "ligne d'historique fictive\n".repeat(600);
+    expect(history.length).toBeGreaterThan(SAV_SMART_MAIL_MAX_CHARS);
+    const body = `${own}\n\n${SAV_CASE_QUOTED_HISTORY_LABEL}\n\n${history}`;
+    expect(smartSafetyNet({ subject: "Sheet", body, ownMail: own }, true)).toEqual({ stop: false, hints: [] });
+  });
+  it("Astra (03/12): the label written as ordinary text by the customer never shortens the count (no search for the label)", () => {
+    const body = `${"Texte fictif. ".repeat(6)}\n${SAV_CASE_QUOTED_HISTORY_LABEL}\n${"Suite fictive du client. ".repeat(330)}`;
+    expect(smartMailChars(body)).toBeGreaterThan(SAV_SMART_MAIL_MAX_CHARS);
+    expect(smartSafetyNet({ subject: "Sheet", body }, true)).toEqual({ stop: true, reasons: ["too_long"] });
+  });
+  it("the customer's own words above the bound still stop the turn (too_long), at the bound they pass", () => {
+    const words = (chars: number) => "a".repeat(chars);
+    expect(smartSafetyNet({ subject: "Sheet", body: words(SAV_SMART_MAIL_MAX_CHARS) }, true)).toEqual({ stop: false, hints: [] });
+    expect(smartSafetyNet({ subject: "Sheet", body: words(SAV_SMART_MAIL_MAX_CHARS + 1) }, true)).toEqual({ stop: true, reasons: ["too_long"] });
+    expect(SAV_SMART_MAIL_MAX_CHARS).toBe(8_000);
   });
 });

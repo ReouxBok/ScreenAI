@@ -1,4 +1,5 @@
 import { smartCloseEnabled } from "./case-terminal-reply";
+import { isSmartSupportStamp } from "./smart-support-scope";
 import { smartAdmission } from "./smart/smart-send-fence";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { caseReplyTriggerOf } from "./investigation-intent";
@@ -97,6 +98,20 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         throw error;
       }
     },
+    handOffLegacyDraft: async (snapshot, events, inputKey) => {
+      const previous = readCaseInvestigationProgress(events, inputKey);
+      if (previous.state !== "found") return false;
+      const decision = previous.record.decision;
+      if (!isSmartSupportStamp(decision?.accessScope) || decision?.validation.outcome !== "accepted") return false;
+      const draft = decision.validation.decision;
+      const note = decision.flags.firstContactQuestion ? "Questionnaire préparé par l’ancienne version : à reprendre."
+        : draft.reply && !draft.smartAutonomy?.reviewedTextHash
+          ? "Réponse de l’ancienne version à reprendre (jugement absent : completeness)." : undefined;
+      const trigger = note && caseReplyTriggerOf(events, inputKey);
+      if (!trigger) return false;
+      const { handoffLegacyDraft } = await import("./legacy-reply-handoff");
+      return handoffLegacyDraft(snapshot.caseId, trigger, decision.caseVersion, true, note);
+    },
     handOffSensitive: async snapshot => {
       try {
         await requireDb().transaction(async tx => {
@@ -152,9 +167,10 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
       const action = decision?.validation.outcome === "accepted" ? decision.validation.decision.nextAction : null;
       // An accepted handoff, or (Ugo 14/11) a decision the validator refused twice: the same durable transfer to the team, then the same notice.
       // Ugo (25/11): a technical dead end (no decision, no automatic retry) goes to the team the same way, the wait code as reason, never left with the agent.
-      const handoffReason = action?.kind === "handoff" ? action.reason : decision?.validation.outcome === "needs_review" ? decision.refusalHandoff?.reason ?? null
-        : decision ? null : caseTechnicalHandoffWait(kept.progress);
       const accepted = decision?.validation.outcome === "accepted" ? decision.validation.decision : null;
+      const transferThanks = Boolean(accepted?.smartAutonomy?.transferThanks || accepted?.smartClosure && decision?.closure?.plan === "no_close_transfer_thanks" && decision.closure.reason === "checked");
+      const handoffReason = transferThanks ? "thanks_for_transfer" : action?.kind === "handoff" ? action.reason : decision?.validation.outcome === "needs_review" ? decision.refusalHandoff?.reason ?? null
+        : decision ? null : caseTechnicalHandoffWait(kept.progress);
       decision = null;
       try {
         const snapshot = accepted ? await readCase(caseId) : null;
@@ -163,9 +179,10 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         const hadBatchWait = snapshot && hasMultiQuestionWait(snapshot.body);
         const heldSmartWait = smartCloseEnabled(process.env) && snapshot?.phase === "queued" && smartAdmission(snapshot.admission)
           && snapshot.body.waiting?.kind === "customer" && Boolean(snapshot.body.waiting.timerId);
-        const smartWait = heldSmartWait && accepted?.smartWait === true && accepted.nextAction.kind === "observe_only";
-        if (heldSmartWait && !smartWait && !hadBatchWait && body) body = { ...body, waiting: null };
-        const phase = smartWait ? "awaiting_customer" as const : hadBatchWait && accepted?.nextAction.kind === "observe_only" ? batchWait ? "awaiting_customer" as const : "queued" as const
+        const smartWait = heldSmartWait && !accepted?.smartAutonomy?.noNeed && accepted?.smartWait === true && accepted.nextAction.kind === "observe_only";
+        const noNeed = Boolean(accepted?.smartClosure || accepted?.smartAutonomy?.noNeed);
+        if ((noNeed || heldSmartWait && !smartWait && !hadBatchWait) && body) body = { ...body, waiting: null };
+        const phase = smartWait ? "awaiting_customer" as const : noNeed ? "queued" as const : hadBatchWait && accepted?.nextAction.kind === "observe_only" ? batchWait ? "awaiting_customer" as const : "queued" as const
           : hadBatchWait && (accepted?.nextAction.kind === "ask" || accepted?.nextAction.kind === "answer") ? "queued" as const : undefined;
         const observation = { caseId, claimToken: token, currentPolicyRevision: policyRevision, observation: { record, ...(body ? { body } : {}), ...(phase ? { phase } : {}) } };
         if (handoffReason) {
@@ -176,7 +193,7 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
             if (saved.applied && !saved.replayed) {
               await transitionCaseOwner({ caseId, expectedVersion: saved.case.version, transition: "handoff",
                 actor: { type: "agent" }, commandKey: investigationHandoffCommand(saved.case.version), reason: handoffReason }, tx);
-              if (smartAutonomyEnabled(process.env) && smartAdmission(saved.case.admission)) {
+              if (!transferThanks && smartAutonomyEnabled(process.env) && smartAdmission(saved.case.admission) && handoffReason !== "decision_refused" && !(accepted?.smartAutonomy?.silentHandoff && handoffReason === "repeated_failure")) {
                 const events = await listCaseEvents(caseId, undefined, tx);
                 const trigger = caseReplyTriggerOf(events, kept.inputKey);
                 const source = events.find(row => row.id === kept.inputKey.slice(kept.inputKey.indexOf(":") + 1));

@@ -25,9 +25,9 @@ const contextProblem = z.enum(contextProblems);
 const knowledgeChangedProblem = z.enum(["revision_moved", "revision_unreadable"]);
 const at = z.string().refine(value => Number.isFinite(Date.parse(value)), "date");
 const attemptSchema = z.union([
-  z.object({ call: count, result: z.literal("validated"), outcome: z.enum(["accepted", "needs_review"]), kinds: z.array(z.string()), codes: z.array(z.string()) }).strict(),
+  z.object({ call: count, result: z.literal("validated"), refusalsUsed: count.optional(), outcome: z.enum(["accepted", "needs_review"]), kinds: z.array(z.string()), codes: z.array(z.string()) }).strict(),
   z.object({ call: count, result: z.literal("checked"), plan: z.enum(["soft_close", "no_close_transfer_thanks", "no_close_not_resolved", "ask_confirmation"]) }).strict(),
-  z.object({ call: count, result: z.literal("failed"), purpose: z.enum(["decision", "resolution_check"]), uncertain: z.boolean(), diagnostic: caseModelTransportDiagnosticSchema.optional() }).strict(),
+  z.object({ call: count, result: z.literal("failed"), refusalsUsed: count.optional(), purpose: z.enum(["decision", "resolution_check"]), uncertain: z.boolean(), diagnostic: caseModelTransportDiagnosticSchema.optional() }).strict(),
 ]);
 const closureSchema = z.object({
   plan: z.enum(["soft_close", "no_close_transfer_thanks", "no_close_not_resolved", "ask_confirmation"]),
@@ -47,6 +47,7 @@ const progressSchema = z.object({
     .refine(wait => wait.diagnostic === undefined || ["technical_wait", "usage_uncertain", "technical_exhausted"].includes(wait.reason), "diagnostic")
     .nullable(),
   proposal: z.object({ output: z.unknown(), proposedOn: count, temporaryIncidentFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().nullable(),
+  pendingReview: z.object({ draft: z.string().max(6000), refusalCodes: z.array(z.string()), refusalsUsed: count }).strict().optional(),
   last: z.unknown(),
   closure: closureSchema.nullable(),
   recordedOn: count.nullable(),

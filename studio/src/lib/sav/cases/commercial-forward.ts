@@ -46,6 +46,7 @@ export type CommercialForwardStore = Readonly<{
 /** What the forward carries, re-read from Studio's own records (never from the model's output alone): the stored mail and the queued asks. */
 export type CommercialForwardFacts = Readonly<{ source: IntakeRoutingSource; asks: readonly string[] }>;
 export type CommercialForwardDeps = Readonly<{
+  beforePause?: (key: string, receivedAt: string) => Promise<boolean>;
   /** Throws when V1's execution authority is not valid, lacks `route_intake_mail`, or an agent is paused. */
   authority: () => Promise<void>;
   readFacts: (key: string) => Promise<CommercialForwardFacts | null>;
@@ -148,6 +149,7 @@ async function forwardOwned(key: string, deps: CommercialForwardDeps, signal: Ab
   let facts: CommercialForwardFacts | null;
   try { facts = await deps.readFacts(key); } catch (error) { return failed(codeOf(error), false); }
   if (!facts) return failed("SAV_COMMERCIAL_FORWARD_SOURCE_MISSING", false);
+  if (await deps.beforePause?.(key, facts.source.receivedAt)) return final("not_applied", { reason: "mis de côté : avant la pause" });
   if (facts.source.mailboxEmail !== SAV_INTAKE_ROUTING_MAILBOX) return final("not_applied", { reason: "mailbox_refused" });
   let original: Buffer | null = null;
   try { original = await deps.gmail.readOriginal(facts.source.mailboxEmail, facts.source.gmailMessageId, signal); }

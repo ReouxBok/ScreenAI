@@ -1,5 +1,5 @@
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
-import { savV2EntrySmartOn } from "./smart-entry-switch";
+import { savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
 import { threadlessReplySubject } from "./threadless-config";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 
@@ -31,6 +31,7 @@ export type SavAppTicketsMode = "off" | "shadow" | "live";
 export function savAppTicketsMode(env: Env = process.env): SavAppTicketsMode {
   if (env.VERCEL_ENV !== "production") return "off";
   const value = env.SAV_APP_TICKETS_MODE;
+  if (value === "live" && unifiedCaseEntryOn(env)) return "shadow";
   return value === "shadow" || value === "live" ? value : "off";
 }
 

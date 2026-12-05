@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { runSmartTurn, SAV_SMART_MAX_MODEL_CALLS, type SmartKnowledgePort, type SmartKnowledgeResult, type SmartTurnInput } from "./smart-agent";
+import { runSmartTurn, type SmartKnowledgePort, type SmartKnowledgeResult, type SmartTurnInput } from "./smart-agent";
 import { smartServerChecks, type SmartSource } from "./smart-checks";
 import { smartDecisionSchema, smartReadingSchema } from "./smart-contract";
 import { SAV_SMART_CORRECTION_INSTRUCTION, smartCorrectionPrompt, smartDecidePrompt, smartUnderstandPrompt, smartVerifyPrompt } from "./smart-prompt";
@@ -46,7 +46,6 @@ describe("1. relecture : tout chemin, bouton, cause, état, délai ou limite doi
 describe("2. correction : retirer le passage sans source, garder les étapes portées, sinon UNE question", () => {
   it("la consigne de correction le dit, y compris en resserrement (narrow)", () => {
     expect(SAV_SMART_CORRECTION_INSTRUCTION).toContain("unlisted_claim ou source_mismatch : retire le passage nommé (ni reformulé, ni atténué) et garde les étapes que les extraits portent ; si le besoin reste sans réponse, pose UNE question précise (message exact, écran) sans deviner.");
-    expect(SAV_SMART_CORRECTION_INSTRUCTION).toContain("narrow à true : seulement ce que les extraits portent mot pour mot, ou UNE question précise.");
     expect(smartCorrectionPrompt().endsWith(SAV_SMART_CORRECTION_INSTRUCTION)).toBe(true);
   });
   it("cause inventée nommée par la relecture : la correction reçoit la phrase exacte, retire la cause et pose une question ; envoyée telle quelle (ask)", async () => {
@@ -59,15 +58,12 @@ describe("2. correction : retirer le passage sans source, garder les étapes por
     expect(result.replyWithFooter).toContain("quel message exact s'affiche");
     expect(result.replyWithFooter).not.toContain("autorisation a expiré");
   });
-  it("la cause revient après la 1re correction : le resserrement (narrow) reçoit la phrase et finit par une question, dans le budget d'appels", async () => {
+  it("la cause revient après réécriture, le dossier passe à l’équipe", async () => {
     const { result, calls, kinds } = await run({ understand: { output: smartReading() }, decide: { output: withCause }, verify: { output: unlisted },
       correct: [{ output: withCause }, { output: asks }], reverify: [{ output: unlisted }, { output: SMART_CONFORME }] });
-    expect(kinds).toEqual(["understand", "decide", "verify", "correct", "reverify", "correct", "reverify"]);
-    expect(kinds.length).toBeLessThanOrEqual(SAV_SMART_MAX_MODEL_CALLS);
-    expect(calls[5]!.payload).toMatchObject({ narrow: true, lastStep: true, tools: [], problems: [{ code: "unlisted_claim", sentence: INVENTED_CAUSE }] });
-    expect(result.reasons).toContain("correction:narrowed");
-    expect(result).toMatchObject({ outcome: "ask" });
-    expect(result.replyWithFooter).not.toContain("autorisation a expiré");
+    expect(kinds).toEqual(["understand", "decide", "verify", "correct", "reverify"]);
+    expect(result).toMatchObject({ outcome: "handoff", replyWithFooter: null });
+    expect(result.reasons).toContain("verify:unlisted_claim");
   });
 });
 

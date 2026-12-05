@@ -2,8 +2,9 @@
  * prefixed with « > ») made the latest mail « unreadable » for the smart agent. `readQuotedHistory` gives it whole, history labelled. Fictional data. */
 import { describe, expect, it } from "vitest";
 import {
-  buildCaseCustomerContext, caseCustomerCompleteGmailId, caseCustomerCurrentReply, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerContextInput,
+  buildCaseCustomerContext, caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory, caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_LABEL, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, maskCaseCustomerText, type CaseCustomerContextInput,
 } from "./investigation-customer-context";
+import { splitSavMessageText } from "../message-context";
 
 const outlookReply = [
   "Voici le lien de la conversation qui ne génère pas la vidéo : https://exemple.invalid/conversation/1",
@@ -83,5 +84,89 @@ describe("SAV_V2_SMART_READ_QUOTED_HISTORY: an Outlook reply is read whole", () 
     const context = build({ readQuotedHistory: true }, long);
     expect(context.latestMessage?.truncated).toBe(true);
     expect(caseCustomerCompleteGmailId(context.latestMessage)).toBeUndefined();
+  });
+});
+
+describe("SAV-189: the quoted history and the earlier mails are read whole (autonomy)", () => {
+  const reply = "Le tableau fictif reste vide.";
+  const gmailQuote = (history: string) => `${reply}\n\nLe lun. 30 nov. 2026 à 10:00, Support <support@exemple.invalid> a écrit :\n${history.split("\n").map(line => `> ${line}`).join("\n")}`;
+
+  it("a marked history stays out of the customer's text and rides beside it, whole; over 12 000 characters it is never cut, its length is given", () => {
+    const context = build({ readQuotedHistory: true }, gmailQuote("Je souhaite résilier mon abonnement fictif."));
+    expect(context.latestMessage).toMatchObject({ text: reply, truncated: false });
+    expect(caseCustomerQuotedHistory(context.latestMessage)).toContain("résilier mon abonnement fictif");
+    expect(caseCustomerQuotedOverflow(context.latestMessage)).toBeUndefined();
+    // Astra STOP (03/12): a refund request past the bound must never vanish in a cut history.
+    const long = build({ readQuotedHistory: true }, gmailQuote(`${"ligne d'historique fictive\n".repeat(470)}Merci de me rembourser la facture fictive.`));
+    expect(long.latestMessage).toMatchObject({ text: reply, truncated: false });
+    expect(caseCustomerQuotedHistory(long.latestMessage)).toBeUndefined();
+    expect(caseCustomerQuotedOverflow(long.latestMessage)).toBeGreaterThan(SAV_CASE_QUOTED_HISTORY_MAX_CHARS);
+  });
+
+  it("Outlook: 3 000 characters of text and 9 039 of history are each under their bound, so the mail is read; the own part is given apart", () => {
+    const own = `${"Texte fictif du client. ".repeat(125)}`.trim();
+    const header = "________________________________\nDe : L'équipe Support <support@exemple.invalid>\nEnvoyé : lundi 30 novembre 2026 14:41\nÀ : Prénom Fictif <client@exemple.invalid>\nObjet : Re: Outil fictif\n\n";
+    const history = `${header}${"Historique fictif. ".repeat(600)}`.slice(0, 9_039);
+    const context = build({ readQuotedHistory: true }, `${own}\n\n${history}`);
+    expect(own.length + history.length).toBeGreaterThan(SAV_CASE_QUOTED_HISTORY_MAX_CHARS);
+    expect(context.latestMessage?.truncated).toBe(false);
+    expect(caseCustomerCompleteGmailId(context.latestMessage)).toBe("g-latest");
+    expect(caseCustomerLatestOwnPart(context.latestMessage)?.startsWith(own)).toBe(true);
+    expect(caseCustomerLatestOwnPart(context.latestMessage)).not.toContain("Historique fictif");
+    expect(caseCustomerQuotedOverflow(context.latestMessage)).toBeUndefined();
+    const over = build({ readQuotedHistory: true }, `${own}\n\n${history}${"Suite fictive. ".repeat(300)}`);
+    expect(over.latestMessage?.truncated).toBe(true);
+    expect(caseCustomerQuotedOverflow(over.latestMessage)).toBeGreaterThan(SAV_CASE_QUOTED_HISTORY_MAX_CHARS);
+  });
+
+  it("without readQuotedHistory or autonomy, nothing rides beside the view (today's context)", () => {
+    expect(caseCustomerQuotedHistory(build({}, gmailQuote("Historique fictif.")).latestMessage)).toBeUndefined();
+    expect(caseCustomerEarlierWholeMails(build({ fullLatestMessage: false }, gmailQuote("Historique fictif.")).latestMessage)).toBeUndefined();
+  });
+
+  it("earlier customer mails are kept whole (not the 400-character thread view); a cut or missing body is never listed", () => {
+    const earlier = `Première demande fictive.\n${"détail fictif du problème\n".repeat(60)}Fin.`;
+    expect(earlier.length).toBeGreaterThan(1_500);
+    const context = buildCaseCustomerContext({
+      latestMessageId: "m-latest", crm: { status: "missing", reason: "crm_unavailable" }, strictLatestMessage: true, fullLatestMessage: true, readQuotedHistory: true,
+      messages: [
+        { id: "m-1", direction: "inbound", at: "2026-11-30T10:00:00.000Z", subject: "Tableau", text: earlier, completeBody: true, gmailMessageId: "g-1" },
+        { id: "m-2", direction: "inbound", at: "2026-11-30T11:00:00.000Z", subject: "Tableau", text: "Relance fictive coupée", completeBody: false, gmailMessageId: "g-2" },
+        { id: "m-3", direction: "inbound", at: "2026-11-30T12:00:00.000Z", subject: "Tableau", text: null, completeBody: true, gmailMessageId: "g-3" },
+        { id: "m-latest", direction: "inbound", at: "2026-11-30T13:00:00.000Z", subject: "Tableau", text: reply, completeBody: true, gmailMessageId: "g-latest" },
+      ] });
+    expect(context.thread.find(view => view.text.startsWith("Première"))?.text).toHaveLength(400);
+    const whole = caseCustomerEarlierWholeMails(context.latestMessage)!;
+    expect([...whole.keys()]).toEqual(["g-1"]);
+    expect(whole.get("g-1")).toEqual({ text: earlier, ownChars: earlier.length, quotedChars: 0 });
+  });
+
+  it("an earlier mail keeps the history it quotes, labelled, with own and quoted lengths apart; a history over its bound is never cut", () => {
+    const refund = "Merci de me rembourser la facture fictive.";
+    const mail = (id: string, text: string, at: string) => ({ id, direction: "inbound" as const, at, subject: "Tableau", text, completeBody: true, gmailMessageId: `g-${id}` });
+    const context = buildCaseCustomerContext({
+      latestMessageId: "latest", crm: { status: "missing", reason: "crm_unavailable" }, strictLatestMessage: true, fullLatestMessage: true, readQuotedHistory: true,
+      messages: [mail("a", gmailQuote(refund), "2026-11-30T10:00:00.000Z"), mail("b", gmailQuote("ligne fictive\n".repeat(1_000)), "2026-11-30T11:00:00.000Z"),
+        mail("latest", reply, "2026-11-30T13:00:00.000Z")] });
+    const whole = caseCustomerEarlierWholeMails(context.latestMessage)!;
+    expect(whole.get("g-a")?.text).toContain(SAV_CASE_QUOTED_HISTORY_LABEL);
+    expect(whole.get("g-a")?.text).toContain(refund);
+    expect(whole.get("g-a")).toMatchObject({ ownChars: reply.length });
+    expect(whole.get("g-a")!.quotedChars).toBeGreaterThan(refund.length);
+    expect(whole.get("g-b")).toMatchObject({ text: reply, ownChars: reply.length });
+    expect(whole.get("g-b")!.quotedChars).toBeGreaterThan(SAV_CASE_QUOTED_HISTORY_MAX_CHARS);
+  });
+
+  it("an earlier Outlook mail (attribution uncertain) counts its history alone: never the label nor the separators the reader adds", () => {
+    const split = splitSavMessageText(outlookReply, { preserveInterleaved: true });
+    expect(split.uncertainAttribution).toBe(true);
+    const context = buildCaseCustomerContext({
+      latestMessageId: "latest", crm: { status: "missing", reason: "crm_unavailable" }, strictLatestMessage: true, fullLatestMessage: true, readQuotedHistory: true,
+      messages: [{ id: "a", direction: "inbound", at: "2026-11-30T10:00:00.000Z", subject: "Vidéo", text: outlookReply, completeBody: true, gmailMessageId: "g-a" },
+        { id: "latest", direction: "inbound", at: "2026-11-30T13:00:00.000Z", subject: "Vidéo", text: reply, completeBody: true, gmailMessageId: "g-latest" }] });
+    const entry = caseCustomerEarlierWholeMails(context.latestMessage)!.get("g-a")!;
+    expect(entry.text).toContain(SAV_CASE_QUOTED_HISTORY_LABEL);
+    expect(entry.quotedChars).toBe(maskCaseCustomerText(split.quotedText).length);
+    expect(entry.ownChars + entry.quotedChars).toBeLessThan(entry.text.length);
   });
 });

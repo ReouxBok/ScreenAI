@@ -1,3 +1,4 @@
+import { beforeSavRecoveryCutoff, mailOnUncertainRecoveryThread } from "../recovery-cutoff";
 import { readOriginalRequestTicket } from "../intake/original-request-ticket";
 // V2 entry (LOCAL, OFF unless SAV_V2_ENTRY=on and SAV_CASE_RECORDING=on). What joins V1's runtime to the V2 case, on the existing stores:
 //   customerReturnGate      before any claim, CRM read or model call of a run: a customer's answer on an open V2 case is consumed there and V1's run ends with it, in one transaction
@@ -17,13 +18,14 @@ import { caseRelayAdmissionDeps, type CaseApprovedRulePort } from "./admission-i
 import { readConfirmedV1Context } from "./admission-context-reader";
 import { hubspotTicketOwnerReader, type CaseOwnerReadTransport } from "./admission-owner-reader";
 import { admissionPolicyPort, admissionPolicyRevisionPort, qualifyTicketIdentity, type AdmissionPolicyRecord, type V1AdmissionAdapterPolicy } from "./admission-runtime";
-import { savCaseRecordingEnabled, v1IntentHash, type CaseTx } from "./case-store";
+import { readCase, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
 import { caseIdsStillHeldByBlock, markCaseBlockHold } from "./case-block-hold";
 import { settleCaseTeamPartWait, SAV_CASE_TEAM_PART_WAIT_CODE } from "./case-team-part-wait";
 import { caseDedupeKey, SAV_CASE_ACCESS_BLOCK_ID, SAV_CASE_AGENT_REQUESTS_PER_MAIL, type CaseAdmissionQualification, type CaseTeamPartReason } from "./case-types";
 import { readCaseAccessScope } from "./investigation-access-scope";
 import { caseAccessScopeConfigReader } from "./investigation-pilot-readers";
-import { routeCustomerReturn, type CustomerReturnDeps } from "./customer-return-store";
+import { enterCase } from "./case-entry";
+import type { CustomerReturnDeps } from "./customer-return-store";
 import { v2OwnerAtCreationPort } from "./owner-attribution";
 import { bindSavV2QualificationThread, previewSavV2QualificationThread, savV2QualificationCaseAllowed, savV2QualificationMessageAllowed } from "./qualification-scope";
 import { caseBlockCandidates, caseBlockRuleProvenance, caseRuleBlockId, planCaseMultiBlockModes, selectCaseBlockRule, selectCaseRequestBlock, type CaseBlockDetector, type CaseEntryBlockMode, type CaseEntryRule } from "./case-blocks";
@@ -456,10 +458,11 @@ export function v2EntryRelayDeps(env: Env, input: Omit<EntryDeps, "env"> = {}): 
   const sources = returnSources({ env, ...input });
   return {
     env, ...admissionSources(env), readCreatedTicketOwner: sources.readTicketOwner!, bindQualificationThread: qualificationRelayBinder(env),
+    claimUnownedTicket: async (ticketId, readOwner) => (await import("./unowned-ticket-claim")).claimUnownedTicket(ticketId, readOwner, { env }),
     routeReturn: async (messageId): Promise<CaseRelayResult | null> => {
       // SAV-80: outside the qualification scope a mail is never routed as a V2 return; the normal relay goes on.
       if (!(await savV2QualificationMessageAllowed(env, messageId)).allowed) return null;
-      const outcome = await routeCustomerReturn(messageId, sources);
+      const outcome = await enterCase({ kind: "customer_return", messageId, deps: sources });
       if ("skipped" in outcome) return null;
       if (outcome.written) return { caseId: outcome.record.case.caseId, version: outcome.record.case.version, created: false, appended: !outcome.record.replayed, owner: outcome.record.case.owner,
         relay: "v2_customer_return", admission: outcome.record.case.admission && { target: outcome.record.case.admission.target, reasons: outcome.record.case.admission.reasons } };
@@ -490,7 +493,7 @@ async function holdRun(runId: string) {
   await requireDb().update(savIntakeRuns).set({ leaseUntil: new Date(Date.now() + HOLD_MS), updatedAt: new Date() }).where(and(eq(savIntakeRuns.id, runId), eq(savIntakeRuns.attempts, 0)));
 }
 
-export type CustomerReturnGateStop = { skipped: "v2_customer_return" | "v2_customer_return_hold" };
+export type CustomerReturnGateStop = { skipped: "uncertain_thread_review" | "before_recovery_cutoff" | "v2_customer_return" | "v2_customer_return_hold" };
 
 /** The durable proof that V2 took this mail on the `continue` route, read from the journal without any CRM or model call. A return handed to the team is not one: V1 still owes it to the person. */
 async function consumedByReturn(gmailMessageId: string | null) {
@@ -530,7 +533,9 @@ export async function customerReturnGate(runId: string, input: EntryDeps): Promi
   // A full pause (or an unreadable one) allows no claim and no write: V1's own refusal answers, unchanged, and the mail stays for later.
   const pause = await readSavAgentPause(db);
   if (pause.invalid || pause.level === "fully_paused") return null;
-  const [source] = await db.select({ gmail: savMessages.gmailMessageId }).from(savMessages).where(eq(savMessages.id, run.messageId));
+  const [source] = await db.select({ gmail: savMessages.gmailMessageId, receivedAt: savMessages.receivedAt }).from(savMessages).where(eq(savMessages.id, run.messageId));
+  if (source && await beforeSavRecoveryCutoff(source.receivedAt, db)) return { skipped: "before_recovery_cutoff" };
+  if (await mailOnUncertainRecoveryThread(db, run.messageId)) return { skipped: "uncertain_thread_review" };
   if (await consumedByReturn(source?.gmail ?? null)) return stopConsumedRun(run);
   // SAV-80: outside the qualification scope (another thread, another sender, no or an expired scope) V2 takes nothing: V1 goes on.
   if (!(await savV2QualificationMessageAllowed(input.env, run.messageId)).allowed) return null;
@@ -540,7 +545,8 @@ export async function customerReturnGate(runId: string, input: EntryDeps): Promi
   const [message] = await db.select({ id: savMessages.id, threadId: savMessages.threadId, receivedAt: savMessages.receivedAt, gmailMessageId: savMessages.gmailMessageId }).from(savMessages).where(eq(savMessages.id, run.messageId));
   if (execution || !message || thread?.aiPaused || await intakeHasHumanDecision(run.messageId) || await readSavExternalCompletion(message)) return null;
   try {
-    const outcome = await routeCustomerReturn(run.messageId, { ...returnSources(input), fence: tx => endRunInTransaction(tx, run.id, run.threadId, run.messageId, "continue") });
+    const outcome = await enterCase({ kind: "customer_return", messageId: run.messageId, deps: { ...returnSources(input),
+      fence: tx => endRunInTransaction(tx, run.id, run.threadId, run.messageId, "continue") } });
     if ("skipped" in outcome) return null;
     if (outcome.written) {
       if (outcome.route.route !== "continue") return null; // handed to the team: V1 goes on, so the person gets the mail on the ticket as today.
@@ -571,6 +577,21 @@ async function projectThread(threadId: string) {
   await (await import("../intake/console-store")).projectIntakeThread(threadId).catch(() => { console.error("sav_v2_entry_projection", { threadId }); });
 }
 
+/** SAV-190: the agent's case goes to the team as taken by the ticket's owner; nothing is written to HubSpot. False when the case moved meanwhile. */
+async function endTicketOwnedByHuman(caseId: string) {
+  const current = await readCase(caseId);
+  if (!current || current.owner !== "agent" || await relayPaused(requireDb())) return false;
+  try {
+    await transitionCaseOwner({ caseId, expectedVersion: current.version, transition: "human_takeover", actor: { type: "system" },
+      commandKey: `continuation-owner-human.${caseId}.${current.version}`, reason: "hubspot_owner_human", sourceRef: { type: "hubspot_object", id: current.ticketId } });
+    console.info("sav_v2_continuation_human_takeover", { caseId });
+    return true;
+  } catch (error) {
+    console.warn("sav_v2_continuation_human_takeover", { caseId, errorCode: errorCode(error) });
+    return false;
+  }
+}
+
 export type CaseContinuationOutcome = { status: string } | { status: "failed"; code: string };
 /** Called after the commit, on every path. It never undoes or fails what was committed; what went wrong is logged and marked, and the sweep tries the case again. */
 export async function continueCaseAfterCommit(caseId: string, trigger: CaseContinuationTrigger, input: EntryDeps): Promise<CaseContinuationOutcome> {
@@ -588,7 +609,10 @@ export async function continueCaseAfterCommit(caseId: string, trigger: CaseConti
     if (point) {
       const report = await point({ caseId, trigger, env: input.env, ...(input.immediateDeadlineMs === undefined ? {} : { deadlineMs: input.immediateDeadlineMs }) });
       const stopCode = continuationStopCode(report);
-      if (stopCode !== undefined) await markContinuation(caseId, trigger, stopCode);
+      // SAV-190: a person owns the ticket (read, confirmed): the case leaves the agent ONCE (`human_takeover`), instead of being tried again at every pass
+      // (3 cases had 1 000 to 3 000 failed passes on 02/12). An unverified read (failed, empty) is tried again as before.
+      if (report.status === "skipped" && report.reason === "ticket_owner_human" && await endTicketOwnedByHuman(caseId)) await markContinuation(caseId, trigger, null);
+      else if (stopCode !== undefined) await markContinuation(caseId, trigger, stopCode);
       // SAV-92 (16/11): refused only because the customer's last mail is still settling: ONE durable wake continues this case when the window ends
       // (the window itself is unchanged). Every guard is read again by that passage. A failure here never fails the pass; the sweep stays the fallback.
       if (report.status === "claim_refused" && report.reason === "settling" && report.retryAt) {

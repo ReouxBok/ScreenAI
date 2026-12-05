@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
-import { savCaseReplyValidations, savCaseTimers, savCases, savCaseEvents, savCaseCalls, savCaseEffectExecutions, savIntakeEffects, savIntakeExecutionPolicies, savMailboxes, savMessages, savThreads, savSyncState, staffUsers } from "@/db/schema";
+import { auditLogs, savCaseReplyValidations, savCaseTimers, savCases, savCaseEvents, savCaseCalls, savCaseEffectExecutions, savIntakeEffects, savIntakeExecutionPolicies, savMailboxes, savMessages, savThreads, savSyncState, staffUsers } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { emptyCaseBody, SAV_CASE_CONTRACT_REVISION } from "./case-types";
 import { v2DailyReport, v2DailyReportInput, reportDistribution } from "./v2-daily-report";
@@ -33,7 +33,7 @@ beforeAll(async () => {
   mailboxId = (await f.db.insert(savMailboxes).values({ email: "support@example.invalid" }).returning())[0]!.id;
   policyId = (await f.db.insert(savIntakeExecutionPolicies).values({ revision: "fixture", state: "approved", administratorId: admin!.id, policyHash: "fixture", payloadCiphertext: encryptSavPayload({}) }).returning())[0]!.id;
 }, 60000);
-beforeEach(async () => { await f.client.exec("TRUNCATE sav.cases, sav.sync_state CASCADE"); });
+beforeEach(async () => { await f.client.exec("TRUNCATE public.audit_logs, sav.cases, sav.sync_state CASCADE"); });
 afterAll(async () => { state.db = null; await f?.client.close(); expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 it("requires dates and rejects empty, reversed and over-seven-day windows", async () => {
   expect(v2DailyReportInput.safeParse({}).success).toBe(false);
@@ -41,10 +41,25 @@ it("requires dates and rejects empty, reversed and over-seven-day windows", asyn
   expect((await run({ until: '2026-11-23T00:00:00Z' })).coverage.complete).toBe(true);
 });
 it("empty cohort preserves unknowns and null percentiles", async () => {
-  expect(await run()).toMatchObject({ admitted: 0, repliesSent: 0, coverage: { expected: 0, checked: 0, complete: true }, mailToSend: { samples: 0, medianSeconds: null, p90Seconds: null }, anomalies: [], stillBlockedReturns: { exhaustiveCount: null } });
+  const report = await run();
+  expect(report).not.toHaveProperty("beforeRecoveryCutoff");
+  expect(report).not.toHaveProperty("parkedOperations");
+  expect(report).toMatchObject({ admitted: 0, repliesSent: 0, coverage: { expected: 0, checked: 0, complete: true }, mailToSend: { samples: 0, medianSeconds: null, p90Seconds: null }, anomalies: [], stillBlockedReturns: { exhaustiveCount: null } });
 });
 it("calculates median and nearest-rank p90", () => {
   expect(reportDistribution([30, 10, 40, 20])).toEqual({ samples: 4, medianSeconds: 25, p90Seconds: 40 });
+});
+it("lists only case identifiers born before the recovery cutoff, within the requested window", async () => {
+  await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+    actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
+    createdAt: new Date("2026-12-04T07:19:17.968Z") });
+  await f.db.insert(auditLogs).values({ action: "sav_ack_close_not_applied", actorEmail: "fixture@example.invalid", entityType: "sav_message", entityId: "synthetic",
+    createdAt: new Date("2026-12-04T09:00:00Z"), technicalMetadata: { reason: "mis de côté : avant la pause" } });
+  const prior = await fixture({ createdAt: new Date("2026-12-04T07:19:17.967Z") });
+  await fixture({ createdAt: new Date("2026-12-04T07:19:17.968Z") });
+  const result = await run({ from: "2026-12-04T00:00:00Z", until: "2026-12-05T00:00:00Z" });
+  expect(result.beforeRecoveryCutoff).toEqual({ count: 1, ids: [prior.caseId] });
+  expect(result.parkedOperations).toEqual({ count: 1, byFamily: { sav_ack_close_not_applied: 1 } });
 });
 it("counts confirmed sends only and detects duplicate cycles", async () => {
   const c = await fixture(); await effect(c, 'reply_send', 'acked');

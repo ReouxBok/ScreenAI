@@ -7,7 +7,7 @@ import { auditLogs, savCases, savIntakeConsole, savMailboxes, savMessages, savTh
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
 import { encryptSavPayload } from "../crypto";
-import { ackClosureAuditStore, readAckClosureFacts, reconcileAckClosures } from "./ack-closure-store";
+import { ackClosureDeps, ackClosureAuditStore, readAckClosureFacts, reconcileAckClosures } from "./ack-closure-store";
 import { closeAcknowledgedTicket, type AckClosureDeps } from "./ack-closure";
 import { and, eq, sql } from "drizzle-orm";
 
@@ -113,6 +113,21 @@ describe("recovery sweep", () => {
     expect(result.candidates).toBe(1);
     expect(result.results.map(r => r.messageId)).toEqual([ackA.id]);
   });
+});
+
+it.each(["new", "stage_confirmed"])("December recovery never closes or annotates an old acknowledgement (%s)", async phase => {
+  const cutoff = new Date("2026-12-04T07:19:17.968Z");
+  const th = await thread();
+  const mail = await message(th.id, "inbound", "Merci", new Date(cutoff.getTime() - 1));
+  await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+    actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: cutoff });
+  if (phase === "stage_confirmed") await ackClosureAuditStore.record(mail.id, "stage_confirmed", { ticketId: th.hubspotTicketId });
+  const network = vi.fn<typeof fetch>();
+  const deps = { ...ackClosureDeps(() => ({ SAV_ACK_CLOSE: "on" }), network), authority: async () => {} };
+  expect(await closeAcknowledgedTicket(mail.id, deps)).toEqual({ final: "not_applied", reason: "mis de côté : avant la pause" });
+  expect(await closeAcknowledgedTicket(mail.id, deps)).toEqual({ skipped: "already_done" });
+  expect(network).not.toHaveBeenCalled();
+  expect(await ackClosureAuditStore.receipt(mail.id, "not_applied")).toMatchObject({ reason: "mis de côté : avant la pause" });
 });
 
 it("end to end on the real receipts: one close, then nothing on retry", async () => {

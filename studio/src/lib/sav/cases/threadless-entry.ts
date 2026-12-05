@@ -8,6 +8,7 @@ import { submitCaseReplyProposal } from "./case-reply-store";
 import { hasLocalThreadForTicket, openCaseFromHubspotTicket, readCase, readCaseThreadlessSource } from "./case-store";
 import { isSmartSupportProvenance, SAV_SMART_NO_THREAD_WAIT, type CaseSnapshot } from "./case-types";
 import { composeThreadlessFirstMail, handThreadlessFirstMailToTeam, type ThreadlessFirstMailResult } from "./first-mail/threadless-first-mail";
+import { unifiedCaseEntryOn } from "./smart-entry-switch";
 import { appTicketCategoryGated, appTicketSmartFirstMail, isAppTicketTransition, threadlessSmartFirstMail } from "./app-tickets-config";
 import { savV2NewThreadAutoEnabled, savV2NewThreadEnabled, THREADLESS_ACCESS_DRAFT, THREADLESS_ADMIT_PERMISSION, threadlessReplySubject } from "./threadless-config";
 import { readThreadlessAuthority, threadlessAccessRevision, threadlessActionAllowed, threadlessAuthorityStillGranted, threadlessSchemaInstalled } from "./threadless-guard";
@@ -31,6 +32,7 @@ export async function startV2FromThreadlessTicket(input: { ticketId: string; own
   const env = process.env;
   if (!savV2NewThreadEnabled(env)) return { status: "off" };
   if (!inputSchema.safeParse(input).success || Date.parse(input.observedAt) > Date.now()) return { status: "invalid" };
+  if (unifiedCaseEntryOn(env) && isAppTicketTransition(input.ownerTransitionKey)) return { status: "off" };
   return start(input, env, options);
 }
 
@@ -45,7 +47,7 @@ async function start(input: Input, env: NodeJS.ProcessEnv, options: EntryOptions
   if (!await threadlessActionAllowed(env, db)) return { status: "paused" };
   if (!await threadlessSchemaInstalled(db)) return { status: "unavailable" };
   if (await hasLocalThreadForTicket(input.ticketId)) return { status: "existing_thread" };
-  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt);
+  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt, input.ownerTransitionKey);
   if (!authority) return { status: "unavailable" };
   const read = await readThreadlessTicket(input.ticketId, env);
   if (read.status !== "ready" && read.status !== "human_wait") return { status: read.status };
@@ -135,10 +137,11 @@ export async function handBackOwnerHandoverTicket(input: Input, reason: string):
   const env = process.env;
   if (!savV2NewThreadEnabled(env)) return { status: "off" };
   if (!inputSchema.safeParse(input).success || Date.parse(input.observedAt) > Date.now()) return { status: "invalid" };
+  if (unifiedCaseEntryOn(env) && isAppTicketTransition(input.ownerTransitionKey)) return { status: "off" };
   const db = requireDb();
   if (!await threadlessActionAllowed(env, db)) return { status: "paused" };
   if (!await threadlessSchemaInstalled(db)) return { status: "unavailable" };
-  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt);
+  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt, input.ownerTransitionKey);
   if (!authority) return { status: "unavailable" };
   const read = await readThreadlessTicket(input.ticketId, env, { handback: true });
   if (read.status !== "ready" && read.status !== "human_wait") return { status: read.status };

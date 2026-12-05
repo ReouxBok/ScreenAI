@@ -37,6 +37,7 @@ function bench(options: { text?: string; subject?: string; contacts?: IntakeCont
     message: { id: mid, threadId: "20000000-0000-4000-8000-000000000001", fromEmail: "sender@example.test", toEmails: ["support@example.test"],
       currentText: options.text ?? "Bonjour, la synchronisation de mon agenda échoue avec une erreur 500.", contentComplete: true, direction: "inbound", receivedAt: at, ...(options.unread ? { unreadAttachments: options.unread } : {}) },
     conversation: read(options.conversation ?? []), latestInboundMessageId: mid, now: at, mode: "current", identificationAttemptId: "fixture-attempt",
+    sourceSubject: options.subject ?? "Synchronisation agenda",
     ...(options.continuation ? { identificationContinuation: options.continuation, previousIdentification: { messageId: options.continuation.initialMessageId, address: "sender@example.test", state: "confirmed" as const } } : {}),
   };
   const policy: EnginePolicy = { relationRevision: "synthetic-relation-v1", admittedRelations: [{ typeId: 449, category: "HUBSPOT_DEFINED" }],
@@ -168,13 +169,13 @@ describe("no needless immobilisation", () => {
     const plan = await b.run(d => judgement(d, { requests: [{ id: "r1", kind: "acknowledgement", summary: "Remerciement.", sourceIds: ["current"] }], ticketTitle: undefined }));
     expect(plan.decision.classification).toBe("support");
     expect(disposition(plan).target.operation).toBe("create");
-    expect(plan.newTicket?.title.split(/\s+/).length).toBeLessThanOrEqual(6);
+    expect(plan.newTicket?.title).toBe("Re: Ça ne fonctionne pas");
   });
-  it("an off-format title is replaced by the qualified deterministic title, without another model call", async () => {
+  it("bounds the model title at the last whole word without another model call", async () => {
     const b = bench();
     const plan = await b.run(d => judgement(d, { ticketTitle: "Bonjour, le client nous explique que la synchronisation ne marche plus depuis hier soir" }));
     expect(b.seen).toHaveLength(1);
-    expect(plan.newTicket?.title).toBe("Dysfonctionnement du produit à examiner");
+    expect(plan.newTicket?.title).toBe("Bonjour, le client nous explique que la synchronisation ne marche plus depuis");
     expect(disposition(plan).target.operation).toBe("create");
   });
   it("a malformed answer gets exactly one distinct format repair, then the same plan as a valid answer", async () => {

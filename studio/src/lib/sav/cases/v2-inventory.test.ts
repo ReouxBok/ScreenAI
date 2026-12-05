@@ -8,9 +8,11 @@ import { createSavTestDb } from "../../../../test/sav-db";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DATABASE_ALLOWED"); return state.db; } }));
 import { savCases, savCaseEvents, savCaseCalls, savCaseEffectExecutions, savIntakeEffects, savIntakeEffectJournal, savIntakeExecutionPolicies, savMailboxes, savMessages, savThreads, savSyncState, staffUsers } from "@/db/schema";
+import { readOperationalCases } from "./case-operational-state";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { emptyCaseBody, SAV_CASE_CONTRACT_REVISION } from "./case-types";
 import { markContinuationStop } from "./continuation-stop";
+import { v2DailyReport } from "./v2-daily-report";
 import { listV2Cases, v2InventoryInput } from "./v2-inventory";
 let f: Awaited<ReturnType<typeof createSavTestDb>>, mailboxId: string, policyId: string, sequence = 10000;
 const network = vi.fn(() => { throw Error("NETWORK_FORBIDDEN"); });
@@ -21,7 +23,7 @@ async function fixture(options: { id?: string; phase?: string; owner?: string; r
   const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: randomUUID(), customerEmail: "private@example.invalid" }).returning();
   const [message] = await f.db.insert(savMessages).values({ threadId: thread!.id, mailboxId, gmailMessageId: gmailId, direction: "inbound", fromEmail: "private@example.invalid", toEmails: [], subject: "PRIVATE_SUBJECT", bodyCiphertext: encryptSavPayload({ text: "PRIVATE_BODY" }), receivedAt: options.received ?? at }).returning();
   const [row] = await f.db.insert(savCases).values({ id: options.id, createdAt: options.createdAt, ticketId: String(++sequence), threadIds: [thread!.id], owner: options.owner ?? "agent", phase: options.phase ?? "queued", admissionTarget: "agent", contractRevision: SAV_CASE_CONTRACT_REVISION, payloadCiphertext: encryptSavPayload({ ...emptyCaseBody(), handoff: options.handoff ? { reason: options.handoff } : null }) }).returning();
-  await f.db.insert(savCaseEvents).values({ caseId: row!.id, kind: "inbound_confirmed", direction: "customer_inbound", dedupeKey: `inbound:${gmailId}`, caseVersion: 1, occurredAt: options.received ?? at, payloadCiphertext: encryptSavPayload({ sourceRef: { type: "email", id: gmailId }, detail: null }) });
+  await f.db.insert(savCaseEvents).values({ caseId: row!.id, kind: "inbound_confirmed", direction: "customer_inbound", dedupeKey: `inbound:${gmailId}`, caseVersion: 1, createdAt: options.createdAt, occurredAt: options.received ?? at, payloadCiphertext: encryptSavPayload({ sourceRef: { type: "email", id: gmailId }, detail: null }) });
   return { caseId: row!.id, threadId: thread!.id, messageId: message!.id };
 }
 async function effect(c: Awaited<ReturnType<typeof fixture>>, kind: string, status: string, when: Date | null = null, executionId?: string) {
@@ -83,6 +85,24 @@ it("names an admission handoff by its closed admission reason instead of other_i
     await fixture({ owner: "human", phase: "human_owned", handoff: reason });
     expect((await run()).rows[0]).toMatchObject({ state: "handed_to_team", handoffReason: reason });
   }
+});
+it("shows a handoff only after the stage receipt of the current owner transition", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  try {
+    const c = await fixture({ owner: "human", phase: "handoff_pending", handoff: "decision_refused" });
+    const transition = (version: number) => f.db.insert(savCaseEvents).values({ caseId: c.caseId, kind: "owner_changed",
+      direction: "internal", dedupeKey: `cmd:handoff-${version}`, caseVersion: version, occurredAt: at,
+      payloadCiphertext: encryptSavPayload({ detail: { from: "agent", to: "human" } }) });
+    await transition(2);
+    const executionId = await effect(c, "ticket_stage", "confirmed", at);
+    await f.db.update(savCaseEffectExecutions).set({ replyKey: `case-stage:${c.caseId}:handoff:handoff-v2` }).where(eq(savCaseEffectExecutions.id, executionId));
+    expect((await run()).rows[0]?.operational?.state).toBe("team");
+    await transition(3);
+    const pending = await effect(c, "ticket_stage", "planned");
+    await f.db.update(savCaseEffectExecutions).set({ replyKey: `case-stage:${c.caseId}:handoff:handoff-v3` }).where(eq(savCaseEffectExecutions.id, pending));
+    expect((await run({ state: "processing" })).rows[0]).toMatchObject({ state: "processing", operational: { state: "processing", reason: "handoff_pending" } });
+    expect((await run({ state: "handed_to_team" })).rows).toHaveLength(0);
+  } finally { vi.stubEnv("SAV_V2_UNIFIED_ENTRY", undefined); }
 });
 it("exposes closed fields and sanitized handoff codes without customer content", async () => {
   const c = await fixture({ owner: "human", phase: "human_owned", handoff: "private@example.invalid" }); const page = await run();
@@ -332,4 +352,61 @@ it("projects separate question counts for MCP inventory without leaking their co
   const page = await run();
   expect(page.rows.find(row => row.caseId === c.caseId)?.questions).toEqual({ asked: 3, answered: 1, open: 2 });
   expect(JSON.stringify(page)).not.toContain("PRIVATE_QUESTION");
+});
+
+it("reads two historical pauses and the active deadline without a worker or a wake", async () => {
+  const c = await fixture({ createdAt: at });
+  const history = [[5, "running", "actions_paused"], [10, "actions_paused", "running"],
+    [20, "running", "fully_paused"], [25, "fully_paused", "running"]] as const;
+  try {
+    for (const [minute, previous, next] of history) await f.db.insert(dbSchema.auditLogs).values({
+      action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: "clock@example.invalid",
+      createdAt: new Date(at.getTime() + minute * 60_000), technicalMetadata: { previousLevel: previous, nextLevel: next },
+    });
+    const read = async (ms: number) => (await readOperationalCases(f.db as never, [c.caseId], at.getTime() + ms)).get(c.caseId);
+    expect(await read(70 * 60_000 - 1000)).toMatchObject({ state: "processing", clock: { activeMs: 3_599_000 } });
+    expect(await read(70 * 60_000)).toMatchObject({ state: "failed", reason: "no_progress", clock: { overdue: true } });
+  } finally { await f.db.delete(dbSchema.auditLogs).where(eq(dbSchema.auditLogs.actorEmail, "clock@example.invalid")); }
+});
+
+it("R2 paused overdue handoff without receipt stays outside the team's total", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  await fixture({ owner: "human", phase: "handoff_pending", handoff: "decision_refused", createdAt: at });
+  const pauseAt = new Date(at.getTime() + 65 * 60000);
+  await f.db.insert(savSyncState).values({
+    key: "sav-agent-pause.v1:intake", status: "active", cursor: encryptSavPayload({
+      revision: "sav-agent-pause.v1", agent: "intake", level: "fully_paused", setAt: pauseAt.toISOString(), setBy: "fixture@example.invalid", reason: "fixture pause"
+    })
+  });
+  await f.db.insert(dbSchema.auditLogs).values({
+    action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: "fixture@example.invalid",
+    createdAt: pauseAt, technicalMetadata: { previousLevel: "running", nextLevel: "fully_paused" }
+  });
+  try {
+    const page = await run();
+    expect(page.rows[0]?.operational).toMatchObject({ state: "failed", paused: true, clock: { overdue: true, activeMs: 65 * 60000 } });
+    expect(page.rows[0]?.state).toBe("failed");
+    expect((await run({ state: "handed_to_team" })).rows).toHaveLength(0);
+    expect(await v2DailyReport({ from: at.toISOString(), until: pauseAt.toISOString() })).toMatchObject({ handedToTeam: 0 });
+  } finally { await f.db.delete(dbSchema.auditLogs).where(eq(dbSchema.auditLogs.actorEmail, "fixture@example.invalid")); }
+});
+
+it("R2 an applied investigation decision is progress after two pauses", async () => {
+  const c = await fixture({ createdAt: at });
+  const time = (minute: number) => new Date(at.getTime() + minute * 60000);
+  const changes = [[5, "running", "actions_paused"], [10, "actions_paused", "running"], [20, "running", "fully_paused"], [25, "fully_paused", "running"]] as const;
+  const actor = "clock-progress@example.invalid";
+  try {
+    for (const [minute, previous, next] of changes) await f.db.insert(dbSchema.auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: actor, createdAt: time(minute), technicalMetadata: { previousLevel: previous, nextLevel: next } });
+    const decision = { validation: { outcome: "accepted", decision: { nextAction: { kind: "answer" } } } };
+    for (const [minute, applied, result] of [[65, true, decision], [66, true, null], [67, true, decision], [68, false, decision]] as const) {
+      await f.db.insert(savCaseEvents).values({
+        caseId: c.caseId, kind: "observation_recorded", direction: "internal",
+        dedupeKey: "observation:" + randomUUID(), caseVersion: minute, occurredAt: time(minute), createdAt: time(minute),
+        payloadCiphertext: encryptSavPayload({ detail: { applied, record: { kind: "sav-case-investigation.v1", inputKey: "in:synthetic", decision: result } } })
+      });
+    }
+    const read = await readOperationalCases(f.db as never, [c.caseId], time(70).getTime());
+    expect(read.get(c.caseId)).toMatchObject({ state: "processing", clock: { activeMs: 5 * 60000, overdue: false } });
+  } finally { await f.db.delete(dbSchema.auditLogs).where(eq(dbSchema.auditLogs.actorEmail, actor)); }
 });

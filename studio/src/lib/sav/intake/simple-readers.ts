@@ -8,7 +8,6 @@ import { intakeRegistrationDiscardable, savIntakeDeclaredAccount } from "./regis
 import { emptyIntakeOutputNormalization } from "./output-normalization";
 import { savGeminiWireBody } from "../gemini-transport";
 import type { SavGeminiMetadata } from "../gemini-response";
-import { savTicketTitle, validSavTicketTitle } from "../ticket-title";
 import { intakeSchemaIssues } from "./schema-diagnostics";
 import { SAV_INTAKE_SIMPLE_REVISION } from "./simple-revision";
 import { simpleWireContract, simpleWireReferences, simpleWireValidationError } from "./simple-wire";
@@ -98,7 +97,7 @@ function outputSchema(message: IntakeMessage, conversation: readonly IntakeMessa
     nature: z.enum(["request", "newsletter", "information", "indeterminate"]),
     requests: z.array(z.object({ id: z.string().regex(/^[a-z0-9-]{1,40}$/), kind: z.enum(kinds), summary: z.string().trim().min(1).max(300), sourceIds }).strict()).max(15),
     registration: z.object({ address: z.email(), quote: z.string().trim().min(1).max(500) }).strict().optional(),
-    ticketTitle: z.string().trim().min(1).max(120).optional(),
+    ticketTitle: z.string().trim().optional(),
     ticketDescription: z.string().trim().min(1).max(4000).optional(),
     identity: z.object({ kind: z.enum(["unique", "equivalent", "unknown"]), contactIds: z.array(ids([...new Set([...context.contacts.map(c => c.id), ...context.tickets.flatMap(t => t.ticket.contactIds)])])).max(10),
       why: z.string().trim().min(1).max(500) }).strict(),
@@ -130,7 +129,7 @@ const INSTRUCTION = [
   "kinds: support (product/technical/account), finance (billing, invoice, payment, refund), cancellation, partnership, commercial, investor, other, acknowledgement (thanks/ok with nothing to do), unknown.",
   "Nature, relationship and follow-up are separate. commercial is only a new pre-sale inquiry (demo, quote, purchase or compatibility before use) with no existing exchange. Price, option, upgrade, API or capability words do not make a lead: a question by an existing customer about their offer, an option, its price or API access, a reply to our support, or a reply to an offer or call a team member already sent, continues that exchange: label its usage, access or capability part support, keep a price question as its own request, and use unknown when unsure; never commercial to fill a gap. Never invent a capability, endpoint or price.",
   "registration: only when the CURRENT message explicitly states that the address is the email of the sender's own Limova account (registration or login), e.g. 'mon compte Limova est <address>'; quote must be copied verbatim from the current message and contain that address. An address to connect, synchronize, share or forward (Outlook, Gmail, calendar, mailbox), a colleague's or third party's, or a negated or quoted one is never a registration, even if it is the only address. Asking how to connect a mailbox to find invoices is support, not finance.",
-  "ticketTitle: French, 4 to 6 words, factual, no greeting, no 'Re:'. The server builds the description from all request summaries; do not repeat a description.",
+  "ticketTitle: French, factual, at most 80 characters, no greeting, no 'Re:'. The server builds the description from all request summaries; do not repeat a description.",
   "identity: which supplied contact is the sender (unique), several contacts that are truly the same person/account (equivalent), or unknown. Use aliases, linked contacts and tickets naming the contact.",
   "tickets: return exactly one verdict for EVERY supplied ticket. same = this ticket covers the same problem as ALL current requests; different = another problem; unclear = you cannot tell. Give one short factual sentence for why, with only unique relevant sourceIds. A shared name, generic topic or keyword is not enough for same.",
   "missing: anything indispensable you could not read (an image the customer points to, an incomplete history, an ambiguous contact); keep unknowns explicit.",
@@ -261,15 +260,12 @@ export function createSavIntakeSimpleReaders(options: {
     const subject = (options.provenance?.get(message.id)?.subject ?? "").replace(/^(?:\s*(?:re|tr|fw|fwd)\s*:\s*)+/iu, "").trim();
     if ((SUPPORT_ONLY.test(subject) || SUPPORT_ONLY.test(message.currentText.trim().split("\n")[0] ?? "")) && !requests.some(r => ["support", "finance", "cancellation"].includes(r.kind)))
       requests = [...requests.filter(r => r.kind !== "other" && r.kind !== "acknowledgement"), { id: "written-support", kind: "support", currentMessageId: message.id }];
-    const actionable = requests.filter(r => r.kind !== "acknowledgement");
-    const title = validSavTicketTitle(output.ticketTitle) ? output.ticketTitle
-      : savTicketTitle({ requests: actionable.map(r => ({ id: r.id, nature: r.kind === "cancellation" ? "cancellation" : r.kind === "finance" ? "financial_operation" : "technical" })),
-        primaryRequestId: actionable[0]?.id, ticketTitle: output.ticketTitle, language: "fr" } as never);
-    const description = output.ticketDescription ?? output.requests.map(r => r.summary).join("\n");
+    const title = output.ticketTitle ?? "";
+    const description = output.ticketDescription ?? (output.requests.map(r => r.summary).join("\n") || message.currentText);
     return messageAnalysisSchema.parse({ messageId: message.id, nature: output.nature, requests,
       ...(output.routing ? { routing: output.routing } : {}),
       ...(output.registration ? { registration: { address: output.registration.address, sourceMessageId: message.id, quote: output.registration.quote } } : {}),
-      ...(requests.length && description.trim() ? { ticketSummary: { title, description: description.trim().slice(0, 100_000), requestIds: requests.map(r => r.id) } } : {}),
+      ...((title || requests.length) && description.trim() ? { ticketSummary: { title, description: description.trim().slice(0, 100_000), requestIds: requests.map(r => r.id) } } : {}),
       ...(output.unreadAttachmentRequirements ? { unreadAttachmentRequirements: output.unreadAttachmentRequirements.map(r => ({ sourceId: r.sourceId, role: r.role,
         ...(r.textQuote && savEvidenceContains(message.currentText, r.textQuote) ? { textQuote: r.textQuote } : {}) })) } : {}),
       ...(options.attachments ? { attachmentObservations: (observations ?? []).filter(o => options.attachments!.prepared.selected.some(s => s.observation.sourceId === o.sourceId)), ...(output.imageRequirements ? { imageRequirements: output.imageRequirements.map(r => ({ sourceId: r.sourceId,

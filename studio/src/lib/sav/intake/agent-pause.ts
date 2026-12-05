@@ -19,6 +19,8 @@ export const SAV_AGENT_PAUSE_CODES = {
 } as const;
 /** Codes that stop an analysis: the attempt they interrupt is given back, never burned. */
 export const SAV_AGENT_ANALYSIS_PAUSE_CODES: ReadonlySet<string> = new Set([SAV_AGENT_PAUSE_CODES.fully_paused, SAV_AGENT_PAUSE_CODES.invalid]);
+/** Every change of an agent pause leaves one audit row (`agent-pause-admin.ts`): the pause history read by SAV-190 r6 (`owner-handover-active-time.ts`). */
+export const SAV_AGENT_PAUSE_AUDIT = { action: "sav_agent_pause_set", entityType: "sav_agent_pause" } as const;
 export const savAgentPauseKey = (agent: SavAgentKey) => `${SAV_AGENT_PAUSE_REVISION}:${agent}`;
 export const savAgentPauseSchema = z.object({
   revision: z.literal(SAV_AGENT_PAUSE_REVISION), agent: z.enum(SAV_AGENT_KEYS), level: z.enum(SAV_AGENT_PAUSE_LEVELS),
@@ -38,6 +40,17 @@ export async function readSavAgentPause(db: Reader, agent: SavAgentKey = "intake
     if (setting.agent !== agent) throw Error("SAV_AGENT_PAUSE_KEY_MISMATCH");
     return { level: setting.level, setting, invalid: false };
   } catch { return { level: "fully_paused", setting: null, invalid: true }; }
+}
+/** SAV-211 D: when the last pause of the agent began and when it was lifted (null while it lasts). A separate row, written
+ * only by the pause administration: the pause row itself keeps its strict schema, so an older binary still reads it. */
+export const savAgentPauseWindowKey = (agent: SavAgentKey) => `sav-agent-pause-window.v1:${agent}`;
+export const savAgentPauseWindowSchema = z.object({ startedAt: z.iso.datetime(), resumedAt: z.iso.datetime().nullable() }).strict();
+export type SavAgentPauseWindow = z.infer<typeof savAgentPauseWindowSchema>;
+/** Unreadable or absent: no window. It only widens an ordering, so failing open to "no window" is the safe side. */
+export async function readSavAgentPauseWindow(db: Reader, agent: SavAgentKey = "intake"): Promise<SavAgentPauseWindow | null> {
+  const [row] = await db.select({ cursor: savSyncState.cursor }).from(savSyncState).where(eq(savSyncState.key, savAgentPauseWindowKey(agent)));
+  if (!row?.cursor) return null;
+  try { return savAgentPauseWindowSchema.parse(decryptSavPayload(row.cursor)); } catch { return null; }
 }
 export function savAgentPauseCode(state: SavAgentPauseState): string | null {
   return state.invalid ? SAV_AGENT_PAUSE_CODES.invalid : state.level === "running" ? null : SAV_AGENT_PAUSE_CODES[state.level];

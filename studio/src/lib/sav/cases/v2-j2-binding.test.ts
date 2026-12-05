@@ -50,13 +50,17 @@ describe("J2 immediate send (11/11): the reminder this tick queued leaves at onc
   it("names the execution it CREATED (never one already queued) to the caller",async()=>{
     const proposal={purpose:"reminder",triggerEventId:`timer:${timer.id}`,caseId:timer.caseId,caseVersion:10};
     const queued:string[]=[];
-    rows([{id:"validation-1",caseVersion:10,proposalCiphertext:proposal}]);
+    rows([{id:"validation-1",caseVersion:10,proposalCiphertext:proposal}], []);
     store.enqueue.mockResolvedValueOnce({ok:true,created:true,executionId:"exec-new"});
     expect(await enqueueApprovedJ2(timer,10,{id:"p",hash:"h"},{} as never,id=>queued.push(id))).toBe("queued");
-    rows([{id:"validation-1",caseVersion:10,proposalCiphertext:proposal}]);
+    rows([{id:"validation-1",caseVersion:10,proposalCiphertext:proposal}], []);
     store.enqueue.mockResolvedValueOnce({ok:true,created:false,executionId:"exec-new"});
     expect(await enqueueApprovedJ2(timer,10,{id:"p",hash:"h"},{} as never,id=>queued.push(id))).toBe("already_queued");
     expect(queued).toEqual(["exec-new"]);
+    rows([{id:"validation-1",caseVersion:10,proposalCiphertext:proposal}], [{id:timer.caseId}]);
+    store.enqueue.mockClear();
+    expect(await enqueueApprovedJ2(timer,10,{id:"p",hash:"h"},{} as never,id=>queued.push(id))).toBe("before_recovery_cutoff");
+    expect(store.enqueue).not.toHaveBeenCalled();
   });
   it("sends each queued reminder with the worker's deadline while a full send fits; short of budget it sends nothing and they stay queued",async()=>{
     const sendNow=vi.fn(async()=>({skipped:"effects_off"}));

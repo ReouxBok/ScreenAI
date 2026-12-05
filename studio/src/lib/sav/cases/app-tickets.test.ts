@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { eq, like } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSavTestDb } from "../../../../test/sav-db";
-import { savSyncState } from "@/db/schema";
+import { auditLogs, savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { APP_TICKET_DEFAULT_SUBJECT, appTicketCategoryGated, appTicketReplySubject, savAppTicketsMode, savAppTicketsSourceTypes } from "./app-tickets-config";
 import {
@@ -133,7 +133,9 @@ describe("off", () => {
 });
 
 describe("shadow", () => {
-  it("records what it would do and changes nothing: no owner change, no entry, no hand-back", async () => {
+  it.each(["shadow", "live"])("unified entry observes tickets in %s mode without assignment or first mail", async mode => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+    vi.stubEnv("SAV_APP_TICKETS_MODE", mode);
     const take = ticket(), bill = ticket({ categories: billing }), cancel = ticket({ categories: `${technical};${cancellation}` });
     const mail = ticket({ hasEmail: true }), v1 = ticket({ sourceType: "EMAIL" }), unknownSource = ticket({ sourceType: "CHAT", categories: other });
     const crm = hubspot([take, bill, cancel, mail, v1, unknownSource]);
@@ -163,6 +165,20 @@ describe("shadow", () => {
 
 describe("live", () => {
   beforeEach(() => { vi.stubEnv("SAV_APP_TICKETS_MODE", "live"); });
+
+  it("December recovery never assigns an older app ticket, including on a second pass", async () => {
+    const cutoff = Date.parse("2026-12-04T07:19:17.968Z");
+    const [pause] = await database.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+      actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date(cutoff) }).returning();
+    try {
+      const old = ticket({ categories: technical, createdAt: cutoff - 1 });
+      const crm = hubspot([old]);
+      for (let pass = 0; pass < 2; pass++) await reconcileSavAppTickets({ ...crm.deps, now: () => new Date(cutoff + 60_000) });
+      expect(crm.assign).not.toHaveBeenCalled();
+      expect(crm.enter).not.toHaveBeenCalled();
+      expect(await row("live", old.id)).toMatchObject({ status: "before_recovery_cutoff", lastError: "mis de côté : avant la pause" });
+    } finally { await database.db.delete(auditLogs).where(eq(auditLogs.id, pause.id)); }
+  });
 
   it("does nothing, not even a search, without the app's source types", async () => {
     vi.stubEnv("SAV_APP_TICKETS_SOURCE_TYPES", "");

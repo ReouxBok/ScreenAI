@@ -3,15 +3,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { eq } from "drizzle-orm";
 import { createSavTestDb } from "../../../../test/sav-db";
 import { executionProvider } from "../../../../test/sav-intake-execution-provider";
-import { savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
+import { savCaseEvents, savCases, savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 // The real executor must never be loaded here: every test injects its progress reader.
 vi.mock("../intake/executor", () => ({ readIntakeExecutionProgress: () => { throw Error("EXECUTOR_NOT_ALLOWED"); } }));
 import { encryptSavPayload } from "../crypto";
-import { claimCaseForDecision, listCaseEvents, listCaseTimers, openCaseEvent, readCase, readCaseByTicket, updateCaseRecord } from "./case-store";
+import { claimCaseForDecision, listCaseEvents, listCaseTimers, openCaseEvent, readCase, readCaseByTicket, updateCaseRecord, type CaseTx } from "./case-store";
 import { caseAdmissionStatus } from "./admission-policy";
-import { caseDedupeKey, caseRequestSearchText, caseRequestSubject, emptyCaseBody, type CaseAdmissionQualification } from "./case-types";
+import { SAV_CASE_CONTRACT_REVISION, caseDedupeKey, caseRequestSearchText, caseRequestSubject, emptyCaseBody, type CaseAdmissionQualification } from "./case-types";
 import { intakeSemanticInputHash, SAV_INTAKE_SEMANTIC_RECORD_REVISION } from "../intake/semantic-records";
 import { planSavIntake, savIntakeEvidenceContentHash } from "../intake/engine";
 import { intakeThreadV2CaseFact, verifyIntakeAcknowledgementCase } from "../intake/ack-ticket-store";
@@ -28,14 +28,14 @@ let f: Awaited<ReturnType<typeof createSavTestDb>>, mailboxId: string, policyId:
 type Kind = "support" | "finance" | "cancellation" | "commercial" | "unknown";
 const RECEIVED = "2026-10-27T07:30:00.000Z";
 
-async function intake(options: { state?: string; ticketId?: string | null; classification?: Kind; requests?: Kind[]; direction?: "inbound" | "outbound"; gmail?: string | null; threadId?: string; subject?: string; text?: string } = {}) {
+async function intake(options: { state?: string; ticketId?: string | null; classification?: Kind; requests?: Kind[]; direction?: "inbound" | "outbound"; gmail?: string | null; threadId?: string; subject?: string; text?: string } = {}, db: Pick<CaseTx, "insert"> = f.db) {
   const threadId = options.threadId ?? randomUUID(), messageId = randomUUID(), ticketId = options.ticketId === undefined ? String(++seq) : options.ticketId;
-  if (!options.threadId) await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `thread-${threadId}`, subject: "Synthétique", customerEmail: "client@example.invalid" });
-  await f.db.insert(savMessages).values({ id: messageId, threadId, mailboxId, direction: options.direction ?? "inbound", fromEmail: "client@example.invalid", toEmails: ["support@example.invalid"], subject: options.subject ?? "Synthétique",
+  if (!options.threadId) await db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `thread-${threadId}`, subject: "Synthétique", customerEmail: "client@example.invalid" });
+  await db.insert(savMessages).values({ id: messageId, threadId, mailboxId, direction: options.direction ?? "inbound", fromEmail: "client@example.invalid", toEmails: ["support@example.invalid"], subject: options.subject ?? "Synthétique",
     bodyCiphertext: encryptSavPayload({ text: options.text ?? "Corps synthétique" }), receivedAt: new Date(RECEIVED), gmailMessageId: options.gmail === undefined ? `gm-${messageId}` : options.gmail });
   const classification = options.classification ?? "support";
   const payload = { plan: { decision: { classification, requests: (options.requests ?? [classification]).map((kind, i) => ({ id: `r${i}`, kind })) } } };
-  await f.db.insert(savIntakeExecutions).values({ messageId, threadId, runVersion: 1, policyId, policyHash: "fixture", state: options.state ?? "confirmed", ticketId, payloadCiphertext: encryptSavPayload(payload) });
+  await db.insert(savIntakeExecutions).values({ messageId, threadId, runVersion: 1, policyId, policyHash: "fixture", state: options.state ?? "confirmed", ticketId, payloadCiphertext: encryptSavPayload(payload) });
   return { messageId, threadId, ticketId: ticketId ?? "" };
 }
 const confirmed = (ticketId: string | null, isConfirmed = true, state = "confirmed") => ({ readProgress: vi.fn(async () => ({ state, ticketId, confirmed: isConfirmed })) });
@@ -53,6 +53,38 @@ beforeAll(async () => {
 afterAll(async () => { state.db = null; await f.client.close(); vi.unstubAllEnvs(); });
 beforeEach(() => { vi.stubEnv("SAV_ENCRYPTION_KEY_V1", "intake-boundary-fixture-key-32-characters"); vi.stubEnv("SAV_CASE_RECORDING", "on"); });
 afterEach(() => { vi.unstubAllEnvs(); });
+
+it("R3 first production sweep relays a fresh confirmation ahead of 50 stale refusals", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  for (let index = 0; index < 50; index++) {
+    const first = await intake(), second = await intake({ threadId: first.threadId, ticketId: first.ticketId });
+    for (const mail of [first, second]) {
+      await recordCaseAfterConfirmedIntake(mail.messageId, confirmed(first.ticketId));
+    }
+  }
+  const fresh = await intake();
+  const deps = confirmed(fresh.ticketId);
+  vi.stubEnv("SAV_V2_ENTRY_SMART", "on");
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  const pass = await sweepCaseRelays({ deps });
+  expect(pass).toMatchObject({ relayed: 1, unchanged: 0, failed: {} });
+  expect(await readCaseByTicket(fresh.ticketId)).not.toBeNull();
+  expect(deps.readProgress.mock.calls).toEqual([[fresh.messageId]]);
+  expect(await sweepCaseRelays({ deps })).toMatchObject({ relayed: 0, unchanged: 0, failed: {} });
+
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  const recoverable = await intake();
+  await recordCaseAfterConfirmedIntake(recoverable.messageId, confirmed(recoverable.ticketId));
+  const next = await intake();
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  const tickets = new Map<string, string>([recoverable, next].map(mail => [mail.messageId, mail.ticketId]));
+  const readProgress = async (id: string) => ({ confirmed: true, state: "confirmed", ticketId: tickets.get(id) ?? null });
+  const one = () => sweepCaseRelays({ limit: 1, deps: { readProgress } });
+  expect(await one()).toMatchObject({ relayed: 1, failed: {} });
+  expect((await readCaseByTicket(recoverable.ticketId))?.admission?.reasons[0]).toBe("policy_missing");
+  await one();
+  expect((await readCaseByTicket(recoverable.ticketId))?.admission?.reasons).toContain("qualification_unproven");
+}, 60_000);
 
 describe("recordCaseAfterConfirmedIntake", () => {
   it("does nothing, not even a progress read, while the switch is off", async () => {
@@ -208,7 +240,8 @@ describe("relay without a new CRM effect (SAV-11, contract v4)", () => {
 });
 
 describe("durable catch-up after a crash between V1 confirmation and the wake", () => {
-  it("relays confirmed intakes and acknowledgements found in V1 records once, with no network call", async () => {
+  it.each(["off", "on"])("catches up confirmed intakes and acknowledgements once with no network (unified entry %s)", async mode => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", mode);
     const fetchSpy = vi.fn(() => { throw Error("NETWORK_NOT_ALLOWED"); });
     vi.stubGlobal("fetch", fetchSpy);
     try {
@@ -363,6 +396,68 @@ describe("relay feeds the case memory B reads (contract v8, integration findings
       intentHash: intakeRuntimeHash(options.tamper ? { ...intent, ticketId: "1" } : intent), intentCiphertext: encryptSavPayload(intent), ...(options.state ?? "confirmed") === "confirmed" ? { confirmedAt: new Date(), dispatchedAt: new Date() } : {} });
   }
 
+  it.each(["earlier", "tied"])("R3 investigation and Setup take the recent mail across two threads (%s reception)", async reception => {
+    vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+    const env = { ...V2_ENV, SAV_V2_UNIFIED_ENTRY: "on", SAV_V2_ENTRY: "on" };
+    const recent = await intake({ text: "Message récent" }), late = await intake({ ticketId: recent.ticketId, requests: ["support", "support"] });
+    await f.db.update(savMessages).set({ receivedAt: new Date(reception === "tied" ? RECEIVED : "2020-01-01"),
+      createdAt: new Date("2020-01-01") }).where(eq(savMessages.id, late.messageId));
+    const deps = { ...qualifiedDeps(recent.ticketId), env, routeReturn: v2EntryRelayDeps(env).routeReturn };
+    for (const mail of [recent, late]) await recordCaseAfterConfirmedIntake(mail.messageId, deps);
+    const waiting = (await readCaseByTicket(recent.ticketId))!;
+    const events = await listCaseEvents(waiting.caseId);
+    const { caseLatestCustomerMail, caseAdmissionNamesLatestInput } = await import("./investigation-runner");
+    expect(caseLatestCustomerMail(events)?.gmail).toBe(`gm-${recent.messageId}`);
+    expect(caseAdmissionNamesLatestInput(waiting, events)).toBe(true);
+    const oldInput = events.find(event => event.dedupeKey === caseDedupeKey.inbound(`gm-${late.messageId}`))!;
+    expect(caseAdmissionNamesLatestInput({ admission: { ...waiting.admission!, inputVersion: oldInput.caseVersion } }, events)).toBe(false);
+    const { caseCustomerContextReader } = await import("./investigation-customer-context-reader");
+    const { smartSupportProvenance } = await import("./case-types");
+    const admission = waiting.admission!;
+    const smart = { ...admission, qualification: { ...admission.qualification,
+      requests: admission.qualification.requests.map(request => ({ ...request, provenance: smartSupportProvenance(RECEIVED) })) } };
+    const readContext = caseCustomerContextReader({ env: () => ({ ...env, SAV_V2_SMART_CLOSE: "on" }) });
+    expect((await readContext({ ...waiting, admission: smart }, events)).latestMessage?.text).toBe("Message récent");
+    expect(waiting.owner).toBe("human");
+    await sweepCaseRelays({ deps: { ...deps, readCreatedTicketOwner: async () => V2_OWNER } });
+    const assigned = (await readCaseByTicket(recent.ticketId))!;
+    expect(assigned.owner).toBe("agent");
+    expect(assigned.admission?.qualification.requests).toEqual(waiting.admission?.qualification.requests);
+  });
+  it("R3 recovery skips unreadable cases and continues to attribute a healthy one", async () => {
+    const rollback = new Error("rollback isolated relay fixtures");
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(f.db.transaction(async tx => {
+        state.db = tx;
+        const healthy = await intake({}, tx);
+        const deps = { ...qualifiedDeps(healthy.ticketId), env: V2_ENV };
+        expect(await recordCaseAfterConfirmedIntake(healthy.messageId, deps)).toMatchObject({ owner: "human" });
+
+        const waiting = { owner: "human", phase: "handoff_pending", admissionTarget: "agent", contractRevision: SAV_CASE_CONTRACT_REVISION };
+        const corruptPayload = "unreadable-fixture";
+        const [badBody, badJournal] = await tx.insert(savCases).values([
+          { ...waiting, ticketId: String(++seq), payloadCiphertext: corruptPayload },
+          { ...waiting, ticketId: String(++seq), payloadCiphertext: encryptSavPayload({ ...emptyCaseBody(), handoff: { reason: "awaiting_v2_attribution" } }) },
+        ]).returning({ id: savCases.id });
+        await tx.insert(savCaseEvents).values({ caseId: badJournal!.id, kind: "observation_recorded", dedupeKey: "fixture:unreadable-journal",
+          caseVersion: 1, direction: "internal", occurredAt: new Date(RECEIVED), payloadCiphertext: corruptPayload });
+
+        const readCreatedTicketOwner = vi.fn(async () => V2_OWNER);
+        const pass = await sweepCaseRelays({ deps: { ...deps, readCreatedTicketOwner } });
+        expect(pass).toMatchObject({ recovered: 1, failed: { SAV_CIPHERTEXT_INVALID: 2 } });
+        expect(await readCaseByTicket(healthy.ticketId)).toMatchObject({ owner: "agent" });
+        expect(readCreatedTicketOwner).toHaveBeenCalledWith(healthy.ticketId);
+        for (const { id } of [badBody!, badJournal!]) {
+          expect(warning).toHaveBeenCalledWith("sav_case_relay_recovery_failed", { caseId: id, errorCode: "SAV_CIPHERTEXT_INVALID" });
+        }
+        throw rollback;
+      })).rejects.toBe(rollback);
+    } finally {
+      state.db = f.db;
+      warning.mockRestore();
+    }
+  });
   it("opens each V1 request in the case, one id per mail, without copying customer text", async () => {
     const source = await intake({ requests: ["support"] });
     const relayed = await recordCaseAfterConfirmedIntake(source.messageId, confirmed(source.ticketId)) as { caseId: string };
@@ -569,4 +664,37 @@ describe("v10: a searchable subject per relayed request, from V1's accepted anal
     for (const preFix of ["sav-intake-semantic-2026-10-29.v10", "sav-intake-simple-2026-10-30.v4"])
       expect(await subject(preFix)).toEqual({ status: "absent", reason: "source_invalid" });
   });
+});
+
+it("R2 legacy refusal resumes through the ordinary catch-up without new mail", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  const source = await intake();
+  const deps = confirmed(source.ticketId);
+  await recordCaseAfterConfirmedIntake(source.messageId, deps);
+  const old = await readCaseByTicket(source.ticketId);
+  expect(old?.body.handoff?.reason).toBe("policy_missing");
+  vi.stubEnv("SAV_V2_ENTRY_SMART", "on");
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  await sweepCaseRelays({ limit: 200, deps });
+  const resumed = await readCaseByTicket(source.ticketId);
+  expect(resumed).toMatchObject({ owner: "human", admission: { target: "qualification" } });
+  expect(resumed?.body.handoff?.reason).toBe(resumed?.admission?.reasons[0]);
+  expect(resumed?.body.handoff?.reason).not.toBe("policy_missing");
+  await sweepCaseRelays({ limit: 200, deps });
+  expect(await readCaseByTicket(source.ticketId)).toEqual(resumed);
+});
+
+it("R2 legacy admission keeps the newest request when an older confirmed mail is first relayed late", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+  const source = await intake();
+  await recordCaseAfterConfirmedIntake(source.messageId, confirmed(source.ticketId));
+  const before = await readCaseByTicket(source.ticketId);
+  expect(before?.body.handoff?.reason).toBe("policy_missing");
+  const older = await intake({ threadId: source.threadId, ticketId: source.ticketId, classification: "support", requests: ["support", "support"] });
+  await f.db.update(savMessages).set({ receivedAt: new Date("2020-01-01T10:00:00Z") }).where(eq(savMessages.id, older.messageId));
+  vi.stubEnv("SAV_V2_ENTRY_SMART", "on"); vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "on");
+  await recordCaseAfterConfirmedIntake(older.messageId, confirmed(older.ticketId));
+  const after = await readCaseByTicket(source.ticketId);
+  expect(after?.admissionInputVersion).toBe(before?.admissionInputVersion);
+  expect(after?.admission?.qualification.requests).toEqual(before?.admission?.qualification.requests);
 });

@@ -61,7 +61,7 @@ describe("contrat v4 : ce qui doit rester refusé reste refusé (sécurité inch
     expect(parseSmartOutput(smartVerdictSchema, { verdict: "non_conforme", problems: [{ code: "tone", sentence: "x" }] }))
       .toMatchObject({ ok: true, value: { verdict: "non_conforme", problems: [{ code: "unlisted_claim" }] } });
     expect(parseSmartOutput(smartVerdictSchema, { verdict: "non_conforme", problems: null }).ok).toBe(false);
-    expect(parseSmartOutput(smartVerdictSchema, { verdict: "Conforme", problems: null })).toEqual({ ok: true, value: { verdict: "conforme", problems: [] } });
+    expect(parseSmartOutput(smartVerdictSchema, { verdict: "Conforme", problems: null }).ok).toBe(false);
   });
   it("une chaîne qui n'est pas du JSON reste invalide ; un tableau de deux objets aussi", () => {
     expect(parseSmartOutput(smartStepSchema, "Voici ma réponse : bonjour").ok).toBe(false);

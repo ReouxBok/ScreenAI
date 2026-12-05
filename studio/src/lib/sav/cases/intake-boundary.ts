@@ -1,7 +1,10 @@
+import { beforeSavRecoveryCutoff, caseBeforeRecovery } from "../recovery-cutoff";
+import { currentCaseMail } from "./current-case-mail";
+import { enterCase, type IntakeProgress } from "./case-entry";
 import { smartAutonomyEnabled, smartQualifiedSensitivePart } from "./smart/smart-autonomy";
 import "server-only";
 import { savV2QualificationMessageAllowed } from "./qualification-scope";
-import { and, asc, desc, eq, isNotNull, min, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, min, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEvents, savCases, savIntakeEffects, savIntakeExecutions, savIntakeRuns, savMessages } from "@/db/schema";
 import { decryptSavPayload } from "../crypto";
@@ -17,19 +20,16 @@ import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from
 import { decideCaseAdmission } from "./admission-policy";
 import { customerMailOrder } from "./customer-return";
 import { savV2OwnerHandoverEnabled } from "./owner-handover-config";
-import { isSmartSupportProvenance, savV2EntrySmartOn } from "./smart-entry-switch";
+import { isSmartSupportProvenance, savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
 import { savV2SmartRequalifyOn, smartRequalifyHints } from "./smart-requalify";
 import { rememberSmartRefusal, smartRefusalRemembered } from "./smart-refusal-memo";
-import { listCaseEvents, openCaseEvent, readCaseByTicket, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
+import { currentLegacyRefusal, listCaseEvents, caseMailPosition, openCaseEvent, readCaseByTicket, savCaseRecordingEnabled, transitionCaseOwner, v1IntentHash, type CaseTx } from "./case-store";
 import {
   SAV_CASE_SENSITIVE_FAMILIES, SAV_CASE_SUBJECT_LENGTH, caseDedupeKey, caseRequestId, caseRequestSubjectSchema,
   SAV_CASE_ACCESS_BLOCK_ID, type CaseAdmissionQualification, type CaseAttributionProof, type CaseOwnerAtCreationProof, type CaseRelayProof, caseAwaitsV2Attribution, type CaseRequestSubject, type CaseSensitivity, type CaseSnapshot,
   type CaseSubjectAbsence,
 } from "./case-types";
 
-/** Subset of readIntakeExecutionProgress: `confirmed` already requires every required
- * intake effect to be confirmed, not merely a plan or a succeeded run. */
-type IntakeProgress = { state: string; ticketId: string | null; confirmed: boolean; effects?: unknown[] } | null;
 /** A current V1 analysis that classified the message as an acknowledgement needing no CRM effect. */
 export type IntakeAcknowledgement = { runId: string; runVersion: number; sourceHash: string; decision: Pick<SavIntakeDecision, "classification" | "requests">; acknowledgementV2?: IntakeAcknowledgementCase };
 export type CaseBoundaryDeps = {
@@ -52,6 +52,8 @@ export type CaseBoundaryDeps = {
    * after the fresh reading of the V2 owner. False refuses: the mail is recorded, never attributed. Not injected: no other way to bind than at creation. */
   bindQualificationThread?: (input: { messageId: string; ticketId: string; executionId: string; runId: string | null; runVersion: number; write: boolean }) => Promise<boolean>;
   ownerHandover?: { ticketId: string; awaitCustomer: boolean; assertFresh: (tx: CaseTx) => Promise<void> };
+  /** SAV-190 (`unowned-ticket-claim.ts`): an admitted case whose ticket reads with NO owner; given the reader, returns the owner as it reads after the claim. */
+  claimUnownedTicket?: (ticketId: string, readOwner: (ticketId: string) => Promise<string | null | undefined>) => Promise<string | null | undefined>;
 };
 export type CaseRelayRequest = { requestId: string; kind: string };
 /** What the relay is about to record, from its own V1 proof: a qualification port compares its
@@ -118,6 +120,10 @@ async function ownerReadProof(input: { ticketId: string; messageId: string; admi
   let reading: string | null | undefined;
   try { reading = await deps.readCreatedTicketOwner(ticketId); }
   catch (error) { if (deps.ownerHandover) throw error; return "pending"; }
+  // SAV-190: admitted (decided just above), no owner at all: Setup takes it with its right. A failure leaves the case waiting, as before.
+  // Never on a person's assignment (`deps.ownerHandover`): there the reader turns « owner changed » (a person, maybe) into null, never an empty ticket.
+  if (reading === null && !input.manual && !deps.ownerHandover && deps.claimUnownedTicket
+    && !(current && await caseBeforeRecovery(requireDb(), current.caseId, { messageId: input.messageId }))) reading = await deps.claimUnownedTicket(ticketId, deps.readCreatedTicketOwner).catch(() => null);
   input.onReading?.(reading);
   return reading === ownerId ? { kind: "hubspot_owner_read", messageId: input.messageId, ticketId, ownerId, ...(input.manual ? { handover: "manual" as const } : {}) } : "pending";
 }
@@ -263,10 +269,10 @@ export async function readRequestSubjects(input: { runId: string | null; runVers
     const key = caseRequestId(input.gmailMessageId, id), absent = (reason: CaseSubjectAbsence) => subjects.set(key, { status: "absent", reason });
     const listing = accepted.filter(entry => entry.analysis.requests.some(request => request.id === id));
     if (!listing.length) { absent("source_missing"); continue; }
-    const covering = (entry: typeof listing[number]) => entry.analysis.ticketSummary?.requestIds.includes(id) ? entry.analysis.ticketSummary : null;
+    const covering = (entry: typeof listing[number]) => entry.analysis.ticketSummary?.requestIds?.includes(id) ? entry.analysis.ticketSummary : null;
     if (new Set(listing.map(entry => JSON.stringify(covering(entry)))).size > 1) { absent("source_ambiguous"); continue; }
     const entry = listing.at(-1)!, summary = covering(entry);
-    const shared = summary ? entry.analysis.requests.filter(request => request.kind !== "acknowledgement" && summary.requestIds.includes(request.id)).length > 1 : false;
+    const shared = summary ? entry.analysis.requests.filter(request => request.kind !== "acknowledgement" && summary.requestIds?.includes(request.id)).length > 1 : false;
     if (!summary || shared) {
       const quote = several ? requestQuoteOf(read, id) : null;
       const quoted = quote ? maskSearchText(quote) : "";
@@ -323,7 +329,7 @@ export async function readIntakeAcknowledgement(messageId: string): Promise<Inta
 }
 
 export type CaseRelayResult =
-  | { skipped: "recording_off" | "intake_not_confirmed" | "source_missing" | "no_case_for_thread" | "thread_case_ambiguous" | "before_case" | "customer_return_wait" | "customer_return_not_consumed"
+  | { skipped: "before_recovery_cutoff" | "recording_off" | "intake_not_confirmed" | "source_missing" | "no_case_for_thread" | "thread_case_ambiguous" | "before_case" | "customer_return_wait" | "customer_return_not_consumed"
       | "owner_handover_off" | "owner_handover_out_of_scope" | "owner_handover_not_attributed" | "owner_handover_ticket_mismatch" | "owner_handover_no_v1_execution" }
   | { caseId: string; version: number; created: boolean; appended: boolean; owner: string; relay: CaseRelayProof["kind"] | "v2_customer_return";
       admission: { target: string; reasons: string[] } | null; existingTicket?: SavV2ExistingTicketOwnerRule };
@@ -338,25 +344,15 @@ export type CaseRelayResult =
 export async function recordCaseAfterConfirmedIntake(messageId: string, deps: CaseBoundaryDeps = {}): Promise<CaseRelayResult> {
   if (!savCaseRecordingEnabled(deps.env)) return { skipped: "recording_off" };
   if (deps.ownerHandover && !savV2OwnerHandoverEnabled(deps.env)) return { skipped: "owner_handover_off" };
+  const [message] = await requireDb().select({ receivedAt: savMessages.receivedAt }).from(savMessages).where(eq(savMessages.id, messageId));
+  if (message && await beforeSavRecoveryCutoff(message.receivedAt, requireDb())) return { skipped: "before_recovery_cutoff" };
   const readProgress = deps.readProgress ?? (await import("../intake/executor")).readIntakeExecutionProgress;
   const progress = await readProgress(messageId);
-  if (deps.ownerHandover) {
-    if (progress?.ticketId === deps.ownerHandover.ticketId) return relayConfirmedEffects(messageId, progress, deps);
-    // SAV-99 (Ugo 19/11): V1 put this mail on ANOTHER ticket: two tickets for one thread is the team's to sort out.
-    if (progress?.ticketId) return { skipped: "owner_handover_ticket_mismatch" };
-    // V1 is still on it (an execution without its ticket yet): asked again later.
-    if (progress) return { skipped: "intake_not_confirmed" };
-    // No V1 execution at all (the team made the ticket outside the Studio, V1 never acted): the manual assignment is the proof (`relayOwnerHandoverMail`).
-    return { skipped: "owner_handover_no_v1_execution" };
-  }
-  // An execution with effects is the only proof for this message: confirmed or nothing.
-  const engaged = progress && (progress.ticketId || progress.effects === undefined || progress.effects.length > 0);
-  if (deps.routeReturn && (!engaged || (progress.confirmed && progress.state === "confirmed" && progress.ticketId))) {
-    const routed = await deps.routeReturn(messageId);
-    if (routed) return routed;
-  }
-  if (engaged) return relayConfirmedEffects(messageId, progress, deps);
-  return relayAcknowledgement(messageId, deps);
+  return enterCase({ kind: "relay", messageId, progress, ownerTicket: deps.ownerHandover?.ticketId, ports: {
+    routeReturn: deps.routeReturn,
+    confirmed: receipt => relayConfirmedEffects(messageId, receipt, deps),
+    acknowledge: () => relayAcknowledgement(messageId, deps),
+  } });
 }
 
 async function relayConfirmedEffects(messageId: string, progress: NonNullable<IntakeProgress>, deps: CaseBoundaryDeps): Promise<CaseRelayResult> {
@@ -392,6 +388,7 @@ export async function relayOwnerHandoverMail(messageId: string, qualification: C
   if (!savV2OwnerHandoverEnabled(deps.env)) return { skipped: "owner_handover_off" };
   const [message] = await requireDb().select().from(savMessages).where(eq(savMessages.id, messageId));
   if (!message || message.direction !== "inbound" || !message.gmailMessageId) return { skipped: "source_missing" };
+  if (await beforeSavRecoveryCutoff(message.receivedAt, requireDb())) return { skipped: "before_recovery_cutoff" };
   const request = ownerHandoverMailRequest(message.gmailMessageId);
   if (qualification.requests.some(row => row.requestId !== request.requestId)) throw Error("SAV_CASE_QUALIFICATION_REQUEST_UNKNOWN");
   // SAV-117 review P1B: a smart-entry reading is decided without the historical admission policy, which is not read for it (an unreadable one blocks nothing).
@@ -455,6 +452,12 @@ async function relayAcknowledgement(messageId: string, deps: CaseBoundaryDeps): 
         if (current?.caseId !== target.id || current.ticketId !== target.ticketId) throw Error("SAV_CASE_INTAKE_NOT_CONFIRMED");
         if (proof.via === "ticket") {
           // V2's thread lookup can miss this case. Compare its recorded inbound mails under the ticket lock.
+          if (unifiedCaseEntryOn(deps.env)) {
+            const mail = await caseMailPosition(target.id, { direction: "customer_inbound", sourceRef: { type: "email", id: message.gmailMessageId! },
+              occurredAt: message.receivedAt.toISOString(), detail: { messageId } }, tx);
+            if (!mail.recorded && mail.historical) throw olderThanLatest;
+            return;
+          }
           const recorded = await tx.select({ key: savCaseEvents.dedupeKey, at: savCaseEvents.occurredAt,
             mail: { id: savMessages.id, receivedAt: savMessages.receivedAt, createdAt: savMessages.createdAt } }).from(savCaseEvents)
             .innerJoin(savCases, eq(savCases.id, savCaseEvents.caseId))
@@ -590,11 +593,15 @@ export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoun
   const db = requireDb();
   const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
   const noEvent = (caseId: unknown) => sql`not exists (select 1 from sav.case_events ev where ev.case_id = ${caseId} and ev.dedupe_key = 'inbound:' || ${savMessages.gmailMessageId})`;
+  const env = deps.env ?? process.env;
+  const retryLegacy = unifiedCaseEntryOn(env) && savV2EntrySmartOn(env) && !await relayPaused(db);
+  const unrelayed = sql`${savCaseEvents.id} is null`;
   const confirmed = await db.select({ id: savIntakeExecutions.messageId }).from(savIntakeExecutions)
     .innerJoin(savMessages, eq(savMessages.id, savIntakeExecutions.messageId)).leftJoin(savCases, eq(savCases.ticketId, savIntakeExecutions.ticketId))
+    .leftJoin(savCaseEvents, and(eq(savCaseEvents.caseId, savCases.id), eq(savCaseEvents.dedupeKey, sql`'inbound:' || ${savMessages.gmailMessageId}`)))
     .where(and(eq(savIntakeExecutions.state, "confirmed"), isNotNull(savIntakeExecutions.ticketId), eq(savMessages.direction, "inbound"), isNotNull(savMessages.gmailMessageId),
-      sql`(${savCases.id} is null or ${noEvent(savCases.id)})`))
-    .orderBy(asc(savIntakeExecutions.updatedAt), asc(savIntakeExecutions.id)).limit(limit);
+      retryLegacy ? or(unrelayed, currentLegacyRefusal()) : unrelayed))
+    .orderBy(...(retryLegacy ? [desc(unrelayed)] : []), asc(savIntakeExecutions.updatedAt), asc(savIntakeExecutions.id)).limit(limit);
   const ticketAcknowledgements = savIntakeThreadAlwaysLinkEnabled(deps.env) || savIntakeZeroToValidateEnabled(deps.env);
   const onThread = sql`${savMessages.threadId} = any(${savCases.threadIds})`;
   const acknowledgementTarget = ticketAcknowledgements
@@ -624,28 +631,31 @@ export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoun
   // appends no event and opens no request, the mail is not sent anywhere, and only the V2 owner read now moves the case. Without the reader, nothing is read and nothing moves.
   if (deps.readCreatedTicketOwner && v2HubspotOwnerId(deps.env) && !await relayPaused(db)) {
     // Random: a queue of cases a person holds must not starve the others behind a fixed order.
-    const waiting = await db.select({ ticketId: savCases.ticketId }).from(savCases)
+    const waiting = await db.select({ caseId: savCases.id, ticketId: savCases.ticketId }).from(savCases)
       .where(and(eq(savCases.owner, "human"), eq(savCases.phase, "handoff_pending"), eq(savCases.admissionTarget, "agent"))).orderBy(sql`random()`).limit(limit);
-    for (const { ticketId } of waiting) {
-      const current = await readCaseByTicket(ticketId);
-      if (!current || !caseAwaitsV2Attribution(current)) continue;
-      const messageId = (await listCaseEvents(current.caseId)).flatMap(event => {
-        const relay = event.kind === "inbound_confirmed" ? (event.detail as { relay?: CaseRelayProof } | undefined)?.relay : undefined;
-        return relay?.kind === "intake_effects_confirmed" ? [relay.messageId] : [];
-      }).at(-1);
-      if (!messageId) continue;
-      // SAV-169: the same mail, refused at this very revision, is not read again (no smart entry, no log, no CRM read) until something it depends on changes.
-      const env = deps.env ?? process.env;
-      if (savV2SmartRequalifyOn(env) && await smartRefusalRemembered({ messageId, caseId: current.caseId, caseVersion: current.version }, env)) {
-        outcome.skipped.smart_refusal_remembered = (outcome.skipped.smart_refusal_remembered ?? 0) + 1;
-        continue;
-      }
+    for (const { caseId, ticketId } of waiting) {
       try {
+        const current = await readCaseByTicket(ticketId);
+        if (!current || !caseAwaitsV2Attribution(current)) continue;
+        const events = await listCaseEvents(current.caseId);
+        const confirmedRelay = (event: typeof events[number] | undefined) => {
+          const relay = event?.kind === "inbound_confirmed" ? event.detail?.relay as CaseRelayProof | undefined : undefined;
+          return relay?.kind === "intake_effects_confirmed" ? relay : undefined;
+        };
+        const messageId = unifiedCaseEntryOn(env) ? confirmedRelay(currentCaseMail(events, true))?.messageId
+          : events.map(confirmedRelay).findLast(Boolean)?.messageId;
+        if (!messageId) continue;
+        // SAV-169: the same mail, refused at this very revision, is not read again (no smart entry, no log, no CRM read) until something it depends on changes.
+        if (savV2SmartRequalifyOn(env) && await smartRefusalRemembered({ messageId, caseId: current.caseId, caseVersion: current.version }, env)) {
+          outcome.skipped.smart_refusal_remembered = (outcome.skipped.smart_refusal_remembered ?? 0) + 1;
+          continue;
+        }
         const result = await recordCaseAfterConfirmedIntake(messageId, deps);
         if ("owner" in result && result.owner === "agent") outcome.recovered++;
       } catch (error) {
         const code = error instanceof Error && /^SAV_[A-Z0-9_]{1,80}$/.test(error.message) ? error.message : "unexpected";
         outcome.failed[code] = (outcome.failed[code] ?? 0) + 1;
+        console.warn("sav_case_relay_recovery_failed", { caseId, errorCode: code });
       }
     }
   }

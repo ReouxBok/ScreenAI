@@ -1,3 +1,8 @@
+import { caseBeforeRecovery, SAV_RECOVERY_REASON } from "../recovery-cutoff";
+import { currentCaseMail } from "./current-case-mail";
+import { readOperationalCases, type OperationalCase } from "./case-operational-state";
+import { savV2EntrySmartOn, unifiedCaseEntryOn } from "./smart-entry-switch";
+import { smartReadingForTrigger } from "./smart-no-need";
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import { smartTeamTaskKey, type SmartTeamTask } from "./case-smart-team-tasks";
 import { smartCloseEnabled } from "./case-terminal-reply";
@@ -6,7 +11,7 @@ import { hasMultiQuestionWait } from "./case-question-followup";
 import "server-only";
 import { readContinuationStop } from "./continuation-stop";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gt, gte, like, lte, max, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, like, lte, max, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations, savCaseTimers, savCases, savIntakeEffects, savIntakeExecutions, savMessages, savSyncState, savThreads } from "@/db/schema";
@@ -147,7 +152,7 @@ async function cancelScheduledTimers(tx: CaseTx, caseId: string, reason: CaseTim
 /** Insert first: (caseId, dedupeKey) is unique, so a replay inserts nothing and bumps nothing.
  * Timers the event ends are cancelled in the same transaction, so a due timer and a crossing
  * signal are serialised by the case lock. */
-async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadId?: string, keepTimerId?: string) {
+async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadId?: string, keepTimerId?: string, historicalMail = false) {
   const version = row.version + 1;
   const [inserted] = await tx.insert(savCaseEvents).values({
     caseId: row.id, kind: input.kind, dedupeKey: input.dedupeKey, caseVersion: version, direction: input.direction, occurredAt: new Date(input.occurredAt),
@@ -156,7 +161,7 @@ async function appendLocked(tx: CaseTx, row: CaseRow, input: ValidEvent, threadI
   if (!inserted) return { appended: false, row };
   const threadIds = threadId && !row.threadIds.includes(threadId) ? [...row.threadIds, threadId] : row.threadIds;
   // An input makes the recorded admission stale until it is re-evaluated.
-  const admissionInputVersion = caseEventIsAdmissionInput(input.kind, input.direction, input.crmChange) ? version : row.admissionInputVersion;
+  const admissionInputVersion = !historicalMail && caseEventIsAdmissionInput(input.kind, input.direction, input.crmChange) ? version : row.admissionInputVersion;
   const [next] = await tx.update(savCases).set({ version, threadIds, admissionInputVersion, updatedAt: new Date() })
     .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
   if (!next) throw new CaseVersionStaleError(row.version);
@@ -190,19 +195,33 @@ async function recordAdmission(tx: CaseTx, row: CaseRow, decision: CaseAdmission
   return next;
 }
 
+/** Shared by the sweep and its locked replay. A later admission input invalidates the stored refusal. */
+export function currentLegacyRefusal() {
+  return and(eq(savCases.owner, "human"), eq(savCases.phase, "handoff_pending"), eq(savCases.admissionTarget, "qualification"),
+    inArray(savCases.admissionReason, ["policy_missing", "policy_invalid"]), lte(savCases.admissionInputVersion, savCases.admissionVersion),
+    eq(savCaseEvents.kind, "inbound_confirmed"), eq(savCaseEvents.caseVersion, savCases.admissionInputVersion));
+}
+
+function pendingLegacyRefusal(snapshot: CaseSnapshot) {
+  const reason = snapshot.body.handoff?.reason;
+  return snapshot.owner === "human" && snapshot.phase === "handoff_pending" && !snapshot.body.handoff?.humanSince
+    && (reason === "policy_missing" || reason === "policy_invalid");
+}
+
 /** Re-evaluated admission applied to the case: sensitivity only rises; an agent case that
  * is no longer admitted goes to the team ("to take", not "taken"); a human or held case
  * keeps its owner whatever the result. */
-async function applyAdmission(tx: CaseTx, row: CaseRow, admission: CaseAdmissionInput, sourceRef: SourceRef) {
+async function applyAdmission(tx: CaseTx, row: CaseRow, admission: CaseAdmissionInput, sourceRef: SourceRef, retainedQualification?: CaseAdmissionQualification) {
   const current = toSnapshot(row);
   const qualification = parseQualification(admission.qualification);
   const decision = decideCaseAdmission({ policy: admission.policy, qualification, caseSensitivity: current.sensitivity });
   const withdraw = current.owner === "agent" && decision.target !== "agent";
   const extra: CaseUpdate = { sensitivity: decision.sensitivity };
   // v9: a case waiting for its V2 owner that is no longer admitted shows the team's real reason.
-  if (caseAwaitsV2Attribution(current) && decision.target !== "agent") extra.payloadCiphertext = encryptSavPayload(parseBody({ ...current.body, handoff: { reason: decision.reasons[0]! } }));
+  const refreshLegacyReason = unifiedCaseEntryOn() && savV2EntrySmartOn(process.env) && pendingLegacyRefusal(current);
+  if ((caseAwaitsV2Attribution(current) || refreshLegacyReason) && decision.target !== "agent") extra.payloadCiphertext = encryptSavPayload(parseBody({ ...current.body, handoff: { reason: decision.reasons[0]! } }));
   if (withdraw) Object.assign(extra, { ...NO_CLAIM, owner: "human", phase: "handoff_pending", payloadCiphertext: encryptSavPayload(parseBody({ ...current.body, handoff: { reason: decision.reasons[0]! } })) });
-  const recorded = await recordAdmission(tx, row, decision, qualification, sourceRef, extra);
+  const recorded = await recordAdmission(tx, row, decision, retainedQualification ?? qualification, sourceRef, extra);
   if (!withdraw) return recorded;
   return (await appendLocked(tx, recorded, validEvent({
     kind: "owner_changed", dedupeKey: caseDedupeKey.admissionRule(recorded.version), sourceRef,
@@ -313,7 +332,11 @@ async function attributionProven(tx: CaseTx, proof: CaseAttributionProof, ticket
  * and the case stays with the team; never a fault, so the relayed mail is kept. */
 async function attributeLocked(tx: CaseTx, row: CaseRow, proof: CaseAttributionProof, admission: CaseAdmissionInput & { qualification: CaseAdmissionQualification }, sourceRef: SourceRef,
   phase: "queued" | "awaiting_customer" = "queued") {
-  const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(proof.kind === "hubspot_owner_read" ? `v2-attribution.owner-read.${proof.messageId}` : `v2-attribution.${proof.effectId}`), sourceRef });
+  // SAV-190: a case a person gave back to the agent (`reopenReturnedCaseForAgent`) is attributed again on the same mail: each attribution after the
+  // first gets its own key. No earlier attribution: the key of before, byte for byte.
+  const earlier = await priorAttributions(tx, row.id);
+  const base = proof.kind === "hubspot_owner_read" ? `v2-attribution.owner-read.${proof.messageId}` : `v2-attribution.${proof.effectId}`;
+  const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(earlier.all ? `${base}.reattribution-${earlier.all}` : base), sourceRef });
   const [done] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, row.id), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
   const current = toSnapshot(row);
   if (done || !caseAwaitsV2Attribution(current) || current.sensitivity !== "none" || current.body.openRequests.length >= SAV_CASE_OPEN_REQUESTS_MAX) return row;
@@ -325,6 +348,105 @@ async function attributeLocked(tx: CaseTx, row: CaseRow, proof: CaseAttributionP
   return (await appendLocked(tx, moved, { ...event, detail: {
     transition: "v2_attribution", from: "human", to: "agent", fromPhase: current.phase, toPhase: phase, actor: { type: "system" }, reason: proof.kind, proof,
   } })).row;
+}
+
+async function priorAttributions(tx: Pick<CaseTx, "select">, caseId: string) {
+  const rows = await tx.select({ key: savCaseEvents.dedupeKey }).from(savCaseEvents)
+    .where(and(eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.kind, "owner_changed"), like(savCaseEvents.dedupeKey, "cmd:v2-attribution.%")));
+  return { all: rows.length, reattributions: rows.filter(row => row.key.includes(".reattribution-")).length };
+}
+
+/**
+ * SAV-190 (Ugo 03/12): a person assigns again to the Agent SAV a ticket whose case went to the team (handed back or taken). The case waits for its
+ * V2 attribution once more, and the ordinary relay (fresh admission, sensitivity, the owner read now) decides, as for a first attribution. Never a
+ * sensitive case (finance, cancellation...: its sensitivity, a sensitive request or a sensitive hand-over reason), never a held one, and at most
+ * SAV_CASE_MAX_REATTRIBUTIONS times per case, so a ticket cannot go back and forth without end. The previous hand-over is returned so the caller can
+ * put it back when the relay does not give the case to the agent (`restoreReturnedCase`).
+ */
+export const SAV_CASE_MAX_REATTRIBUTIONS = 2;
+const SENSITIVE_HANDOFF_REASON = /sensitive|financ|billing|factur|cancel|resili|subscription|abonnement|refund|rembours/;
+/**
+ * SAV-190 (review Astra 04/12, point 5): a sensitive hand-over reason ever recorded on the case, not only the current one. A later hand-back (7 days of
+ * waiting...) replaces `handoff.reason`; the case's own events keep every earlier reason, so a sensitive case never goes back to the agent.
+ */
+async function everHandedOffSensitive(tx: Pick<CaseTx, "select">, caseId: string) {
+  const rows = await tx.select({ payload: savCaseEvents.payloadCiphertext }).from(savCaseEvents)
+    .where(and(eq(savCaseEvents.caseId, caseId), inArray(savCaseEvents.kind, ["owner_changed", "admission_decided"])));
+  return rows.some(row => {
+    const detail = decryptSavPayload<{ detail?: { reason?: unknown; reasons?: unknown } | null }>(row.payload)?.detail;
+    const reasons = [detail?.reason, ...(Array.isArray(detail?.reasons) ? detail.reasons : [])];
+    return reasons.some(reason => typeof reason === "string" && SENSITIVE_HANDOFF_REASON.test(reason));
+  });
+}
+export type CaseReopening = { caseId: string; previousPhase: CasePhase; previousHandoff: CaseBody["handoff"] };
+export async function reopenReturnedCaseForAgent(input: { caseId: string; commandKey: string; ticketId: string }):
+  Promise<{ reopened: CaseReopening } | { refused: "not_returned" | "sensitive" | "reattribution_limit" }> {
+  await assertWritable(requireDb());
+  return withCaseTx(undefined, async tx => {
+    const row = await lockedCase(tx, input.caseId);
+    const current = toSnapshot(row);
+    if (caseAwaitsV2Attribution(current)) return { reopened: { caseId: current.caseId, previousPhase: current.phase, previousHandoff: current.body.handoff } };
+    if (current.owner !== "human" || (current.phase !== "handoff_pending" && current.phase !== "human_owned")) return { refused: "not_returned" };
+    if (current.sensitivity !== "none" || SENSITIVE_HANDOFF_REASON.test(current.body.handoff?.reason ?? "")
+      || current.body.openRequests.some(request => (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(request.family))
+      || await everHandedOffSensitive(tx, row.id)) return { refused: "sensitive" };
+    if ((await priorAttributions(tx, row.id)).reattributions >= SAV_CASE_MAX_REATTRIBUTIONS) return { refused: "reattribution_limit" };
+    const event = validEvent({ kind: "human_command", dedupeKey: caseDedupeKey.command(input.commandKey), sourceRef: { type: "hubspot_object", id: input.ticketId } });
+    const body = parseBody({ ...current.body, handoff: { reason: SAV_CASE_AWAITING_V2_ATTRIBUTION } });
+    const [moved] = await tx.update(savCases).set({ phase: "handoff_pending", payloadCiphertext: encryptSavPayload(body), updatedAt: new Date() })
+      .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
+    if (!moved) throw new CaseVersionStaleError(row.version);
+    await appendLocked(tx, moved, { ...event, detail: { transition: "owner_reattribution", fromPhase: current.phase, reason: current.body.handoff?.reason ?? null } });
+    return { reopened: { caseId: current.caseId, previousPhase: current.phase, previousHandoff: current.body.handoff } };
+  });
+}
+
+/** SAV-190: the relay did not give the reopened case to the agent; it goes back to the team exactly as it was (same phase, same hand-over). */
+export async function restoreReturnedCase(reopening: CaseReopening, commandKey: string) {
+  await assertWritable(requireDb());
+  return withCaseTx(undefined, async tx => {
+    const row = await lockedCase(tx, reopening.caseId);
+    const current = toSnapshot(row);
+    if (!caseAwaitsV2Attribution(current) || reopening.previousHandoff?.reason === SAV_CASE_AWAITING_V2_ATTRIBUTION) return false;
+    const event = validEvent({ kind: "human_command", dedupeKey: caseDedupeKey.command(commandKey), sourceRef: { type: "hubspot_object", id: current.ticketId } });
+    const body = parseBody({ ...current.body, handoff: reopening.previousHandoff });
+    const [moved] = await tx.update(savCases).set({ phase: reopening.previousPhase, payloadCiphertext: encryptSavPayload(body), updatedAt: new Date() })
+      .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
+    if (!moved) throw new CaseVersionStaleError(row.version);
+    await appendLocked(tx, moved, { ...event, detail: { transition: "owner_reattribution_undone", toPhase: reopening.previousPhase } });
+    return true;
+  });
+}
+
+/**
+ * SAV-190 (review Astra 03/12, P1-2): a person's assignment to the Agent SAV the agent does not take (7 days of waiting, a refused reattribution, a
+ * reading it refuses) on a ticket that ALREADY has a case. The ticket goes back to the team for real: the case gets a new hand-over (`handoff_pending`,
+ * the reason, no `humanSince`; one `owner_changed` per assignment, `commandKey`), so the existing hand-over stage writes « Nouveau » and no owner (only
+ * while Setup still has the ticket: a person who took it keeps it) and its note with the reason. Nothing is sent to the customer. An agent's case or a
+ * held one is left as it is.
+ */
+export async function returnCaseTicketToTeam(input: { ticketId: string; reason: string; commandKey: string }): Promise<"returned" | "replayed" | "no_case" | "kept"> {
+  if (!CRM_ID.test(input.ticketId)) fault("TICKET_INVALID");
+  if (!CODE.test(input.reason)) fault("REASON_INVALID");
+  await assertWritable(requireDb());
+  const event = validEvent({ kind: "owner_changed", dedupeKey: caseDedupeKey.command(input.commandKey), sourceRef: { type: "hubspot_object", id: input.ticketId } });
+  return withCaseTx(undefined, async tx => {
+    const [head] = await tx.select({ id: savCases.id }).from(savCases).where(eq(savCases.ticketId, input.ticketId));
+    if (!head) return "no_case";
+    const row = await lockedCase(tx, head.id);
+    const [done] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, row.id), eq(savCaseEvents.dedupeKey, event.dedupeKey)));
+    if (done) return "replayed";
+    const current = toSnapshot(row);
+    if (current.owner !== "human") return "kept";
+    const body = parseBody({ ...current.body, handoff: { reason: input.reason } });
+    const [moved] = await tx.update(savCases).set({ ...NO_CLAIM, phase: "handoff_pending", payloadCiphertext: encryptSavPayload(body), updatedAt: new Date() })
+      .where(and(eq(savCases.id, row.id), eq(savCases.version, row.version))).returning();
+    if (!moved) throw new CaseVersionStaleError(row.version);
+    await appendLocked(tx, moved, { ...event, detail: {
+      transition: "owner_handover_return", from: "human", to: "human", fromPhase: current.phase, toPhase: "handoff_pending", actor: { type: "system" }, reason: input.reason,
+    } });
+    return "returned";
+  });
 }
 
 /** A request a relayed message opens: an id and a neutral summary, never the customer's text, and
@@ -379,14 +501,32 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
         contractRevision: SAV_CASE_CONTRACT_REVISION, payloadCiphertext: encryptSavPayload(body), admissionTarget: decision.target,
       }).returning();
     }
-    const appended = await appendLocked(tx, row!, event, input.threadId);
+    const later = !created && unifiedCaseEntryOn() && event.kind === "inbound_confirmed"
+      && (await caseMailPosition(row!.id, event, tx)).historical;
+    const appended = await appendLocked(tx, row!, event, input.threadId, undefined, later);
     const autonomy = smartAutonomyEnabled(process.env) && process.env.SAV_V2_ENTRY_SMART === "on";
     let reevaluate = appended.appended;
+    let admission = { ...input.admission, qualification };
+    const legacy = !created && unifiedCaseEntryOn() && savV2EntrySmartOn(process.env) && row!.owner === "human"
+      && row!.phase === "handoff_pending" && pendingLegacyRefusal(toSnapshot(row!));
     if (reevaluate && !created && input.admissionMode === "exclusions_only") {
-      const decision = decideCaseAdmission({ policy: input.admission.policy, qualification, caseSensitivity: toSnapshot(appended.row).sensitivity });
-      reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!);
+      const decision = decideCaseAdmission({ ...admission, caseSensitivity: toSnapshot(appended.row).sensitivity });
+      reevaluate = SAV_CASE_ADMISSION_TEAM_REASONS.includes(decision.reasons[0]!) || (legacy && decision.target === "qualification");
     }
-    row = reevaluate ? await applyAdmission(tx, appended.row, { ...input.admission, qualification }, event.sourceRef) : appended.row;
+    if (later && reevaluate) {
+      // A late sensitive mail still routes to the team. Keep the more recent mail’s qualification.
+      reevaluate = decideCaseAdmission({ ...admission, caseSensitivity: toSnapshot(appended.row).sensitivity }).target === "team";
+    }
+    if (!appended.appended && unifiedCaseEntryOn() && savV2EntrySmartOn(process.env) && event.kind === "inbound_confirmed") {
+      // Only explain the stored refusal. No qualification from the replay is used and no owner is changed.
+      const [refusal] = await tx.select({ id: savCases.id }).from(savCases).innerJoin(savCaseEvents, eq(savCaseEvents.caseId, savCases.id))
+        .where(and(eq(savCases.id, row!.id), eq(savCaseEvents.dedupeKey, event.dedupeKey), currentLegacyRefusal()));
+      if (refusal) {
+        admission = { policy: null, qualification: toSnapshot(row!).admission!.qualification };
+        reevaluate = true;
+      }
+    }
+    row = reevaluate ? await applyAdmission(tx, appended.row, admission, event.sourceRef, later ? toSnapshot(row!).admission?.qualification : undefined) : appended.row;
     if (autonomy && appended.appended && event.kind === "inbound_confirmed") {
       let hasSensitive = false;
       for (const request of input.opens ?? []) {
@@ -404,7 +544,7 @@ export async function openCaseEvent(input: OpenCaseEventInput) {
         });
     }
     if (appended.appended && input.opens?.length) row = await openRequestsLocked(tx, row, input.opens, { ...input.admission, qualification }, event);
-    if (input.attribution && input.attribution !== "pending") row = await attributeLocked(tx, row, proof!, { ...input.admission, qualification }, event.sourceRef, input.attributionPhase);
+    if (!later && input.attribution && input.attribution !== "pending") row = await attributeLocked(tx, row, proof!, { ...input.admission, qualification }, event.sourceRef, input.attributionPhase);
     return { case: toSnapshot(row), created, appended: appended.appended };
   });
 }
@@ -743,6 +883,8 @@ export async function claimCaseForDecision(input: {
     const row = await lockedCase(tx, input.caseId);
     if (row.version !== input.expectedVersion) throw new CaseVersionStaleError(row.version);
     const current = toSnapshot(row);
+    if (await caseBeforeRecovery(tx, row.id, { inputVersion: row.admissionInputVersion, createdAt: row.createdAt }))
+      return { claimed: false, reason: "before_recovery_cutoff", case: current };
     const admission = caseAdmissionStatus(current, input.currentPolicyRevision);
     if (!admission.admitted) return { claimed: false, reason: admission.reason, case: current };
     // Pilot access (3/11): the console pauses the intake agent, which no V2 row mirrors. The stricter of the two
@@ -807,8 +949,8 @@ export async function recordCaseObservation(input: { caseId: string; claimToken:
     const [done] = await tx.update(savCases).set({ ...NO_CLAIM, ...(next ? { phase: next.phase, payloadCiphertext: encryptSavPayload(next.body) } : {}) })
       .where(and(eq(savCases.id, row.id), eq(savCases.version, appended.row.version))).returning();
     if (!done) throw new CaseVersionStaleError(appended.row.version);
-    if (next && smartCloseEnabled(process.env) && smartAdmission(current.admission) && current.phase === "queued"
-        && current.body.waiting?.kind === "customer" && current.body.waiting.timerId && !next.body.waiting && !hasMultiQuestionWait(current.body))
+    if (next && smartAdmission(current.admission) && current.phase === "queued"
+        && current.body.waiting?.kind === "customer" && current.body.waiting.timerId && !next.body.waiting)
       await cancelScheduledTimers(tx, row.id, "customer_inbound");
     return { replayed: false, applied: !reason, reason, case: toSnapshot(done) };
   });
@@ -820,7 +962,7 @@ function toTimer(row: TimerRow): CaseTimer {
     state: member(SAV_CASE_TIMER_STATES, row.state), scheduledAtCaseVersion: row.scheduledAtCaseVersion, firedAt: row.firedAt?.toISOString() ?? null,
     cancelledAt: row.cancelledAt?.toISOString() ?? null, cancelReason: optionalMember(SAV_CASE_TIMER_CANCEL_REASONS, row.cancelReason) };
 }
-export type ScheduleTimerRefusal = "owner_not_agent" | "no_admission" | "not_admitted" | "input_newer" | "policy_missing" | "policy_changed" | "question_unknown" | "inbound_after_question";
+export type ScheduleTimerRefusal = "before_recovery_cutoff" | "owner_not_agent" | "no_admission" | "not_admitted" | "input_newer" | "policy_missing" | "policy_changed" | "question_unknown" | "inbound_after_question";
 /** J2 for one question the agent really sent (SAV-8 computes `dueAt`, never recomputed
  * here). The timer, the case's `waiting.timerId` and the phase are written together, and a
  * customer message received since the question means no timer. An existing key is returned
@@ -839,6 +981,10 @@ export async function scheduleCaseTimer(input: {
   return withCaseTx(tx, async tx => {
     const row = await lockedCase(tx, input.caseId);
     const key = caseTimerKey(row.id, timer.questionEffectId);
+    if (await caseBeforeRecovery(tx, row.id, { timerId: timer.id, createdAt: new Date(timer.sentAt) })) {
+      await tx.insert(savSyncState).values({ key: `sav-recovery-j2:plan:${key}`, status: "cancelled", lastError: SAV_RECOVERY_REASON }).onConflictDoNothing();
+      return { scheduled: false, existing: null, reason: "before_recovery_cutoff" };
+    }
     const [existing] = await tx.select().from(savCaseTimers).where(eq(savCaseTimers.key, key));
     if (existing) return { scheduled: false, existing: toTimer(existing), reason: "already_exists" };
     if (row.version !== input.expectedVersion) throw new CaseVersionStaleError(row.version);
@@ -877,7 +1023,18 @@ export async function fireCaseTimer(input: { timerId: string; now?: Date }) {
     const row = await lockedCase(tx, head.caseId);
     const [timer] = await tx.select().from(savCaseTimers).where(eq(savCaseTimers.id, input.timerId)).for("update");
     if (timer!.state !== "scheduled" || timer!.dueAt > now) return { fired: false, timer: toTimer(timer!), version: row.version };
+    if (await caseBeforeRecovery(tx, row.id, { createdAt: timer!.createdAt })) {
+      const [cancelled] = await tx.update(savCaseTimers).set({ state: "cancelled", cancelReason: "admission_withdrawn", cancelledAt: now })
+        .where(eq(savCaseTimers.id, timer!.id)).returning();
+      await tx.insert(savSyncState).values({ key: `sav-recovery-j2:${timer!.id}`, status: "cancelled", lastError: SAV_RECOVERY_REASON }).onConflictDoNothing();
+      return { fired: false, reason: "before_recovery_cutoff" as const, timer: toTimer(cancelled!), version: row.version };
+    }
     if (row.owner === "system_hold") return { fired: false, reason: "case_on_hold" as const, timer: toTimer(timer!), version: row.version };
+    if (await smartReadingForTrigger(tx, head.caseId, `timer:${timer!.id}`)) {
+      const [cancelled] = await tx.update(savCaseTimers).set({ state: "cancelled", cancelReason: "customer_inbound", cancelledAt: now })
+        .where(eq(savCaseTimers.id, timer!.id)).returning();
+      return { fired: false, timer: toTimer(cancelled!), version: row.version };
+    }
     const [fired] = await tx.update(savCaseTimers).set({ state: "fired", firedAt: now }).where(and(eq(savCaseTimers.id, timer!.id), eq(savCaseTimers.state, "scheduled"))).returning();
     const appended = await appendLocked(tx, row, validEvent({ kind: "timer_fired", dedupeKey: caseDedupeKey.timer(timer!.id), sourceRef: { type: "timer", id: timer!.id },
       occurredAt: now.toISOString(), detail: { questionEffectId: timer!.questionEffectId, dueAt: timer!.dueAt.toISOString() } }));
@@ -902,6 +1059,19 @@ export async function listCaseTimers(caseId: string): Promise<CaseTimer[]> {
   return (await requireDb().select().from(savCaseTimers).where(eq(savCaseTimers.caseId, caseId)).orderBy(asc(savCaseTimers.createdAt), asc(savCaseTimers.id))).map(toTimer);
 }
 
+/** Called under the ticket lock on writes. A replay uses the same position as its first delivery. */
+export async function caseMailPosition(caseId: string, incoming: Pick<CaseEvent, "direction" | "occurredAt" | "sourceRef"> & { detail?: Record<string, unknown> },
+  tx: Pick<CaseTx, "select"> = requireDb()) {
+  const events = await listCaseEvents(caseId, { inboundOnly: true }, tx);
+  const known = events.find(event => event.sourceRef.id === incoming.sourceRef.id);
+  if (known) return { recorded: true, historical: currentCaseMail(events, true) !== known };
+  const messageId = incoming.detail?.messageId;
+  const [message] = typeof messageId === "string" && UUID.test(messageId)
+    ? await tx.select({ createdAt: savMessages.createdAt }).from(savMessages).where(eq(savMessages.id, messageId)) : [];
+  const candidate = { ...incoming, mailCreatedAt: message?.createdAt.toISOString() };
+  return { recorded: false, historical: currentCaseMail([...events, candidate], true) !== candidate };
+}
+
 /** With `tx` (lot 3) the read is part of the caller's transaction and sees its own writes; it takes no lock. */
 export async function readCase(caseId: string, tx?: CaseTx) {
   if (!UUID.test(caseId)) return null;
@@ -915,20 +1085,37 @@ export async function readCaseByTicket(ticketId: string, tx?: CaseTx) {
 }
 /** Without options the whole journal (short cases); a long case is read by pages of at most
  * 500 events after a known version, so no reader has to decrypt everything each time. */
-export async function listCaseEvents(caseId: string, page?: { afterVersion?: number; limit?: number }, tx?: Pick<CaseTx, "select">): Promise<CaseEvent[]> {
+export async function listCaseEvents(caseId: string, page?: { afterVersion?: number; limit?: number; inboundOnly?: boolean }, tx?: Pick<CaseTx, "select">): Promise<CaseEvent[]> {
   if (!UUID.test(caseId)) return [];
-  const limit = page?.limit ?? (page ? 500 : undefined);
+  const limit = page?.limit ?? (page && !page.inboundOnly ? 500 : undefined);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) fault("PAGE_INVALID");
   const afterVersion = page?.afterVersion ?? 0;
   if (!Number.isInteger(afterVersion) || afterVersion < 0) fault("PAGE_INVALID");
-  const query = (tx ?? requireDb()).select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, afterVersion))).orderBy(asc(savCaseEvents.caseVersion));
+  const query = (tx ?? requireDb()).select().from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), gt(savCaseEvents.caseVersion, afterVersion),
+    page?.inboundOnly ? eq(savCaseEvents.kind, "inbound_confirmed") : undefined)).orderBy(asc(savCaseEvents.caseVersion));
   const rows = limit === undefined ? await query : await query.limit(limit);
-  return rows.map(row => {
+  const events: CaseEvent[] = rows.map(row => {
     const payload = decryptSavPayload<{ sourceRef: SourceRef; detail: Record<string, unknown> | null }>(row.payloadCiphertext);
     return { id: row.id, caseId: row.caseId, kind: member(Object.keys(SAV_CASE_DEDUPE_PATTERNS) as CaseEventKind[], row.kind), dedupeKey: row.dedupeKey,
       caseVersion: row.caseVersion, direction: member(SAV_CASE_EVENT_DIRECTIONS, row.direction), occurredAt: row.occurredAt.toISOString(),
       sourceRef: payload.sourceRef, detail: payload.detail, createdAt: row.createdAt.toISOString() };
   });
+  return withMailCreationTimes(events, tx ?? requireDb());
+}
+
+// Old journal entries carry the local message id. Resolve tie breakers in one read, also on old stock.
+async function withMailCreationTimes(events: CaseEvent[], tx: Pick<CaseTx, "select">) {
+  if (!unifiedCaseEntryOn()) return events;
+  const ids = events.flatMap(event => event.direction === "customer_inbound" && typeof event.detail?.messageId === "string"
+    && UUID.test(event.detail.messageId) ? [event.detail.messageId] : []);
+  if (!ids.length) return events;
+  const messages = await tx.select({ id: savMessages.id, createdAt: savMessages.createdAt }).from(savMessages).where(inArray(savMessages.id, ids));
+  const times = new Map(messages.map(message => [message.id, message.createdAt.toISOString()]));
+  for (const event of events) {
+    const at = times.get(String(event.detail?.messageId));
+    if (at) event.mailCreatedAt = at;
+  }
+  return events;
 }
 
 /** Read-only diagnostics field: no customer content, nothing decrypted. */
@@ -995,7 +1182,7 @@ export async function readCaseQualificationDiagnostic(caseId: string, caller: Ca
     const input = rows.find(event => event.caseVersion === row.admissionInputVersion);
     if (!input && row.admissionInputVersion > 0) fault("DIAGNOSTIC_UNREADABLE");
     const events = rows.map(event => {
-      const needed = event.kind === "owner_changed" || (event.direction === "customer_inbound" && event.caseVersion === row.admissionInputVersion);
+      const needed = event.kind === "owner_changed" || (event.direction === "customer_inbound" && (unifiedCaseEntryOn() || event.caseVersion === row.admissionInputVersion));
       let payload: { sourceRef?: SourceRef; detail: Record<string, unknown> | null } = { detail: null };
       if (needed) {
         let read: unknown;
@@ -1005,9 +1192,9 @@ export async function readCaseQualificationDiagnostic(caseId: string, caller: Ca
         payload = parsed.data!;
       }
       // A projection with only what the check reads: the other events carry neither source nor detail.
-      return { id: event.id, kind: event.kind, direction: event.direction, caseVersion: event.caseVersion, detail: payload.detail, sourceRef: payload.sourceRef } as unknown as CaseEvent;
+      return { id: event.id, kind: event.kind, direction: event.direction, caseVersion: event.caseVersion, occurredAt: event.occurredAt.toISOString(), detail: payload.detail, sourceRef: payload.sourceRef } as unknown as CaseEvent;
     });
-    const precheck = caseQualificationPrecheck({ admissionInputVersion: row.admissionInputVersion }, events);
+    const precheck = caseQualificationPrecheck({ admissionInputVersion: row.admissionInputVersion }, await withMailCreationTimes(events, tx));
     const since = input?.occurredAt.toISOString() ?? null;
     if (precheck.outcome === "eligible") return { ...base, state: "stale_ready" as const, inputKey: precheck.inputKey, since, block: null, nature: null };
     if (precheck.outcome === "blocked") return { ...base, state: "stale_blocked" as const, inputKey: precheck.inputKey, since, block: precheck.block, nature: "contract_blocked" as const };
@@ -1021,6 +1208,7 @@ export async function readCaseQualificationDiagnostic(caseId: string, caller: Ca
  * view, not a snapshot: a case changed while paging moves to the top and may be seen twice. */
 export const SAV_CASE_LIST_PAGE_MAX = 100;
 export type CaseListItem = {
+  operational?: OperationalCase;
   caseId: string; ticketId: string; owner: string; phase: string; sensitivity: string; version: number; threadCount: number;
   contractRevision: string; contractSupported: boolean; admission: { target: string; reason: string | null; inputNewer: boolean } | null;
   claimUntil: string | null; createdAt: string; updatedAt: string;
@@ -1040,21 +1228,26 @@ export async function listCasesPage(input: { phase?: CasePhase; owner?: CaseOwne
   }
   // Microseconds, so the next page starts exactly after the last row and never skips a same-millisecond change.
   const exactAt = sql<string>`to_char(${savCases.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
-  const rows = await requireDb().select({
-    id: savCases.id, ticketId: savCases.ticketId, owner: savCases.owner, phase: savCases.phase, sensitivity: savCases.sensitivity, version: savCases.version,
-    threadIds: savCases.threadIds, contractRevision: savCases.contractRevision, admissionTarget: savCases.admissionTarget, admissionReason: savCases.admissionReason,
-    admissionVersion: savCases.admissionVersion, admissionInputVersion: savCases.admissionInputVersion, claimUntil: savCases.claimUntil, createdAt: savCases.createdAt, updatedAt: savCases.updatedAt, exactAt,
-  }).from(savCases).where(and(...(input.phase ? [eq(savCases.phase, input.phase)] : []), ...(input.owner ? [eq(savCases.owner, input.owner)] : []),
-    ...(after ? [sql`(${savCases.updatedAt}, ${savCases.id}) < (${after.at}::timestamptz, ${after.id}::uuid)`] : [])))
-    .orderBy(desc(savCases.updatedAt), desc(savCases.id)).limit(limit + 1);
-  const page = rows.slice(0, limit), last = page.at(-1);
-  return {
-    items: page.map(row => ({ caseId: row.id, ticketId: row.ticketId, owner: row.owner, phase: row.phase, sensitivity: row.sensitivity, version: row.version, threadCount: row.threadIds.length,
-      contractRevision: row.contractRevision, contractSupported: row.contractRevision === SAV_CASE_CONTRACT_REVISION || row.contractRevision in SAV_CASE_CONTRACT_UPGRADES,
-      admission: row.admissionTarget === null ? null : { target: row.admissionTarget, reason: row.admissionReason, inputNewer: row.admissionVersion === null || row.admissionInputVersion > row.admissionVersion },
-      claimUntil: row.claimUntil?.toISOString() ?? null, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() })),
-    nextCursor: rows.length > limit && last ? Buffer.from(JSON.stringify({ at: last.exactAt, id: last.id, filters })).toString("base64url") : null,
+  const project = unifiedCaseEntryOn();
+  const read = async (db: Pick<CaseTx, "select" | "execute">) => {
+    const rows = await db.select({
+      id: savCases.id, ticketId: savCases.ticketId, owner: savCases.owner, phase: savCases.phase, sensitivity: savCases.sensitivity, version: savCases.version,
+      threadIds: savCases.threadIds, contractRevision: savCases.contractRevision, admissionTarget: savCases.admissionTarget, admissionReason: savCases.admissionReason,
+      admissionVersion: savCases.admissionVersion, admissionInputVersion: savCases.admissionInputVersion, claimUntil: savCases.claimUntil, createdAt: savCases.createdAt, updatedAt: savCases.updatedAt, exactAt,
+    }).from(savCases).where(and(...(input.phase ? [eq(savCases.phase, input.phase)] : []), ...(input.owner ? [eq(savCases.owner, input.owner)] : []),
+      ...(after ? [sql`(${savCases.updatedAt}, ${savCases.id}) < (${after.at}::timestamptz, ${after.id}::uuid)`] : [])))
+      .orderBy(desc(savCases.updatedAt), desc(savCases.id)).limit(limit + 1);
+    const page = rows.slice(0, limit), last = page.at(-1);
+    const states = project ? await readOperationalCases(db, page.map(row => row.id)) : null;
+    return {
+      items: page.map(row => ({ ...(states ? { operational: states.get(row.id) } : {}), caseId: row.id, ticketId: row.ticketId, owner: row.owner, phase: row.phase, sensitivity: row.sensitivity, version: row.version, threadCount: row.threadIds.length,
+        contractRevision: row.contractRevision, contractSupported: row.contractRevision === SAV_CASE_CONTRACT_REVISION || row.contractRevision in SAV_CASE_CONTRACT_UPGRADES,
+        admission: row.admissionTarget === null ? null : { target: row.admissionTarget, reason: row.admissionReason, inputNewer: row.admissionVersion === null || row.admissionInputVersion > row.admissionVersion },
+        claimUntil: row.claimUntil?.toISOString() ?? null, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() })),
+      nextCursor: rows.length > limit && last ? Buffer.from(JSON.stringify({ at: last.exactAt, id: last.id, filters })).toString("base64url") : null,
+    };
   };
+  return project ? requireDb().transaction(read, { isolationLevel: "repeatable read", accessMode: "read only" }) : read(requireDb());
 }
 
 /** A customer mail that `decideCustomerReturn` routed to the case of its thread (V2 customer return, LOCAL, OFF: called by nothing in production). */

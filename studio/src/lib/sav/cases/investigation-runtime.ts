@@ -1,3 +1,4 @@
+import { readSmartRefusals, storeSmartRefusal } from "./smart/smart-refusal-store";
 import { markSavCaseCallDispatched, releaseSavCaseCall, reserveSavCaseCall, settleSavCaseCall } from "./case-calls";
 import { caseBudgetedKnowledge, type CaseEmbeddingSpendPort, type CaseEmbeddingTransport, type CaseKnowledgeVectorSearch } from "./investigation-budgeted-retrieval";
 import { caseCallLedgerAdapter, type CaseCallLedgerAdapterOptions, type CaseCallLedgerPort } from "./investigation-call-ledger";
@@ -38,7 +39,6 @@ export type CaseInvestigationRuntimeDeps = {
   /** SAV-123 (N8): `SAV_V2_ENTRY_SMART=on`, read at each run; absent, no smart case is decided without a scope (unchanged). */
   smartSupport?: CaseInvestigationPorts["smartSupport"];
   smartAutonomy?: CaseInvestigationPorts["smartAutonomy"];
-  smartFirstContactQuestion?: CaseInvestigationPorts["smartFirstContactQuestion"];
   /** Live search (26/11): the smart brain's live search (switch read at each run, live cards by call key); absent: unchanged. */
   smartLiveSearch?: CaseInvestigationPorts["smartLiveSearch"];
   temporaryIncidents?: CaseInvestigationPorts["temporaryIncidents"];
@@ -69,6 +69,8 @@ export async function runCaseInvestigationRuntime(caseId: string, deps: CaseInve
   if (missing.length) return { status: "not_wired", caseId, missing, modelCalls: 0 };
   const ledger = deps.ledger!;
   let readCase: CaseInvestigationPorts["readCase"] | null = null;
+  const callModel = caseCallLedgerAdapter({ ledger, ...(deps.model.preflight ? { preflight: deps.model.preflight } : {}), money: deps.model.money!, ...(deps.model.releaseMoney ? { releaseMoney: deps.model.releaseMoney } : {}), provider: deps.model.provider!, holder: deps.holder,
+      leaseSeconds: deps.leaseSeconds, maxPerSubject: SAV_CASE_INVESTIGATION_MAX_CALLS });
   const ports = caseInvestigationStorePorts({
     holder: deps.holder, scope: deps.scope, now: deps.now, pauseState: deps.pauseState, readTicketOwner: deps.readTicketOwner!,
     ...(deps.ttlSeconds === undefined ? {} : { ttlSeconds: deps.ttlSeconds }), ...(deps.callSignal === undefined ? {} : { callSignal: deps.callSignal }),
@@ -78,20 +80,26 @@ export async function runCaseInvestigationRuntime(caseId: string, deps: CaseInve
       vectors: deps.knowledge.vectors!, embed: deps.knowledge.embed!, spend: deps.knowledge.spend!, ledger,
       pauseState: deps.pauseState, readTicketOwner: deps.readTicketOwner!, readCase: id => readCase!(id),
     })(snapshot, context),
-    callModel: caseCallLedgerAdapter({ ledger, ...(deps.model.preflight ? { preflight: deps.model.preflight } : {}), money: deps.model.money!, ...(deps.model.releaseMoney ? { releaseMoney: deps.model.releaseMoney } : {}), provider: deps.model.provider!, holder: deps.holder,
-      leaseSeconds: deps.leaseSeconds, maxPerSubject: SAV_CASE_INVESTIGATION_MAX_CALLS }),
+    callModel: async request => {
+      const result = await callModel(request);
+      if (result.status !== "failed" || result.pendingReview || request.purpose !== "decision" || !deps.smartAutonomy?.()) return result;
+      // A crashed provider may never return its counter. Its refusal was committed before dispatching the rewrite.
+      const { drafts } = await readSmartRefusals(request.caseId);
+      const refusal = drafts.findLast(row => row.inputKey === request.inputKey && row.call === request.call && row.next === "reecriture");
+      if (!refusal) return result;
+      return { ...result, pendingReview: { draft: refusal.body, refusalCodes: refusal.problems.map(problem => problem.code), refusalsUsed: refusal.pass } };
+    },
   });
   // The freshness check of the budgeted search reads the case the same way the runner does.
   readCase = ports.readCase;
   const readExact = deps.knowledge.vectors!.readExact?.bind(deps.knowledge.vectors);
-  return runCaseInvestigation(caseId, "observe", { ...ports, accessScope: deps.accessScope ?? (async () => null),
+  return runCaseInvestigation(caseId, "observe", { ...ports, refused: storeSmartRefusal, accessScope: deps.accessScope ?? (async () => null),
     ...(deps.temporaryIncidents ? { temporaryIncidents: deps.temporaryIncidents } : {}),
     ...(deps.temporaryKnowledge ? { temporaryKnowledge: deps.temporaryKnowledge } : {}),
     ...(deps.customerContext ? { customerContext: deps.customerContext } : {}),
     ...(deps.threadlessInput ? { threadlessInput: deps.threadlessInput } : {}),
     ...(deps.smartSupport ? { smartSupport: deps.smartSupport } : {}),
     ...(deps.smartAutonomy ? { smartAutonomy: deps.smartAutonomy } : {}),
-    ...(deps.smartFirstContactQuestion ? { smartFirstContactQuestion: deps.smartFirstContactQuestion } : {}),
     ...(deps.smartLiveSearch ? { smartLiveSearch: deps.smartLiveSearch } : {}),
     // Scope-first knowledge (11/11): the exact-version read of the block's scope sources, and the transport's own preflight to fit the input.
     ...(readExact ? { readScopeCards: readExact } : {}), ...(deps.model.preflight ? { preflight: deps.model.preflight } : {}) });

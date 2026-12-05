@@ -349,6 +349,7 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
   const reply = decision.reply?.trim() ?? "", foldedReply = fold(reply);
   const needIds = new Set(reading.needs.map(need => need.id));
 
+
   // Coverage.
   if (decision.outcome !== "handoff" && !reply) codes.add("reply_missing");
   if (input.autonomy && reading.needs.length && decision.outcome === "reply" && !decision.facts.some(fact =>

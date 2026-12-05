@@ -240,7 +240,50 @@ describe("bounds, source bindings and fail-closed behavior", () => {
   it("is stable under order changes and deduplicates identical ticket snapshots", async () => { const f = fixture(); f.link(); f.tickets.push(ticket("202", { createdAt: "2026-10-02T00:00:00.000Z" }), ticket()); const a = await f.run(); f.tickets.reverse(); const b = await f.run(); expect(a).toEqual(b); });
   it("rejects a false matching result covering only one of two requests", async () => { const f = fixture(["support", "support"]); f.tickets.push(ticket()); f.adapters.assessIssues = async () => ({ investigationComplete: true, tickets: [{ ticketId: "201", relation: "same", requestIds: ["r0"], evidenceIds: ["current", "ticket-201", "history-201"] }] }); reason(await f.run(), "same_issue_unresolved"); });
   it("rejects mutation substitution in otherwise confirmed receipts", async () => { const p = await fixture().run(); const rs = receipts(p); rs[0].mutation = "link_ticket"; expect(projectSavIntakeProgress(p, { attemptId: "attempt", receipts: rs, learningObservationId: "observation" }).view).toBeNull(); });
-  it("does not claim an executable creation summary when one request is omitted", async () => { const f = fixture(["support", "support"]); f.analysis.ticketSummary!.requestIds = ["r0"]; reason(await f.run(), "classification_incomplete"); });
+  it.each([
+    { state: "omitted", requestIds: undefined },
+    { state: "empty", requestIds: [] },
+    { state: "incomplete", requestIds: ["r0"] },
+  ])("keeps the title and binds every request when summary request IDs are $state", async ({ requestIds }) => {
+    const f = fixture(["support", "support"]);
+    f.analysis.ticketSummary!.requestIds = requestIds;
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.newTicket).toMatchObject({ title: "Synthetic current request", requestIds: ["r0", "r1"] });
+  });
+
+  it("keeps a nine-word model title and puts the triage reason in the note", async () => {
+    const f = fixture(["unknown"]);
+    f.policy.toValidate = { zeroToValidate: true };
+    const title = "Agenda bloqué quand le client ajoute un nouveau compte";
+    f.analysis.ticketSummary!.title = `  ${title}  `;
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.newTicket?.title).toBe(title);
+    expect(plan.noteText).toContain("Demande à qualifier.");
+  });
+
+  it("cuts a 200-character model title at the last whole word within 80 characters", async () => {
+    const f = fixture();
+    const prefix = "La synchronisation du calendrier échoue malgré une nouvelle configuration";
+    const suffix = " supplémentaire pour plusieurs agendas importés depuis le compte de l’entreprise et liés à ses différents collaborateurs externes.";
+    f.analysis.ticketSummary!.title = (prefix + suffix).slice(0, 200);
+    expect(f.analysis.ticketSummary!.title).toHaveLength(200);
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.newTicket?.title).toBe(prefix);
+  });
+
+  it.each([
+    { subject: "La synchronisation du calendrier échoue malgré une nouvelle configuration supplémentaire", title: "La synchronisation du calendrier échoue malgré une nouvelle configuration" },
+    { subject: "  ", title: "Le calendrier partagé disparaît dans le compte après chaque" },
+  ])("uses the first whole words of the subject or message when the model gives no title", async ({ subject, title }) => {
+    const f = fixture();
+    f.input.sourceSubject = subject;
+    f.input.message.currentText = "Le calendrier partagé disparaît dans le compte après chaque synchronisation complète.";
+    f.analysis.ticketSummary!.title = "  ";
+    expect((await f.run()).newTicket?.title).toBe(title);
+  });
 });
 
 describe("independent review regressions F1-F7", () => {
@@ -1048,11 +1091,13 @@ describe("SAV-164 intake decisions", () => {
     if (mode === "empty") f.input.message.currentText = "";
     if (mode === "rejected") f.adapters.analyseMessage = async () => null as never;
     if (mode === "provider") f.adapters.analyseMessage = async () => { throw Error("SYNTHETIC_PROVIDER"); };
+    f.input.sourceSubject = "  Erreur de synchronisation  ";
     reason(await f.run(), "classification_incomplete");
     f.policy.toValidate = zero;
     const plan = await f.run();
     expect(target(plan).target).toMatchObject({ operation: "create", contactId: "101" });
-    expect(plan.newTicket?.title).toBe("Message client à qualifier");
+    expect(plan.newTicket?.title).toBe("Erreur de synchronisation");
+    expect(plan.noteText).toContain("Analyse indisponible.");
   });
 
   it("keeps a commercial request typed when it answers the team", async () => {
@@ -1160,13 +1205,152 @@ describe("SAV-164 intake decisions", () => {
     expect(target(await f.run()).target).toMatchObject({ operation: "link", ticketId: "201" });
   });
 
-  it("uses a duplicate warning when comparison is incomplete without a thread ticket", async () => {
+  it("comparison fallback links an open ticket when the relation is unknown", async () => {
     const f = intake(); f.tickets.push(ticket()); f.matches["201"] = "unknown";
     reason(await f.run(), "same_issue_unresolved");
     f.policy.toValidate = zero;
     const plan = await f.run();
+    expectFallbackLink(plan, "201", "relation inconnue");
+  });
+
+  function expectFallbackLink(plan: IntakePlan, ticketId: string, reason: string) {
+    expect(target(plan)).toMatchObject({
+      target: { operation: "link", ticketId, contactId: "101", ticketEvidenceId: `ticket-${ticketId}`,
+        contactAssociationEvidenceId: `membership-${ticketId}-101` },
+      sameIssueEvidenceIds: ["current", `history-${ticketId}`, `ticket-${ticketId}`],
+    });
+    expect(plan.steps.filter(step => step.mutation === "link_ticket").map(step => step.ticketId)).toEqual([ticketId]);
+    expect(plan.steps.some(step => step.mutation === "create_ticket")).toBe(false);
+    expect(plan.newTicket).toBeUndefined();
+    expect(plan.noteText).toContain(`Rattaché automatiquement, comparaison impossible : ${reason}, à vérifier.`);
+  }
+
+  it("comparison fallback links the newest open ticket after a deadline, regardless of ticket ID", async () => {
+    const f = intake();
+    f.tickets.push(ticket("202"), ticket("201", { stage: "new", createdAt: "2026-10-02T00:00:00Z" }),
+      ticket("203", { stage: "closed", createdAt: "2026-10-03T00:00:00Z", closedAt: "2026-10-04T00:00:00Z" }));
+    f.policy.toValidate = zero;
+    let comparisonSignal: AbortSignal | undefined;
+    f.adapters.assessIssues = async (_, signal) => {
+      comparisonSignal = signal;
+      return new Promise(() => {});
+    };
+    vi.useFakeTimers();
+    try {
+      const work = planSavIntake(f.input, f.adapters, f.policy, { modelTimeoutMs: 100 });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(comparisonSignal?.aborted).toBe(true);
+      expectFallbackLink(await work, "201", "délai de comparaison dépassé");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["invalid shape", "reader rejection"] as const)("comparison fallback reports a malformed answer (%s)", async mode => {
+    const f = intake();
+    f.tickets.push(ticket());
+    f.policy.toValidate = zero;
+    f.adapters.assessIssues = async () => {
+      if (mode === "reader rejection") throw Error("SAV_INTAKE_MODEL_OUTPUT_REJECTED");
+      return { investigationComplete: true, tickets: null as never };
+    };
+    expectFallbackLink(await f.run(), "201", "réponse de comparaison mal formée");
+  });
+
+  it.each([
+    ["SAV_AI_TIMEOUT", "délai de comparaison dépassé"],
+    ["SAV_AI_INVALID_JSON", "réponse de comparaison mal formée"],
+    ["SAV_AI_INVALID_SCHEMA", "réponse de comparaison mal formée"],
+  ])("comparison fallback reports the provider failure %s", async (code, reason) => {
+    const f = intake();
+    f.tickets.push(ticket());
+    f.policy.toValidate = zero;
+    f.adapters.assessIssues = async () => { throw Error(code); };
+    expectFallbackLink(await f.run(), "201", reason);
+  });
+
+  it("comparison fallback reports incomplete coverage of real requests", async () => {
+    const f = intake(["support", "support"]);
+    f.tickets.push(ticket());
+    f.policy.toValidate = zero;
+    const assess = f.adapters.assessIssues;
+    f.adapters.assessIssues = async (input, signal) => assess({ ...input, requests: input.requests.slice(0, 1) }, signal);
+    expectFallbackLink(await f.run(), "201", "le même sujet ne couvre pas toutes les demandes");
+  });
+
+  it("comparison fallback skips a newer ticket explicitly judged different", async () => {
+    const f = intake();
+    f.tickets.push(ticket("201"), ticket("202", { createdAt: "2026-10-02T00:00:00Z" }));
+    f.matches["201"] = "partial";
+    f.matches["202"] = "different";
+    f.policy.toValidate = zero;
+    expectFallbackLink(await f.run(), "201", "relation partielle");
+  });
+
+  it("comparison fallback keeps a well-proven different ticket out when another ticket's proofs are invalid", async () => {
+    const f = intake();
+    f.tickets.push(ticket("201"), ticket("202", { createdAt: "2026-10-02T00:00:00Z" }));
+    f.matches["202"] = "different";
+    f.policy.toValidate = zero;
+    const assess = f.adapters.assessIssues;
+    f.adapters.assessIssues = async (...args) => {
+      const result = await assess(...args);
+      return { ...result, tickets: result.tickets.map(match => match.ticketId === "201"
+        ? { ...match, evidenceIds: match.evidenceIds.filter(id => id !== "history-201") } : match) };
+    };
+    expectFallbackLink(await f.run(), "201", "preuves ou références de comparaison invalides");
+  });
+
+  it("comparison fallback links the newest ticket when the investigation is incomplete", async () => {
+    const f = intake();
+    f.tickets.push(ticket("201"), ticket("202", { createdAt: "2026-10-02T00:00:00Z" }));
+    f.policy.toValidate = zero;
+    const assess = f.adapters.assessIssues;
+    f.adapters.assessIssues = async (...args) => ({ ...await assess(...args), investigationComplete: false });
+    expectFallbackLink(await f.run(), "202", "comparaison incomplète");
+  });
+
+  it("comparison fallback links without comparing when the mail analysis is unavailable", async () => {
+    const f = intake();
+    f.tickets.push(ticket());
+    f.policy.toValidate = zero;
+    f.adapters.analyseMessage = async () => { throw Error("SYNTHETIC_PROVIDER"); };
+    expectFallbackLink(await f.run(), "201", "analyse du mail indisponible");
+    expect(f.calls).not.toContain("assess");
+  });
+
+  it("comparison fallback still creates when only a closed ticket is available", async () => {
+    const f = intake();
+    f.tickets.push(ticket("201", { stage: "closed", closedAt: "2026-10-17T00:00:00Z" }));
+    f.matches["201"] = "partial";
+    f.policy.toValidate = zero;
+    expect(target(await f.run()).target).toMatchObject({ operation: "create", predecessor: null });
+  });
+
+  it("comparison fallback still creates when every open ticket is explicitly different", async () => {
+    const f = intake();
+    f.tickets.push(ticket("201"), ticket("202", { stage: "new" }));
+    f.matches["201"] = f.matches["202"] = "different";
+    f.policy.toValidate = zero;
+    const plan = await f.run();
     expect(target(plan).target.operation).toBe("create");
-    expect(plan.noteText).toContain("Doublon possible de #201.");
+    expect(plan.steps.map(step => step.mutation)).not.toContain("link_ticket");
+  });
+
+  it.each([
+    { syntheticId: "triage-support", kind: "unknown", classification: "support" },
+    { syntheticId: "triage-sensitive", kind: "support", classification: "finance" },
+    { syntheticId: "triage-sensitive", kind: "support", classification: "cancellation" },
+  ] as const)("synthetic coverage ignores $syntheticId for $classification", async ({ syntheticId, kind, classification }) => {
+    const f = intake([kind]);
+    f.tickets.push(ticket());
+    f.policy.toValidate = { ...zero, ticketDecide: true };
+    if (classification !== "support") f.analysis.routing = { class: classification, confidence: "high", justification: "Demande sensible." };
+    const assess = f.adapters.assessIssues;
+    f.adapters.assessIssues = async (input, signal) => assess({ ...input, requests: input.requests.filter(r => r.id !== syntheticId) }, signal);
+    const plan = await f.run();
+    expect(plan.decision.classification).toBe(classification);
+    expect(plan.decision.requests.map(r => r.id)).toEqual(["r0", syntheticId]);
+    expect(target(plan).target).toMatchObject({ operation: "link", ticketId: "201" });
+    expect(plan.noteText).not.toContain("comparaison impossible");
   });
 
   it("creates with a reference when an off-thread ticket's owner is unknown and both switches are on", async () => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readSavFlags } from "./sav-flags";
 
 describe("SAV-165 get_sav_flags", () => {
-  it("reads the 61 unique allowlisted settings, including names reserved for upcoming lots", () => {
+  it("reads the 63 unique allowlisted settings, including names reserved for upcoming lots", () => {
     const reads: string[] = [];
     const env = new Proxy({}, {
       get(_target, name: string) {
@@ -14,14 +14,14 @@ describe("SAV-165 get_sav_flags", () => {
     });
     const flags = readSavFlags(env, "preview");
     expect(flags.map(flag => flag.name)).toEqual(reads);
-    expect(new Set(reads).size).toBe(61);
+    expect(new Set(reads).size).toBe(66);
     expect(flags.filter(flag => flag.value !== "off")).toEqual([
       { name: "SAV_INTAKE_TICKET_SAFETY_NET", value: "observe", lot: "Agent de tri" },
       { name: "SAV_INTAKE_PIPELINE", value: "autre valeur", lot: "Agent de tri" },
       { name: "SAV_V2_SMART_MAX_EXCHANGES", value: 5, lot: "Agent SAV, smart" },
     ]);
     expect(flags.reduce<Record<string, number>>((counts, { lot }) => ({ ...counts, [lot]: (counts[lot] ?? 0) + 1 }), {}))
-      .toEqual({ "Agent de tri": 21, "Agent SAV, socle et effets": 23, "Agent SAV, smart": 15, "Alertes": 2 });
+      .toEqual({ "Agent de tri": 24, "Agent SAV, socle et effets": 25, "Agent SAV, smart": 15, "Alertes": 2 });
     expect(flags).toContainEqual({ name: "SAV_V2_SMART_DIAGNOSIS_SKILL", value: "off", lot: "Agent SAV, smart" });
   });
 

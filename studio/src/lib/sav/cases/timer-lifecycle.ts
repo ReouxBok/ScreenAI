@@ -97,7 +97,7 @@ export type J2ReminderEffect = "none" | "planned" | "dispatched" | "uncertain" |
 
 // Permanent: the follow-up is over, whatever happens next.
 export type J2ObsoleteReason =
-  | "timer_not_fired" | "timer_cancelled" | "case_mismatch" | "owner_not_agent" | "phase_changed"
+  | "before_recovery_cutoff" | "timer_not_fired" | "timer_cancelled" | "case_mismatch" | "owner_not_agent" | "phase_changed"
   | "sensitive_case" | "question_missing" | "question_answered" | "question_superseded" | "not_waiting_for_customer"
   | "timer_not_linked" | "inbound_after_question" | "owner_changed_since" | "human_outbound_since"
   | "newer_agent_message" | "invalid_time" | "admission_withdrawn" | "reminder_already_sent";

@@ -1,5 +1,6 @@
 import { smartAutonomyEnabled } from "./smart/smart-autonomy";
 import "server-only";
+import { parkCaseEffect } from "../recovery-cutoff";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, isNull, like, or, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -10,7 +11,7 @@ import { admissionLock, confirmExecutionEffect, deferExecutionEffect, executionJ
 import type { Effect } from "../intake/execution-types";
 import { adoptablePredecessorPolicy } from "../intake/execution-policy-compat";
 import { lockCaseForWrite, hasLocalThreadForTicket, readCase, readCaseThreadlessSource, appendCaseEvent, updateCaseRecord, transitionCaseOwner } from "./case-store";
-import { finalizeSmartTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
+import { handoffRefusedReply, finalizeSmartTransfer, smartReplyTransferHash, type SmartReplyObligation } from "./case-smart-transfer-store";
 import { enqueueCaseHandoffStage } from "./case-handoff-stage";
 import { caseEffectHash, caseReplyKey, checkCaseReplyApproval, type CaseReplyProposal } from "./case-effects";
 import { readCaseReplyFacts } from "./case-reply-facts";
@@ -22,7 +23,8 @@ import { isSmartSupportProvenance, SAV_SMART_ENTRY_POLICY_REVISION, SAV_SMART_RE
 import { qualifyThreadlessTicket, readThreadlessTicket, threadlessAccessQualified } from "./threadless-source";
 import { smartFirstMailAutoProblem, threadlessAutoSendProblem } from "./first-mail/first-mail-rights";
 import { threadlessSmartFirstMail, isAppTicketTransition } from "./app-tickets-config";
-import { caseReplyEditableBody } from "./case-reply-outbound";
+import { finalTextProblem } from "./smart/smart-reply-final";
+import { reviewedReplyBody, caseReplyEditableBody } from "./case-reply-outbound";
 import { smartAdmission, smartSendProblem } from "./smart/smart-send-fence";
 import { buildNewThreadSendIntent, THREADLESS_MAILBOX, type createThreadlessTransport, type NewThreadAck, type NewThreadReceipt, type NewThreadSendIntent, type ThreadlessCrmAck } from "./threadless-transport";
 import type { CaseRuntimeDeps } from "./case-runtime-effects";
@@ -55,7 +57,14 @@ async function updateParent(tx: ExecutionTx, id: string, state: Parent["state"],
   await tx.update(parents).set({ state, reason, updatedAt: new Date() }).where(eq(parents.id, id));
 }
 
-async function waitBeforeSend(parent: Parent, reason: string, human: boolean) {
+async function refuseRecordedFirstMail(tx: ExecutionTx, parent: Parent, payload: Payload, reason: string, preserveOwner = false) {
+  const { proposal } = payload;
+  await handoffRefusedReply(tx, proposal, payload.smartReply ?? { inputKey: proposal.triggerEventId, decisionVersion: proposal.caseVersion },
+    reason, reviewedReplyBody(proposal.text), preserveOwner);
+  await updateParent(tx, parent.id, "refused", reason);
+}
+
+async function waitBeforeSend(parent: Parent, reason: string, human: boolean, preserveOwner = false) {
   await requireDb().transaction(async tx => {
     const [locked] = await tx.select().from(parents).where(eq(parents.id, parent.id)).for("update");
     if (!locked || locked.state === "refused" || locked.state === "confirmed") return;
@@ -64,6 +73,7 @@ async function waitBeforeSend(parent: Parent, reason: string, human: boolean) {
     if (human) {
       const snapshot = await lockCaseForWrite(tx, parent.caseId);
       const payload = decryptSavPayload<Payload>(locked.payloadCiphertext);
+      if (payload.proposal.ticketSource?.origin === "model") return refuseRecordedFirstMail(tx, parent, payload, reason, preserveOwner);
       if (payload.smartReply) await finalizeSmartTransfer(tx, payload.proposal, payload.smartReply, false);
       else if (snapshot.owner === "agent" && snapshot.phase === "queued" && !snapshot.threadIds.length)
         await transitionCaseOwner({
@@ -227,7 +237,7 @@ async function passOne(parent: Parent, deps: PassDeps) {
       || parent.replyKey !== caseReplyKey(proposal.caseId, proposal.triggerEventId)) return;
   const kind = gmail ? CRM_KIND : SEND_KIND;
   const permission = gmail ? THREADLESS_CRM_PERMISSION : THREADLESS_SEND_PERMISSION;
-  const authority = await readThreadlessAuthority(env, permission, input.observedAt);
+  const authority = await readThreadlessAuthority(env, permission, input.observedAt, input.ownerTransitionKey);
   if (!authority || !gmail && !authority.policy.mutations.includes(THREADLESS_ADMIT_PERMISSION)) {
     if (!gmail) await waitBeforeSend(parent, "threadless_authority_unavailable", false);
     return;
@@ -244,7 +254,7 @@ async function passOne(parent: Parent, deps: PassDeps) {
   if (read.status === "unavailable") return;
   if (read.status !== "ready" || read.source.contact?.id !== input.source.contact.id || read.source.contact.email !== input.source.contact.email
       || !gmail && caseEffectHash(read.source) !== proposal.ticketSource.version) {
-    if (!gmail) await waitBeforeSend(parent, read.status === "human_wait" ? read.reason : "threadless_source_changed", true);
+    if (!gmail) await waitBeforeSend(parent, read.status === "human_wait" ? read.reason : "threadless_source_changed", true, read.status === "owner_changed");
     return;
   }
   const qualification = gmail ? null : await qualifyThreadlessTicket(read.source, env);
@@ -311,6 +321,7 @@ async function passOne(parent: Parent, deps: PassDeps) {
     if (!locked || locked.threadId || locked.state === "confirmed" || locked.state === "refused"
         || signal.aborted || !await threadlessActionAllowed(deps.env(), tx)
         || !await threadlessAuthorityStillGranted(tx, authority, permission)) return null;
+    if (await parkCaseEffect(tx, locked, { messageId: proposal.inboundMessageId, version: proposal.caseVersion })) return null;
     if (kind === SEND_KIND) {
       if (locked.policyId !== authority.config.policyId || locked.policyHash !== authority.config.policyHash) {
         // Ugo 30/11 (SAV_INTAKE_CONTINUITY_ADDED_RIGHTS=on): a first mail queued under the previous policy, never marked (this branch only runs
@@ -333,12 +344,17 @@ async function passOne(parent: Parent, deps: PassDeps) {
       // SAV-96 B: an automated first mail is sent only while every right it was approved under still holds, read now under the same locks.
       const automated = caseReplyModeForBasis(approval?.authorizationBasis) === "automated";
       const sendFacts = { proposal, decidedBy: approval?.decidedBy ?? null, admissionRecord: facts.admissionRecord, ownerTransitionKey: input.ownerTransitionKey };
-      if (approval?.state !== "approved" || approval.executionId !== parent.id || !approval.decidedAt || !approval.decidedBy
-          || (automated ? await (appSmart ? smartFirstMailAutoProblem : threadlessAutoSendProblem)(tx, deps.env(), sendFacts) !== null
-            : caseReplyModeForBasis(approval.authorizationBasis) !== "manual_reviewed")
-          || caseReplyTextProblemForBasis(proposal.text, approval.authorizationBasis)
-          || checkCaseReplyApproval(proposal, { payloadHash: approval.payloadHash, caseVersion: approval.caseVersion, recipient: approval.recipient,
-            approvedBy: approval.decidedBy, approvedAt: approval.decidedAt.toISOString() }) !== "ok") return null;
+      const invalid = approval?.state !== "approved" || approval.executionId !== parent.id || !approval.decidedAt || !approval.decidedBy;
+      const check = invalid ? "approval_invalid" : checkCaseReplyApproval(proposal, { payloadHash: approval.payloadHash,
+        caseVersion: approval.caseVersion, recipient: approval.recipient, approvedBy: approval.decidedBy!, approvedAt: approval.decidedAt!.toISOString() });
+      const rights = automated ? await (appSmart ? smartFirstMailAutoProblem : threadlessAutoSendProblem)(tx, deps.env(), sendFacts)
+        : caseReplyModeForBasis(approval?.authorizationBasis) !== "manual_reviewed" ? "approval_invalid" : null;
+      const reason = (check !== "ok" ? check : null) ?? caseReplyTextProblemForBasis(proposal.text, approval?.authorizationBasis) ?? rights
+        ?? ((smartReply || automated && smartAutonomyEnabled(deps.env())) ? finalTextProblem({ proposal, smartReply }) : null);
+      if (reason) {
+        if (proposal.ticketSource?.origin === "model") await refuseRecordedFirstMail(tx, parent, { proposal, smartReply, validationId }, reason);
+        return null;
+      }
       const usage = await tx.select({ createdAt: ledger.createdAt }).from(ledger).where(eq(ledger.kind, SEND_KIND));
       if (intakeAdmissionUsage(usage, authority.policy.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE) >= authority.policy.maxDossiers) {
         await updateParent(tx, parent.id, "waiting", "threadless_admission_limit");

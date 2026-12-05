@@ -75,5 +75,5 @@ export function savWriteDenial(input: SavWriteContext): string | null {
 }
 
 export function isSavWriteCancellation(code: string) {
-  return ["SAV_PILOT_WRITE_BLOCKED", "SAV_ACTION_NO_LONGER_PENDING", "SAV_THREAD_PAUSED", "SAV_FOLLOWUP_OBSOLETE", "SAV_REPLY_OBSOLETE"].includes(code);
+  return ["SAV_ACTION_BEFORE_RECOVERY_PAUSE", "SAV_PILOT_WRITE_BLOCKED", "SAV_ACTION_NO_LONGER_PENDING", "SAV_THREAD_PAUSED", "SAV_FOLLOWUP_OBSOLETE", "SAV_REPLY_OBSOLETE"].includes(code);
 }

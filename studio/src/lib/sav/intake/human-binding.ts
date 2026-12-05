@@ -6,6 +6,7 @@ import { savIntakeHumanEvents, savIntakeRuns, savIntakeJournal } from "@/db/sche
 import { decryptSavPayload } from "../crypto";
 import { intakeRuntimeHash, type IntakeRuntimeConfig } from "./runtime-contract";
 import { intakeConsoleInstalled } from "./console-capability";
+import { intakeRunBound } from "./run-binding";
 export type HumanEventPayload = {
   revision: "sav-intake-human.v1"; actor: { id: string; email: string };
   mailboxId: string; policyHash: string; resourcesHash: string; candidatesHash: string;
@@ -49,10 +50,11 @@ export async function intakeRunConfigurationBound(run: typeof savIntakeRuns.$inf
     return candidates!==null&&value.reinvestigate===true&&value.revision==="sav-intake-human.v1"&&value.mailboxId===config.mailboxId
       &&run.policyHash===config.policyHash&&value.policyHash===config.policyHash&&value.resourcesHash===config.resourcesHash
       &&payload.configuration?.configHash===config.configHash&&payload.configuration.resourcesHash===config.resourcesHash
-      &&payload.configuration.codeRevision===config.codeRevision&&value.parentPayloadHash===intakeRuntimeHash(payload)
+      // SAV-195 (195-3): with the switch on, a run bound by its configuration hash may come from the previous code revision.
+      &&(payload.configuration.codeRevision===config.codeRevision||Boolean(config.releaseBinding))&&value.parentPayloadHash===intakeRuntimeHash(payload)
       &&value.candidatesHash===intakeRuntimeHash(value.candidateContactIds)&&intakeRuntimeHash(candidates)===value.candidatesHash&&!value.contactId&&!value.ticketId;
   }
-  if (run.configHash === config.configHash) {
+  if (await intakeRunBound(db, run, config)) {
     if (run.humanChoiceCiphertext !== null) return false;
     if (!await intakeHasHumanDecision(run.messageId, db)) return true;
     if (!pendingEventId) return false;

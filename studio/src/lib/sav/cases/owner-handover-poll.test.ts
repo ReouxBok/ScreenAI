@@ -160,8 +160,8 @@ describe("SAV-96 repair: the reconcile pass reads HubSpot instead of waiting for
     expect(reads).toEqual([assigned.id]);
     const transition = { ticketId: assigned.id, ownerTransitionKey: `hubspot-owner:${assigned.id}:${SETTLED}:${OWNER}`, observedAt: new Date(SETTLED).toISOString() };
     expect(fixture.start).toHaveBeenCalledExactlyOnceWith(expect.any(Function), [transition, new Date(SETTLED + OWNER_HANDOVER_DELAY_MS).toISOString()]);
-    // The same claim and guards as a webhook: the due-marker sweep runs the handover (here up to the threadless entry, itself off).
-    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toEqual({ off: 1 });
+    // The same claim and guards as a webhook: the due-marker sweep runs the handover (here up to the threadless entry, itself off: a wait, review Astra r6 point 3a).
+    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toEqual({ new_thread_off: 1 });
     expect(fixture.threadless).toHaveBeenCalledExactlyOnceWith(transition);
     expect(await database.db.select().from(savWebhookReceipts)).toEqual([]);
   });
@@ -180,7 +180,8 @@ describe("SAV-96 repair: the reconcile pass reads HubSpot instead of waiting for
     await poll();
     expect(fixture.threadless).toHaveBeenCalledTimes(1);
     const markers = await database.db.select().from(savSyncState).where(eq(savSyncState.key, ownerHandoverMarkerKey(assigned.id)));
-    expect(markers).toEqual([expect.objectContaining({ status: "complete", processedCount: 1 })]);
+    // Review Astra r6 (point 3a): the threadless entry switched off is a wait (its attempt given back), checked again later; never ended on the switch.
+    expect(markers).toEqual([expect.objectContaining({ status: "waiting", processedCount: 0, lastError: "waiting:new_thread_off" })]);
   });
 
   it("re-reads a ticket modified after its observation, and a repeated owner change is still one handover", async () => {
@@ -252,7 +253,7 @@ describe("SAV-96 repair: the reconcile pass reads HubSpot instead of waiting for
     const transition = { ticketId: assigned.id, ownerTransitionKey: `hubspot-owner:${assigned.id}:${second}:${OWNER}`, observedAt: new Date(second).toISOString() };
     expect(fixture.start).toHaveBeenCalledTimes(2);
     expect(fixture.start.mock.lastCall![1][0]).toEqual(transition);
-    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toEqual({ off: 1 });
+    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toEqual({ new_thread_off: 1 });
     expect(fixture.threadless).toHaveBeenCalledExactlyOnceWith(transition);
     expect(await database.db.select().from(savWebhookReceipts)).toEqual([]);
   });
@@ -303,7 +304,7 @@ describe("SAV-96 repair: the reconcile pass reads HubSpot instead of waiting for
     expect(reads).toEqual([waiting.id]);
     await poll();
     expect(fixture.start).toHaveBeenCalledTimes(1);
-    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toEqual({ off: 1 });
+    await expect(sweepDueOwnerHandovers(Date.now() + 240_000)).resolves.toEqual({ new_thread_off: 1 });
     expect(fixture.threadless).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId: waiting.id }));
   });
 

@@ -40,7 +40,9 @@ export type IntakeRuntimeConfig = z.infer<typeof savIntakeRuntimePins> & { mode:
   noiseFilter?: "observe" | "on";
   /** V1 routing (23/11): absent = off. shadow records the decision only; live also forwards/archives through `routing-store.ts`. Both change the
    * understanding prompt (the routing guideline), so both are inside configHash; off keeps the previous hash. */
-  routing?: "shadow" | "live" };
+  routing?: "shadow" | "live";
+  /** SAV-195: present only when SAV_INTAKE_RELEASE_BINDING=on (outside configHash); then `routingKey` is set too. */
+  releaseBinding?: { routingKey: string } };
 export const SAV_INTAKE_PIPELINES = ["current", "simple"] as const;
 export type SavIntakePipeline = typeof SAV_INTAKE_PIPELINES[number];
 /** Absent means the current multi-call readers; any other value is a configuration error, never a silent default. */
@@ -58,8 +60,35 @@ export function savIntakePdfReading(env: Record<string, string | undefined>) {
 /** Pure, explicit binding used also to verify a previous deployment receipt.
  * A historical hash never grants permission to run a model under a new build. */
 export function intakeRuntimeConfigurationHash(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION) {
+  return intakeRuntimeHash(intakeRuntimeConfigurationParts(p, env, prompts));
+}
+/** SAV-195: what the configuration hash covers that is NOT routing: the code (revisions), the authority and budget pins
+ * (renewed at every release) and the access keys (decision 5). Everything else, including any part added later, is routing. */
+const SAV_INTAKE_NON_ROUTING_PARTS = new Set(["codeRevision", "expiresAt", "createdAfter", "receivedAfter", "maxNanoUsd", "maxCalls", "readRecovery",
+  "budgetProfile", "maxRollingNanoUsd", "revision", "prompts", "readers", "context", "accessBinding"]);
+/** SAV-195: the settings that can change where a mail goes but are absent from the historical configuration hash (Astra r1:
+ * SAV_INTAKE_IDENTIFY_AND_ROUTE turns a ticket into an identification email). Every « Agent de tri » setting of get_sav_flags,
+ * except the three that only carry or observe work (release binding, event dispatch, ticket safety net), plus the two read
+ * by the engine outside the catalogue. Their raw value counts: any change, even to an equivalent value, means a new decision.
+ * A test fails when the catalogue gains a setting that is in neither list. */
+export const SAV_INTAKE_ROUTING_SETTINGS = ["SAV_INTAKE_SAFE_ARCHIVE", "SAV_INTAKE_THREAD_ACK", "SAV_INTAKE_SUPPORT_DEFAULT",
+  "SAV_INTAKE_THREAD_TICKET_LINK", "SAV_INTAKE_TICKET_DECIDE", "SAV_INTAKE_CITATION_REPAIR", "SAV_INTAKE_BOUNDED_CONVERSATION",
+  "SAV_INTAKE_BODYLESS_HISTORY", "SAV_INTAKE_ROUTING_MODE", "SAV_ACK_CLOSE", "SAV_INTAKE_ORIGINAL_REQUEST_TICKET", "SAV_INTAKE_NOISE_FILTER",
+  "SAV_INTAKE_PDF_READING", "SAV_INTAKE_PIPELINE", "SAV_INTAKE_EXECUTION_MODE", "SAV_INTAKE_GMAIL_MARK_READ", "SAV_INTAKE_THREAD_ALWAYS_LINK",
+  "SAV_INTAKE_ZERO_TO_VALIDATE", "SAV_INTAKE_EMAIL_VERIFY_RECEIPT", "SAV_INTAKE_IDENTIFY_AND_ROUTE", "SAV_INTAKE_AUTO_REPLY_STRICT"];
+export const SAV_INTAKE_NON_ROUTING_SETTINGS = ["SAV_INTAKE_RELEASE_BINDING", "SAV_INTAKE_EVENT_DISPATCH", "SAV_INTAKE_TICKET_SAFETY_NET"];
+/** SAV-195 routing key: the configuration hash's own parts minus the non-routing ones (so the two can never drift), plus the
+ * routing settings above. Equal keys mean the same mailbox, rules, approved resources, model and routing settings: only the
+ * code, the authority or a key changed. */
+export function intakeRuntimeRoutingKey(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>) {
+  const parts = intakeRuntimeConfigurationParts(p, env);
+  return intakeRuntimeHash({ routingKey: "sav-intake-routing-key.v2", model: env.SAV_AI_MODEL ?? null,
+    parts: Object.fromEntries(Object.entries(parts).filter(([name]) => !SAV_INTAKE_NON_ROUTING_PARTS.has(name))),
+    settings: Object.fromEntries(SAV_INTAKE_ROUTING_SETTINGS.map(name => [name, env[name] ?? null])) });
+}
+function intakeRuntimeConfigurationParts(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION) {
   p = savIntakeRuntimePins.parse(p);
-  return intakeRuntimeHash({ ...p, revision: SAV_INTAKE_RUNTIME_REVISION, prompts, readers: SAV_INTAKE_READERS_REVISION, context: SAV_MESSAGE_CONTEXT_REVISION,
+  return ({ ...p, revision: SAV_INTAKE_RUNTIME_REVISION, prompts, readers: SAV_INTAKE_READERS_REVISION, context: SAV_MESSAGE_CONTEXT_REVISION,
     otherRulesHash: intakeRuntimeHash(env.SAV_OTHER_OBSERVATION_RULES_JSON ?? null),
     otherRoutingHash: intakeRuntimeHash(env.SAV_INTAKE_OTHER_RULES_JSON ?? null),
     ...(env.SAV_INTAKE_CRM_ACK_TEMPLATES_JSON ? {crmAcknowledgementsHash:intakeRuntimeHash(env.SAV_INTAKE_CRM_ACK_TEMPLATES_JSON)} : {}),
@@ -80,11 +109,17 @@ export function intakeRuntimeConfigurationHash(p: z.infer<typeof savIntakeRuntim
     ...(savIntakeBoundedConversationEnabled(env) ? { boundedConversation: SAV_INTAKE_BOUNDED_CONVERSATION_REVISION } : {}),
     accessBinding: intakeRuntimeHash({ model: env.SAV_GEMINI_API_KEY, crm: env.HUBSPOT_ACCESS_TOKEN }) });
 }
+/** SAV-195 switch, outside configHash: only "on" binds a run created under a configuration with the same routing key. Absent,
+ * "off" or any other value keeps today's exact behaviour (a run is bound to its configuration hash only): a mistyped value must
+ * never stop the agent, and get_sav_flags shows it as « autre valeur ». */
+export function savIntakeReleaseBinding(env: Record<string, string | undefined>) {
+  return env.SAV_INTAKE_RELEASE_BINDING === "on";
+}
 /** No permissive defaults, campaign resets or hidden reuse of another budget. */
 export function savIntakeRuntimeConfig(env: Record<string, string | undefined> = process.env, now = new Date()): IntakeRuntimeConfig | null {
   if (env.SAV_INTAKE_RUNTIME_MODE !== "observe") return null;
   try {
-    const p = savIntakeRuntimePins.parse(JSON.parse(env.SAV_INTAKE_RUNTIME_CONFIG ?? ""));
+    let p = savIntakeRuntimePins.parse(JSON.parse(env.SAV_INTAKE_RUNTIME_CONFIG ?? ""));
     if ((env.SAV_INTAKE_RUNTIME_POLICY?.length ?? 0) > 32_000 || (env.SAV_INTAKE_RUNTIME_RESOURCES?.length ?? 0) > 64_000) throw Error();
     const rawPolicy = JSON.parse(env.SAV_INTAKE_RUNTIME_POLICY ?? ""), policy = policySchema.parse(rawPolicy);
     const catalogue = z.array(z.object({ resource: resource, text: z.string().min(1).max(8000), approvalId: z.string().min(1).max(200),
@@ -95,6 +130,8 @@ export function savIntakeRuntimeConfig(env: Record<string, string | undefined> =
       const approved = catalogue.find(entry => JSON.stringify(entry.resource) === JSON.stringify({resourceId:reference.resourceId,revisionId:reference.revisionId,sha256:reference.sha256}));
       if (!approved || kind === "multiTicketWarning" && approved.text !== policy.resources.multiTicketWarning?.text) throw Error();
     }
+    // SAV-195 (195-4), switch on: a deployment without new pins (SAV-205) runs under the deployed revision instead of stopping the agent.
+    if (savIntakeReleaseBinding(env) && /^[a-f0-9]{40}$/.test(env.VERCEL_GIT_COMMIT_SHA ?? env.SAV_CODE_REVISION ?? "")) p = { ...p, codeRevision: (env.VERCEL_GIT_COMMIT_SHA ?? env.SAV_CODE_REVISION)! };
     if (intakeRuntimeHash(rawPolicy) !== p.policyHash || (env.VERCEL_GIT_COMMIT_SHA ?? env.SAV_CODE_REVISION) !== p.codeRevision || env.SAV_AI_MODEL !== "gemini-3.6-flash"
       || !Number.isFinite(now.getTime()) || Date.parse(p.createdAfter) > now.getTime() || (p.budgetProfile !== SAV_INTAKE_OPERATIONAL_PROFILE && now.getTime() - Date.parse(p.createdAfter) > 86_400_000) || Date.parse(p.receivedAfter) >= Date.parse(p.expiresAt) || now.getTime() >= Date.parse(p.expiresAt)
       || (p.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE ? !intakeOperationalTermValid(p.expiresAt,now) : Date.parse(p.expiresAt) - now.getTime() > 86_400_000) || !env.SAV_GEMINI_API_KEY || !env.HUBSPOT_ACCESS_TOKEN
@@ -104,7 +141,8 @@ export function savIntakeRuntimeConfig(env: Record<string, string | undefined> =
     return { ...p, mode: "observe", policy, model: "gemini-3.6-flash", configHash: intakeRuntimeConfigurationHash(p, env), pipeline: savIntakePipeline(env),
       ...(savIntakePdfReading(env) ? { pdfReading: true } : {}),
       ...(savIntakeNoiseFilterMode(env) !== "off" ? { noiseFilter: savIntakeNoiseFilterMode(env) as "observe" | "on" } : {}),
-      ...(savIntakeRoutingMode(env) !== "off" ? { routing: savIntakeRoutingMode(env) as "shadow" | "live" } : {}) };
+      ...(savIntakeRoutingMode(env) !== "off" ? { routing: savIntakeRoutingMode(env) as "shadow" | "live" } : {}),
+      ...(savIntakeReleaseBinding(env) ? { releaseBinding: { routingKey: intakeRuntimeRoutingKey(p, env) } } : {}) };
   } catch { throw Error("SAV_INTAKE_RUNTIME_CONFIGURATION_REQUIRED"); }
 }
 export type IntakeRuntimeState = "pending" | "analysing" | "observed" | "waiting" | "uncertain" | "superseded";

@@ -56,7 +56,7 @@ export const messageAnalysisSchema = z.object({
   unreadAttachmentRequirements: z.array(z.object({ sourceId: ref, role: z.enum(["accessory", "required", "unknown"]),
     textQuote: z.string().min(1).max(2000).optional() }).strict()).max(20).optional(),
   registration: z.object({ address: z.email(), sourceMessageId: z.uuid(), quote: z.string().min(1).max(2000) }).strict().optional(),
-  ticketSummary: z.object({ title: z.string().trim().min(1).max(120), description: z.string().trim().min(1).max(100_000), requestIds: z.array(ref).min(1).max(15) }).strict().optional(),
+  ticketSummary: z.object({ title: z.string().trim().default(""), description: z.string().trim().min(1).max(100_000), requestIds: z.array(ref).max(15).optional() }).strict().optional(),
   /** SAV-95: the model's closure decision on an acknowledgement, requested only when `SAV_ACK_CLOSE=on` (absent otherwise, and on every older record). */
   ackClosure: savAckClosureAnalysisSchema.optional(),
   /** V1 routing (23/11): the model's dossier-level routing class, requested only when `SAV_INTAKE_ROUTING_MODE` is shadow or live (absent otherwise, and on every older record). */
@@ -126,6 +126,7 @@ export type IntakeAdapters = {
 };
 export type EngineInput = {
   message: IntakeMessage; latestInboundMessageId: string; conversation: ReadResult<IntakeMessage[]>;
+  sourceSubject?: string;
   now: string; mode: "at_receipt" | "current"; identificationAttemptId: string;
   /** The latest message is an automatic notice. These earlier inbound messages still need an operator to check their handling. */
   priorRequestReview?: { messageIds: string[]; truncated: boolean };

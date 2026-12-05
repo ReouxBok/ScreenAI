@@ -1,9 +1,11 @@
+import { prepareCaseReplyText, caseReplyFinalTextProblem } from "./case-reply-outbound";
+import { replyJudgmentProblem } from "./smart/smart-reply-form";
 import { loginCustomerStatement, reportsOngoingLoginFailure, reportsRestoredAccess } from "./restored-access";
 import { splitSavMessageText } from "../message-context";
 import { assessSavKnowledgeValidity, type SavRetrievalCandidate } from "../request-retrieval";
 import {
   caseAdmissionRefusalCode, caseDecisionAttachmentMail, caseDecisionProposalSchema, caseDecisionRejectionLabels, caseDecisionSignalLabels, caseDecisionUnverifiedLabels,
-  isSensitiveCaseFamily, SAV_CASE_ACCESS_URL, SAV_CASE_DECISION_CONTRACT_REVISION, SAV_CASE_TEAM_PART_MENTION,
+  isSensitiveCaseFamily, SAV_CASE_ACCESS_URL, SAV_CASE_DECISION_CONTRACT_REVISION,
   type CaseDecisionKnowledgeRef, type CaseDecisionRejection, type CaseDecisionRejectionCode, type CaseDecisionSignal,
   type CaseDecisionSourceRef, type CaseDecisionUnverifiedJudgment, type CaseDecisionValidation,
   type CaseDecisionProposal, type CaseDecisionValidationContext, type CaseResolutionEvidence, type SavCaseSensitiveFamily,
@@ -13,7 +15,6 @@ import { caseAskBeforeHandoffEnabled, caseReaskBeforeHandoff } from "./ask-befor
 import { accessSkillKernelHits } from "./access-skill/access-skill-kernel";
 import { readAccessSkillMode } from "./access-skill/access-skill-mode";
 import { temporaryKnowledgePromise } from "./temporary-knowledge-promise";
-import { SMART_PARTIAL_TRANSFER_MENTION } from "./smart/smart-autonomy";
 
 /*
  * Pure and deterministic: no model, network, database, clock or effect. `now` is an argument.
@@ -421,22 +422,16 @@ function contextProblem(context: CaseDecisionValidationContext, now: Date) {
   return null;
 }
 
-export const validateCaseDecision = (input: unknown, context: CaseDecisionValidationContext, now: Date): CaseDecisionValidation => withTeamPartMention(validate(input, context, now, false), context);
+export const validateCaseDecision = (input: unknown, context: CaseDecisionValidationContext, now: Date): CaseDecisionValidation => checkTeamPartMention(validate(input, context, now, false), context);
 
-/**
- * SAV-92 (Ugo 14/11): part of this mail is the team's (`context.teamParts`). An accepted answer or question, whatever composed its text (the model, the
- * Access template or the login step), ends with our fixed sentence saying the rest was passed to the team: ONE reply covers the customer's whole message.
- * Idempotent (a stored text already ending with it is kept as is); a text that would exceed the contract is refused, never cut.
- */
-function withTeamPartMention(result: CaseDecisionValidation, context: CaseDecisionValidationContext): CaseDecisionValidation {
+function checkTeamPartMention(result: CaseDecisionValidation, context: CaseDecisionValidationContext): CaseDecisionValidation {
   if (result.outcome !== "accepted" || !context.teamParts?.length) return result;
   const { decision } = result, reply = decision.reply;
   if (context.smartAutonomy && decision.smartAutonomy?.transfer) return result;
-  if (!reply || (decision.nextAction.kind !== "answer" && decision.nextAction.kind !== "ask") || reply.text.trimEnd().endsWith(SAV_CASE_TEAM_PART_MENTION)) return result;
-  const text = `${reply.text.trimEnd()}\n\n${SAV_CASE_TEAM_PART_MENTION}`;
-  if (text.length > 6000) return { outcome: "needs_review", contractRevision: result.contractRevision, unverified: result.unverified, signals: result.signals,
-    rejections: [{ code: "proposal_schema_invalid", label: caseDecisionRejectionLabels.proposal_schema_invalid, path: "reply.text", detail: "team_part_mention_too_long" }] };
-  return { ...result, decision: { ...decision, reply: { ...reply, text } } };
+  if (!reply || (decision.nextAction.kind !== "answer" && decision.nextAction.kind !== "ask") || reply.transferVerdict === "matches") return result;
+  const code = reply.transferVerdict ? "proposal_schema_invalid" : "transfer_verdict_missing";
+  return { outcome: "needs_review", contractRevision: result.contractRevision, unverified: result.unverified, signals: result.signals,
+    rejections: [{ code, label: caseDecisionRejectionLabels[code], path: "reply.transferVerdict", detail: reply.transferVerdict ? "team_part_transfer_mismatch" : "jugement absent : transferVerdict" }] };
 }
 
 /** `composed`: the proposal is this validator's own next step on the login, checked like any other but not composed again. */
@@ -466,9 +461,18 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
   const autonomy = context.smartAutonomy === true && proposal.smartAutonomy?.revision === "sav-smart-autonomy.v2";
   const transfer = autonomy ? proposal.smartAutonomy?.transfer : undefined;
   if (proposal.smartAutonomy && !autonomy) reject("proposal_schema_invalid", "smartAutonomy", "autonomy_off");
+  if (context.smartAutonomy && proposal.reply) {
+    const rendered = prepareCaseReplyText(proposal.reply.text, "fr", "automated", undefined, { reviewed: true });
+    const issue = caseReplyFinalTextProblem(rendered, "automated") ?? replyJudgmentProblem(rendered, proposal.smartAutonomy);
+    if (issue) reject("proposal_schema_invalid", "reply.text", issue);
+  } else if (context.reviewBlockReply && proposal.reply) {
+    const review = proposal.reply.finalReview;
+    if (!review) reject("proposal_schema_invalid", "reply.finalReview", "jugement absent : completeness");
+    else if (review.completeness !== "complete") reject("proposal_schema_invalid", "reply.finalReview", "texte_incomplet");
+    else if (review.text !== prepareCaseReplyText(proposal.reply.text, "fr", "automated", undefined, { reviewed: true }))
+      reject("proposal_schema_invalid", "reply.finalReview", "texte_modifie");
+  }
   if (transfer && action.kind !== "ask" && action.kind !== "answer") reject("proposal_schema_invalid", "smartAutonomy.transfer", "reply_required");
-  if (transfer && !proposal.reply?.text.includes(SMART_PARTIAL_TRANSFER_MENTION))
-    reject("proposal_schema_invalid", "reply.text", "smart_transfer_mention_missing");
   if (action.kind === "answer" && !action.steps.length && (!autonomy || !proposal.smartAutonomy?.source))
     reject("proposal_schema_invalid", "nextAction.steps", "too_small");
   // SAV-92 (Ugo 17/11): a repeat without new facts is not handed over before ONE re-ask, composed from the case's records and checked like any other
@@ -778,7 +782,7 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
   const exchanged = context.trials.length > 0 || context.questions.length > 0 || context.sources.some(row => row.direction === "agent_outbound")
     || context.sources.filter(row => row.direction === "customer_inbound").length > 1;
   const open = context.requests.filter(row => row.status === "open");
-  if (!composed && !alternative && !reconfirmed.size && loginRef && outgoing && restates && aboutLogin && thread.complete && thread.scope === "login" && thread.noCode !== false && (confirmedAny || exchanged)) {
+  if (!autonomy && !composed && !alternative && !reconfirmed.size && loginRef && outgoing && restates && aboutLogin && thread.complete && thread.scope === "login" && thread.noCode !== false && (confirmedAny || exchanged)) {
     const spamCheck = loginSays.spamFolder && thread.spam !== true;
     const tell = { link: thread.link === false || (thread.link === null && !outgoing.pathGiven), address: thread.address === false || (thread.address === null && !outgoing.pathGiven),
       spam: spamCheck && (thread.spam === false || !outgoing.spamGiven) };
@@ -829,41 +833,6 @@ function validate(input: unknown, context: CaseDecisionValidationContext, now: D
   }
 
   const reply = action.kind === "observe_only" ? undefined : proposal.reply;
-  // The policy opts one exact card version into a verbatim first answer. Later
-  // exchanges keep their diagnostic path and must take past attempts into account.
-  if (reply && action.kind === "answer" && action.requestIds.length === 1 && reply.citations.length === 1
-    && !reply.impossibilityClaims.length && !context.trials.length && !context.questions.length && !context.facts.length
-    && context.sources.filter(row => row.direction === "customer_inbound").length === 1
-    && !context.sources.some(row => row.direction.endsWith("_outbound"))) {
-    const citation = reply.citations[0]!;
-    const matches = (ref: CaseDecisionKnowledgeRef) => ref.knowledgeId === citation.knowledgeId && ref.contentVersionId === citation.contentVersionId;
-    // SAV-92 (multi-block): a first-reply template would replace the one reply of several blocks by one request's procedure.
-    const template = context.blockScopes ? undefined : context.accessScope?.sources.find(ref => matches(ref) && ref.use === "answer" && ref.firstReply !== undefined);
-    if (template && action.steps.every(step => matches(step.knowledge))) {
-      const card = context.knowledge.find(row => row.id === citation.knowledgeId && row.contentVersionId === citation.contentVersionId);
-      const lines = card?.resolution?.steps;
-      if (!Array.isArray(lines) || !lines.length || lines.length > 8 || !lines.every(line => typeof line === "string" && line.trim() && line.length <= 1000)) {
-        reject("proposal_schema_invalid", "reply.text", "procedure_steps_invalid");
-      } else if (template.firstReply === "login_code_steps" || !card || !repeatedSteps(lines.join("\n"), card, context).length) {
-        // A step the customer states they did is not sent verbatim: the proposal stays the model's, checked below.
-        const body = lines.map((line: string) => line.replace(/(?<![\w./@-])new\.limova\.ai(?=$|[\s.,;!?])/g, SAV_CASE_ACCESS_URL));
-        reply.text = "Bonjour,\n\n" + body.join("\n\n");
-        // The approved scope opts this exact version into the login-code template (`firstReply`, the right); the version itself must carry the official
-        // link (the provenance). No card or version id lives in code. Keep other procedures verbatim.
-        const says = cardVersionSays(card);
-        if (template.firstReply === "login_code_steps" && says.officialLink) {
-          reply.text = `Bonjour,
-
-Merci pour votre message. Je vais vous guider pour vous connecter à Limova.
-
-Voici le lien de connexion : ${SAV_CASE_ACCESS_URL}. Une fois sur la page, entrez l’adresse e-mail que vous avez utilisée lors de votre inscription à Limova. Si vous utilisez plusieurs adresses, vérifiez que vous avez bien choisi celle de votre inscription : c’est là que vous recevrez votre code de connexion.${says.spamFolder && thread.spam !== true ? " Si vous ne le voyez pas dans votre boîte de réception, pensez à vérifier le dossier « Spams » ou « Courriers indésirables »." : ""}
-
-Il vous suffira ensuite de saisir ce code sur la page pour accéder à votre espace. Gardez-le pour vous : même si vous nous répondez, ne nous communiquez pas ce code.`;
-        }
-        if (reply.text.length > 6000) reject("proposal_schema_invalid", "reply.text", "procedure_too_long");
-      }
-    }
-  }
   if (reply) {
     unverified.add("reply_semantics");
     const replyText = normalize(reply.text);

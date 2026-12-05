@@ -1,4 +1,3 @@
-import type { CaseModelTransportDiagnostic } from "./investigation-transport-diagnostic";
 import { createHash } from "node:crypto";
 import { assertSavSharedSpend, lockSavSharedSpend } from "../shared-spend";
 import "server-only";
@@ -8,7 +7,7 @@ import { requireDb } from "@/db";
 import { savSyncState } from "@/db/schema";
 import type { CaseEmbeddingSpendPort, CaseEmbeddingUsage } from "./investigation-budgeted-retrieval";
 import type { CaseCallMoneyGate } from "./investigation-call-ledger";
-import type { CaseInvestigationModelRequest } from "./investigation-runner";
+import type { CaseInvestigationModelResult, CaseInvestigationModelRequest } from "./investigation-runner";
 
 /*
  * V2 keeps its model/embedding sub-budgets and canonical receipts. An additional shared gate reads the existing V1 monetary
@@ -204,7 +203,7 @@ export function caseV2EmbeddingSpend(deps: CaseV2SpendDeps): CaseEmbeddingSpendP
   };
 }
 
-type ProviderResult = { status: "ok"; output: unknown } | { status: "failed"; uncertain: boolean; diagnostic?: CaseModelTransportDiagnostic };
+type ProviderResult = Extract<CaseInvestigationModelResult, { status: "ok" | "failed" }>;
 /** A model transport that reports what the provider said it used (null when it said nothing usable). */
 export type CaseV2ModelTransport = (request: CaseInvestigationModelRequest) => Promise<{ result: ProviderResult; usage: CaseV2SpendUsage | null }>;
 

@@ -79,6 +79,7 @@ export type SavIntakeRoutingFacts = Readonly<{
     conversationLength: number;
     ticketId: string | null;
     /** Operator information, a person's choice, a pause or a human request on the thread. */
+    uncertainRecoveryThread?: boolean;
     humanContext: boolean;
     /** The mail quotes a mail of the mailbox or of a colleague: it continues an exchange. */
     quotedReply: boolean;
@@ -112,6 +113,7 @@ export function decideIntakeRouting(facts: SavIntakeRoutingFacts): SavIntakeRout
   const model = facts.model, plan = facts.plan, thread = facts.thread;
   const base = { revision: SAV_INTAKE_ROUTING_REVISION, messageId: facts.messageId, class: model?.class ?? null, confidence: model?.confidence ?? null } as const;
   const keep = (reason: string): SavIntakeRoutingDecision => ({ ...base, action: "keep", recipient: null, reason });
+  if (thread.uncertainRecoveryThread) return keep("uncertain_thread_review");
   if (facts.analysisWaiting && !(facts.zeroToValidate && savIntakeSafeArchiveRefusal(facts) === null)) return keep("analysis_waiting");
   if (!plan) return keep("plan_missing");
   if (SENSITIVE.includes(plan.classification) || plan.requestKinds.some(kind => SENSITIVE.includes(kind))) return keep("sensitive_request");

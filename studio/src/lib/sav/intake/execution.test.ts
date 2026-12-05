@@ -33,7 +33,7 @@ import { encryptSavPayload, decryptSavPayload } from "../crypto";
 import { planSavIntake } from "./engine";
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
 import { savIntakeRuntimeConfig, intakeRuntimeHash, SAV_INTAKE_RUNTIME_REVISION, type IntakeRuntimePayload } from "./runtime-contract";
-import type { MessageAnalysis } from "./engine-types";
+import type { IntakeAdapters, MessageAnalysis } from "./engine-types";
 import { listIntakeConsole, projectIntakeThread } from "./console-store";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { executionPolicySchema, executionAdministrator, intakeExecutionConfig, approveIntakeExecutionPolicy, revokeIntakeExecutionPolicy, readIntakeExecutionAuthority, type ExecutionPolicy } from "./execution-policy";
@@ -57,7 +57,7 @@ async function storedMessage(thread = threadId, at = new Date()) {
         }), receivedAt: at
     }).returning())[0];
 }
-async function observed(mid = messageId, registration = false, policy = options.runtime.policy, analysis?: MessageAnalysis) {
+async function observed(mid = messageId, registration = false, policy = options.runtime.policy, analysis?: MessageAnalysis, assessIssues?: IntakeAdapters["assessIssues"]) {
     const runtime = options.runtime, id = (await enqueueSavIntakeMessage(mid, runtime))!, lease = (await claimSavIntakeRun(id, runtime))!;
     const crm = createSavIntakeHubspotReaders({
         network: p.network, includeContactCreatedAt: Boolean(policy.toValidate?.zeroToValidate || policy.toValidate?.threadAlwaysLink)
@@ -70,11 +70,11 @@ async function observed(mid = messageId, registration = false, policy = options.
                 }], ticketSummary: {
                 title: "Synthetic connection failure", description: "The synthetic connection fails.", requestIds: ["r1"]
             }
-        }), assessIssues: async ({ tickets, requests }) => ({
+        }), assessIssues: assessIssues ?? (async ({ tickets, requests }) => ({
             investigationComplete: true, tickets: tickets.map(({ ticket: t }) => ({
                 ticketId: t.id, relation: "same", requestIds: requests.map(r => r.id), evidenceIds: ["current", `ticket-${t.id}`, `history-${t.id}`]
             }))
-        })
+        }))
     }, policy, {}, () => new Date());
     await saveSavIntakeResult(lease, runtime, {
         revision: SAV_INTAKE_RUNTIME_REVISION, effects: "not_connected", plan, input: lease.input
@@ -213,6 +213,24 @@ it("creates, archives, associates and confirms with the real HTTP adapters, no o
         actorType: "ai", state: "confirmed", confirmed: true, learning: "not_started", followupStarted: false
     });
     expect(await f.db.select().from(savIntakeOccupations)).toHaveLength(0);
+});
+it("comparison fallback links once, appends the note and keeps the open ticket's human owner", async () => {
+    vi.stubEnv("SAV_INTAKE_ZERO_TO_VALIDATE", "on");
+    environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
+    options.runtime = savIntakeRuntimeConfig(environment)!;
+    p.seedTicket({ stage: "open", ownerId: "91" });
+    const policy = { ...options.runtime.policy, toValidate: { zeroToValidate: true as const } };
+    const id = await observed(messageId, false, policy, undefined, async () => { throw Error("SYNTHETIC_UNAVAILABLE"); });
+    const row = (await admitIntakeExecution(id, options))!;
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
+    expect(await readIntakeExecutionProgress(messageId)).toMatchObject({ confirmed: true, ticketId: "201" });
+    expect(p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets"))).toHaveLength(0);
+    expect(p.links.get("tickets:201:emails")).toHaveLength(1);
+    expect(p.links.get("tickets:201:notes")).toHaveLength(1);
+    expect(Object.values(p.objects.notes)[0].properties.hs_note_body)
+        .toContain("Rattaché automatiquement, comparaison impossible : évaluation des tickets indisponible, à vérifier.");
+    expect(p.objects.tickets["201"].properties).toMatchObject({ hubspot_owner_id: "91", hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new });
+    expect(p.calls.filter(c => c.path === "gmail/messages/send")).toHaveLength(0);
 });
 it("SAV-72 the created ticket description is the original incoming email, not the planner summary; marker kept", async () => {
     const text = "Bonjour,\n\nL'export échoue toujours après la mise à jour.\nJ'ai déjà vidé le cache.\n\nMerci d'avance,\nClaire Exemple\n\nLe 2 oct. 2026 à 09:00, Support <support@example.invalid> a écrit :\n> Pouvez-vous vider le cache ?";
@@ -1340,14 +1358,15 @@ async function observedSimple(answer: (data: SimpleData) => Record<string, unkno
 }
 const writes = () => p.calls.filter(c => ["PUT", "PATCH", "DELETE"].includes(c.method) || c.method === "POST" && !c.path.endsWith("/search") && !c.path.endsWith("/read"));
 it("simple reader → executor: creates the ticket with the simple title, no owner, from email", async () => {
-    const { id, plan } = await observedSimple(d => simpleAnswer(d));
-    expect(plan.newTicket).toMatchObject({ title: "Échec de connexion du client", owner: "leave_unassigned" });
+    const title = "Échec de connexion du client depuis la nouvelle mise à jour";
+    const { id, plan } = await observedSimple(d => simpleAnswer(d, { ticketTitle: title }));
+    expect(plan.newTicket).toMatchObject({ title, owner: "leave_unassigned" });
     const row = (await admitIntakeExecution(id, options))!;
     expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
     const create = p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets"));
     expect(create).toHaveLength(1);
     const properties = (create[0].body as { properties: Record<string, string> }).properties;
-    expect(properties.subject).toBe("Échec de connexion du client");
+    expect(properties.subject).toBe(title);
     expect(properties.source_type).toBe("EMAIL");
     expect(properties).not.toHaveProperty("hubspot_owner_id");
 });
@@ -2799,3 +2818,124 @@ it.each([["finance", 1], ["finance", 15], ["cancellation", 1], ["cancellation", 
         ]);
     },
 );
+
+it.each([true, false])("December pause, old execution %s: counts actual provider writes across two wakes", async old => {
+    p.setContacts([]);
+    const row = await admission();
+  await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+    actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
+    createdAt: new Date("2026-12-04T07:19:17.968Z") });
+    p.calls.length = 0;
+    if (old) {
+      const beforePause = new Date("2026-12-04T07:19:16Z");
+      await f.db.update(savIntakeExecutions).set({ createdAt: beforePause }).where(eq(savIntakeExecutions.id, row.id));
+      await f.db.update(savMessages).set({ receivedAt: beforePause }).where(eq(savMessages.id, row.messageId));
+    }
+    const wake = await import("./event-pipeline");
+    await wake.executeSavIntakeWake(runId, { env: () => ({ ...environment, SAV_INTAKE_EVENT_DISPATCH: "on" }), adapters: options.adapters });
+    await executeIntakePass(row.id, options);
+    expect(p.calls.filter(call => call.path === "gmail/messages/send")).toHaveLength(old ? 0 : 1);
+    if (old) {
+        expect(p.calls.filter(call => ["PATCH", "PUT", "DELETE"].includes(call.method) || call.method === "POST" && !call.path.endsWith("/search"))).toEqual([]);
+        const [parked] = await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id));
+        expect(parked.state).toBe("refused");
+        expect(decryptSavPayload(parked.payloadCiphertext)).toMatchObject({ reason: "mis de côté : avant la pause" });
+        expect((await f.db.select().from(savIntakeEffectJournal)).filter(event => event.kind === "before_recovery_cutoff")).toHaveLength(1);
+    }
+});
+
+it("an unclear request from an unknown sender sends exactly one identification email across two passes", async () => {
+    p.setContacts([]);
+    environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
+    environment.SAV_INTAKE_IDENTIFY_AND_ROUTE = "on";
+    options.runtime = savIntakeRuntimeConfig(environment)!;
+    const policy = { ...options.runtime.policy, toValidate: { zeroToValidate: true as const, identifyAndRoute: true as const } };
+    const id = await observed(messageId, false, policy, {
+        messageId, nature: "indeterminate", requests: [{ id: "r1", kind: "unknown", currentMessageId: messageId }]
+    });
+    const row = (await admitIntakeExecution(id, options))!;
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
+    await executeIntakePass(row.id, options);
+    expect(p.calls.filter(call => call.path === "gmail/messages/send")).toHaveLength(1);
+    expect(Object.values(p.objects.tickets)).toHaveLength(0);
+});
+
+it("December pause: two customer emails on one thread yield one identification email for the last message", async () => {
+    p.setContacts([]);
+    await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+        actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date("2026-12-04T07:19:17.968Z") });
+    await f.db.update(savMessages).set({ bodyCiphertext: encryptSavPayload({ text: "The first request mentions calendar synchronisation.", headers: {}, attachments: [] }) })
+        .where(eq(savMessages.id, messageId));
+    const latest = await storedMessage();
+    p.setGmail(latest.gmailMessageId!, "gmail-thread");
+    expect(await enqueueSavIntakeMessage(messageId, options.runtime)).toBeNull();
+    const id = await observed(latest.id);
+    const [run] = await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, id));
+    const input = decryptSavPayload<{ input: { conversation: { data: { id: string; currentText: string }[] } } }>(run.payloadCiphertext).input;
+    expect(input.conversation.data).toContainEqual(expect.objectContaining({ id: messageId, currentText: expect.stringContaining("The first request mentions calendar synchronisation.") }));
+    const row = await admitIntakeExecution(id, options);
+    expect(await executeIntakePass(row!.id, options)).toMatchObject({ state: "confirmed" });
+    await executeIntakePass(row!.id, options);
+    expect(p.calls.filter(call => call.path === "gmail/messages/send")).toHaveLength(1);
+});
+
+it("December pause: a fresh email on an uncertain ticket creation goes to console review with zero writes", async () => {
+    const row = await admission();
+    expect(await executeIntakePass(row.id, options, { afterMarker: async () => { throw Error("CRASH"); } })).toMatchObject({ state: "uncertain" });
+    const [effect] = await getExecutionEffects(row.id);
+    expect(effect.kind).toBe("ticket_create");
+    expect(effect.ackCiphertext).toBeNull();
+    const intent = decryptSavPayload<EffectIntent>(effect.intentCiphertext);
+    expect(await options.adapters.verify(intent, null, effect.dispatchedAt!, options.signal)).toEqual({ confirmed: false, attributed: false });
+    expect(row.ticketId).toBeNull();
+    expect(p.calls.filter(call => call.method === "POST" && call.path.endsWith("/tickets"))).toHaveLength(0);
+    const cutoff = new Date("2026-12-04T07:19:17.968Z");
+    await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+        actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: cutoff });
+    await f.db.update(savMessages).set({ receivedAt: new Date(cutoff.getTime() - 1) }).where(eq(savMessages.id, row.messageId));
+    const newer = await storedMessage();
+    p.setGmail(newer.gmailMessageId!, "gmail-thread");
+    const fresh = await enqueueSavIntakeMessage(newer.id, options.runtime);
+    expect(fresh).toBeTruthy();
+    p.calls.length = 0;
+    const expectedReview = { threadId, messageId: newer.id, status: "uncertain_thread_review",
+      reason: "action ancienne incertaine sur ce fil, à vérifier" };
+    expect((await listIntakeConsole({ view: "to_validate" })).rows).toContainEqual(expect.objectContaining(expectedReview));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await claimSavIntakeRun(fresh!, options.runtime)).toBeNull();
+      const { customerReturnGate } = await import("../cases/v2-entry");
+      expect(await customerReturnGate(fresh!, { env: { SAV_V2_ENTRY: "on", SAV_CASE_RECORDING: "on" } }))
+        .toEqual({ skipped: "uncertain_thread_review" });
+      await executeIntakePass(row.id, options);
+      expect(await projectIntakeThread(threadId)).toBe(true);
+    }
+    expect((await listIntakeConsole({ view: "to_validate" })).rows).toContainEqual(expect.objectContaining(expectedReview));
+    const { readIntakeConsoleDetail } = await import("./console-detail");
+    expect((await readIntakeConsoleDetail(threadId))?.projection).toMatchObject({
+      view: "to_validate", status: "uncertain_thread_review", reason: "action ancienne incertaine sur ce fil, à vérifier",
+    });
+    expect(await f.db.select().from(savIntakeOccupations).where(eq(savIntakeOccupations.key, `thread:${threadId}`)))
+      .toMatchObject([{ ownerId: row.id }]);
+    expect(p.calls).toEqual([]);
+    const { v2DailyReport } = await import("../cases/v2-daily-report");
+    const report = await v2DailyReport({ from: newer.receivedAt.toISOString(), until: new Date(newer.receivedAt.getTime() + 1000).toISOString() });
+    expect(report.newMailOnUncertainThread).toEqual({ count: 1 });
+});
+
+it("December recovery re-reads the source of a pause mail with an older analysis and identifies once", async () => {
+    const previous = await observed(messageId);
+    await f.db.update(savIntakeRuns).set({ configHash: "a1".repeat(32) }).where(eq(savIntakeRuns.id,previous));
+    const pause = { action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake", actorEmail: "fixture@example.invalid" };
+    await f.db.insert(auditLogs).values([
+      { ...pause, technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: new Date("2026-12-04T07:19:17.968Z") },
+      { ...pause, technicalMetadata: { previousLevel: "actions_paused", nextLevel: "running" }, createdAt: new Date(Date.now() + 1) },
+    ]);
+    p.setContacts([]);
+    const fresh = await observed(messageId);
+    expect(fresh).not.toBe(previous);
+    expect((await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id,previous)))[0]).toMatchObject({ state: "superseded", isCurrent: false });
+    const row = (await admitIntakeExecution(fresh, options))!;
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
+    await executeIntakePass(row.id, options);
+    expect(p.calls.filter(c => c.path === "gmail/messages/send")).toHaveLength(1);
+});
