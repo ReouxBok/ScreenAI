@@ -269,10 +269,10 @@ export async function readRequestSubjects(input: { runId: string | null; runVers
     const key = caseRequestId(input.gmailMessageId, id), absent = (reason: CaseSubjectAbsence) => subjects.set(key, { status: "absent", reason });
     const listing = accepted.filter(entry => entry.analysis.requests.some(request => request.id === id));
     if (!listing.length) { absent("source_missing"); continue; }
-    const covering = (entry: typeof listing[number]) => entry.analysis.ticketSummary?.requestIds.includes(id) ? entry.analysis.ticketSummary : null;
+    const covering = (entry: typeof listing[number]) => entry.analysis.ticketSummary?.requestIds?.includes(id) ? entry.analysis.ticketSummary : null;
     if (new Set(listing.map(entry => JSON.stringify(covering(entry)))).size > 1) { absent("source_ambiguous"); continue; }
     const entry = listing.at(-1)!, summary = covering(entry);
-    const shared = summary ? entry.analysis.requests.filter(request => request.kind !== "acknowledgement" && summary.requestIds.includes(request.id)).length > 1 : false;
+    const shared = summary ? entry.analysis.requests.filter(request => request.kind !== "acknowledgement" && summary.requestIds?.includes(request.id)).length > 1 : false;
     if (!summary || shared) {
       const quote = several ? requestQuoteOf(read, id) : null;
       const quoted = quote ? maskSearchText(quote) : "";

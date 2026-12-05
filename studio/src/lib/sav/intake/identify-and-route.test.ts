@@ -114,24 +114,37 @@ describe("rule 2: a sender without a HubSpot contact gets the identification ema
     expect(plan.decision.disposition).toMatchObject({ kind: "ticket", target: { operation: "create", contactId: "102" } });
     expect(plan.steps.map(step => step.mutation)).not.toContain("send_identity_template");
   });
-  // Astra 30/11: the identification email only for a support request the model actually understood.
-  it("an empty body from an unknown sender: sender ticket, no identification email", async () => {
+  it("an empty body from an unknown sender waits without a ticket or an identification email", async () => {
     const f = fixture([]); delete f.contacts["101"]; f.policy.toValidate = zeroOn;
     f.input.message.currentText = ""; f.input.conversation = read([f.input.message]);
-    expect((await f.run()).decision.disposition.kind).toBe("sender_ticket");
+    const plan = await f.run();
+    expect(plan.decision.disposition).toMatchObject({ kind: "collect_context", reasons: ["classification_incomplete"] });
+    expect(plan.steps).toEqual([]);
+    expect(plan.newTicket).toBeUndefined();
   });
-  it("the model down for an unknown sender: sender ticket, no identification email", async () => {
+  it("the model down for an unknown sender waits without a ticket or an identification email", async () => {
     const f = fixture(["support"]); delete f.contacts["101"]; f.policy.toValidate = zeroOn;
     f.adapters.analyseMessage = async () => { throw Error("SAV_AI_TIMEOUT"); };
-    expect((await f.run()).decision.disposition.kind).toBe("sender_ticket");
+    const plan = await f.run();
+    expect(plan.decision.disposition).toMatchObject({ kind: "collect_context", reasons: ["classification_incomplete"] });
+    expect(plan.steps).toEqual([]);
+    expect(plan.newTicket).toBeUndefined();
   });
-  it("a thanks from an unknown sender: sender ticket, no identification email", async () => {
+  it("a thanks from an unknown sender: no ticket or identification email", async () => {
     const f = fixture(["acknowledgement"], route("acknowledgement")); delete f.contacts["101"]; f.policy.toValidate = zeroOn;
-    expect((await f.run()).decision.disposition.kind).toBe("sender_ticket");
+    f.input.message.currentText = "Merci beaucoup !";
+    const plan = await f.run();
+    noTicketWrite(plan);
+    expect(plan.decision.disposition).toMatchObject({ reason: "acknowledgement_only" });
   });
-  it("a mixed routing class from an unknown sender: sender ticket, no identification email", async () => {
-    const f = fixture(["support"], route("mixed")); delete f.contacts["101"]; f.policy.toValidate = zeroOn;
-    expect((await f.run()).decision.disposition.kind).toBe("sender_ticket");
+  it.each(["unknown", "mixed"] as const)("an unknown sender with non-sensitive %s routing receives only the template", async routingClass => {
+    const f = fixture([routingClass === "unknown" ? "unknown" : "support"], route(routingClass));
+    delete f.contacts["101"];
+    f.policy.toValidate = zeroOn;
+    const plan = await f.run();
+    expect(plan.decision.disposition).toMatchObject({ kind: "request_identification", reason: "sender_contact_absent" });
+    expect(plan.steps.map(step => step.mutation)).toEqual(["send_identity_template"]);
+    expect(plan.newTicket).toBeUndefined();
   });
   it("a reply to the identification email without an address: sender ticket, never a second identification email", async () => {
     const f = fixture(["support"], route("support")); delete f.contacts["101"];
@@ -272,14 +285,26 @@ describe("rule 5: finance and cancellation go to the team without any autonomous
     expect(plan.decision.disposition.kind).toBe("sender_ticket");
     expect(plan.steps.map(step => step.mutation)).not.toContain("send_identity_template");
   });
+  it.each(["finance", "cancellation"] as const)("%s mixed with support for an unknown sender: team ticket, no email", async kind => {
+    const f = fixture(["support", kind], route("mixed"));
+    delete f.contacts["101"];
+    f.policy.toValidate = zeroOn;
+    const plan = await f.run();
+    expect(plan.decision.classification).toBe(kind);
+    expect(plan.decision.disposition.kind).toBe("sender_ticket");
+    expect(plan.newTicket?.owner).toBe("leave_unassigned");
+    expect(plan.steps.map(step => step.mutation)).toEqual(["create_ticket", "associate_email", "append_ticket_note"]);
+  });
 });
 
-describe("a ticket « à qualifier » still created when HubSpot is down", () => {
-  it("takes the model's summary title (flag on), today's title (flag off)", async () => {
+describe("the safety ticket when HubSpot is down", () => {
+  it("takes the model title with identification on or off", async () => {
     const f = fixture(["support"]);
     f.adapters.findContactsByEmail = async () => ({ ...read([]), status: "failed", failureCode: "HUBSPOT_HTTP_503" });
     f.policy.toValidate = { ...zeroOff, crmRetriesExhausted: true };
-    expect((await f.run()).newTicket?.title).toBe("Message client à qualifier");
+    const off = await f.run();
+    expect(off.decision.disposition.kind).toBe("sender_ticket");
+    expect(off.newTicket?.title).toBe("Résumé synthétique");
     f.policy.toValidate = { ...zeroOn, crmRetriesExhausted: true };
     const plan = await f.run();
     expect(plan.decision.disposition.kind).toBe("sender_ticket");

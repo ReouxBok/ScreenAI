@@ -176,7 +176,7 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
         return {
             kind: "ticket_create", permission: "create_ticket", key, sourceMessageId: messageId, ...(d.kind === "ticket" ? { contactId: d.target.contactId } : { senderOnlyTicket: true as const }), marker, properties: {
                 ...savSupportTicketProperties({
-                    title: plan.newTicket.title, description: `${description}\n\n[Studio intake: ${marker}]`, reviewedTitle: true, categories: categories.length ? categories : undefined
+                    title: plan.newTicket.title, description: `${description}\n\n[Studio intake: ${marker}]`, preserveTitle: true, categories: categories.length ? categories : undefined
                 }), ...(owner ? { hubspot_owner_id: owner } : {})
             }
         };

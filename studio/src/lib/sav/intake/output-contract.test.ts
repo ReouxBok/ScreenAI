@@ -23,7 +23,7 @@ const answer = (arg: Arg, images = 2) => ({ messageId: mid, requests: [{ id: "r0
   ticketSummary: { title: "Erreur 500", description: "Le client signale une erreur.", requestIds: ["r0"] }, images: Array.from({ length: images }, (_, i) => image(i)) });
 const meta = { inputTokens: 1, outputTokens: 1, thoughtTokens: 0, totalTokens: 2 };
 type Img = { index: number; readability: string; text: string; uncertainties: string[]; regions: { text: string; box: unknown }[] };
-type Raw = { messageId: string; requests: { quoteId: string }[]; ticketSummary: { title: string }; images: Img[]; [key: string]: unknown };
+type Raw = { messageId: string; requests: { quoteId: string }[]; ticketSummary: { title: unknown }; images: Img[]; [key: string]: unknown };
 
 /** Same order as model-dispatch: the provider JSON goes through sanitizeResponse first. */
 async function run(mutate: (v: Raw) => void, options: { images?: number } = {}) {
@@ -79,13 +79,19 @@ describe("visual contract: bounded overflows become partial, structure stays str
     ["unknown_key", (v: Raw) => { v.confidence = 0.9; }, "sanitize_wire", "output_schema_invalid", "output"],
     ["non_numeric_box", (v: Raw) => { v.images[0].regions[0].box = ["a", "b", "c", "d"]; }, "sanitize_wire", "output_schema_invalid", "images.0.regions.0.box.0"],
     ["bad_file_hash", (v: Raw) => { v.imageRequirements = [{ sourceId: "attachment:0", fileHash: hashA.toUpperCase(), role: "required" }]; }, "sanitize_wire", "output_schema_invalid", "imageRequirements.0.fileHash"],
-    ["title_130_chars", (v: Raw) => { v.ticketSummary.title = "T".repeat(130); }, "sanitize_wire", "output_schema_invalid", "ticketSummary.title"],
+    ["title_wrong_type", (v: Raw) => { v.ticketSummary.title = 130; }, "sanitize_wire", "output_schema_invalid", "ticketSummary.title"],
     ["nested_null", (v: Raw) => { v.registration = { address: null, sourceMessageId: mid, quoteId: "q1" }; }, "sanitize_wire", "output_schema_invalid", "registration.address"],
   ])("%s: still rejected in one call, stage and path diagnosed", async (_name, mutate, stage, reason, path) => {
     const r = await run(mutate);
     expect(r.outcome).toBe("SAV_INTAKE_MODEL_OUTPUT_REJECTED");
     expect(r.bodies).toHaveLength(1); // no hidden visual repair inside the attempt
     expect(r.traces.at(-1)?.validationFailure).toMatchObject({ reason, stage, path });
+  });
+  it("accepts a long title so that the ticket planner can bound it at a whole word", async () => {
+    const title = "Incident lors de la synchronisation avec les différents comptes ".repeat(3).trim();
+    const r = await run(v => { v.ticketSummary.title = title; });
+    expect(r.outcome).toMatchObject({ ticketSummary: { title } });
+    expect(r.bodies).toHaveLength(1);
   });
   it.each(["nature", "registration", "ticketSummary", "imageRequirements"])("%s: null on the visual path is treated as absent", async key => {
     const r = await run(v => { v[key] = null; });
@@ -109,7 +115,7 @@ describe("visual contract: bounded overflows become partial, structure stays str
     const data = JSON.parse(r.bodies[0].body.contents[0].parts[0].text) as { visualInstructions: string };
     expect(data.visualInstructions).toContain("at most 4000 characters");
     expect(data.visualInstructions).toContain("[ymin, xmin, ymax, xmax] normalized from 0 to 1000");
-    expect(r.bodies[0].body.systemInstruction.parts[0].text).toContain("ticketSummary.title at most 120 characters");
+    expect(r.bodies[0].body.systemInstruction.parts[0].text).toContain("ticketSummary.title within 80 characters");
   });
 });
 
