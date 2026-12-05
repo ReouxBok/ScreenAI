@@ -292,6 +292,18 @@ describe("an unknown sender whose mail is kept instead of forwarded or archived"
   });
 });
 
+describe("an unknown sender whose request the model typed for Sacha or Nathan, with an undecided routing", () => {
+  it.each(["commercial", "investor", "partnership"] as const)("%s request, routing unknown: ticket for the team, never the identification email", async kind => {
+    const f = fixture([kind], route("unknown", "medium"));
+    delete f.contacts["101"];
+    f.policy.toValidate = zeroOn;
+    const plan = await f.run();
+    expect(plan.decision.disposition.kind).toBe("sender_ticket");
+    expect(plan.steps.map(step => step.mutation)).toEqual(["create_ticket", "associate_email", "append_ticket_note"]);
+    expect(plan.newTicket).toMatchObject({ contactId: null, stage: "new", owner: "leave_unassigned" });
+  });
+});
+
 describe("rule 5: finance and cancellation go to the team without any autonomous send", () => {
   it.each(["finance", "cancellation"] as const)("%s with a candidature routing: ticket for the team, routing kept", async kind => {
     const f = fixture([kind], route("candidature"));
