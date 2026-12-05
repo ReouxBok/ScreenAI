@@ -127,10 +127,8 @@ export async function readAckClosureFacts(messageId: string): Promise<AckClosure
 
 export function ackClosureDeps(env: () => Record<string, string | undefined> = () => process.env, network: typeof fetch = fetch): AckClosureDeps {
   const beforePause = async (messageId: string) => {
-    const source = sql`least(${savMessages.receivedAt}, (select min(c.created_at) from sav.cases c
-      where c.ticket_id = ${savThreads.hubspotTicketId} or ${savMessages.threadId} = any(c.thread_ids)))`;
-    const parked = await requireDb().select({ id: savMessages.id }).from(savMessages).innerJoin(savThreads, eq(savThreads.id, savMessages.threadId))
-      .where(and(eq(savMessages.id, messageId), beforeSavRecoveryCutoffSql(source)));
+    const parked = await requireDb().select({ id: savMessages.id }).from(savMessages)
+      .where(and(eq(savMessages.id, messageId), beforeSavRecoveryCutoffSql(savMessages.receivedAt)));
     return parked.length > 0;
   };
   return { env, beforePause, authority: () => ackClosureAuthority(env()), readFacts: readAckClosureFacts, store: ackClosureAuditStore, hubspot: createAckClosureHubspot({ network, env }) };

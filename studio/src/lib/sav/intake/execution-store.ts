@@ -258,7 +258,7 @@ export async function claimExecutionOrBlock(id: string, now = new Date()) {
         if (!row || row.state === "confirmed" || row.state === "refused" || row.leaseUntil && row.leaseUntil > now)
             return { blocked: "occupied" };
         const [mail] = await tx.select({ receivedAt: savMessages.receivedAt }).from(savMessages).where(eq(savMessages.id, row.messageId));
-        if (await beforeSavRecoveryCutoff(new Date(Math.min(row.createdAt.getTime(), mail?.receivedAt.getTime() ?? Infinity)), tx)) {
+        if (await beforeSavRecoveryCutoff(mail?.receivedAt ?? row.createdAt, tx)) {
             const effects = await tx.select().from(savIntakeEffects).where(eq(savIntakeEffects.executionId, id)).for("update");
             const uncertain = effects.some(effect => effect.state !== "confirmed" &&
                 (effect.state !== "planned" || effect.dispatchedAt || effect.dispatchToken || effect.ackCiphertext));

@@ -883,7 +883,7 @@ export async function claimCaseForDecision(input: {
     const row = await lockedCase(tx, input.caseId);
     if (row.version !== input.expectedVersion) throw new CaseVersionStaleError(row.version);
     const current = toSnapshot(row);
-    if (await caseBeforeRecovery(tx, row.id, { version: row.version }))
+    if (await caseBeforeRecovery(tx, row.id, { inputVersion: row.admissionInputVersion, createdAt: row.createdAt }))
       return { claimed: false, reason: "before_recovery_cutoff", case: current };
     const admission = caseAdmissionStatus(current, input.currentPolicyRevision);
     if (!admission.admitted) return { claimed: false, reason: admission.reason, case: current };
@@ -981,7 +981,7 @@ export async function scheduleCaseTimer(input: {
   return withCaseTx(tx, async tx => {
     const row = await lockedCase(tx, input.caseId);
     const key = caseTimerKey(row.id, timer.questionEffectId);
-    if (await caseBeforeRecovery(tx, row.id, { version: input.answeredVersion ?? input.expectedVersion, createdAt: new Date(timer.sentAt) })) {
+    if (await caseBeforeRecovery(tx, row.id, { timerId: timer.id, createdAt: new Date(timer.sentAt) })) {
       await tx.insert(savSyncState).values({ key: `sav-recovery-j2:plan:${key}`, status: "cancelled", lastError: SAV_RECOVERY_REASON }).onConflictDoNothing();
       return { scheduled: false, existing: null, reason: "before_recovery_cutoff" };
     }
@@ -1023,7 +1023,7 @@ export async function fireCaseTimer(input: { timerId: string; now?: Date }) {
     const row = await lockedCase(tx, head.caseId);
     const [timer] = await tx.select().from(savCaseTimers).where(eq(savCaseTimers.id, input.timerId)).for("update");
     if (timer!.state !== "scheduled" || timer!.dueAt > now) return { fired: false, timer: toTimer(timer!), version: row.version };
-    if (await caseBeforeRecovery(tx, row.id, { version: timer!.scheduledAtCaseVersion, createdAt: timer!.sentAt })) {
+    if (await caseBeforeRecovery(tx, row.id, { createdAt: timer!.createdAt })) {
       const [cancelled] = await tx.update(savCaseTimers).set({ state: "cancelled", cancelReason: "admission_withdrawn", cancelledAt: now })
         .where(eq(savCaseTimers.id, timer!.id)).returning();
       await tx.insert(savSyncState).values({ key: `sav-recovery-j2:${timer!.id}`, status: "cancelled", lastError: SAV_RECOVERY_REASON }).onConflictDoNothing();

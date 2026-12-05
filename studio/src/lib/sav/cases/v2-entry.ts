@@ -1,4 +1,4 @@
-import { beforeSavRecoveryCutoff } from "../recovery-cutoff";
+import { beforeSavRecoveryCutoff, mailOnUncertainRecoveryThread } from "../recovery-cutoff";
 import { readOriginalRequestTicket } from "../intake/original-request-ticket";
 // V2 entry (LOCAL, OFF unless SAV_V2_ENTRY=on and SAV_CASE_RECORDING=on). What joins V1's runtime to the V2 case, on the existing stores:
 //   customerReturnGate      before any claim, CRM read or model call of a run: a customer's answer on an open V2 case is consumed there and V1's run ends with it, in one transaction
@@ -493,7 +493,7 @@ async function holdRun(runId: string) {
   await requireDb().update(savIntakeRuns).set({ leaseUntil: new Date(Date.now() + HOLD_MS), updatedAt: new Date() }).where(and(eq(savIntakeRuns.id, runId), eq(savIntakeRuns.attempts, 0)));
 }
 
-export type CustomerReturnGateStop = { skipped: "before_recovery_cutoff" | "v2_customer_return" | "v2_customer_return_hold" };
+export type CustomerReturnGateStop = { skipped: "uncertain_thread_review" | "before_recovery_cutoff" | "v2_customer_return" | "v2_customer_return_hold" };
 
 /** The durable proof that V2 took this mail on the `continue` route, read from the journal without any CRM or model call. A return handed to the team is not one: V1 still owes it to the person. */
 async function consumedByReturn(gmailMessageId: string | null) {
@@ -535,6 +535,7 @@ export async function customerReturnGate(runId: string, input: EntryDeps): Promi
   if (pause.invalid || pause.level === "fully_paused") return null;
   const [source] = await db.select({ gmail: savMessages.gmailMessageId, receivedAt: savMessages.receivedAt }).from(savMessages).where(eq(savMessages.id, run.messageId));
   if (source && await beforeSavRecoveryCutoff(source.receivedAt, db)) return { skipped: "before_recovery_cutoff" };
+  if (await mailOnUncertainRecoveryThread(db, run.messageId)) return { skipped: "uncertain_thread_review" };
   if (await consumedByReturn(source?.gmail ?? null)) return stopConsumedRun(run);
   // SAV-80: outside the qualification scope (another thread, another sender, no or an expired scope) V2 takes nothing: V1 goes on.
   if (!(await savV2QualificationMessageAllowed(input.env, run.messageId)).allowed) return null;

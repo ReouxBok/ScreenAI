@@ -1524,13 +1524,34 @@ it.each(["cron", "wake"])("December recovery keeps an old triggering email from 
   } finally { await f.db.delete(auditLogs).where(eq(auditLogs.id, stamp.id)); }
 });
 
-it("December pause: a new inbound on an existing HubSpot ticket retains the old case creation date", async () => {
+it("December pause: a new email on the old case sends once and its old reply stays parked", async () => {
   const dossier = await scenario("answer");
-  const old = new Date("2026-12-04T07:19:16Z");
-  await f.db.update(savCases).set({ createdAt: old }).where(eq(savCases.id, dossier.caseId));
-  const result = await openCaseEvent({ ticketId: dossier.ticketId, threadId: dossier.thread.id, admission: ADMITTED,
-    kind: "inbound_confirmed", dedupeKey: caseDedupeKey.inbound("new-pause-mail"), sourceRef: { type: "email", id: "new-pause-mail" },
-    occurredAt: "2026-12-04T07:20:00Z" });
-  expect(result.case.caseId).toBe(dossier.caseId);
-  expect(result.case.createdAt).toBe(old.toISOString());
+  const oldReply = await admit(dossier);
+  await f.db.update(savCases).set({ createdAt: new Date("2026-12-04T07:19:16Z") }).where(eq(savCases.id, dossier.caseId));
+  const [stamp] = await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
+    actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
+    createdAt: new Date("2026-12-04T07:19:17Z") }).returning();
+  try {
+    const gmailMessageId = randomUUID(), receivedAt = new Date("2026-12-04T07:20:00Z");
+    const { threadId, mailboxId, fromEmail, toEmails, subject, bodyCiphertext } = dossier.message;
+    await f.db.insert(savMessages).values({ threadId, mailboxId, direction: "inbound", gmailMessageId, fromEmail, toEmails, subject, bodyCiphertext, receivedAt });
+    p.setGmail(gmailMessageId, dossier.gmailThreadId);
+    const triggerEventId = caseDedupeKey.inbound(gmailMessageId);
+    const fresh = await openCaseEvent({ ticketId: dossier.ticketId, threadId, admission: ADMITTED,
+      kind: "inbound_confirmed", dedupeKey: triggerEventId, sourceRef: { type: "email", id: gmailMessageId }, occurredAt: receivedAt.toISOString() });
+    expect(fresh.case.caseId).toBe(dossier.caseId);
+    await run(oldReply.id);
+    expect(await execution(oldReply.id)).toMatchObject({ state: "refused", reason: "mis de côté : avant la pause" });
+    expect(sends).toBe(0);
+    const claim = await caseStore.claimCaseForDecision({ caseId: dossier.caseId, expectedVersion: fresh.case.version, currentPolicyRevision: POLICY,
+      holder: "synthetic", ttlSeconds: 60, settleSeconds: 0 });
+    expect(claim.claimed).toBe(true);
+    if (claim.claimed) await caseStore.releaseCaseClaim({ caseId: dossier.caseId, claimToken: claim.claim.token });
+    const reply = await admit({ ...dossier, draft: { ...dossier.draft, decidedOn: fresh.case.version, triggerEventId } });
+    expect(await run(reply.id)).toMatchObject({ state: "confirmed" });
+    await run(oldReply.id);
+    await run(reply.id);
+    expect(await effectsOf(oldReply.id)).toHaveLength(0);
+    expect(sends).toBe(1);
+  } finally { await f.db.delete(auditLogs).where(eq(auditLogs.id, stamp.id)); }
 });

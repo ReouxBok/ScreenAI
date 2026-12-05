@@ -26,7 +26,7 @@ async function loadSavWriteAuthority(actionId: string) {
   )).orderBy(desc(savEffectiveReceivedAt), desc(savMessages.createdAt), desc(savMessages.id)).limit(1);
   const source = !action.messageId || action.messageId === latest?.id ? latest
     : (await db.select({ receivedAt: savMessages.receivedAt }).from(savMessages).where(eq(savMessages.id, action.messageId)))[0];
-  if (await beforeSavRecoveryCutoff(new Date(Math.min(action.createdAt.getTime(), source?.receivedAt.getTime() ?? Infinity)), db))
+  if (await beforeSavRecoveryCutoff(source?.receivedAt ?? action.createdAt, db))
     throw new Error("SAV_ACTION_BEFORE_RECOVERY_PAUSE");
   const denial = savWriteDenial({
     releaseStage: savReleaseStage(),

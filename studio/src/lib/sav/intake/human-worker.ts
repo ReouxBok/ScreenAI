@@ -177,7 +177,7 @@ export async function consumeIntakeHumanEvent(id: string, config: IntakeRuntimeC
     const [parent] = await tx.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, event.parentRunId));
     const [thread] = await tx.select().from(savThreads).where(eq(savThreads.id, event.threadId)).for("update");
     const [message] = await tx.select().from(savMessages).where(eq(savMessages.id, event.messageId));
-    if (message && await beforeSavRecoveryCutoff(new Date(Math.min(message.receivedAt.getTime(), event.createdAt.getTime())), tx)) {
+    if (await beforeSavRecoveryCutoff(event.createdAt, tx)) {
       await tx.update(savIntakeHumanEvents).set({ state: "before_recovery_cutoff", leaseToken: null, leaseUntil: null }).where(eq(savIntakeHumanEvents.id, id));
       if (parent) await tx.insert(savIntakeJournal).values({ runId: parent.id, kind: "before_recovery_cutoff",
         payloadCiphertext: encryptSavPayload({ eventId: event.id, reason: SAV_RECOVERY_REASON }) });

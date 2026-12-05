@@ -1,5 +1,6 @@
 import { intakeUncertaintyLabel, type IntakeUncertainty } from "./uncertainty";
 const statuses: Record<string, string> = {
+  uncertain_thread_review: "Création de ticket à vérifier",
   human_hold: "À valider par l’équipe",
   human_other: "Autres · classement humain", human_review: "Décision confiée à l’équipe",
   handled_externally: "Traité hors Studio", external_completion_pending: "Traitement externe à vérifier",

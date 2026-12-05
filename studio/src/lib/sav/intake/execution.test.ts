@@ -2807,7 +2807,11 @@ it.each([true, false])("December pause, old execution %s: counts actual provider
     actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" },
     createdAt: new Date("2026-12-04T07:19:17Z") });
     p.calls.length = 0;
-    if (old) await f.db.update(savIntakeExecutions).set({ createdAt: new Date("2026-12-04T07:19:16Z") }).where(eq(savIntakeExecutions.id, row.id));
+    if (old) {
+      const beforePause = new Date("2026-12-04T07:19:16Z");
+      await f.db.update(savIntakeExecutions).set({ createdAt: beforePause }).where(eq(savIntakeExecutions.id, row.id));
+      await f.db.update(savMessages).set({ receivedAt: beforePause }).where(eq(savMessages.id, row.messageId));
+    }
     const wake = await import("./event-pipeline");
     await wake.executeSavIntakeWake(runId, { env: () => ({ ...environment, SAV_INTAKE_EVENT_DISPATCH: "on" }), adapters: options.adapters });
     await executeIntakePass(row.id, options);
@@ -2840,7 +2844,7 @@ it("December pause: two customer emails on one thread yield one identification e
     expect(p.calls.filter(call => call.path === "gmail/messages/send")).toHaveLength(1);
 });
 
-it("December pause: an uncertain ticket creation can leave the team without any verified ticket ID", async () => {
+it("December pause: a fresh email on an uncertain ticket creation goes to console review with zero writes", async () => {
     const row = await admission();
     expect(await executeIntakePass(row.id, options, { afterMarker: async () => { throw Error("CRASH"); } })).toMatchObject({ state: "uncertain" });
     const [effect] = await getExecutionEffects(row.id);
@@ -2853,11 +2857,31 @@ it("December pause: an uncertain ticket creation can leave the team without any 
     const cutoff = new Date("2026-12-04T07:19:17Z");
     await f.db.insert(auditLogs).values({ action: "sav_agent_pause_set", entityType: "sav_agent_pause", entityId: "intake",
         actorEmail: "fixture@example.invalid", technicalMetadata: { previousLevel: "running", nextLevel: "actions_paused" }, createdAt: cutoff });
-    await f.db.update(savIntakeExecutions).set({ createdAt: new Date(cutoff.getTime() - 1) }).where(eq(savIntakeExecutions.id, row.id));
+    await f.db.update(savMessages).set({ receivedAt: new Date(cutoff.getTime() - 1) }).where(eq(savMessages.id, row.messageId));
     const newer = await storedMessage();
     p.setGmail(newer.gmailMessageId!, "gmail-thread");
-    const fresh = await observed(newer.id);
-    await expect(admitIntakeExecution(fresh, options)).rejects.toThrow("SAV_INTAKE_EXECUTION_SCOPE_OCCUPIED");
+    const fresh = await enqueueSavIntakeMessage(newer.id, options.runtime);
+    expect(fresh).toBeTruthy();
+    p.calls.length = 0;
+    const expectedReview = { threadId, messageId: newer.id, status: "uncertain_thread_review",
+      reason: "action ancienne incertaine sur ce fil, à vérifier" };
+    expect((await listIntakeConsole({ view: "to_validate" })).rows).toContainEqual(expect.objectContaining(expectedReview));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await claimSavIntakeRun(fresh!, options.runtime)).toBeNull();
+      const { customerReturnGate } = await import("../cases/v2-entry");
+      expect(await customerReturnGate(fresh!, { env: { SAV_V2_ENTRY: "on", SAV_CASE_RECORDING: "on" } }))
+        .toEqual({ skipped: "uncertain_thread_review" });
+      await executeIntakePass(row.id, options);
+      expect(await projectIntakeThread(threadId)).toBe(true);
+    }
+    expect((await listIntakeConsole({ view: "to_validate" })).rows).toContainEqual(expect.objectContaining(expectedReview));
+    const { readIntakeConsoleDetail } = await import("./console-detail");
+    expect((await readIntakeConsoleDetail(threadId))?.projection).toMatchObject({
+      view: "to_validate", status: "uncertain_thread_review", reason: "action ancienne incertaine sur ce fil, à vérifier",
+    });
+    expect(await f.db.select().from(savIntakeOccupations).where(eq(savIntakeOccupations.key, `thread:${threadId}`)))
+      .toMatchObject([{ ownerId: row.id }]);
+    expect(p.calls).toEqual([]);
     const { v2DailyReport } = await import("../cases/v2-daily-report");
     const report = await v2DailyReport({ from: newer.receivedAt.toISOString(), until: new Date(newer.receivedAt.getTime() + 1000).toISOString() });
     expect(report.newMailOnUncertainThread).toEqual({ count: 1 });

@@ -175,6 +175,18 @@ describe("ordre du stock après une pause (SAV-211 D)", () => {
     } finally { fetch.mockRestore(); }
   });
 
+  it("uses the timer creation even when the case and the question predate the pause", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const cutoff = Date.parse("2026-12-04T07:19:17Z"), old = new Date(cutoff - HOUR);
+    await pauseAt(cutoff, "actions_paused");
+    const [dossier] = await f.db.insert(savCases).values({ ticketId: "5700001", threadIds: [], owner: "agent", admissionTarget: "agent",
+      phase: "awaiting_customer", contractRevision: SAV_CASE_CONTRACT_REVISION, payloadCiphertext: encryptSavPayload(emptyCaseBody()), createdAt: old }).returning();
+    const [timer] = await f.db.insert(savCaseTimers).values({ id: randomUUID(), key: randomUUID(), caseId: dossier.id, questionEffectId: randomUUID(),
+      scheduledAtCaseVersion: 1, createdAt: new Date(cutoff), sentAt: old, dueAt: new Date(cutoff + DAY) }).returning();
+    const { caseBeforeRecovery } = await import("../recovery-cutoff");
+    expect(await caseBeforeRecovery(f.db, dossier.id, { timerId: timer.id })).toBe(false);
+  });
+
   it("without any pause: the plain 6 h window, the older mail goes after the stock slot (unchanged)", async () => {
     const t = Date.now() - 3 * DAY, { november, during } = await weekend(t);
     // Received 2 to 3 days ago: neither batch is recent; the stock is least recently examined first.

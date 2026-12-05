@@ -1,6 +1,6 @@
 import { unifiedCaseEntryOn } from "./smart-entry-switch";
 import "server-only";
-import { beforeSavRecoveryCutoffSql, recoveryPauseRecorded, SAV_RECOVERY_CUTOFF, SAV_RECOVERY_REASON } from "../recovery-cutoff";
+import { beforeSavRecoveryCutoffSql, recoveryPauseRecorded, uncertainRecoveryThreadSql, SAV_RECOVERY_REASON } from "../recovery-cutoff";
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
@@ -153,13 +153,8 @@ export async function v2DailyReport(raw: z.infer<typeof v2DailyReportInput>) {
     const recovery = await recoveryPauseRecorded(tx);
     const held = recovery ? await batch<{ count: number }>(tx, sql`
       select count(*)::int as count from sav.messages m where m.direction = 'inbound'
-        and m.received_at >= ${SAV_RECOVERY_CUTOFF}::timestamptz
         and m.received_at >= ${input.from}::timestamptz and m.received_at < ${input.until}::timestamptz
-        and exists (select 1 from sav.intake_executions x join sav.messages origin on origin.id = x.message_id
-          join sav.intake_occupations o on o.owner_kind = 'intake' and o.owner_id = x.id and o.key = 'thread:' || m.thread_id::text
-          where x.thread_id = m.thread_id and x.message_id <> m.id
-            and least(x.created_at, origin.received_at) < ${SAV_RECOVERY_CUTOFF}::timestamptz
-            and exists (select 1 from sav.intake_effects e where e.execution_id = x.id and e.state in ('dispatched','acked','uncertain')))
+        and ${uncertainRecoveryThreadSql(sql`m.id`, "all")}
       `) : [];
     // Each unit is an operation parked by one writer. Count receipts in the observation
     // window, independently from the cohort of cases created during that same window.

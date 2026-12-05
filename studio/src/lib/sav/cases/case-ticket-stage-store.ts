@@ -278,7 +278,12 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
         // Only a stage is claimed here: a reply or a notice has its own driver and a payload this one cannot read.
         if (!row || !row.replyKey.startsWith(TICKET_STAGE_KEY_PREFIX) || row.state === "confirmed" || row.state === "refused" || row.leaseUntil && row.leaseUntil > now) return { blocked: "occupied" };
         const payload = payloadOf(row);
-        if (await parkCaseEffect(tx, row, { version: "caseVersion" in payload.trigger ? payload.trigger.caseVersion : undefined })) return { blocked: "before_recovery_cutoff" };
+        const trigger = payload.trigger;
+        if (await parkCaseEffect(tx, row, {
+          version: "caseVersion" in trigger ? trigger.caseVersion : payload.smartClosure?.caseVersion,
+          replyKey: "replyKey" in trigger ? trigger.replyKey : undefined,
+          snapshotAt: trigger.kind === "resolution_recorded" ? row.createdAt : undefined,
+        })) return { blocked: "before_recovery_cutoff" };
         const token = randomUUID();
         const [claimed] = await tx.update(savCaseEffectExecutions).set({ leaseToken: token, leaseUntil: new Date(now.getTime() + LEASE_MS), state: "running", updatedAt: now })
           .where(eq(savCaseEffectExecutions.id, executionId)).returning();

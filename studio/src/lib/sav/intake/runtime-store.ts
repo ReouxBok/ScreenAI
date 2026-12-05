@@ -1,4 +1,4 @@
-import { beforeSavRecoveryCutoff, beforeSavRecoveryCutoffSql, recoveryArrivalSql, recoveryResumeSql, recoveryPauseRecorded, SAV_RECOVERY_CUTOFF } from "../recovery-cutoff";
+import { uncertainRecoveryThreadSql, beforeSavRecoveryCutoff, beforeSavRecoveryCutoffSql, recoveryArrivalSql, recoveryResumeSql, recoveryPauseRecorded, SAV_RECOVERY_CUTOFF } from "../recovery-cutoff";
 import { assertSavSharedSpend, SavSharedSpendExhaustedError } from "../shared-spend";
 import type { ExecutionPayload } from "./execution-types";
 import { intakeAutomatedMessage, type IntakeAutomation } from "./automated-message";
@@ -422,7 +422,7 @@ async function claimOrReserve(id: string, config: IntakeRuntimeConfig, now: Date
       await tx.update(savIntakeRuns).set({ state: "superseded", isCurrent: false, leaseToken: null, leaseUntil: null, freshUntil: null }).where(eq(savIntakeRuns.id, id)); return null;
     }
     if (await readSavExternalCompletion(message, tx)) return null;
-    const [uncommitted] = await tx.select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.id, message.id), noCommittedExecution));
+    const [uncommitted] = await tx.select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.id, message.id), noCommittedExecution, sql`not ${uncertainRecoveryThreadSql(savMessages.id)}`));
     if (!uncommitted) return null;
     const budget = intakeAttemptBudget(run.id, await attemptRows(tx, run.messageId));
     // SAV-88: an open rescue lifts ONLY a lifetime exhaustion, on a version that still has a slot; any other marker still blocks.
@@ -539,7 +539,7 @@ async function assertLease(tx: Tx, lease: IntakeLease, config: IntakeRuntimeConf
   const message = await latest(tx, lease.run.threadId);
   if (!thread || thread.aiPaused || !run?.isCurrent || run.state !== "analysing" || run.leaseToken !== lease.token || !run.leaseUntil || run.leaseUntil <= now
     || run.humanChoiceCiphertext !== lease.run.humanChoiceCiphertext || !await intakeRunConfigurationBound(run, config, tx) || Date.parse(config.expiresAt) <= now.getTime() || message?.id !== run.messageId || await beforeSavRecoveryCutoff(message.receivedAt, tx)) return fail();
-  const [uncommitted] = await tx.select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.id, message.id), noCommittedExecution));
+  const [uncommitted] = await tx.select({ id: savMessages.id }).from(savMessages).where(and(eq(savMessages.id, message.id), noCommittedExecution, sql`not ${uncertainRecoveryThreadSql(savMessages.id)}`));
   const snapshot = await savIntakeSourceSnapshot(tx, message, now);
   if (lease.automation && (run.humanChoiceCiphertext || await intakeHasHumanDecision(run.messageId, tx) || intakeRuntimeHash(await priorAutomationReview(tx, snapshot) ?? null) !== intakeRuntimeHash(lease.input.priorRequestReview ?? null))) return fail();
   if (!uncommitted || await readSavExternalCompletion(message, tx) || !intakeSourceMatches(snapshot, lease.sourceHash)) return fail();
@@ -637,7 +637,7 @@ export async function pendingSavIntakeRuns(config: IntakeRuntimeConfig, now = ne
   const eligible = and(sql`exists(select 1 from sav.messages m where m.id = ${savIntakeRuns.messageId} and not (${beforeSavRecoveryCutoffSql(sql`m.received_at`)}))`, eq(savIntakeRuns.isCurrent, true), intakeRunBoundSql(sql`${savIntakeRuns.configHash}`, config),
     // SAV-88: an open rescue lifts only the lifetime exhaustion; the claim re-checks everything under its locks.
     or(sql`not ${intakeActiveBlockSql(sql`${savIntakeRuns.id}`)}`, and(intakeRescueOpenSql(sql`${savIntakeRuns.id}`, sql`${savIntakeRuns.messageId}`), sql`not ${intakeActiveBlockSql(sql`${savIntakeRuns.id}`, SAV_INTAKE_BLOCKING_JOURNAL_KINDS.filter(k => k !== "attempts_exhausted"))}`)),
-    or(and(lt(savIntakeRuns.attempts, 2),legacy), recovery), noHuman, notCompleted, schedulingFilter, noCommittedExecutionFor(sql`${savIntakeRuns.messageId}`), noResumeHoldSql(sql`${savIntakeRuns.id}`, now),
+    or(and(lt(savIntakeRuns.attempts, 2),legacy), recovery), noHuman, notCompleted, schedulingFilter, sql`not ${uncertainRecoveryThreadSql(savIntakeRuns.messageId)}`, noCommittedExecutionFor(sql`${savIntakeRuns.messageId}`), noResumeHoldSql(sql`${savIntakeRuns.id}`, now),
     // Coarse lifetime bound in SQL; the claim applies the full per-version/failed/total policy.
     or(sql`${intakeCountedAttemptsSql(sql`${savIntakeRuns.messageId}`)} < ${SAV_INTAKE_ATTEMPT_POLICY.totalPerMessage}`, recovery, intakeRescueOpenSql(sql`${savIntakeRuns.id}`, sql`${savIntakeRuns.messageId}`)),
     sql`exists (select 1 from sav.threads t where t.id = ${savIntakeRuns.threadId} and not t.ai_paused)`,

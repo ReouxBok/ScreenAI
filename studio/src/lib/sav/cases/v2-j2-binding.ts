@@ -74,7 +74,7 @@ export async function enqueueApprovedJ2(timer: Pick<J2Timer,"id"|"caseId">, case
   const proposal = decryptSavPayload<CaseReplyProposal>(row.proposalCiphertext);
   if (proposal.purpose !== "reminder" || proposal.triggerEventId !== trigger || proposal.caseId !== timer.caseId ||
       proposal.caseVersion !== caseVersion || row.caseVersion !== caseVersion) return "reminder_approval_stale";
-  if (await caseBeforeRecovery(requireDb(), timer.caseId, { version: proposal.caseVersion, messageId: proposal.inboundMessageId })) return "before_recovery_cutoff";
+  if (await caseBeforeRecovery(requireDb(), timer.caseId, { timerId: timer.id })) return "before_recovery_cutoff";
   const result = await queueValidatedCaseReply({validationId:row.id,policy,deps});
   if (result.ok && result.created) onQueued?.(result.executionId);
   return result.ok ? (result.created ? "queued" : "already_queued") : result.code;
