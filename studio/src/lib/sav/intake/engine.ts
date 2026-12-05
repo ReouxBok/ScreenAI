@@ -35,8 +35,14 @@ const observationTimeSchema = z.iso.datetime({ offset: true });
 const DAY = 86_400_000;
 /** 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE): the model's routing classes forwarded to a colleague, as V1's supervised outside kind (Sacha or Nathan, `routing-rules.ts`). */
 const ROUTED_KINDS = { lead_commercial: "commercial", candidature: "commercial", investisseur: "investor", partenariat: "partnership" } as const;
-/** Routing classes that never get the identification email (a colleague's mail, the archive, a sensitive subject, a mixed mail). */
-const NO_IDENTIFICATION_ROUTING: readonly string[] = ["lead_commercial", "candidature", "investisseur", "partenariat", "demarchage", "notification_auto", "phishing", "finance", "cancellation", "mixed"];
+
+function ticketTitlePrefix(value: string | undefined, limit: number): string {
+  const text = value?.trim() ?? "";
+  if (text.length <= limit) return text;
+  const prefix = text.slice(0, limit + 1);
+  const boundary = prefix.search(/\s+\S*$/u);
+  return boundary < 0 ? "" : prefix.slice(0, boundary);
+}
 
 /** Content binding, not a signature, dispatch authorization or idempotency store. */
 export function savIntakePlanFingerprint(plan: Pick<IntakePlan, "decision" | "noteText" | "newTicket" | "supervisedResource" | "candidateTicketIds" | "originalThreadId" | "originalRecipientEmails" | "referenceMode">): string {
@@ -163,16 +169,21 @@ export async function planSavIntake(
   const alwaysLink = toValidate?.threadAlwaysLink && !input.humanResolution && input.mode === "current";
   // 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE, zero only): identification email for an unknown sender, model routing over V1's default support.
   const identifyAndRoute = Boolean(zero && toValidate?.identifyAndRoute);
-  let senderTicketTitle: string | undefined;
+  let modelTicketTitle: string | undefined;
+  const ticketTitle = () => ticketTitlePrefix(modelTicketTitle, 80)
+    || ticketTitlePrefix(input.sourceSubject ?? toValidate?.sourceSubject, 80)
+    || ticketTitlePrefix(message.currentText, 60)
+    || "Message sans texte";
+  const originalDescription = () => message.currentText.trim().slice(0, 4000) || "Message sans texte";
   const threadTicketId = toValidate?.threadTicketId ?? policy.acknowledgementTicket?.ticketId ?? null;
   const triageNote: string[] = [];
-  function qualifySupport(reason: string) {
+  function qualifySupport(reason: string, requestLimit = 15) {
     triageNote.push(reason);
     if (!requests.some(request => ["support", "finance", "cancellation"].includes(request.kind))) {
       let id = "triage-support";
       while (requests.some(request => request.id === id)) id += "-1";
       // At the request limit the triage note carries the support disposition while the original requests stay typed.
-      if (requests.length < 15) requests.push({ id, kind: "support", evidenceIds: [current] });
+      if (requests.length < requestLimit) requests.push({ id, kind: "support", evidenceIds: [current] });
     }
     classification = requests.some(r => r.kind === "cancellation") ? "cancellation"
       : requests.some(r => r.kind === "finance") ? "finance" : "support";
@@ -209,7 +220,7 @@ export async function planSavIntake(
       if (["crm_contact", "crm_ticket", "crm_event", "contact_association", "ticket_contact_association"].includes(evidence[i].source)) evidence.splice(i, 1);
     }
     noteText = unique(triageNote).join("\n");
-    newTicket = { contactId: null, title: senderTicketTitle ?? "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte",
+    newTicket = { contactId: null, title: ticketTitle(), description: originalDescription(),
       requestIds: requests.map(r => r.id).sort(), pipeline: "support", stage: "new", source: "email", owner: "leave_unassigned" };
     return finalize({ kind: "sender_ticket", requestIds: requests.map(r => r.id), requiredPermissions: ["create_ticket", "associate_email", "append_ticket_note"],
       renderedNoteHash: sha(noteText), evidenceIds: [current] }, { kind: "processing", phase: "dispatch", view: null });
@@ -335,21 +346,18 @@ export async function planSavIntake(
       || normalizeEmail(initial.fromEmail) !== normalizeEmail(message.fromEmail) || Date.parse(initial.receivedAt) >= Date.parse(message.receivedAt)
       || input.previousIdentification?.state !== "confirmed" || input.previousIdentification.messageId !== initial.id
       || normalizeEmail(input.previousIdentification.address) !== normalizeEmail(message.fromEmail))) return context("history_incomplete");
-    let analysisUnavailable = !message.contentComplete || !message.currentText.trim();
     let parsedAnalysis: ReturnType<typeof messageAnalysisSchema.safeParse> | undefined;
-    if (!analysisUnavailable) {
+    if (message.contentComplete && message.currentText.trim()) {
       try {
         parsedAnalysis = messageAnalysisSchema.safeParse(await bounded(signal => adapters.analyseMessage({ message, conversation,
           ...(continuation ? { identificationContinuation: continuation } : {}) }, signal), "classification_incomplete", modelTimeoutMs));
       } catch (error) {
         if (!zero || continuation || !(error instanceof ContextFault)) throw error;
-        analysisUnavailable = true;
       }
     }
     if (!parsedAnalysis?.success && (!zero || continuation)) return context("classification_incomplete");
     const analysis = parsedAnalysis?.success ? parsedAnalysis.data : messageAnalysisSchema.parse({ messageId: message.id, nature: "indeterminate", requests: [] });
-    if (zero && (analysisUnavailable || !parsedAnalysis?.success)) triageNote.push("Message client à qualifier : analyse indisponible.");
-    if (identifyAndRoute && analysis.ticketSummary?.title.trim()) senderTicketTitle = analysis.ticketSummary.title.trim();
+    if (!parsedAnalysis?.success) triageNote.push("Analyse indisponible.");
     const inherited = analysis.requests.filter(r => r.originMessageId !== undefined);
     if (inherited.length && (!continuation || !initial || inherited.some(r => r.originMessageId !== initial.id)
       || !analysis.registration || analysis.registration.sourceMessageId !== message.id
@@ -361,6 +369,7 @@ export async function planSavIntake(
     }
     if (analysis.messageId !== message.id || analysis.requests.some(r => r.currentMessageId !== message.id)
       || new Set(analysis.requests.map(r => r.id)).size !== analysis.requests.length) return context("classification_incomplete");
+    modelTicketTitle = analysis.ticketSummary?.title;
     // A literal authored malfunction is never authority for Other/acknowledgement.
     // Preserve it for a targeted operator question if the producer omitted it.
     if (/^(?:ça|ca|cela)\s+ne\s+(?:fonctionne|marche)\s+(?:pas|plus)[.!\s]*$/iu.test(message.currentText.trim().split("\n")[0])
@@ -374,8 +383,10 @@ export async function planSavIntake(
         && conversation.every(row => row.id === message.id)
         && analysis.requests.every(row => ["unknown", "other", "acknowledgement"].includes(row.kind));
       if (!standalone && !zero) return context("classification_incomplete", "request_scope_uncertain");
-      if (standalone) analysis.requests = [{ id: "written-support", kind: "support", currentMessageId: message.id }];
-      if (standalone) analysis.ticketSummary = { title: "Dysfonctionnement signalé", description: message.currentText, requestIds: ["written-support"] };
+      if (standalone) {
+        analysis.requests = [{ id: "written-support", kind: "support", currentMessageId: message.id }];
+        analysis.ticketSummary = { title: modelTicketTitle ?? "", description: message.currentText, requestIds: ["written-support"] };
+      }
     }
     analysis.requests.sort((a, b) => a.id.localeCompare(b.id));
     requests = analysis.requests.map(({ id, kind, originMessageId }) => ({ id, kind,
@@ -386,7 +397,6 @@ export async function planSavIntake(
       while (requests.some(request => request.id === id)) id += "-1";
       requests.push({ id, kind: analysis.routing.class, evidenceIds: [current] });
       analysis.requests.push({ id, kind: analysis.routing.class, currentMessageId: message.id });
-      if (analysis.ticketSummary) analysis.ticketSummary.requestIds.push(id);
     }
     const kinds = unique(requests.map(r => r.kind));
     /** SAV-139 (SAV_INTAKE_SUPPORT_DEFAULT): « Quelle demande ? » on a real customer mail becomes one support family: the routing class says support,
@@ -401,9 +411,6 @@ export async function planSavIntake(
       requests = requests.length ? requests.map(r => ({ ...r, kind: "support" as const })) : [{ id: "default-support", kind: "support" as const, evidenceIds: [current] }];
       analysis.requests = requests.map(r => ({ ...(analysis.requests.find(a => a.id === r.id) ?? { currentMessageId: message.id }), id: r.id, kind: "support" as const }));
       classification = "support";
-      const summary = analysis.ticketSummary;
-      if (!summary || summary.title.split(/\s+/).length > 6 || summary.requestIds.length !== requests.length || requests.some(r => !summary.requestIds.includes(r.id)))
-        analysis.ticketSummary = { title: "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte", requestIds: requests.map(r => r.id) };
       return true;
     };
     classification = kinds.includes("cancellation") ? "cancellation" : kinds.includes("finance") ? "finance"
@@ -510,6 +517,8 @@ export async function planSavIntake(
       classification = "acknowledgement";
       return acknowledgementOnly();
     }
+    const simpleThanks = identifyAndRoute && !continuation && !routedByModel && attachmentCheck === true && analysis.nature !== "request"
+      && (classification === "acknowledgement" || routingClass === "acknowledgement" && !requests.length);
     if (!requests.length && analysis.nature === "newsletter" && policy.qualifiedOther?.family === "authenticated_newsletter" && !policy.manualSupportOverride) classification = "other";
     else if (!routedByModel && (!requests.length || kinds.includes("unknown") || classification === "mixed")) {
       // SAV-139 (SAV_INTAKE_SUPPORT_DEFAULT): a real customer mail goes to the support path instead of « Quelle demande ? ».
@@ -629,13 +638,12 @@ export async function planSavIntake(
     const expectedHumanCandidates = input.humanResolution?.equivalentContactIds;
     if (expectedHumanCandidates?.some(id => !contacts.some(contact => contact.id === id))) return context("contact_ambiguous");
     if (!contacts.length) {
-      // 30/11: with SAV_INTAKE_IDENTIFY_AND_ROUTE a support request the model understood (typed support request or support routing class) goes
-      // back to the identification email (every guard below kept). An unavailable understanding (empty body, model down), a thanks, finance,
-      // cancellation, a mixed mail and a mail the routing names for a colleague or the archive keep the sender ticket.
-      const identifiable = identifyAndRoute && Boolean(parsedAnalysis?.success) && !analysisUnavailable && classification === "support"
-        && (analysis.requests.some(request => request.kind === "support") || analysis.routing?.class === "support")
-        && !NO_IDENTIFICATION_ROUTING.includes(analysis.routing?.class ?? "");
-      if (zero && !identifiable)
+      if (identifyAndRoute && !parsedAnalysis?.success) {
+        classification = "unknown";
+        requests = [];
+        return context("classification_incomplete");
+      }
+      if (zero && (!identifyAndRoute || classification === "finance" || classification === "cancellation"))
         return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
       if (threadCommercial) return context("contact_lookup_incomplete", "request_scope_uncertain");
       // SAV-128: never an identification email in answer to a thank-you (the thread's ticket was identified before).
@@ -646,11 +654,21 @@ export async function planSavIntake(
       if (addressOrigin === "sender" && savIntakeNoReplyAddress(address)) return identityRefusal("classification_incomplete");
       // 30/11 (flag on): a reply to the identification email that declares no address is never answered with the same email again.
       if (identifyAndRoute && continuation && addressOrigin === "sender") return identityRefusal("contact_lookup_incomplete");
+      if (simpleThanks) {
+        classification = "acknowledgement";
+        requests = analysis.requests.length ? requests.filter(request => request.kind === "acknowledgement")
+          : [{ id: "acknowledgement", kind: "acknowledgement", evidenceIds: [current] }];
+        return acknowledgementOnly();
+      }
       const resource = addressOrigin === "sender" ? policy.resources.identification : policy.resources.registrationNotFound;
       if (!resource) return identityRefusal("private_resource_unavailable");
       savIntakePrivateResourceSchema.parse(resource);
       // Zero's default support: an undetermined request is the support request the identification email is for (as SAV-139's support default).
-      if (zero) requests = requests.map(request => request.kind === "unknown" ? { ...request, kind: "support" as const } : request);
+      if (zero) {
+        requests = requests.map(request => request.kind === "unknown" ? { ...request, kind: "support" as const } : request);
+        // The decision contract reserves a 16th slot for a triage request.
+        qualifySupport("Identification de l’expéditeur nécessaire.", 16);
+      }
       return finalize({ kind: "request_identification", lookup: "complete_without_contact", reason: addressOrigin === "sender" ? "sender_contact_absent" : "declared_registration_address_absent",
         identificationAttemptId: input.identificationAttemptId, declaredAddressEvidenceIds: addressOrigin === "sender" ? [] : identityEvidenceIds.filter(id => evidence.some(e => e.id === id && ["current_message", "customer_history"].includes(e.source))),
         template: { ...resource, variant: addressOrigin === "sender" ? "initial_registration_request" : "registration_address_not_found", language: "fr", additionalFooter: false },
@@ -809,18 +827,13 @@ export async function planSavIntake(
           : { operation: "link", ...binding(selected, targetContactId), alreadyNew: selected.stage === "new" }
         : { operation: "create", contactId: primary.id, predecessor, selection: selectedEquivalent && humanProof ? { kind: "human_equivalent_contacts", equivalentContactIds: selectedEquivalent, choiceEvidenceId: humanProof } : { kind: "retained_email_match" } };
       if (target.operation === "create") {
-        const modelSummary = analysis.ticketSummary;
-        const summaryComplete = modelSummary && modelSummary.title.split(/\s+/).length <= 6 && modelSummary.requestIds.length === requests.length
-          && unique(modelSummary.requestIds).length === requests.length && requests.every(r => modelSummary.requestIds.includes(r.id));
-        if (!summaryComplete && zero && !triageNote.length) triageNote.push("Demande à qualifier.");
-        const summary = triageNote.length ? { title: "Message client à qualifier", description: message.currentText.trim().slice(0, 4000) || "Message sans texte", requestIds: requests.map(r => r.id) }
-          : summaryComplete ? modelSummary : undefined;
-        if (!summary) return context("classification_incomplete");
+        if (!analysis.ticketSummary && zero && !triageNote.length) triageNote.push("Demande à qualifier.");
         // Unread files ride with the associated email; the team is told they were not read.
         // SAV-43: a sent file the reader found unreadable (accessory) was not read either.
         const unread = (message.unreadAttachments?.length ?? 0) + (message.attachmentInputs?.length ? analysis.attachmentObservations?.filter(o => o.status === "unreadable").length ?? 0 : 0);
-        const description = unread ? `${summary.description}\n\n${savIntakeUnreadAttachmentNotice(unread)}` : summary.description;
-        newTicket = { ...summary, description, requestIds: [...summary.requestIds].sort(), contactId: primary.id, pipeline: "support", stage: "new", source: "email", owner: "leave_unassigned" };
+        const summaryDescription = triageNote.length ? originalDescription() : analysis.ticketSummary?.description ?? originalDescription();
+        const description = unread ? `${summaryDescription}\n\n${savIntakeUnreadAttachmentNotice(unread)}` : summaryDescription;
+        newTicket = { title: ticketTitle(), description, requestIds: requests.map(r => r.id).sort(), contactId: primary.id, pipeline: "support", stage: "new", source: "email", owner: "leave_unassigned" };
       }
       const openIds = candidateTickets.filter(t => t.stage !== "closed" && t.contactIds.includes(targetContactId)).map(t => t.id).sort();
       const multiple = openIds.length + (target.operation === "link" ? 0 : 1) > 1;

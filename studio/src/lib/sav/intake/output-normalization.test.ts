@@ -100,6 +100,6 @@ it("prompt limits come from the validator constants", () => {
   expect(INTAKE_VISUAL_LIMITS_INSTRUCTION).toContain(`at most ${V.text} characters`);
   expect(INTAKE_VISUAL_LIMITS_INSTRUCTION).toContain(`at most ${V.regions} regions`);
   expect(INTAKE_VISUAL_LIMITS_INSTRUCTION).toContain(`0 to ${V.coordinate}`);
-  expect(INTAKE_OUTPUT_LIMITS_INSTRUCTION).toContain("120 characters");
+  expect(INTAKE_OUTPUT_LIMITS_INSTRUCTION).toContain("80 characters");
   for (const key of ["nature", "registration", "ticketSummary", "imageRequirements"]) expect(INTAKE_OUTPUT_LIMITS_INSTRUCTION).toContain(key);
 });

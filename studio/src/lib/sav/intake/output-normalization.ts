@@ -99,6 +99,5 @@ export function normalizeIntakeAnalysisOutput(raw: unknown, options: { visual: b
   return { value, counts };
 }
 
-/** Prompt text derived from the same constants as the validators. */
-export const INTAKE_OUTPUT_LIMITS_INSTRUCTION = `Output limits checked by the server: ticketSummary.title at most 120 characters. Omit an optional key (${INTAKE_NULLABLE_OPTIONAL_KEYS.join(", ")}) instead of returning null.`;
+export const INTAKE_OUTPUT_LIMITS_INSTRUCTION = `Keep ticketSummary.title within 80 characters. Omit an optional key (${INTAKE_NULLABLE_OPTIONAL_KEYS.join(", ")}) instead of returning null.`;
 export const INTAKE_VISUAL_LIMITS_INSTRUCTION = `Visual limits checked by the server: per image, text at most ${V.text} characters, at most ${V.uncertainties} uncertainties of at most ${V.uncertainty} characters, at most ${V.regions} regions with text of at most ${V.regionText} characters. A region box is exactly four numbers [ymin, xmin, ymax, xmax] normalized from 0 to ${V.coordinate}, or null when the location is uncertain; never pixel coordinates. When an image holds more text, keep the most diagnostic part (error messages, versions, settings), set readability to partial and say so in uncertainties.`;
