@@ -200,6 +200,7 @@ export async function savIntakeSourceSnapshot(tx: Pick<Tx, "select">, message: t
   return { sourceHash, legacySourceHash, messageSourceHash, threadTicketId: thread?.ticketId ?? null, body: current.body, provenance: new Map(prepared.map(p => [p.message.id, p.provenance])),
     supportMessageIds: prepared.flatMap(p => p.message.direction === "outbound" && p.body.headers?.["x-studio-automation-headers"] === "singleton-v1" && typeof p.body.headers?.["message-id"] === "string" ? [p.body.headers["message-id"].trim()] : []),
     input: { message: current.message, latestInboundMessageId: message.id, mode: "current", now: now.toISOString(), identificationAttemptId: message.id,
+      ...(current.provenance.subject ? { sourceSubject: current.provenance.subject } : {}),
       ...(identificationContinuation ? {previousIdentification,identificationContinuation} : {}),
       conversation: { data: prepared.map(p => p.message).reverse(), status: rows.length > 50 ? "partial" : "complete", observedAt: now.toISOString() } } satisfies EngineInput };
 }

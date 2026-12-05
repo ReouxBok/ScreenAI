@@ -40,8 +40,9 @@ export function assertSavSupportPipeline(pipeline: { id: string; stages: Array<{
   }
 }
 
-export function savSupportTicketProperties(input: { title: string; description: string; categories?: SavSupportCategory[]; reviewedTitle?: boolean }) {
-  const subject = input.title.trim().split(/\s+/).slice(0, input.reviewedTitle ? 6 : 5).join(" ");
+export function savSupportTicketProperties(input: { title: string; description: string; categories?: SavSupportCategory[]; reviewedTitle?: boolean; preserveTitle?: boolean }) {
+  const title = input.title.trim();
+  const subject = input.preserveTitle ? title : title.split(/\s+/).slice(0, input.reviewedTitle ? 6 : 5).join(" ");
   if (!subject || !input.description.trim()) throw new Error("SAV_HUBSPOT_TICKET_CONTENT_REQUIRED");
   const properties: Record<string, string> = {
     subject, content: input.description, hs_pipeline: SAV_HUBSPOT_SUPPORT.pipelineId,

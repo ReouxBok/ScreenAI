@@ -1340,14 +1340,15 @@ async function observedSimple(answer: (data: SimpleData) => Record<string, unkno
 }
 const writes = () => p.calls.filter(c => ["PUT", "PATCH", "DELETE"].includes(c.method) || c.method === "POST" && !c.path.endsWith("/search") && !c.path.endsWith("/read"));
 it("simple reader → executor: creates the ticket with the simple title, no owner, from email", async () => {
-    const { id, plan } = await observedSimple(d => simpleAnswer(d));
-    expect(plan.newTicket).toMatchObject({ title: "Échec de connexion du client", owner: "leave_unassigned" });
+    const title = "Échec de connexion du client depuis la nouvelle mise à jour";
+    const { id, plan } = await observedSimple(d => simpleAnswer(d, { ticketTitle: title }));
+    expect(plan.newTicket).toMatchObject({ title, owner: "leave_unassigned" });
     const row = (await admitIntakeExecution(id, options))!;
     expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
     const create = p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets"));
     expect(create).toHaveLength(1);
     const properties = (create[0].body as { properties: Record<string, string> }).properties;
-    expect(properties.subject).toBe("Échec de connexion du client");
+    expect(properties.subject).toBe(title);
     expect(properties.source_type).toBe("EMAIL");
     expect(properties).not.toHaveProperty("hubspot_owner_id");
 });
@@ -2823,6 +2824,22 @@ it.each([true, false])("December pause, old execution %s: counts actual provider
         expect(decryptSavPayload(parked.payloadCiphertext)).toMatchObject({ reason: "mis de côté : avant la pause" });
         expect((await f.db.select().from(savIntakeEffectJournal)).filter(event => event.kind === "before_recovery_cutoff")).toHaveLength(1);
     }
+});
+
+it("an unclear request from an unknown sender sends exactly one identification email across two passes", async () => {
+    p.setContacts([]);
+    environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
+    environment.SAV_INTAKE_IDENTIFY_AND_ROUTE = "on";
+    options.runtime = savIntakeRuntimeConfig(environment)!;
+    const policy = { ...options.runtime.policy, toValidate: { zeroToValidate: true as const, identifyAndRoute: true as const } };
+    const id = await observed(messageId, false, policy, {
+        messageId, nature: "indeterminate", requests: [{ id: "r1", kind: "unknown", currentMessageId: messageId }]
+    });
+    const row = (await admitIntakeExecution(id, options))!;
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
+    await executeIntakePass(row.id, options);
+    expect(p.calls.filter(call => call.path === "gmail/messages/send")).toHaveLength(1);
+    expect(Object.values(p.objects.tickets)).toHaveLength(0);
 });
 
 it("December pause: two customer emails on one thread yield one identification email for the last message", async () => {

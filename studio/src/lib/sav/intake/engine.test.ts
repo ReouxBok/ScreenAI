@@ -240,7 +240,50 @@ describe("bounds, source bindings and fail-closed behavior", () => {
   it("is stable under order changes and deduplicates identical ticket snapshots", async () => { const f = fixture(); f.link(); f.tickets.push(ticket("202", { createdAt: "2026-10-02T00:00:00.000Z" }), ticket()); const a = await f.run(); f.tickets.reverse(); const b = await f.run(); expect(a).toEqual(b); });
   it("rejects a false matching result covering only one of two requests", async () => { const f = fixture(["support", "support"]); f.tickets.push(ticket()); f.adapters.assessIssues = async () => ({ investigationComplete: true, tickets: [{ ticketId: "201", relation: "same", requestIds: ["r0"], evidenceIds: ["current", "ticket-201", "history-201"] }] }); reason(await f.run(), "same_issue_unresolved"); });
   it("rejects mutation substitution in otherwise confirmed receipts", async () => { const p = await fixture().run(); const rs = receipts(p); rs[0].mutation = "link_ticket"; expect(projectSavIntakeProgress(p, { attemptId: "attempt", receipts: rs, learningObservationId: "observation" }).view).toBeNull(); });
-  it("does not claim an executable creation summary when one request is omitted", async () => { const f = fixture(["support", "support"]); f.analysis.ticketSummary!.requestIds = ["r0"]; reason(await f.run(), "classification_incomplete"); });
+  it.each([
+    { state: "omitted", requestIds: undefined },
+    { state: "empty", requestIds: [] },
+    { state: "incomplete", requestIds: ["r0"] },
+  ])("keeps the title and binds every request when summary request IDs are $state", async ({ requestIds }) => {
+    const f = fixture(["support", "support"]);
+    f.analysis.ticketSummary!.requestIds = requestIds;
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.newTicket).toMatchObject({ title: "Synthetic current request", requestIds: ["r0", "r1"] });
+  });
+
+  it("keeps a nine-word model title and puts the triage reason in the note", async () => {
+    const f = fixture(["unknown"]);
+    f.policy.toValidate = { zeroToValidate: true };
+    const title = "Agenda bloqué quand le client ajoute un nouveau compte";
+    f.analysis.ticketSummary!.title = `  ${title}  `;
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.newTicket?.title).toBe(title);
+    expect(plan.noteText).toContain("Demande à qualifier.");
+  });
+
+  it("cuts a 200-character model title at the last whole word within 80 characters", async () => {
+    const f = fixture();
+    const prefix = "La synchronisation du calendrier échoue malgré une nouvelle configuration";
+    const suffix = " supplémentaire pour plusieurs agendas importés depuis le compte de l’entreprise et liés à ses différents collaborateurs externes.";
+    f.analysis.ticketSummary!.title = (prefix + suffix).slice(0, 200);
+    expect(f.analysis.ticketSummary!.title).toHaveLength(200);
+    const plan = await f.run();
+    expect(target(plan).target.operation).toBe("create");
+    expect(plan.newTicket?.title).toBe(prefix);
+  });
+
+  it.each([
+    { subject: "La synchronisation du calendrier échoue malgré une nouvelle configuration supplémentaire", title: "La synchronisation du calendrier échoue malgré une nouvelle configuration" },
+    { subject: "  ", title: "Le calendrier partagé disparaît dans le compte après chaque" },
+  ])("uses the first whole words of the subject or message when the model gives no title", async ({ subject, title }) => {
+    const f = fixture();
+    f.input.sourceSubject = subject;
+    f.input.message.currentText = "Le calendrier partagé disparaît dans le compte après chaque synchronisation complète.";
+    f.analysis.ticketSummary!.title = "  ";
+    expect((await f.run()).newTicket?.title).toBe(title);
+  });
 });
 
 describe("independent review regressions F1-F7", () => {
@@ -1048,11 +1091,13 @@ describe("SAV-164 intake decisions", () => {
     if (mode === "empty") f.input.message.currentText = "";
     if (mode === "rejected") f.adapters.analyseMessage = async () => null as never;
     if (mode === "provider") f.adapters.analyseMessage = async () => { throw Error("SYNTHETIC_PROVIDER"); };
+    f.input.sourceSubject = "  Erreur de synchronisation  ";
     reason(await f.run(), "classification_incomplete");
     f.policy.toValidate = zero;
     const plan = await f.run();
     expect(target(plan).target).toMatchObject({ operation: "create", contactId: "101" });
-    expect(plan.newTicket?.title).toBe("Message client à qualifier");
+    expect(plan.newTicket?.title).toBe("Erreur de synchronisation");
+    expect(plan.noteText).toContain("Analyse indisponible.");
   });
 
   it("keeps a commercial request typed when it answers the team", async () => {
