@@ -329,9 +329,15 @@ describe("SAV-7 operational waits are not business exclusions", () => {
     expect(await runCaseInvestigation("case-1", "observe", crashed.ports)).toEqual({ status: "technical_exhausted", caseId: "case-1", caseVersion: 2, modelCalls: SAV_CASE_INVESTIGATION_MAX_CALLS });
     expect(crashed.records).toEqual([]);
     expect(crashed.progress.get("case-1:in:e1")?.waiting?.reason).toBe("technical_exhausted");
-    // A refused draft stays pending when the ledger prevents its correction.
+    // A refused draft cannot be corrected once the ledger has spent every call.
     const corrected = fake({ owner: "v2", model: [ok(askingPassword()), { status: "subject_exhausted" }, ok(ask())] });
-    expect(await runCaseInvestigation("case-1", "observe", corrected.ports)).toMatchObject({ status: "technical_wait", modelCalls: SAV_CASE_INVESTIGATION_MAX_CALLS });
+    expect(await runCaseInvestigation("case-1", "observe", corrected.ports)).toMatchObject({ status: "technical_exhausted", modelCalls: SAV_CASE_INVESTIGATION_MAX_CALLS });
+    expect(corrected.calls).toHaveLength(2);
+
+    // The previous release could leave this same input waiting at the limit.
+    const stored = corrected.progress.get("case-1:in:e1")!;
+    corrected.progress.set("case-1:in:e1", { ...stored, waiting: { ...stored.waiting!, reason: "technical_wait" } });
+    expect(await runCaseInvestigation("case-1", "observe", corrected.ports)).toMatchObject({ status: "technical_exhausted", modelCalls: SAV_CASE_INVESTIGATION_MAX_CALLS });
     expect(corrected.calls).toHaveLength(2);
   });
   it("never repeats a call whose usage is uncertain, and does not retry a failed one itself", async () => {

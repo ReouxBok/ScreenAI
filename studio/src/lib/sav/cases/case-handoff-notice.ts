@@ -149,6 +149,7 @@ export const HANDOFF_REASON_LABELS: Record<HandoffReason, string> = {
 export const HANDOFF_TEAM_PART_INTERVENTION = "Reprendre uniquement la partie ci-dessus. L'agent V2 garde les autres demandes du même message ; sa réponse au client indique que cette partie est transmise à l'équipe.";
 /** The fixed next human action after the bound of a team-part wait: the agent sent nothing, the team takes the whole mail. */
 export const HANDOFF_WHOLE_MAIL_INTERVENTION = "Mail entier à reprendre, aucune réponse envoyée : l'agent n'a rien répondu au client. Reprendre toutes les demandes du message.";
+const MODEL_OUTAGE_REASON = "l'IA a été indisponible à plusieurs reprises sur ce mail";
 /** The fixed next human action of a technical dead end: never an error message. */
 export const HANDOFF_TECHNICAL_INTERVENTION = "Reprendre le message et répondre au client : rien ne lui a été envoyé par l'agent. Signaler la panne à l'équipe technique.";
 /** The fixed next human action of a refused decision: never model text. */
@@ -274,7 +275,12 @@ export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ti
   const read = readCaseInvestigationProgress(events, inputKey);
   if (read.state !== "found" || read.caseVersion !== latest.caseVersion) return { ok: false, why: "no_record" };
   const decision = read.record.decision;
-  if (!decision) return technicalHandoffTrigger(snapshot, events, inputKey, read.caseVersion, caseTechnicalHandoffWait(read.record.progress));
+  if (!decision) {
+    const progress = read.record.progress;
+    return technicalHandoffTrigger(snapshot, events, inputKey, read.caseVersion, caseTechnicalHandoffWait(progress),
+      Boolean(progress.pendingReview || progress.last?.outcome === "needs_review" ||
+        progress.attempts.some(row => row.result === "failed" && row.purpose === "decision")));
+  }
   // Ugo (14/11): a decision the validator refused twice is handed over like an accepted handoff, with a report built from the STORED case (verified
   // facts, trials, requests) and our own fixed refusal labels; never from the refused model output.
   const refused = decision.validation.outcome === "needs_review" && decision.refusalHandoff?.reason === "decision_refused" ? decision.validation : null;
@@ -313,7 +319,7 @@ export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ti
  * never a diagnostic or an error message. Without that transfer (a record written before this rule, a person since): no notice.
  */
 function technicalHandoffTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ticketId" | "body" | "owner" | "phase">, events: readonly CaseInvestigationJournalEvent[], inputKey: string,
-  recordedVersion: number, reason: CaseTechnicalHandoffWait | null): HandoffNoticeTrigger {
+  recordedVersion: number, reason: CaseTechnicalHandoffWait | null, modelFailed: boolean): HandoffNoticeTrigger {
   if (!reason) return { ok: false, why: "no_decision" };
   if (snapshot.body.handoff?.humanSince) return { ok: false, why: "taken_by_person" };
   const transferred = events.find(event => event.caseVersion === recordedVersion + 1 && event.kind === "owner_changed" && event.dedupeKey === "cmd:" + investigationHandoffCommand(recordedVersion)
@@ -324,7 +330,7 @@ function technicalHandoffTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ticket
   if (!INPUT_KEY.test(inputKey)) return { ok: false, why: "no_record" };
   const need = snapshot.body.openRequests.filter(row => row.status === "open").map(row => caseRequestSearchText(row) ?? row.summary).join(" ; ") || "voir le mail du client";
   return { ok: true, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey, recordedAtVersion: transferred.caseVersion, reason,
-    report: { need, expected: null, observed: null, trialIds: [], hypotheses: [], missingInformation: [], expectedIntervention: HANDOFF_TECHNICAL_INTERVENTION } };
+    report: { need, expected: null, observed: reason === "technical_exhausted" && modelFailed ? MODEL_OUTAGE_REASON : null, trialIds: [], hypotheses: [], missingInformation: [], expectedIntervention: HANDOFF_TECHNICAL_INTERVENTION } };
 }
 
 /** SAV-99: the fixed next human action of a ticket the agent did not take. */
@@ -631,7 +637,7 @@ const lowerFirst = (value: string) => value.charAt(0).toLocaleLowerCase("fr") + 
  * files the customer sent, why the case goes to the team. Built from the sealed facts only; never the agent's reply, never an identifier (case, ticket, sheet,
  * model), free text cleaned again. One sentence per line; a link stands last on its line so HubSpot reads it whole. Deterministic for its input.
  */
-export function handoffNoteText(facts: Pick<HandoffNoticeFacts, "reason" | "need"> & Partial<Pick<HandoffNoticeFacts, "expectedIntervention" | "missingInformation">> & Readonly<{ summary: CaseHandoffSummary }>): string {
+export function handoffNoteText(facts: Pick<HandoffNoticeFacts, "reason" | "need"> & Partial<Pick<HandoffNoticeFacts, "expectedIntervention" | "missingInformation" | "observed">> & Readonly<{ summary: CaseHandoffSummary }>): string {
   const { summary, reason } = facts;
   const lines: string[] = [];
   const problem = summary.problem.text ? sanitizeNoticeText(summary.problem.text, NOTE_LIMITS.problem) : "";
@@ -661,6 +667,7 @@ export function handoffNoteText(facts: Pick<HandoffNoticeFacts, "reason" | "need
     const reasons = refusalNoteReasons([facts.expectedIntervention ?? "", ...(facts.missingInformation ?? [])]);
     lines.push(reasons.length ? endSentence(reasons.join(" ; ")) : NOTE_REASON_SENTENCES.decision_refused);
   } else if (!(reason === "repeated_failure" && last?.outcome === "failed")) lines.push(NOTE_REASON_SENTENCES[reason]);
+  if (reason === "technical_exhausted" && facts.observed === MODEL_OUTAGE_REASON) lines.push(`Motif : ${MODEL_OUTAGE_REASON}.`);
   if (reason === "smart_sensitive_task") lines.push("Cette tâche concerne uniquement la demande sensible indiquée.");
   else if (reason !== "smart_customer_notice") lines.push(reason === "outside_active_blocks" ? "Je passe cette partie de la demande à l'équipe." : "Je passe le dossier à l'équipe.");
   return lines.join("\n");

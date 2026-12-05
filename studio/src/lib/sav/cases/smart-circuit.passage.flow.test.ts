@@ -2196,12 +2196,13 @@ describe("SAV-212 matrice des effets", () => {
   }
 
   cells("unusableCorrection", [1], async situation => {
-    const result = await turn(situation, SHEET_TEXT, { ...SCRIPT, verify: refused("need_forgotten"),
+    const result = await turn(situation, SHEET_TEXT, { ...SCRIPT, verify: [refused("source_mismatch"), refused("need_forgotten")],
       correct: [{ fail: "empty_response" }, { output: { reply: "Une personne reprend votre demande." } }] }, { retryReview: true });
     expect(result.transport).toEqual([]);
     expect(result.calls.filter(call => call === "correct")).toHaveLength(1);
     expect(result.snapshot?.owner).toBe("human");
     expect(new Set((await readSmartRefusals(result.mail.caseId)).drafts.map(row => row.pass))).toEqual(new Set([1, 2]));
+    expect((await teamReceives(result.mail.caseId)).noteTexts.join(" ")).toContain("une demande du client reste sans réponse");
   });
 
   it.each(["completeness", "announcedTransfers"] as const)("transmet le dernier jugement absent : %s", async field => {
@@ -2278,6 +2279,7 @@ describe("SAV-212 matrice des effets", () => {
     const received = await teamReceives(mail.caseId);
     expect(received.snapshot.owner).toBe("human");
     expect(received.outbound).toEqual([]);
+    expect(received.noteTexts.join(" ")).toContain("une demande du client reste sans réponse");
   });
 
   it.each(["correct", "verify", "reverify"] as const)("reprend après une panne de %s et envoie une seule réponse", async stage => {
@@ -2302,23 +2304,35 @@ describe("SAV-212 matrice des effets", () => {
     expect(drafts.map(row => row.pass)).toEqual(stage === "verify" ? [] : [1]);
   });
 
-  it("affiche la panne de contre-lecture après une heure active et garde le dossier", async () => {
+  it("remet le ticket à l’équipe au plafond après une panne persistante de contre-lecture", async () => {
     const mail = await smartMail({ text: SHEET_TEXT, verifiedBody: true });
-    const { deps } = wiring({ env, script: { ...SCRIPT, decide: { output: diagnostic() }, verify: { fail: "envelope_invalid", uncertain: true } } });
+    const { deps, counts } = wiring({ env, script: { ...SCRIPT, decide: { output: diagnostic() }, verify: { fail: "envelope_invalid", uncertain: true } } });
     let now = deps.now().getTime();
     deps.now = () => new Date(now);
     const run = () => runCaseInvestigationRuntime(mail.caseId, deps);
-    expect(await run()).toMatchObject({ status: "technical_wait", modelCalls: 1 });
-    now += 3_600_001;
-    for (const modelCalls of [2, 3, 3]) expect(await run()).toMatchObject({ status: "technical_wait", modelCalls });
-    const events = await listCaseEvents(mail.caseId);
-    const saved = readCaseInvestigationProgress(events, latestInvestigationInput(events)!);
-    expect(saved.state === "found" && saved.record.progress).toMatchObject({ pendingReview: { draft: DIAGNOSTIC, refusalsUsed: 0 },
-      attempts: [1, 2, 3].map(call => ({ call, refusalsUsed: 0 })) });
+    for (const modelCalls of [1, 2]) {
+      expect(await run()).toMatchObject({ status: "technical_wait", modelCalls });
+      expect((await readCase(mail.caseId))?.owner).toBe("agent");
+      expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
+      if (modelCalls === 1) now += 3_600_001;
+    }
     const view = await readOperationalCases(f.db as never, [mail.caseId], now);
     expect(view.get(mail.caseId)).toMatchObject({ state: "failed", reason: "technical_wait", clock: { overdue: true } });
-    expect((await readCase(mail.caseId))?.owner).toBe("agent");
-    expect(await rows(mail.caseId)).toMatchObject({ effects: 0, validations: 0 });
+    const inputKey = latestInvestigationInput(await listCaseEvents(mail.caseId))!;
+    expect(await run()).toMatchObject({ status: "technical_exhausted", modelCalls: 3 });
+    const calls = [...counts.brain];
+    await run();
+    expect(counts.brain).toEqual(calls);
+    const events = await listCaseEvents(mail.caseId);
+    const saved = readCaseInvestigationProgress(events, inputKey);
+    expect(saved.state === "found" && saved.record.progress).toMatchObject({ pendingReview: { draft: DIAGNOSTIC, refusalsUsed: 0 },
+      attempts: [1, 2, 3].map(call => ({ call, refusalsUsed: 0 })) });
+    const received = await teamReceives(mail.caseId, { verifyLegacyStage: true });
+    expect(received.snapshot).toMatchObject({ owner: "human", body: { handoff: { reason: "technical_exhausted" } } });
+    expect(received.properties).toMatchObject({ hs_pipeline_stage: "1", hubspot_owner_id: "" });
+    expect(received.noteTexts.join(" ")).toContain("l'IA a été indisponible à plusieurs reprises sur ce mail");
+    expect(received.replies).toEqual([]);
+    expect(received.outbound).toEqual([]);
   });
 
   it.each([

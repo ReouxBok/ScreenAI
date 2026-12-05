@@ -980,6 +980,7 @@ describe("SAV-92 counter-review of 66e648a: the bound of the team-part wait, on 
       expect((await readCase(c.caseId))?.owner).toBe("agent");
       await pass(); await pass();
       expect(posts()).toHaveLength(0);
+      expect(await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, c.caseId))).toHaveLength(0);
       return;
     }
     expect(report).toMatchObject({ status: "recorded", modelCalls: 2 });

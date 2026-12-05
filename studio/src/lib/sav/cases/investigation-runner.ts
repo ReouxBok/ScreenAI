@@ -755,11 +755,10 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       // The ledger is the authority on calls spent: the local count catches up, nothing is paid again.
       if (result.status === "subject_exhausted") {
         modelCalls = SAV_CASE_INVESTIGATION_MAX_CALLS;
-        if (purpose === "decision" && (pendingReview || validation?.outcome === "needs_review")) {
-          await save(wait("technical_wait"));
-          return { stop: { status: "technical_wait", caseId, caseVersion, modelCalls } };
+        if (validation && !(purpose === "decision" && (pendingReview || validation.outcome === "needs_review"))) {
+          await save(null);
+          return { lastCallFailed: true };
         }
-        if (validation) { await save(null); return { lastCallFailed: true }; }
         await save(wait("technical_exhausted"));
         return { stop: { status: "technical_exhausted", caseId, caseVersion, modelCalls } };
       }
@@ -777,8 +776,9 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       attempts.push({ call, result: "failed", purpose, uncertain: result.uncertain, refusalsUsed,
         ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) });
       if (purpose === "decision" && (pendingReview || validation?.outcome === "needs_review")) {
-        await save(wait("technical_wait", result.diagnostic ? { diagnostic: result.diagnostic } : {}));
-        return { stop: { status: "technical_wait", caseId, caseVersion, modelCalls } };
+        const status = call < SAV_CASE_INVESTIGATION_MAX_CALLS ? "technical_wait" : "technical_exhausted";
+        await save(wait(status, result.diagnostic ? { diagnostic: result.diagnostic } : {}));
+        return { stop: { status, caseId, caseVersion, modelCalls } };
       }
       if (!result.uncertain && validation && (call >= SAV_CASE_INVESTIGATION_MAX_CALLS || refusalsUsed > 0)) {
         await save(null);
@@ -816,13 +816,8 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       }
       await save(null);
     }
-    if (modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS && refusalsUsed < SAV_CASE_REFUSALS_BEFORE_HANDOFF &&
-        (pendingReview || validation?.outcome === "needs_review" && (prior?.waiting?.reason === "technical_wait" || attempts.some(row => row.result === "failed")))) {
-      await save(wait("technical_wait"));
-      return { status: "technical_wait", caseId, caseVersion, modelCalls };
-    }
-    // Every allowed call failed technically: visible as such, never retried in silence nor turned into a team need.
-    if (!validation) {
+    if (!validation || modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS && refusalsUsed < SAV_CASE_REFUSALS_BEFORE_HANDOFF &&
+        (pendingReview || validation.outcome === "needs_review" && (prior?.waiting?.reason === "technical_wait" || attempts.some(row => row.result === "failed")))) {
       await save(wait("technical_exhausted"));
       return { status: "technical_exhausted", caseId, caseVersion, modelCalls };
     }
