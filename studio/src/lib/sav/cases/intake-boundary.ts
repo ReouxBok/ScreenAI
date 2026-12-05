@@ -631,30 +631,31 @@ export async function sweepCaseRelays(options: { limit?: number; deps?: CaseBoun
   // appends no event and opens no request, the mail is not sent anywhere, and only the V2 owner read now moves the case. Without the reader, nothing is read and nothing moves.
   if (deps.readCreatedTicketOwner && v2HubspotOwnerId(deps.env) && !await relayPaused(db)) {
     // Random: a queue of cases a person holds must not starve the others behind a fixed order.
-    const waiting = await db.select({ ticketId: savCases.ticketId }).from(savCases)
+    const waiting = await db.select({ caseId: savCases.id, ticketId: savCases.ticketId }).from(savCases)
       .where(and(eq(savCases.owner, "human"), eq(savCases.phase, "handoff_pending"), eq(savCases.admissionTarget, "agent"))).orderBy(sql`random()`).limit(limit);
-    for (const { ticketId } of waiting) {
-      const current = await readCaseByTicket(ticketId);
-      if (!current || !caseAwaitsV2Attribution(current)) continue;
-      const events = await listCaseEvents(current.caseId);
-      const confirmedRelay = (event: typeof events[number] | undefined) => {
-        const relay = event?.kind === "inbound_confirmed" ? event.detail?.relay as CaseRelayProof | undefined : undefined;
-        return relay?.kind === "intake_effects_confirmed" ? relay : undefined;
-      };
-      const messageId = unifiedCaseEntryOn(env) ? confirmedRelay(currentCaseMail(events, true))?.messageId
-        : events.map(confirmedRelay).findLast(Boolean)?.messageId;
-      if (!messageId) continue;
-      // SAV-169: the same mail, refused at this very revision, is not read again (no smart entry, no log, no CRM read) until something it depends on changes.
-      if (savV2SmartRequalifyOn(env) && await smartRefusalRemembered({ messageId, caseId: current.caseId, caseVersion: current.version }, env)) {
-        outcome.skipped.smart_refusal_remembered = (outcome.skipped.smart_refusal_remembered ?? 0) + 1;
-        continue;
-      }
+    for (const { caseId, ticketId } of waiting) {
       try {
+        const current = await readCaseByTicket(ticketId);
+        if (!current || !caseAwaitsV2Attribution(current)) continue;
+        const events = await listCaseEvents(current.caseId);
+        const confirmedRelay = (event: typeof events[number] | undefined) => {
+          const relay = event?.kind === "inbound_confirmed" ? event.detail?.relay as CaseRelayProof | undefined : undefined;
+          return relay?.kind === "intake_effects_confirmed" ? relay : undefined;
+        };
+        const messageId = unifiedCaseEntryOn(env) ? confirmedRelay(currentCaseMail(events, true))?.messageId
+          : events.map(confirmedRelay).findLast(Boolean)?.messageId;
+        if (!messageId) continue;
+        // SAV-169: the same mail, refused at this very revision, is not read again (no smart entry, no log, no CRM read) until something it depends on changes.
+        if (savV2SmartRequalifyOn(env) && await smartRefusalRemembered({ messageId, caseId: current.caseId, caseVersion: current.version }, env)) {
+          outcome.skipped.smart_refusal_remembered = (outcome.skipped.smart_refusal_remembered ?? 0) + 1;
+          continue;
+        }
         const result = await recordCaseAfterConfirmedIntake(messageId, deps);
         if ("owner" in result && result.owner === "agent") outcome.recovered++;
       } catch (error) {
         const code = error instanceof Error && /^SAV_[A-Z0-9_]{1,80}$/.test(error.message) ? error.message : "unexpected";
         outcome.failed[code] = (outcome.failed[code] ?? 0) + 1;
+        console.warn("sav_case_relay_recovery_failed", { caseId, errorCode: code });
       }
     }
   }

@@ -3,15 +3,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { eq } from "drizzle-orm";
 import { createSavTestDb } from "../../../../test/sav-db";
 import { executionProvider } from "../../../../test/sav-intake-execution-provider";
-import { savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
+import { savCaseEvents, savCases, savIntakeEffects, savIntakeExecutionPolicies, savIntakeExecutions, savIntakeRuns, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 // The real executor must never be loaded here: every test injects its progress reader.
 vi.mock("../intake/executor", () => ({ readIntakeExecutionProgress: () => { throw Error("EXECUTOR_NOT_ALLOWED"); } }));
 import { encryptSavPayload } from "../crypto";
-import { claimCaseForDecision, listCaseEvents, listCaseTimers, openCaseEvent, readCase, readCaseByTicket, updateCaseRecord } from "./case-store";
+import { claimCaseForDecision, listCaseEvents, listCaseTimers, openCaseEvent, readCase, readCaseByTicket, updateCaseRecord, type CaseTx } from "./case-store";
 import { caseAdmissionStatus } from "./admission-policy";
-import { caseDedupeKey, caseRequestSearchText, caseRequestSubject, emptyCaseBody, type CaseAdmissionQualification } from "./case-types";
+import { SAV_CASE_CONTRACT_REVISION, caseDedupeKey, caseRequestSearchText, caseRequestSubject, emptyCaseBody, type CaseAdmissionQualification } from "./case-types";
 import { intakeSemanticInputHash, SAV_INTAKE_SEMANTIC_RECORD_REVISION } from "../intake/semantic-records";
 import { planSavIntake, savIntakeEvidenceContentHash } from "../intake/engine";
 import { intakeThreadV2CaseFact, verifyIntakeAcknowledgementCase } from "../intake/ack-ticket-store";
@@ -28,14 +28,14 @@ let f: Awaited<ReturnType<typeof createSavTestDb>>, mailboxId: string, policyId:
 type Kind = "support" | "finance" | "cancellation" | "commercial" | "unknown";
 const RECEIVED = "2026-10-27T07:30:00.000Z";
 
-async function intake(options: { state?: string; ticketId?: string | null; classification?: Kind; requests?: Kind[]; direction?: "inbound" | "outbound"; gmail?: string | null; threadId?: string; subject?: string; text?: string } = {}) {
+async function intake(options: { state?: string; ticketId?: string | null; classification?: Kind; requests?: Kind[]; direction?: "inbound" | "outbound"; gmail?: string | null; threadId?: string; subject?: string; text?: string } = {}, db: Pick<CaseTx, "insert"> = f.db) {
   const threadId = options.threadId ?? randomUUID(), messageId = randomUUID(), ticketId = options.ticketId === undefined ? String(++seq) : options.ticketId;
-  if (!options.threadId) await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `thread-${threadId}`, subject: "Synthétique", customerEmail: "client@example.invalid" });
-  await f.db.insert(savMessages).values({ id: messageId, threadId, mailboxId, direction: options.direction ?? "inbound", fromEmail: "client@example.invalid", toEmails: ["support@example.invalid"], subject: options.subject ?? "Synthétique",
+  if (!options.threadId) await db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `thread-${threadId}`, subject: "Synthétique", customerEmail: "client@example.invalid" });
+  await db.insert(savMessages).values({ id: messageId, threadId, mailboxId, direction: options.direction ?? "inbound", fromEmail: "client@example.invalid", toEmails: ["support@example.invalid"], subject: options.subject ?? "Synthétique",
     bodyCiphertext: encryptSavPayload({ text: options.text ?? "Corps synthétique" }), receivedAt: new Date(RECEIVED), gmailMessageId: options.gmail === undefined ? `gm-${messageId}` : options.gmail });
   const classification = options.classification ?? "support";
   const payload = { plan: { decision: { classification, requests: (options.requests ?? [classification]).map((kind, i) => ({ id: `r${i}`, kind })) } } };
-  await f.db.insert(savIntakeExecutions).values({ messageId, threadId, runVersion: 1, policyId, policyHash: "fixture", state: options.state ?? "confirmed", ticketId, payloadCiphertext: encryptSavPayload(payload) });
+  await db.insert(savIntakeExecutions).values({ messageId, threadId, runVersion: 1, policyId, policyHash: "fixture", state: options.state ?? "confirmed", ticketId, payloadCiphertext: encryptSavPayload(payload) });
   return { messageId, threadId, ticketId: ticketId ?? "" };
 }
 const confirmed = (ticketId: string | null, isConfirmed = true, state = "confirmed") => ({ readProgress: vi.fn(async () => ({ state, ticketId, confirmed: isConfirmed })) });
@@ -423,6 +423,40 @@ describe("relay feeds the case memory B reads (contract v8, integration findings
     const assigned = (await readCaseByTicket(recent.ticketId))!;
     expect(assigned.owner).toBe("agent");
     expect(assigned.admission?.qualification.requests).toEqual(waiting.admission?.qualification.requests);
+  });
+  it("R3 recovery skips unreadable cases and continues to attribute a healthy one", async () => {
+    const rollback = new Error("rollback isolated relay fixtures");
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(f.db.transaction(async tx => {
+        state.db = tx;
+        const healthy = await intake({}, tx);
+        const deps = { ...qualifiedDeps(healthy.ticketId), env: V2_ENV };
+        expect(await recordCaseAfterConfirmedIntake(healthy.messageId, deps)).toMatchObject({ owner: "human" });
+
+        const waiting = { owner: "human", phase: "handoff_pending", admissionTarget: "agent", contractRevision: SAV_CASE_CONTRACT_REVISION };
+        const corruptPayload = "unreadable-fixture";
+        const [badBody, badJournal] = await tx.insert(savCases).values([
+          { ...waiting, ticketId: String(++seq), payloadCiphertext: corruptPayload },
+          { ...waiting, ticketId: String(++seq), payloadCiphertext: encryptSavPayload({ ...emptyCaseBody(), handoff: { reason: "awaiting_v2_attribution" } }) },
+        ]).returning({ id: savCases.id });
+        await tx.insert(savCaseEvents).values({ caseId: badJournal!.id, kind: "observation_recorded", dedupeKey: "fixture:unreadable-journal",
+          caseVersion: 1, direction: "internal", occurredAt: new Date(RECEIVED), payloadCiphertext: corruptPayload });
+
+        const readCreatedTicketOwner = vi.fn(async () => V2_OWNER);
+        const pass = await sweepCaseRelays({ deps: { ...deps, readCreatedTicketOwner } });
+        expect(pass).toMatchObject({ recovered: 1, failed: { SAV_CIPHERTEXT_INVALID: 2 } });
+        expect(await readCaseByTicket(healthy.ticketId)).toMatchObject({ owner: "agent" });
+        expect(readCreatedTicketOwner).toHaveBeenCalledWith(healthy.ticketId);
+        for (const { id } of [badBody!, badJournal!]) {
+          expect(warning).toHaveBeenCalledWith("sav_case_relay_recovery_failed", { caseId: id, errorCode: "SAV_CIPHERTEXT_INVALID" });
+        }
+        throw rollback;
+      })).rejects.toBe(rollback);
+    } finally {
+      state.db = f.db;
+      warning.mockRestore();
+    }
   });
   it("opens each V1 request in the case, one id per mail, without copying customer text", async () => {
     const source = await intake({ requests: ["support"] });
