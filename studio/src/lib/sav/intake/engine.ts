@@ -177,13 +177,17 @@ export async function planSavIntake(
   const originalDescription = () => message.currentText.trim().slice(0, 4000) || "Message sans texte";
   const threadTicketId = toValidate?.threadTicketId ?? policy.acknowledgementTicket?.ticketId ?? null;
   const triageNote: string[] = [];
+  const serverRequestIds = new Set<string>();
   function qualifySupport(reason: string, requestLimit = 15) {
     triageNote.push(reason);
     if (!requests.some(request => ["support", "finance", "cancellation"].includes(request.kind))) {
       let id = "triage-support";
       while (requests.some(request => request.id === id)) id += "-1";
       // At the request limit the triage note carries the support disposition while the original requests stay typed.
-      if (requests.length < requestLimit) requests.push({ id, kind: "support", evidenceIds: [current] });
+      if (requests.length < requestLimit) {
+        requests.push({ id, kind: "support", evidenceIds: [current] });
+        serverRequestIds.add(id);
+      }
     }
     classification = requests.some(r => r.kind === "cancellation") ? "cancellation"
       : requests.some(r => r.kind === "finance") ? "finance" : "support";
@@ -254,7 +258,15 @@ export async function planSavIntake(
       return await Promise.race([Promise.resolve().then(() => fn(controller.signal)), new Promise<never>((_, reject) => {
         timer = setTimeout(() => { controller.abort(Error("SAV_INTAKE_STEP_DEADLINE")); reject(new ContextFault(reason)); }, timeoutMs);
       })]);
-    } catch { return fail(reason); }
+    } catch (error) {
+      if (reason === "same_issue_unresolved") {
+        const code = error instanceof Error ? error.message : undefined;
+        if (controller.signal.aborted || code === "SAV_AI_TIMEOUT") return fail(reason, "SAV_INTAKE_STEP_DEADLINE");
+        if (code === "SAV_INTAKE_MODEL_OUTPUT_REJECTED" || code === "SAV_AI_INVALID_JSON" || code === "SAV_AI_INVALID_SCHEMA")
+          return fail(reason, "SAV_INTAKE_MODEL_OUTPUT_REJECTED");
+      }
+      return fail(reason);
+    }
     finally { if (timer) clearTimeout(timer); }
   }
   function complete<T>(result: ReadResult<unknown>, schema: z.ZodType<T>, reason: ContextReason, temporal = false): T {
@@ -397,6 +409,7 @@ export async function planSavIntake(
       while (requests.some(request => request.id === id)) id += "-1";
       requests.push({ id, kind: analysis.routing.class, evidenceIds: [current] });
       analysis.requests.push({ id, kind: analysis.routing.class, currentMessageId: message.id });
+      serverRequestIds.add(id);
     }
     const kinds = unique(requests.map(r => r.kind));
     /** SAV-139 (SAV_INTAKE_SUPPORT_DEFAULT): « Quelle demande ? » on a real customer mail becomes one support family: the routing class says support,
@@ -894,15 +907,32 @@ export async function planSavIntake(
       classification = "support";
     }
     if (provenThread && (alwaysLink || zero && triageNote.length)) return resolveTicket(provenThread);
-    function unresolvedComparison(plausibleIds: string[] = []) {
-      if (provenThread) return resolveTicket(provenThread);
+    const sensitiveComparison = classification === "finance" || classification === "cancellation";
+    const newestFirst = (a: IntakeTicket, b: IntakeTicket) => Date.parse(b.createdAt!) - Date.parse(a.createdAt!) || a.id.localeCompare(b.id);
+    const openContactTickets = candidateTickets.filter(ticket =>
+      (ticket.stage === "open" || ticket.stage === "new") && ticket.contactIds.includes(primary.id)).sort(newestFirst);
+    function unresolvedComparison(reason: string, plausibleIds?: string[]) {
+      if (provenThread && (sensitiveComparison || provenThread.stage === "closed")) return resolveTicket(provenThread);
+      if (!sensitiveComparison) {
+        const [latest, ...others] = openContactTickets.filter(ticket => !plausibleIds || plausibleIds.includes(ticket.id));
+        if (latest) {
+          triageNote.push(`Rattaché automatiquement, comparaison impossible : ${reason}, à vérifier.`);
+          if (others.length) triageNote.push(`Autres tickets plausibles : ${others.map(ticket => "#" + ticket.id).join(", ")}.`);
+          return buildTicket(latest, undefined, ticketProofs(latest));
+        }
+      }
+      if (provenThread && (!plausibleIds || plausibleIds.includes(provenThread.id))) return resolveTicket(provenThread);
       const possible = candidateTickets.filter(ticket => ticket.contactIds.includes(primary.id)
-        && (plausibleIds.length ? plausibleIds.includes(ticket.id) : true));
+        && (plausibleIds?.length ? plausibleIds.includes(ticket.id) : true));
       if (possible.length) triageNote.push(`Doublon possible de ${possible.map(ticket => "#" + ticket.id).join(", ")}.`);
       else triageNote.push("Comparaison des tickets à vérifier.");
       return buildTicket(undefined, undefined, []);
     }
-    if (zero && triageNote.length && (!candidateTickets.length || !parsedAnalysis?.success)) return buildTicket(undefined, undefined, []);
+    if (zero && triageNote.length) {
+      if (!candidateTickets.length) return buildTicket(undefined, undefined, []);
+      if (!parsedAnalysis?.success) return openContactTickets.length
+        ? unresolvedComparison("analyse du mail indisponible") : buildTicket(undefined, undefined, []);
+    }
     let rawAssessment: unknown;
     try {
       const comparisonRequests = zero ? requests.map(({ id, kind }) => ({
@@ -912,22 +942,30 @@ export async function planSavIntake(
         ...(initialProof ? { requestContext: initial } : {}) }, signal), "same_issue_unresolved", modelTimeoutMs);
     } catch (error) {
       if (!zero || !(error instanceof ContextFault)) throw error;
-      return unresolvedComparison();
+      const reason = error.failureCode === "SAV_INTAKE_STEP_DEADLINE" ? "délai de comparaison dépassé"
+        : error.failureCode === "SAV_INTAKE_MODEL_OUTPUT_REJECTED" ? "réponse de comparaison mal formée"
+        : "évaluation des tickets indisponible";
+      return unresolvedComparison(reason);
     }
     const parsedAssessment = issueAssessmentSchema.safeParse(rawAssessment);
-    if (!parsedAssessment.success) return zero ? unresolvedComparison() : context("same_issue_unresolved");
+    if (!parsedAssessment.success) return zero ? unresolvedComparison("réponse de comparaison mal formée") : context("same_issue_unresolved");
     const assessment = parsedAssessment.data;
     const humanTicketId = input.humanResolution?.ticketId;
-    if (assessment.tickets.length !== candidateTickets.length || new Set(assessment.tickets.map(t => t.ticketId)).size !== assessment.tickets.length) return zero ? unresolvedComparison() : context("same_issue_unresolved");
+    if (assessment.tickets.length !== candidateTickets.length || new Set(assessment.tickets.map(t => t.ticketId)).size !== assessment.tickets.length)
+      return zero ? unresolvedComparison("liste des tickets comparés incohérente") : context("same_issue_unresolved");
     for (const match of assessment.tickets) {
       const currentProof = match.evidenceIds.includes(current);
       const ticketProof = match.evidenceIds.includes(`ticket-${match.ticketId}`);
       const historyProof = match.evidenceIds.includes(`history-${match.ticketId}`);
       if (!tickets.has(match.ticketId) || !currentProof || !ticketProof || !historyProof || initialProof && !match.evidenceIds.includes(initialProof)
         || match.evidenceIds.some(id => !evidence.some(e => e.id === id))
-        || match.requestIds.some(id => !requests.some(r => r.id === id))
-        || match.relation === "same" && (requests.length !== unique(match.requestIds).length || requests.some(r => !match.requestIds.includes(r.id)))) return zero ? unresolvedComparison() : context("same_issue_unresolved");
+        || match.requestIds.some(id => !requests.some(r => r.id === id)))
+        return zero ? unresolvedComparison("preuves ou références de comparaison invalides") : context("same_issue_unresolved");
     }
+    if (assessment.tickets.some(match => match.relation === "same"
+      && requests.some(r => !serverRequestIds.has(r.id) && !match.requestIds.includes(r.id))))
+      return zero ? unresolvedComparison("le même sujet ne couvre pas toutes les demandes",
+        assessment.tickets.filter(match => match.relation !== "different").map(match => match.ticketId)) : context("same_issue_unresolved");
     // SAV-139 (SAV_INTAKE_THREAD_TICKET_LINK): when the comparison would ask the team « déjà couvert ? lequel ? », the open ticket of the mail's own
     // Gmail thread, on the same contact, answers it. Without such a ticket (several plausible tickets, no shared thread) the choice stays.
     const legacyThreadTicketId = !alwaysLink && toValidate?.threadTicketLink && !humanTicketId ? toValidate.threadTicketId : null;
@@ -935,7 +973,7 @@ export async function planSavIntake(
     const undecided = !assessment.investigationComplete || assessment.tickets.some(t => t.relation === "unknown" || t.relation === "partial")
       || assessment.tickets.filter(t => t.relation === "same" && tickets.get(t.ticketId)?.stage !== "closed").length > 1;
     const threadRelation = legacyThreadTicket ? assessment.tickets.find(t => t.ticketId === legacyThreadTicket.id)?.relation : undefined;
-    if (legacyThreadTicket && undecided && threadRelation !== undefined && threadRelation !== "different" && classification !== "finance" && classification !== "cancellation"
+    if (legacyThreadTicket && undecided && threadRelation !== undefined && threadRelation !== "different" && !sensitiveComparison
       && ["open", "new"].includes(legacyThreadTicket.stage) && legacyThreadTicket.contactIds.some(id => scopeContacts.some(c => c.contactId === id))) {
       const proof = addEvidence("thread-ticket", "crm_ticket", legacyThreadTicket.id, { threadId: message.threadId, ticketId: legacyThreadTicket.id }, ticketObservedAt.get(legacyThreadTicket.id)!);
       for (const match of assessment.tickets) {
@@ -945,22 +983,27 @@ export async function planSavIntake(
       assessment.investigationComplete = true;
     }
     // SAV-139 phase 3 (SAV_INTAKE_TICKET_DECIDE): an unambiguous model judgement decides « quel ticket ? » (one open ticket the same, or none).
-    if (toValidate?.ticketDecide && !humanTicketId && classification !== "finance" && classification !== "cancellation")
+    if (toValidate?.ticketDecide && !humanTicketId && !sensitiveComparison)
       savIntakeDecideTicketChoice(assessment, id => tickets.get(id)?.stage);
     // A comparison can be undecided even though every source was read. Offer a
     // choice only when every destination is an open, evidenced candidate for
     // every request. An invalid assessment or a failed read never reaches here.
     const plausible = assessment.tickets.filter(t => t.relation !== "different");
     if (zero) {
-      if (provenThread && (undecided || candidateTickets.some(ticket => ticket.stage === "unknown"))) return resolveTicket(provenThread);
+      const comparisonFailure = plausible.some(match => match.relation === "partial") ? "relation partielle"
+        : plausible.some(match => match.relation === "unknown") ? "relation inconnue"
+        : !assessment.investigationComplete ? "comparaison incomplète" : null;
+      if (provenThread && (undecided || candidateTickets.some(ticket => ticket.stage === "unknown"))
+        && (sensitiveComparison || !comparisonFailure || plausible.some(match => match.ticketId === provenThread.id && match.relation === "same")))
+        return resolveTicket(provenThread);
       const opened = candidateTickets.filter(ticket => plausible.some(match => match.ticketId === ticket.id && (match.relation === "same" || match.relation === "partial"))
         && ticket.stage !== "closed" && ticket.contactIds.includes(primary.id))
-        .sort((a, b) => Date.parse(b.createdAt!) - Date.parse(a.createdAt!) || a.id.localeCompare(b.id));
-      if (opened.length > 1) {
+        .sort(newestFirst);
+      if (opened.length > 1 && (sensitiveComparison || !comparisonFailure)) {
         triageNote.push(`Autres tickets plausibles : ${opened.slice(1).map(ticket => "#" + ticket.id).join(", ")}.`);
         return resolveTicket(opened[0]);
       }
-      if (!assessment.investigationComplete || plausible.some(match => ["unknown", "partial"].includes(match.relation))) return unresolvedComparison(plausible.map(match => match.ticketId));
+      if (comparisonFailure) return unresolvedComparison(comparisonFailure, plausible.map(match => match.ticketId));
       const same = candidateTickets.filter(ticket => plausible.some(match => match.ticketId === ticket.id && match.relation === "same"));
       if (same.length) return resolveTicket(opened[0] ?? same.sort((a, b) => (b.closedAt ?? "").localeCompare(a.closedAt ?? ""))[0]);
       return buildTicket(undefined, undefined, []);
