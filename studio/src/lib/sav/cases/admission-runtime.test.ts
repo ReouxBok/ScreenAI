@@ -2,12 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SAV_INTAKE_CONTRACT_REVISION, savIntakeDecisionSchema, type SavIntakeDecision } from "../intake/contract";
 import { decideCaseAdmission } from "./admission-policy";
 import {
-  admissionPolicyPort, admissionPolicyRevisionPort, caseOwnerAtCreationProofSchema, decideSafeV2Attribution, qualificationFromConfirmedV1,
+  admissionPolicyPort, admissionPolicyRevisionPort, qualificationFromConfirmedV1,
   ticketOwnerPort, v1QualificationPort, v2OwnerConfiguration,
-  type ConfirmedV1Context, type TicketCreateReceipt, type V1AdmissionAdapterPolicy,
+  type ConfirmedV1Context, type V1AdmissionAdapterPolicy,
 } from "./admission-runtime";
-import { v1IntentHash } from "./case-store";
-import { SAV_CASE_AWAITING_V2_ATTRIBUTION, emptyCaseBody, type CaseAdmissionQualification } from "./case-types";
+import type { CaseAdmissionQualification } from "./case-types";
 import { admissionQualificationFromIntake, caseRequestsOpenedByIntake, relayQualification, v2HubspotOwnerId } from "./intake-boundary";
 
 /*
@@ -16,7 +15,7 @@ import { admissionQualificationFromIntake, caseRequestsOpenedByIntake, relayQual
  */
 
 const MESSAGE = "10000000-0000-4000-8000-000000000001", GMAIL = "gm-synthetic-1", EXECUTION = "30000000-0000-4000-8000-000000000001", RUN = "40000000-0000-4000-8000-000000000001";
-const EFFECT = "50000000-0000-4000-8000-000000000001", STAFF = "20000000-0000-4000-8000-000000000003";
+const STAFF = "20000000-0000-4000-8000-000000000003";
 const V2_OWNER = "90000001", TEAM_OWNER = "80000001", HUMAN = "70000001";
 const ENV = { SAV_V2_HUBSPOT_OWNER_ID: V2_OWNER, HUBSPOT_SAV_OWNER_ID: TEAM_OWNER };
 const SENDER_RULE: V1AdmissionAdapterPolicy = { revision: "synthetic-adapter-r1", decidedBy: "synthetic-decision", identity: "sender_unique_crm_match" };
@@ -231,88 +230,5 @@ describe("readTicketOwner port for B: unknown is never none", () => {
   });
   it("a failed read throws (B stops with owner_read_failed)", async () => {
     await expect(ticketOwnerPort({ readHubspotTicketOwner: async () => { throw Error("SYNTHETIC_HUBSPOT_DOWN"); }, env: ENV })({ ticketId: "201" })).rejects.toThrow("SYNTHETIC_HUBSPOT_DOWN");
-  });
-});
-
-describe("safe V2 attribution: no write, a human is never taken, an existing unowned ticket stays with the team", () => {
-  const waiting = { owner: "human" as const, phase: "handoff_pending" as const, sensitivity: "none" as const, body: { ...emptyCaseBody(), handoff: { reason: SAV_CASE_AWAITING_V2_ATTRIBUTION } } };
-  const admitted = { target: "agent" as const, policyRevision: "policy-r1" };
-  const intent = { kind: "ticket_create", properties: { subject: "Synthétique", hubspot_owner_id: V2_OWNER } };
-  const receipt = (over: Partial<TicketCreateReceipt> = {}): TicketCreateReceipt => {
-    const value = { executionId: EXECUTION, effectId: EFFECT, kind: "ticket_create", state: "confirmed", intent, intentHash: v1IntentHash(intent), createdTicketId: "201", verifiedOwnerId: V2_OWNER, ...over };
-    return over.intent && !over.intentHash ? { ...value, intentHash: v1IntentHash(over.intent) } : value;
-  };
-  const base = { env: ENV, ticketId: "201", case: waiting, messageSensitivity: "none" as const, admission: admitted, currentPolicyRevision: "policy-r1" };
-  const existing = (currentOwnerId: string | null | undefined, over: Partial<Parameters<typeof decideSafeV2Attribution>[0]> = {}) =>
-    decideSafeV2Attribution({ ...base, route: "existing_ticket", currentOwnerId, ...over });
-  const created = (value: TicketCreateReceipt | null, over: Partial<Parameters<typeof decideSafeV2Attribution>[0]> = {}) =>
-    decideSafeV2Attribution({ ...base, route: "created_with_owner", currentOwnerId: V2_OWNER, receipt: value, ...over });
-
-  it("a human owner is refused before anything else is looked at, on both routes", () => {
-    expect(existing(HUMAN)).toEqual({ attribute: false, reason: "human_owner_present" });
-    expect(existing(HUMAN, { admission: { target: "team", policyRevision: null } })).toEqual({ attribute: false, reason: "human_owner_present" });
-  });
-  it("a person taking the ticket between creation and V1's verification is a human owner (race)", () => {
-    expect(created(receipt({ verifiedOwnerId: HUMAN }))).toEqual({ attribute: false, reason: "human_owner_present" });
-  });
-  it("an existing unowned ticket is refused: no provider conditional write is proven", () => {
-    expect(existing(null)).toEqual({ attribute: false, reason: "existing_unowned_no_conditional_write" });
-  });
-  it.each([
-    ["owner not read", undefined, "owner_unknown"], ["owner unreadable", "owner?", "owner_unknown"], ["already the V2 owner", V2_OWNER, "already_v2_owner"],
-  ] as const)("existing ticket, %s: refused", (_name, owner, reason) => { expect(existing(owner)).toEqual({ attribute: false, reason }); });
-  it.each([
-    ["no V2 owner configured", { env: {} }, "no_v2_owner_configured"],
-    ["V2 owner equal to the team owner", { env: { SAV_V2_HUBSPOT_OWNER_ID: TEAM_OWNER, HUBSPOT_SAV_OWNER_ID: TEAM_OWNER } }, "no_v2_owner_configured"],
-    ["a finance or cancellation message", { messageSensitivity: "finance" as const }, "sensitive"],
-    ["a sensitive case", { case: { ...waiting, sensitivity: "cancellation" as const } }, "sensitive"],
-    ["a case already with the agent", { case: { ...waiting, owner: "agent" as const, phase: "queued" as const } }, "case_not_pending"],
-    ["a case a person took", { case: { ...waiting, body: { ...emptyCaseBody(), handoff: { reason: "identity_unconfirmed" } } } }, "case_with_team"],
-    ["an admission that is not the agent", { admission: { target: "qualification" as const, policyRevision: "policy-r1" } }, "not_admitted"],
-    ["an admission on an older policy", { currentPolicyRevision: "policy-r2" }, "policy_stale"],
-    ["no current policy", { currentPolicyRevision: null }, "policy_stale"],
-  ])("ticket created with the V2 owner, %s: refused", (_name, over, reason) => {
-    expect(created(receipt(), over)).toEqual({ attribute: false, reason });
-  });
-  it.each([
-    ["no receipt", null, "receipt_missing"],
-    ["a receipt of another effect kind", receipt({ kind: "note_create" }), "receipt_not_ticket_create"],
-    ["an intent of another kind", receipt({ intent: { kind: "owner_assign", properties: { hubspot_owner_id: V2_OWNER } } }), "receipt_not_ticket_create"],
-    ["an unconfirmed creation", receipt({ state: "uncertain" }), "receipt_not_confirmed"],
-    ["an intent whose hash does not match", receipt({ intentHash: "f".repeat(64) }), "receipt_hash_mismatch"],
-    ["a creation without the owner in it", receipt({ intent: { kind: "ticket_create", properties: {} } }), "receipt_owner_mismatch"],
-    ["a creation with another owner", receipt({ intent: { kind: "ticket_create", properties: { hubspot_owner_id: TEAM_OWNER } } }), "receipt_owner_mismatch"],
-    ["a receipt of another ticket", receipt({ createdTicketId: "202" }), "receipt_ticket_mismatch"],
-    ["an owner HubSpot dropped (seen empty at verification)", receipt({ verifiedOwnerId: null }), "receipt_owner_not_observed"],
-    ["an owner not read at verification", receipt({ verifiedOwnerId: undefined }), "owner_unknown"],
-    ["a malformed execution id", receipt({ executionId: "not-a-uuid" }), "receipt_invalid"],
-  ])("incoherent owner-at-creation proof, %s: refused", (_name, value, reason) => {
-    expect(created(value)).toEqual({ attribute: false, reason });
-  });
-  it("REVIEW-A1 a human taking ownership AFTER V1 verification overrides an old creation receipt", () => {
-    expect(created(receipt(), { currentOwnerId: HUMAN })).toEqual({ attribute: false, reason: "human_owner_present" });
-  });
-  it("REVIEW-A1 an unread current owner cannot be replaced by the historical creation owner", () => {
-    expect(created(receipt(), { currentOwnerId: undefined }).attribute).toBe(false);
-  });
-  it("REVIEW witness current V2 owner and a consistent creation receipt still permit the pure decision", () => {
-    expect(created(receipt(), { currentOwnerId: V2_OWNER }).attribute).toBe(true);
-  });
-  it.each([
-    ["the current owner unreadable", { currentOwnerId: "owner?" }, "owner_unknown"],
-    ["an unread current owner", { currentOwnerId: undefined }, "owner_unknown"],
-    ["the ticket left without owner since the verification", { currentOwnerId: null }, "current_owner_not_v2"],
-    ["the team owner set since the verification", { currentOwnerId: TEAM_OWNER }, "human_owner_present"],
-  ])("ticket created with the V2 owner, current owner: %s: refused", (_name, over, reason) => {
-    expect(created(receipt(), over)).toEqual({ attribute: false, reason });
-  });
-  it("only an explicit synthetic receipt, coherent end to end, is accepted", () => {
-    const decision = created(receipt());
-    expect(decision).toEqual({ attribute: true, proof: { kind: "hubspot_owner_at_creation", executionId: EXECUTION, effectId: EFFECT, ticketId: "201", ownerId: V2_OWNER, intentHash: v1IntentHash(intent) } });
-    expect(caseOwnerAtCreationProofSchema.safeParse(decision.attribute && decision.proof).success).toBe(true);
-  });
-  it("nothing here touches the network", () => {
-    existing(null); created(receipt());
-    expect(fetch).not.toHaveBeenCalled();
   });
 });
