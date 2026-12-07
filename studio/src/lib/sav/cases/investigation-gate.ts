@@ -22,15 +22,6 @@ export type CaseInvestigationGateReason =
   /** Nothing left for the agent to work on. */
   | "no_open_request";
 
-export const caseInvestigationGateLabels: Record<CaseInvestigationGateReason, string> = {
-  excluded_sensitive: "Demande sensible (finance, résiliation, abonnement, droits ou identité) : dossier réservé à l'équipe, aucune investigation V2.",
-  not_agent_owned: "Dossier détenu par un humain ou en pause administrative : aucune investigation V2.",
-  admission_missing: "Aucune admission du dossier pour l'agent : qualification par l'équipe avant toute investigation.",
-  admission_not_positive: "Dossier non admis pour l'agent : il reste à l'équipe, aucune investigation V2.",
-  admission_stale: "Admission périmée par une entrée plus récente ou une nouvelle politique : à réévaluer avant toute investigation.",
-  no_open_request: "Aucune demande ouverte : rien à investiguer.",
-};
-
 const sensitive = (family: CaseRequestFamily) => (SAV_CASE_SENSITIVE_FAMILIES as readonly string[]).includes(family);
 
 export function caseInvestigationGate(snapshot: CaseSnapshot, admission: CaseAdmissionStatus | null): CaseInvestigationGate {
