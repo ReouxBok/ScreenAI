@@ -6,7 +6,6 @@ import {
   emptyCaseBody, SAV_CASE_ADMISSION_REVISION, SAV_CASE_CONTRACT_REVISION, smartSupportProvenance, SAV_SMART_ENTRY_POLICY_REVISION,
   type CaseAdmissionRecord, type CaseBody, type CaseEvent, type CaseSnapshot,
 } from "./case-types";
-import { caseDecisionRefusalQualityOnly, caseDecisionRefusalSafety, caseDecisionRefusalKinds } from "./decision-recovery";
 import { runCaseInvestigation, type CaseInvestigationModelResult, type CaseInvestigationPorts, type CaseInvestigationProgress, type CaseInvestigationRecord } from "./investigation-runner";
 
 const NOW = new Date("2026-11-30T10:00:00Z");
@@ -66,22 +65,6 @@ function run(options: { ids: string[]; events?: CaseEvent[]; outputs: unknown[];
   };
   return { go: () => runCaseInvestigation("case-fictif", "observe", ports), records, calls: () => calls };
 }
-
-describe("30/11 SAV_V2_SMART_INVESTIGATE_FIRST: validator refusals classed safety / quality", () => {
-  it("every validator code is classed, technical and stale reads are never a hand-over reason, unknown codes are not quality", () => {
-    expect(Object.keys(caseDecisionRefusalSafety).sort()).toEqual(Object.keys(caseDecisionRefusalKinds).sort());
-    for (const [code, kind] of Object.entries(caseDecisionRefusalKinds)) {
-      if (kind === "forbidden_case") expect(caseDecisionRefusalSafety[code as keyof typeof caseDecisionRefusalSafety]).toBe("safety");
-      if (kind === "technical" || kind === "stale") expect(caseDecisionRefusalSafety[code as keyof typeof caseDecisionRefusalSafety]).toBe("none");
-      if (kind === "missing_information" || kind === "repairable_format") expect(caseDecisionRefusalSafety[code as keyof typeof caseDecisionRefusalSafety]).toBe("quality");
-    }
-    expect(caseDecisionRefusalQualityOnly(["question_already_pending", "proposal_request_uncovered", "proposal_schema_invalid"])).toBe(true);
-    expect(caseDecisionRefusalQualityOnly(["proposal_request_uncovered", "credential_requested"])).toBe(false);
-    expect(caseDecisionRefusalQualityOnly(["sensitive_requires_human"])).toBe(false);
-    expect(caseDecisionRefusalQualityOnly(["code_inconnu"])).toBe(false);
-    expect(caseDecisionRefusalQualityOnly([])).toBe(false);
-  });
-});
 
 describe("SAV-212 — refus du validateur", () => {
   it("après une réécriture du cerveau le premier refus du validateur transmet le dossier", async () => {

@@ -117,27 +117,3 @@ export function classifyCaseDecisionRefusal(rejections: readonly Pick<CaseDecisi
   const kind = kinds[0];
   return { kind, correctable: CORRECTABLE.has(kind), nextStep: NEXT_STEP[kind], kinds, codes: [...new Set(rejections.map(row => row.code))] };
 }
-
-/*
- * 30/11 (`SAV_V2_SMART_INVESTIGATE_FIRST`): which validator refusals are about safety (they always go to the team) and which are about the
- * draft's quality (on a first contact, the fixed diagnostic question may go instead). Exhaustive over the codes: a new code must be classed here.
- * `none`: a technical or stale read, never a hand-over reason.
- */
-export const caseDecisionRefusalSafety: Record<CaseDecisionRejectionCode, "safety" | "quality" | "none"> = {
-  context_invalid: "none", admission_stale: "none", resolution_quote_unverifiable: "none",
-  case_not_agent_owned: "safety", admission_missing: "safety", admission_not_positive: "safety", sensitive_requires_human: "safety", sensitive_request_downgraded: "safety",
-  credential_requested: "safety", credential_request_pattern: "safety", account_advice_forbidden: "safety", reply_sensitive_wording: "safety", reply_temporary_promise: "safety",
-  access_link_invalid: "safety", access_scope_missing: "safety", access_source_out_of_scope: "safety", access_source_version_out_of_scope: "safety",
-  access_source_orient_only: "safety", pilot_family_out_of_scope: "safety",
-  impossibility_without_valid_source: "quality", request_resolved_without_evidence: "quality", resolution_evidence_invalid: "quality", other_requests_open: "quality",
-  resolution_quote_not_found: "quality", request_not_open: "quality", knowledge_not_valid: "quality", knowledge_conflict: "quality", knowledge_not_linked_to_request: "quality",
-  repeated_failed_procedure: "quality", proposal_request_uncovered: "quality", question_already_pending: "quality", login_procedure_redundant: "quality",
-  correction_unavailable: "quality", transfer_verdict_missing: "quality", procedure_step_repeated: "quality", proposal_schema_invalid: "quality", too_many_questions: "quality", case_version_stale: "quality", observe_only_with_reply: "quality",
-  request_reference_unknown: "quality", request_duplicate: "quality", open_request_omitted: "quality", source_reference_unknown: "quality",
-  customer_statement_as_observed: "quality", knowledge_reference_unknown: "quality", knowledge_revision_mismatch: "quality", knowledge_superseded: "quality",
-  question_already_answered: "quality", new_fact_reference_invalid: "quality", access_link_missing: "quality", handoff_report_reference_invalid: "quality",
-  handoff_conflict_sources_missing: "quality",
-};
-/** Only quality refusals (at least one): the case of the first-contact question. Any safety, technical, stale or unknown code: false. */
-export const caseDecisionRefusalQualityOnly = (codes: readonly string[]) =>
-  codes.length > 0 && codes.every(code => (caseDecisionRefusalSafety as Record<string, string | undefined>)[code] === "quality");

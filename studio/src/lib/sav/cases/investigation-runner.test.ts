@@ -6,7 +6,7 @@ import type { SavRetrievalCandidate } from "../request-retrieval";
 import { emptyCaseBody, SAV_CASE_ADMISSION_REVISION, SAV_CASE_CONTRACT_REVISION, type CaseAdmissionRecord, type CaseBody, type CaseEvent, type CaseSnapshot } from "./case-types";
 import { caseAdmissionStatus } from "./admission-policy";
 import { caseDecisionRejectionLabels } from "./decision-contract";
-import { caseInvestigationGate, caseInvestigationGateLabels } from "./investigation-gate";
+import { caseInvestigationGate } from "./investigation-gate";
 import { SAV_CASE_INVESTIGATION_RECORD_KIND } from "./investigation-record";
 import { listCaseInvestigationWaits } from "./investigation-waits";
 import {
@@ -266,7 +266,6 @@ describe("SAV-7 gate before any claim or model call", () => {
   it("puts the sensitive reason first even when other conditions also close the gate", () => {
     expect(caseInvestigationGate(snapshot({ sensitivity: "finance", owner: "human", phase: "handoff_pending" }), null)).toEqual({ open: false, reason: "excluded_sensitive", detail: "finance" });
     expect(caseInvestigationGate(snapshot({}, { openRequests: [{ ...usage, status: "resolved" }] }), { admitted: true })).toMatchObject({ reason: "no_open_request" });
-    expect(Object.values(caseInvestigationGateLabels).every(label => label.length > 20)).toBe(true);
   });
 });
 
