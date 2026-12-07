@@ -2939,3 +2939,13 @@ it("December recovery re-reads the source of a pause mail with an older analysis
     await executeIntakePass(row.id, options);
     expect(p.calls.filter(c => c.path === "gmail/messages/send")).toHaveLength(1);
 });
+
+it("SAV-217: an expired pass ends PASS_EXPIRED, not DISABLED, with no write and the same resumption", async () => {
+    p.seedTicket({ stage: "open" });
+    const row = await admission();
+    expect(await executeIntakePass(row.id, { ...options, signal: AbortSignal.abort() })).toMatchObject({ state: "waiting", reason: "SAV_INTAKE_EXECUTION_PASS_EXPIRED" });
+    expect(await getExecutionEffects(row.id)).toHaveLength(0);
+    expect(p.calls.filter(c => ["POST", "PUT", "PATCH", "DELETE"].includes(c.method) && !/\/(?:search|batch\/read)$/.test(c.path))).toEqual([]);
+    // Resumption unchanged: the next pass finishes the dossier.
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
+});
