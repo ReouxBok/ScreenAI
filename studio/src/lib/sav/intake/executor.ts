@@ -291,7 +291,9 @@ async function creationOwnerStillGranted(lease: ExecutionLease, options: Executi
 }
 async function live(lease: ExecutionLease, options: ExecutionOptions, permission?: string) {
     const config = intakeExecutionConfig(options.env()), runtime = savIntakeRuntimeConfig(options.env());
-    if (!config || !runtime || lease.row.policyId !== options.config.policyId || lease.row.policyHash !== options.config.policyHash || options.signal.aborted || config.policyId !== options.config.policyId || config.policyHash !== options.config.policyHash || runtime.configHash !== options.runtime.configHash)
+    // SAV-217: a pass whose 55 s are over says so (same resumption), not "writes disabled by the configuration".
+    if (options.signal.aborted) return fault("PASS_EXPIRED");
+    if (!config || !runtime || lease.row.policyId !== options.config.policyId || lease.row.policyHash !== options.config.policyHash || config.policyId !== options.config.policyId || config.policyHash !== options.config.policyHash || runtime.configHash !== options.runtime.configHash)
         return fault("DISABLED");
     // SAV-195 (195-4): switch on, an execution admitted under a configuration bound to today's (same routing key) goes on; absent, equality only.
     if (lease.payload.runtimeConfigHash !== options.runtime.configHash && !await intakeRunBound(requireDb(), { configHash: lease.payload.runtimeConfigHash }, options.runtime))
