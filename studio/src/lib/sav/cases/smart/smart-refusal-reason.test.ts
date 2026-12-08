@@ -241,8 +241,25 @@ describe("final HubSpot note after two unreadable drafts (output_json_invalid)",
   it("every closed code of the brain has a fixed sentence: the output family and the codes that had none", () => {
     expect(refusalNoteReasons(["output json invalid", "output json invalid:empty", "output json invalid:unbalanced"])).toEqual(["la réponse rédigée est illisible"]);
     expect(refusalNoteReasons(["fact sentence missing", "third party named", "kernel in reply", "verdict invalide", "non conforme"])).toEqual([
-      "une information citée n’apparaît pas dans la réponse", "la réponse cite un autre service sans source", "la réponse annonce une action sensible sur le compte",
+      "la formulation du fait cité n’a pas été retrouvée dans la réponse", "la réponse cite un autre service sans source", "la réponse mentionne un sujet sensible",
       "la vérification de la réponse est illisible", "la relecture a jugé la réponse non conforme"]);
     expect(refusalNoteReasons(["output json invalidé"])).toEqual([]);
+  });
+
+  // Review probe: two historical codes whose old detection fired on a mere mention (a refund passed on to the team) or on a reworded fact.
+  // The final note says what was detected, never more.
+  it.each([
+    ["a mere mention of a refund (kernel_in_reply)", "kernel_in_reply", "la réponse mentionne un sujet sensible.", /annonce|action sensible sur le compte/u],
+    ["a reworded fact (fact_sentence_missing)", "fact_sentence_missing", "la formulation du fait cité n’a pas été retrouvée dans la réponse.", /n’apparaît pas/u],
+  ])("final note on a stored refusal for %s: the cautious sentence, never a stronger claim", (_name, code, sentence, stronger) => {
+    const plain = brainRefusal(), action = plain.nextAction.kind === "handoff" ? plain.nextAction : null;
+    const proposal = { ...plain, nextAction: { ...action!, report: { ...action!.report, expectedIntervention: "À définir par l'équipe." } } };
+    const trigger = handoffNoticeTrigger(handedSnapshot, journal(proposal, { codes: [code], stage: "reponse" }));
+    if (!trigger.ok) throw Error("no trigger");
+    const note = handoffNoteText({ reason: trigger.reason, need: trigger.report.need, expectedIntervention: trigger.report.expectedIntervention,
+      missingInformation: trigger.report.missingInformation, summary: SUMMARY });
+    expect(note.split("\n")).toContain(sentence);
+    expect(note).not.toMatch(stronger);
+    expect(note).not.toContain("Je préfère laisser l'équipe reprendre ce message.");
   });
 });
