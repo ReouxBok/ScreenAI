@@ -55,6 +55,12 @@ const reasons: Readonly<Record<string, string>> = {
   "avis non valide": "l’avis de transfert au client n’a pas pu être validé",
   "avis non verifie": "l’avis de transfert au client n’a pas pu être vérifié",
   "rédaction illisible": "la réponse rédigée est illisible",
+  // SAV-217: the rest of the brain's closed codes (`SAV_SMART_CHECK_CODES`, `SAV_SMART_VERIFY_CODES`, the counter-read's `non_conforme`), legacy ones included.
+  "fact sentence missing": "une information citée n’apparaît pas dans la réponse",
+  "third party named": "la réponse cite un autre service sans source",
+  "kernel in reply": "la réponse annonce une action sensible sur le compte",
+  "verdict invalide": "la vérification de la réponse est illisible",
+  "non conforme": "la relecture a jugé la réponse non conforme",
   inconnu: "le motif du refus n’a pas été enregistré",
 };
 
@@ -135,6 +141,8 @@ export function refusalNoteReasons(diagnostics: readonly string[]): string[] {
       const key = detail.replaceAll("_", " ");
       if (Object.hasOwn(reasons, key)) labels.add(reasons[key]!);
       else if (key.startsWith("correction illisible (")) labels.add("correction illisible");
+      // SAV-217: an unreadable model output (`output_json_invalid`, `output_json_invalid:<form>`); the form stays in the journal.
+      else if (key === "output json invalid" || key.startsWith("output json invalid:")) labels.add("la réponse rédigée est illisible");
     }
   }
   return [...labels];

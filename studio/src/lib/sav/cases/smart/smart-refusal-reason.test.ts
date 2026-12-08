@@ -221,3 +221,28 @@ describe("console: the real reason stays visible after the owner change", () => 
     expect(detailOf([MAIL, ...journal(brainRefusal()), LATER])).toBe("Motif repeated_failure");
   });
 });
+
+describe("final HubSpot note after two unreadable drafts (output_json_invalid)", () => {
+  const SUMMARY = { problem: { text: "", source: "none" }, exchanges: [], exchangesOmitted: 0, tried: [], triedOmitted: 0, transmitted: { attachments: 0 } } as never;
+
+  it("the provider's real reason reaches the note in fixed words, never the raw code", async () => {
+    const { proposal, refusal } = await run({ understand: { output: READING }, decide: { fail: "output_json_invalid:unbalanced" } });
+    expect(handoffOf(proposal)).toBe("repeated_failure");
+    expect(refusal).toEqual({ codes: ["output_json_invalid:unbalanced"], stage: "redaction" });
+    const trigger = handoffNoticeTrigger(handedSnapshot, journal(proposal, refusal));
+    if (!trigger.ok) throw Error("no trigger");
+    const note = handoffNoteText({ reason: trigger.reason, need: trigger.report.need, expectedIntervention: trigger.report.expectedIntervention,
+      missingInformation: trigger.report.missingInformation, summary: SUMMARY });
+    expect(note.split("\n")).toContain("la réponse rédigée est illisible.");
+    expect(note).not.toContain("Je préfère laisser l'équipe reprendre ce message.");
+    expect(note).not.toMatch(/output|json|unbalanced/i);
+  });
+
+  it("every closed code of the brain has a fixed sentence: the output family and the codes that had none", () => {
+    expect(refusalNoteReasons(["output json invalid", "output json invalid:empty", "output json invalid:unbalanced"])).toEqual(["la réponse rédigée est illisible"]);
+    expect(refusalNoteReasons(["fact sentence missing", "third party named", "kernel in reply", "verdict invalide", "non conforme"])).toEqual([
+      "une information citée n’apparaît pas dans la réponse", "la réponse cite un autre service sans source", "la réponse annonce une action sensible sur le compte",
+      "la vérification de la réponse est illisible", "la relecture a jugé la réponse non conforme"]);
+    expect(refusalNoteReasons(["output json invalidé"])).toEqual([]);
+  });
+});
