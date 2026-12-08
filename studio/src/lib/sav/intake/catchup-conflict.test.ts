@@ -171,6 +171,34 @@ describe("rattrapage et version non courante sous la même configuration (SAV-21
     } finally { vi.useRealTimers(); log.mockRestore(); await dropRefusal(); await f.client.exec("DROP TRIGGER IF EXISTS test_refuse_audit ON public.audit_logs; DROP FUNCTION IF EXISTS public.test_refuse_audit();"); }
   });
 
+  it("deux passes concurrentes sur le même mail en échec n'écrivent qu'une ligne d'audit (oracle Astra)", async () => {
+    const config = runtime(true), m = await mail(new Date(Date.now() - DAY));
+    await refuseRuns([m.id]);
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      expect(await Promise.all([catchupSavIntake(config), catchupSavIntake(config)])).toEqual([0, 0]);
+      expect(await failures(m.id)).toHaveLength(1);
+      // After the delay, one new row again, even with overlapping passes.
+      await f.db.update(auditLogs).set({ createdAt: sql`now() - interval '16 minutes'` }).where(eq(auditLogs.action, "sav_intake_catchup_failed"));
+      expect(await Promise.all([catchupSavIntake(config), catchupSavIntake(config)])).toEqual([0, 0]);
+      expect(await failures(m.id)).toHaveLength(2);
+    } finally { log.mockRestore(); await dropRefusal(); }
+  });
+
+  it("le compteur ne compte que les versions créées : deux passes concurrentes sur un mail sain donnent 1 création au total (oracle Astra)", async () => {
+    const config = runtime(true), m = await mail(new Date(Date.now() - DAY));
+    const counts = await Promise.all([catchupSavIntake(config), catchupSavIntake(config)]);
+    expect(await runsOf(m.id)).toHaveLength(1);
+    expect(counts[0] + counts[1]).toBe(1);
+  });
+
+  it("le compteur ne compte que les versions créées : deux passes successives sur un mail sain donnent 1 puis 0", async () => {
+    const config = runtime(true), m = await mail(new Date(Date.now() - DAY));
+    await expect(catchupSavIntake(config)).resolves.toBe(1);
+    await expect(catchupSavIntake(config)).resolves.toBe(0);
+    expect(await runsOf(m.id)).toHaveLength(1);
+  });
+
   it("liaison coupée : comportement inchangé (la version existante répond « déjà en file »)", async () => {
     const config = runtime(false), m = await mail(new Date(Date.now() - DAY));
     const closed = await closedByV2Entry(m.id, config);

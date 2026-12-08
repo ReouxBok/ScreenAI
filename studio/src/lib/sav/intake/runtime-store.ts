@@ -297,6 +297,10 @@ const eligible = (message: typeof savMessages.$inferSelect, config: IntakeRuntim
   && message.receivedAt.getTime() > Date.parse(config.receivedAfter) && message.createdAt.getTime() > Date.parse(config.createdAfter);
 /** Called after durable mail insertion. Recovery finds an interrupted enqueue. */
 export async function enqueueSavIntakeMessage(messageId: string, config: IntakeRuntimeConfig) {
+  return (await enqueueSavIntakeRun(messageId, config))?.id ?? null;
+}
+/** SAV-217 (Astra): the run of this mail, and whether this call created it (false: an existing version answered « already queued »). */
+async function enqueueSavIntakeRun(messageId: string, config: IntakeRuntimeConfig): Promise<{ id: string; created: boolean } | null> {
   return requireDb().transaction(async tx => {
     const [message] = await tx.select().from(savMessages).where(eq(savMessages.id, messageId));
     if (!await intakeLaunchMatches(config, tx) || !message) return null;
@@ -315,7 +319,7 @@ export async function enqueueSavIntakeMessage(messageId: string, config: IntakeR
     // return to an earlier routing (A → B → A) must not hide the current one, which then gets a new version and a decision.
     const [same] = await tx.select().from(savIntakeRuns).where(and(eq(savIntakeRuns.messageId, message.id), intakeRunBoundSql(sql`${savIntakeRuns.configHash}`, config),
       config.releaseBinding ? eq(savIntakeRuns.isCurrent, true) : undefined));
-    if (same) return same.id;
+    if (same) return { id: same.id, created: false };
     // SAV-217: a mail whose versions are all closed, one of them under this exact configuration (typically taken over by the V2 entry),
     // is already present: nothing queued, no error. A mail with an open version elsewhere is NOT skipped: its failure is isolated and retried (see enqueueIsolated).
     if (config.releaseBinding && await closedUnderConfiguration(tx, message.id, config.configHash)) return null;
@@ -337,7 +341,7 @@ export async function enqueueSavIntakeMessage(messageId: string, config: IntakeR
         ...(config.pipeline === "simple" ? { pipeline: "simple" } : {}) }) }).returning();
     await journal(tx, run.id, "queued", { messageId: message.id, version: run.version, configHash: config.configHash, pipeline: config.pipeline ?? "current" });
     if (anchor) await journal(tx, run.id, SAV_INTAKE_RELEASE_REANALYSIS_KIND, { anchorRunId: anchor.id, anchorVersion: anchor.version, anchorConfigHash: anchor.configHash, sourceHash: anchor.sourceHash });
-    return run.id;
+    return { id: run.id, created: true };
   });
 }
 const SAV_INTAKE_CATCHUP_FAILED = "sav_intake_catchup_failed", SAV_INTAKE_CATCHUP_RETRY_MS = 15 * 60_000;
@@ -350,19 +354,27 @@ function heldCatchupFailures(now = Date.now()) {
 }
 const closedUnderConfigurationSql = (messageId: SQL, configHash: string) => sql`(exists (select 1 from sav.intake_runs r where r.message_id = ${messageId} and r.config_hash = ${configHash})
   and not exists (select 1 from sav.intake_runs o where o.message_id = ${messageId} and o.is_current))`;
+/** SAV-217: a failure of this mail's catch-up recorded less than SAV_INTAKE_CATCHUP_RETRY_MS ago (`messageId`: text). */
+const recentCatchupFailureSql = (messageId: SQL) => sql`exists (select 1 from public.audit_logs f where f.entity_type = 'sav_message' and f.action = ${SAV_INTAKE_CATCHUP_FAILED}
+  and f.entity_id = ${messageId} and f.created_at > now() - (interval '1 millisecond' * ${SAV_INTAKE_CATCHUP_RETRY_MS}))`;
 async function closedUnderConfiguration(tx: Pick<Tx, "select">, messageId: string, configHash: string) {
   const [row] = await tx.select({ closed: sql<boolean>`${closedUnderConfigurationSql(sql`${savMessages.id}`, configHash)}` }).from(savMessages).where(eq(savMessages.id, messageId));
   return row?.closed === true;
 }
 /** SAV-217: one mail of a catch-up batch never stops the others. Its failure is logged and recorded (ids and Postgres cause only);
- * the mail then waits SAV_INTAKE_CATCHUP_RETRY_MS before it is selected again. Returns whether the mail was queued. */
+ * the mail then waits SAV_INTAKE_CATCHUP_RETRY_MS before it is selected again. Returns whether this call created a version
+ * (an existing version reused by a concurrent pass is not counted). At most one failure row per mail and per delay, even when passes overlap. */
 async function enqueueIsolated(messageId: string, config: IntakeRuntimeConfig) {
-  try { return Boolean(await enqueueSavIntakeMessage(messageId, config)); }
+  try { return (await enqueueSavIntakeRun(messageId, config))?.created === true; }
   catch (error) {
     const failure = { messageId, ...postgresErrorCause(error), errorCode: error instanceof Error && /^SAV_[A-Z0-9_]+$/.test(error.message) ? error.message : "QUERY_FAILED" };
     console.error("sav_intake_catchup_mail_failed", failure);
-    await requireDb().insert(auditLogs).values({ actorEmail: "system", action: SAV_INTAKE_CATCHUP_FAILED, entityType: "sav_message", entityId: messageId, technicalMetadata: failure })
-      .catch(() => {
+    await requireDb().transaction(async tx => {
+      // Overlapping passes on the same failing mail: the lock orders them, the second one sees the first one's row and writes nothing.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`${SAV_INTAKE_CATCHUP_FAILED}:${messageId}`}))`);
+      const [recent] = await tx.select({ recorded: sql<boolean>`${recentCatchupFailureSql(sql`${messageId}`)}` }).from(savMessages).where(eq(savMessages.id, messageId));
+      if (recent?.recorded !== true) await tx.insert(auditLogs).values({ actorEmail: "system", action: SAV_INTAKE_CATCHUP_FAILED, entityType: "sav_message", entityId: messageId, technicalMetadata: failure });
+    }).catch(() => {
         // The audit is down too: this process still holds the mail back for the same delay (another instance may retry it once).
         catchupFailuresHeld.set(messageId, Date.now() + SAV_INTAKE_CATCHUP_RETRY_MS);
         console.error("sav_intake_catchup_mail_failed", { messageId, errorCode: "SAV_INTAKE_CATCHUP_FAILURE_NOT_RECORDED" });
@@ -370,7 +382,7 @@ async function enqueueIsolated(messageId: string, config: IntakeRuntimeConfig) {
     return false;
   }
 }
-/** SAV-217: how many of these mails were really queued, one at a time. */
+/** SAV-217: how many versions this pass really created, one mail at a time. */
 async function enqueueAll(ids: { id: string }[], config: IntakeRuntimeConfig) {
   let queued = 0;
   for (const { id } of ids) if (await enqueueIsolated(id, config)) queued++;
@@ -390,8 +402,7 @@ export async function catchupSavIntake(config: IntakeRuntimeConfig, limit = 4) {
     config.releaseBinding ? sql`not (${closedUnderConfigurationSql(sql`${savMessages.id}`, config.configHash)})` : undefined,
     held.size ? sql`${savMessages.id} not in (${sql.join([...held.keys()].map(id => sql`${id}::uuid`), sql`, `)})` : undefined,
     // SAV-217: a mail whose catch-up failed recently waits its turn, so failing mails never hold the head of the batch; it is tried again later.
-    sql`not exists (select 1 from public.audit_logs f where f.entity_type = 'sav_message' and f.action = ${SAV_INTAKE_CATCHUP_FAILED} and f.entity_id = ${savMessages.id}::text
-      and f.created_at > now() - (interval '1 millisecond' * ${SAV_INTAKE_CATCHUP_RETRY_MS}))`,
+    sql`not ${recentCatchupFailureSql(sql`${savMessages.id}::text`)}`,
     sql`not exists (select 1 from sav.messages m where m.thread_id = ${savMessages.threadId} and m.direction = 'inbound' and (least(m.received_at,m.created_at),m.created_at,m.id) > (${savEffectiveReceivedAt},${savMessages.createdAt},${savMessages.id}))`);
   limit = Math.min(4, Math.max(1, limit));
   if (await recoveryPauseRecorded(requireDb())) {
