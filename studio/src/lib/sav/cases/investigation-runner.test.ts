@@ -7,7 +7,7 @@ import { emptyCaseBody, SAV_CASE_ADMISSION_REVISION, SAV_CASE_CONTRACT_REVISION,
 import { caseAdmissionStatus } from "./admission-policy";
 import { caseDecisionRejectionLabels } from "./decision-contract";
 import { caseInvestigationGate, caseInvestigationGateLabels } from "./investigation-gate";
-import { SAV_CASE_INVESTIGATION_RECORD_KIND } from "./investigation-record";
+import { SAV_CASE_INVESTIGATION_RECORD_KIND, type SmartHandoffRefusal } from "./investigation-record";
 import { listCaseInvestigationWaits } from "./investigation-waits";
 import {
   latestInvestigationInput, runCaseInvestigation, SAV_CASE_INVESTIGATION_MAX_CALLS,
@@ -850,5 +850,53 @@ describe("Ugo 14/11: a decision refused twice for one input is handed to the tea
     expect(caseRefusalHandoff(refusal("forbidden_case"), [refused(1), refused(2)])).toMatchObject({ reason: "decision_refused" });
     expect(caseRefusalHandoff(refusal("stale"), [refused(1), refused(2)])).toBeUndefined();
     expect(caseRefusalHandoff(null, [refused(1), refused(2)])).toBeUndefined();
+  });
+});
+
+describe("SAV-217: the real reason of a silent hand-over is recorded beside the validation, never in the proposal", () => {
+  const silent = () => ({ caseVersion: 2, understanding: understood(), smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true },
+    nextAction: { kind: "handoff", reason: "repeated_failure", requestIds: ["r1"], report: { need: "Demande.", expected: null, observed: null, trialIds: [], hypotheses: [],
+      missingInformation: [], expectedIntervention: "À définir par l'équipe.", knowledge: [] } } });
+  const reason: SmartHandoffRefusal = { codes: ["excerpt_not_found"], stage: "reponse" };
+  const smartRun = (model: CaseInvestigationModelResult[], fromTrace?: CaseInvestigationPorts["handoffRefusal"]) => {
+    const run = fake({ owner: "v2", model, snap: snapshot({ admission: { ...agentAdmission(), admission: "smart_support" } }) });
+    run.ports.smartAutonomy = () => true;
+    if (fromTrace) run.ports.handoffRefusal = fromTrace;
+    return run;
+  };
+  const withoutReason = (record: CaseInvestigationRecord) => ({ ...record, handoffRefusal: undefined });
+
+  it("given beside the output: recorded as handoffRefusal; the stored proposal and the validated decision carry no extra key", async () => {
+    const run = smartRun([{ status: "ok", output: silent(), handoffRefusal: reason }]);
+    expect(await runCaseInvestigation("case-1", "observe", run.ports)).toMatchObject({ status: "recorded", outcome: "accepted" });
+    expect(run.records[0]!.handoffRefusal).toEqual(reason);
+    const decided = run.records[0]!.validation;
+    expect(decided.outcome === "accepted" && Object.keys(decided.decision.smartAutonomy ?? {}).sort()).toEqual(["revision", "silentHandoff"]);
+    expect([...run.progress.values()][0]!.proposal!.output).toEqual(silent());
+  });
+
+  it("a resumed run (ledger replay: the output only) reads the reason back from the trace of the call that proposed it; same decision", async () => {
+    const fromTrace = vi.fn(async () => reason);
+    const resumed = smartRun([ok(silent())], fromTrace), fresh = smartRun([{ status: "ok", output: silent(), handoffRefusal: reason }]);
+    await runCaseInvestigation("case-1", "observe", resumed.ports);
+    await runCaseInvestigation("case-1", "observe", fresh.ports);
+    expect(fromTrace).toHaveBeenCalledWith({ caseId: "case-1", inputKey: resumed.records[0]!.inputKey, call: 1, caseVersion: 2 });
+    expect(resumed.records).toEqual(fresh.records);
+  });
+
+  it("no reason anywhere (trace absent or a record written before): recorded without it, the decision unchanged", async () => {
+    const lost = smartRun([ok(silent())], async () => null), kept = smartRun([{ status: "ok", output: silent(), handoffRefusal: reason }]);
+    await runCaseInvestigation("case-1", "observe", lost.ports);
+    await runCaseInvestigation("case-1", "observe", kept.ports);
+    expect(lost.records[0]!.handoffRefusal).toBeUndefined();
+    expect(withoutReason(lost.records[0]!)).toEqual(withoutReason(kept.records[0]!));
+  });
+
+  it("not a silent hand-over: the trace is never read and nothing is added", async () => {
+    const fromTrace = vi.fn(async () => reason);
+    const run = smartRun([{ status: "ok", output: { ...silent(), smartAutonomy: { revision: "sav-smart-autonomy.v2" } }, handoffRefusal: reason }], fromTrace);
+    await runCaseInvestigation("case-1", "observe", run.ports);
+    expect(fromTrace).not.toHaveBeenCalled();
+    expect(run.records[0]!.handoffRefusal).toBeUndefined();
   });
 });

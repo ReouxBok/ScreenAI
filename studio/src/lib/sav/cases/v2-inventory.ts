@@ -9,6 +9,7 @@ import { savCases, savMessages } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
 import { caseComponentOutcomes } from "./case-component-outcomes";
 import { SAV_CASE_ADMISSION_REASONS } from "./case-types";
+import { smartHandoffRefusalSchema } from "./investigation-record";
 
 export const v2InventoryStates = ["processing", "awaiting_customer", "reply_sent", "handed_to_team", "failed", "paused"] as const;
 export const v2InventoryInput = z.object({
@@ -29,6 +30,16 @@ const handoffCodes = new Set<string>([...SAV_CASE_ADMISSION_REASONS.filter(reaso
   // Ugo (25/11): technical dead ends handed to the team by the store (`SAV_CASE_TECHNICAL_HANDOFF_WAITS`).
   "technical_exhausted", "context_invalid", "knowledge_request_invalid"]);
 const object = z.record(z.string(), z.unknown());
+/** SAV-217: an accepted `repeated_failure` hand-over, whether it followed a refused draft (`silentHandoff`), and its real reason; loose elsewhere. */
+const repeatedHandoff = z.object({ validation: z.object({ outcome: z.literal("accepted"), decision: z.object({
+  nextAction: z.object({ kind: z.literal("handoff"), reason: z.literal("repeated_failure") }), smartAutonomy: z.object({ silentHandoff: z.literal(true).optional() }).optional() }) }),
+  handoffRefusal: z.unknown().optional() });
+/**
+ * SAV-217: the real reason of a `repeated_failure` hand-over. `identified`: the codes kept beside the decision. `no_refused_draft`: proven that no draft was
+ * refused (autonomy stamp without `silentHandoff`: no progress, too many exchanges). `undetermined`: the history cannot tell (a record written before SAV-217,
+ * a decision without the autonomy stamp, a reason lost on resumption, no readable record).
+ */
+type V2HandoffRefusal = Readonly<{ kind: "identified"; codes: readonly string[]; stage: string }> | Readonly<{ kind: "no_refused_draft" }> | Readonly<{ kind: "undetermined" }>;
 
 export type V2ReadTx = Parameters<Parameters<ReturnType<typeof requireDb>["transaction"]>[0]>[0];
 async function queryBatch<T extends Record<string, unknown>>(tx: Pick<V2ReadTx, "execute">, statement: SQL) {
@@ -201,11 +212,20 @@ export async function readV2Cases(tx: V2ReadTx, raw: Input, untilExclusive = fal
       const handoff = object.safeParse(body.handoff);
       const reason = handoff.success ? handoff.data.reason : null;
       const refusals = new Set<string>();
+      // SAV-217: the real reason kept beside the latest accepted `repeated_failure` hand-over (closed codes and stage only).
+      let handoffRefusal: V2HandoffRefusal = { kind: "undetermined" };
       const events = eventsByCase.get(row.id) ?? [];
       for (const event of events) {
         const payload = object.parse(decryptSavPayload(event.payload));
         const detail = object.safeParse(payload.detail), record = object.safeParse(detail.success ? detail.data.record : null);
         if (!record.success || record.data.kind !== "sav-case-investigation.v1") continue;
+        const repeated = repeatedHandoff.safeParse(record.data.decision);
+        if (repeated.success) {
+          const kept = smartHandoffRefusalSchema.safeParse(repeated.data.handoffRefusal);
+          const autonomy = repeated.data.validation.decision.smartAutonomy;
+          // Proven without a refused draft only under the autonomy stamp, which marks every refused draft `silentHandoff`; without it nothing tells.
+          handoffRefusal = kept.success ? { kind: "identified", ...kept.data } : autonomy && !autonomy.silentHandoff ? { kind: "no_refused_draft" } : { kind: "undetermined" };
+        }
         const progress = object.parse(record.data.progress);
         for (const attempt of z.array(object).parse(progress.attempts)) {
           // Progress repeats across resumptions: count a validated call once per input.
@@ -234,6 +254,7 @@ export async function readV2Cases(tx: V2ReadTx, raw: Input, untilExclusive = fal
           return { asked: questions.length, answered, open: questions.length - answered };
         })(),
         validatorRefusals: refusals.size,
+        handoffRefusal: reason === "repeated_failure" ? handoffRefusal : null,
         cost: { confirmedMicroUsd: complete ? confirmed : null, reservedMicroUsd: complete ? reserved : null, reason: complete ? null : !calls.length ? "no_recorded_call" : ledgerUnreadable ? "receipt_unreadable" : "receipt_missing" },
       });
     }

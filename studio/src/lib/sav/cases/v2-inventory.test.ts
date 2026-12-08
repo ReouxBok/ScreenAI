@@ -107,7 +107,7 @@ it("shows a handoff only after the stage receipt of the current owner transition
 it("exposes closed fields and sanitized handoff codes without customer content", async () => {
   const c = await fixture({ owner: "human", phase: "human_owned", handoff: "private@example.invalid" }); const page = await run();
   expect(page.rows[0]).toMatchObject({ ...c, state: "handed_to_team", handoffReason: "other_internal_reason", validatorRefusals: 0, cost: { confirmedMicroUsd: null, reservedMicroUsd: null, reason: "no_recorded_call" } });
-  expect(Object.keys(page.rows[0]!).sort()).toEqual(["caseId", "threadId", "messageId", "state", "phase", "receivedAt", "replyConfirmedAt", "replyDelaySeconds", "hubspot", "outcomes", "handoffReason", "validatorRefusals", "cost", "continuationStop", "questions"].sort());
+  expect(Object.keys(page.rows[0]!).sort()).toEqual(["caseId", "threadId", "messageId", "state", "phase", "receivedAt", "replyConfirmedAt", "replyDelaySeconds", "hubspot", "outcomes", "handoffReason", "handoffRefusal", "validatorRefusals", "cost", "continuationStop", "questions"].sort());
   expect(JSON.stringify(page)).not.toMatch(/PRIVATE|private@|subject|recipient|customerEmail|body|Ciphertext/);
 });
 it("deduplicates cumulative validator refusals per input and call", async () => {
@@ -409,4 +409,53 @@ it("R2 an applied investigation decision is progress after two pauses", async ()
     const read = await readOperationalCases(f.db as never, [c.caseId], time(70).getTime());
     expect(read.get(c.caseId)).toMatchObject({ state: "processing", clock: { activeMs: 5 * 60000, overdue: false } });
   } finally { await f.db.delete(dbSchema.auditLogs).where(eq(dbSchema.auditLogs.actorEmail, actor)); }
+});
+
+// SAV-217: the real reason kept beside `repeated_failure`, in list_v2_cases and the daily report. Old stored cases (no reason) read without error.
+it("SAV-217 counts the real reason of refused hand-overs only, « indetermine » when the history cannot tell, nothing for a hand-over without a refused draft", async () => {
+  // An earlier test of this file leaves the unified entry on (operational projection): this one reads the stored states, switch off.
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", undefined);
+  const record = (silent: boolean | "no_autonomy", handoffRefusal?: unknown) => encryptSavPayload({ detail: { applied: true, record: { kind: "sav-case-investigation.v1", inputKey: "in:synthetic", progress: { attempts: [] },
+    decision: { validation: { outcome: "accepted", decision: { nextAction: { kind: "handoff", reason: "repeated_failure" },
+      ...(silent === "no_autonomy" ? {} : { smartAutonomy: { revision: "sav-smart-autonomy.v2", ...(silent ? { silentHandoff: true } : {}) } }) } }, ...(handoffRefusal ? { handoffRefusal } : {}) } } } });
+  const handed = () => fixture({ owner: "human", phase: "handoff_pending", handoff: "repeated_failure", createdAt: at });
+  // `legacy`: a hand-over decided without autonomy (two refused drafts, no stamp): nothing proves it had no refused draft.
+  const fresh = await handed(), old = await handed(), noDraft = await handed(), unread = await handed(), legacy = await handed();
+  const observed = (caseId: string, payloadCiphertext: string) => ({ caseId, kind: "observation_recorded", direction: "internal", dedupeKey: `obs:${randomUUID()}`, caseVersion: 2, occurredAt: at, payloadCiphertext });
+  await f.db.insert(savCaseEvents).values([
+    observed(fresh.caseId, record(true, { codes: ["jugement invalide : verdict"], stage: "avis_transfert" })),
+    observed(old.caseId, record(true)),
+    observed(noDraft.caseId, record(false)),
+    observed(legacy.caseId, record("no_autonomy")),
+  ] as never);
+  const rows = (await run()).rows, row = (caseId: string) => rows.find(item => item.caseId === caseId);
+  expect(row(fresh.caseId)).toMatchObject({ handoffReason: "repeated_failure", handoffRefusal: { kind: "identified", codes: ["jugement invalide : verdict"], stage: "avis_transfert" } });
+  expect(row(old.caseId)).toMatchObject({ handoffReason: "repeated_failure", handoffRefusal: { kind: "undetermined" } });
+  expect(row(noDraft.caseId)).toMatchObject({ handoffReason: "repeated_failure", handoffRefusal: { kind: "no_refused_draft" } });
+  expect(row(unread.caseId)).toMatchObject({ handoffReason: "repeated_failure", handoffRefusal: { kind: "undetermined" } });
+  expect(row(legacy.caseId)).toMatchObject({ handoffReason: "repeated_failure", handoffRefusal: { kind: "undetermined" } });
+  const report = await v2DailyReport({ from: new Date(at.getTime() - 3600000).toISOString(), until: new Date(at.getTime() + 3600000).toISOString() });
+  expect(report.handedToTeamByReason.repeated_failure).toBe(5);
+  expect(report.handedToTeamRefusalCodes).toEqual({ "jugement invalide : verdict": 1, indetermine: 3 });
+});
+
+it("SAV-217 an old double refusal decided without autonomy counts as indetermine; a hand-over proven without a refused draft stays in the total only", async () => {
+  vi.stubEnv("SAV_V2_UNIFIED_ENTRY", undefined);
+  const handoff = { nextAction: { kind: "handoff", reason: "repeated_failure" } };
+  const payload = (decision: object) => encryptSavPayload({ detail: { applied: true, record: { kind: "sav-case-investigation.v1", inputKey: "in:synthetic",
+    progress: { attempts: [{ call: 1, result: "validated", refusalsUsed: 1, outcome: "needs_review", kinds: [], codes: ["excerpt_not_found"] }, { call: 2, result: "validated", refusalsUsed: 2, outcome: "accepted", kinds: [], codes: [] }] },
+    decision: { validation: { outcome: "accepted", decision } } } } });
+  const window = { from: new Date(at.getTime() + 2 * 3600000).toISOString(), until: new Date(at.getTime() + 3 * 3600000).toISOString() };
+  const when = new Date(at.getTime() + 2.5 * 3600000);
+  const legacy = await fixture({ owner: "human", phase: "handoff_pending", handoff: "repeated_failure", createdAt: when });
+  const observed = (caseId: string, payloadCiphertext: string) => ({ caseId, kind: "observation_recorded", direction: "internal", dedupeKey: `obs:${randomUUID()}`, caseVersion: 2, occurredAt: when, payloadCiphertext });
+  await f.db.insert(savCaseEvents).values([observed(legacy.caseId, payload(handoff))] as never);
+  const first = await v2DailyReport(window);
+  expect(first.handedToTeamByReason.repeated_failure).toBe(1);
+  expect(first.handedToTeamRefusalCodes).toEqual({ indetermine: 1 });
+  const proven = await fixture({ owner: "human", phase: "handoff_pending", handoff: "repeated_failure", createdAt: when });
+  await f.db.insert(savCaseEvents).values([observed(proven.caseId, payload({ ...handoff, smartAutonomy: { revision: "sav-smart-autonomy.v2" } }))] as never);
+  const second = await v2DailyReport(window);
+  expect(second.handedToTeamByReason.repeated_failure).toBe(2);
+  expect(second.handedToTeamRefusalCodes).toEqual({ indetermine: 1 });
 });

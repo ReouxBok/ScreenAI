@@ -6,6 +6,7 @@ import { savCaseEffectExecutions, savCases, savIntakeEffects, savSyncState } fro
 import { decryptSavPayload, encryptSavPayload } from "../../crypto";
 import { smartPrices } from "./smart-model";
 import { summarizeSmartCaseTraces, type SmartCaseTrace } from "./smart-trace";
+import { smartHandoffRefusalSchema, type SmartHandoffRefusal } from "../investigation-record";
 
 /*
  * Storage of the real smart turns' traces (`smart-trace.ts`): one ENCRYPTED row per decision call in `sav.sync_state` (no migration, same
@@ -67,6 +68,31 @@ const readable = (cursor: string | null): SmartCaseTrace | null => {
 
 /** Reason of the exact model call that produced the accepted handoff proposal. */
 export async function readSmartHandoffTraceReason(call: Pick<SmartCaseTrace, "caseId" | "inputKey" | "call" | "caseVersion">, expiresAt: number, signal: AbortSignal) {
+  const trace = await readCallTrace(call, expiresAt, signal);
+  return trace?.decision.kind === "handoff" ? trace.decision.noteReason : null;
+}
+
+/**
+ * SAV-217: the real reason the trace of the call that proposed a silent hand-over kept (`decision.refusal`), for a resumed run whose proposal was read
+ * back. Bounded like the notice's read; null when absent, late or unreadable (the record then has none, the readers say « indéterminé »).
+ */
+export async function readSmartTraceHandoffRefusal(call: Pick<SmartCaseTrace, "caseId" | "inputKey" | "call" | "caseVersion">): Promise<SmartHandoffRefusal | null> {
+  const controller = new AbortController(), expiresAt = performance.now() + SMART_HANDOFF_TRACE_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(controller.signal.reason); }, SMART_HANDOFF_TRACE_TIMEOUT_MS); });
+    const trace = await Promise.race([readCallTrace(call, expiresAt, controller.signal), deadline]);
+    const refusal = trace?.decision.kind === "handoff" ? smartHandoffRefusalSchema.safeParse(trace.decision.refusal) : null;
+    return refusal?.success ? refusal.data : null;
+  } catch (error: unknown) {
+    console.warn("sav_handoff_refusal_trace_read_failed", { caseId: call.caseId, code: controller.signal.aborted ? "timeout" : error instanceof Error && /^[A-Z0-9_]{3,80}$/.test(error.message) ? error.message : "read_failed" });
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readCallTrace(call: Pick<SmartCaseTrace, "caseId" | "inputKey" | "call" | "caseVersion">, expiresAt: number, signal: AbortSignal) {
   const [row] = await requireDb().transaction(async tx => {
     signal.throwIfAborted();
     const remaining = Math.ceil(expiresAt - performance.now());
@@ -76,8 +102,7 @@ export async function readSmartHandoffTraceReason(call: Pick<SmartCaseTrace, "ca
     return tx.select({ cursor: savSyncState.cursor }).from(savSyncState).where(eq(savSyncState.key, smartTraceKey(call)));
   });
   const trace = row ? decryptSavPayload<SmartCaseTrace>(row.cursor ?? "") : null;
-  if (trace?.v === 1 && trace.caseVersion === call.caseVersion && trace.kind === "turn" && trace.decision.kind === "handoff") return trace.decision.noteReason;
-  return null;
+  return trace?.v === 1 && trace.caseVersion === call.caseVersion && trace.kind === "turn" ? trace : null;
 }
 
 /** The stored traces of some cases, oldest first, at most `SAV_SMART_TRACE_READ_PER_CASE` (the latest) per case. Read only. */

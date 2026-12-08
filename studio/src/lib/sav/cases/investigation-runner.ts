@@ -1,6 +1,7 @@
 import { unifiedCaseEntryOn } from "./smart-entry-switch";
 import { currentCaseMail } from "./current-case-mail";
 import type { SmartRefusal } from "./smart/smart-refusal-store";
+import type { SmartHandoffRefusal } from "./investigation-record";
 import { caseDecisionProposalSchema } from "./decision-contract";
 import type { CaseModelTransportDiagnostic } from "./investigation-transport-diagnostic";
 import { assessSavKnowledgeValidity, savRetrievalCardSizeFixOn, savRetrievalModelCard, type SavRetrievalCandidate } from "../request-retrieval";
@@ -90,7 +91,8 @@ export type CaseInvestigationModelRequest = {
 export type CaseInvestigationModelResult =
   /** Budget unavailable before dispatch: nothing was consumed. */
   | { status: "deferred" }
-  | { status: "ok"; output: unknown }
+  /** `handoffRefusal`: SAV-217, beside the output (never in it, never stored by the ledger). */
+  | { status: "ok"; output: unknown; handoffRefusal?: SmartHandoffRefusal }
   | { status: "context_unproven" }
   /** `uncertain`: the provider may have run it; it is verified, never repeated. */
   | { status: "failed"; uncertain: boolean; diagnostic?: CaseModelTransportDiagnostic; pendingReview?: PendingReview }
@@ -183,6 +185,8 @@ export type CaseInvestigationRecord = {
    * Never a customer effect. `codes`: the last refusal's closed codes.
    */
   refusalHandoff?: { reason: typeof SAV_CASE_REFUSAL_HANDOFF_REASON; refusals: number; codes: string[] };
+  /** SAV-217: the real reason of a smart hand-over after a refused draft (`smartHandoffRefusalSchema`). Display only. Absent otherwise. */
+  handoffRefusal?: SmartHandoffRefusal;
 };
 
 /** Validator refusals of one input after which the case is handed to the team instead of waiting (Ugo, 14/11). */
@@ -206,6 +210,8 @@ const analysisAllowed = caseInvestigationAnalysisAllowed;
 export type CaseInvestigationPorts = {
   handOffLegacyDraft?(snapshot: CaseSnapshot, events: readonly CaseEvent[], inputKey: string): Promise<boolean>;
   refused?: (draft: SmartRefusal) => Promise<void>;
+  /** SAV-217: the real reason of a silent hand-over, read back from the trace of the call that proposed it (a resumed run). Never throws; null if unknown. */
+  handoffRefusal?(call: { caseId: string; inputKey: string; call: number; caseVersion: number }): Promise<SmartHandoffRefusal | null>;
   /** Knowledge scope used for validity, as for intake retrieval. */
   scope: { locale: string; audience: string };
   /**
@@ -372,7 +378,7 @@ export type CaseInvestigationReport =
    * the effect executor re-checks again before any effect (SAV-10), discounting changes the decision itself caused. */
   | { status: "already_recorded"; caseId: string; caseVersion: number; recordedOn: number; outcome: CaseDecisionValidation["outcome"]; modelCalls: number };
 
-type Dispatched = { output: unknown } | { stop: CaseInvestigationReport } | { lastCallFailed: true };
+type Dispatched = { output: unknown; handoffRefusal?: SmartHandoffRefusal } | { stop: CaseInvestigationReport } | { lastCallFailed: true };
 
 export async function runCaseInvestigation(caseId: string, mode: CaseInvestigationMode, ports: CaseInvestigationPorts): Promise<CaseInvestigationReport> {
   // Off means off: not even a read.
@@ -699,6 +705,8 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       decisionContext = { ...decisionContext, knowledge, coverage };
     };
     let proposal = prior?.proposal ?? null;
+    // SAV-217: the real reason given beside this run's proposal; a proposal read back (stored, or replayed by the ledger) has none: see `handoffRefusal` below.
+    let proposalRefusal: SmartHandoffRefusal | null = null;
     const validate = (stored: { output: unknown; proposedOn: number }) => {
       const output = stored.output, echoed = typeof output === "object" && output !== null && (output as { caseVersion?: unknown }).caseVersion === stored.proposedOn;
       return validateCaseDecision(echoed ? { ...output, caseVersion } : output, accessScope ? { ...decisionContext, accessScope, ...(blockScopes ? { blockScopes } : {}) } : decisionContext, ports.now());
@@ -764,11 +772,11 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       }
       modelCalls = call;
       if (result.status === "context_unproven") {
-        proposal = null; validation = undefined; closure = null;
+        proposal = null; validation = undefined; closure = null; proposalRefusal = null;
         await save(wait("knowledge_changed", { problem: "revision_moved" }));
         return { stop: { status: "knowledge_requeue", caseId, caseVersion, searchedRevision: "incident_context_unproven", currentRevision: incidentFingerprint ?? null, modelCalls } };
       }
-      if (result.status === "ok") { if (liveSearch) await adoptLiveCards([...liveSearch.take(`${subjectKey}:call${call}`), ...smartProposalKnowledgeRefs(result.output)], result.output); return { output: result.output }; }
+      if (result.status === "ok") { if (liveSearch) await adoptLiveCards([...liveSearch.take(`${subjectKey}:call${call}`), ...smartProposalKnowledgeRefs(result.output)], result.output); return { output: result.output, ...(result.handoffRefusal ? { handoffRefusal: result.handoffRefusal } : {}) }; }
       if (result.pendingReview) {
         pendingReview = result.pendingReview;
         refusalsUsed = Math.max(refusalsUsed, result.pendingReview.refusalsUsed);
@@ -801,6 +809,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       if ("lastCallFailed" in sent) break;
       pendingReview = undefined;
       proposal = { output: sent.output, proposedOn: caseVersion, ...(incidentFingerprint ? { temporaryIncidentFingerprint: incidentFingerprint } : {}) };
+      proposalRefusal = sent.handoffRefusal ?? null;
       validation = validate(proposal);
       closure = null;
       const latest = refusal();
@@ -861,6 +870,12 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
     const callSignal = caseCallSignal(events, ports.now(), ports.callSignal, modelCalls - (prior?.modelCalls ?? 0));
     const refusalHandoff = caseRefusalHandoff(refused, attempts, attempts.at(-1)?.result === "failed" && refusalsUsed > 0 ||
       Boolean(decisionContext.smartAutonomy && modelCalls >= SAV_CASE_INVESTIGATION_MAX_CALLS));
+    // SAV-217: a silent smart hand-over keeps its real reason; on a resumed run it is read back from the trace of the call that proposed it.
+    const silentRepeated = decided.outcome === "accepted" && decided.decision.nextAction.kind === "handoff" && decided.decision.nextAction.reason === "repeated_failure"
+      && decided.decision.smartAutonomy?.silentHandoff === true;
+    const proposedBy = attempts.findLast(row => row.result === "validated")?.call;
+    const handoffRefusal = !silentRepeated ? null : proposalRefusal ?? (ports.handoffRefusal && proposal && proposedBy !== undefined
+      ? await ports.handoffRefusal({ caseId, inputKey, call: proposedBy, caseVersion: proposal.proposedOn }) : null);
     await ports.record({
       caseId, caseVersion, inputKey, leaseToken: lease.token, mode: "observe", validation: decided, refusal: refused, closure,
       flags: { sensitiveFoundByModel, learningExcluded: sensitiveFoundByModel, sameRefusalRepeated }, attempts, modelCalls,
@@ -871,6 +886,7 @@ export async function runCaseInvestigation(caseId: string, mode: CaseInvestigati
       ...(decisionContext.teamParts?.length && !(decided.outcome === "accepted" && decided.decision.smartAutonomy?.transfer) ? { teamParts: decisionContext.teamParts.map(row => row.id) } : {}),
       ...(blockScopes ? { blockScopes: Object.values(blockScopes.scopes).map(caseAccessScopeStamp).sort((a, b) => caseStampBlockId(a).localeCompare(caseStampBlockId(b))) } : {}),
       ...(refusalHandoff ? { refusalHandoff } : {}),
+      ...(handoffRefusal ? { handoffRefusal } : {}),
     });
     // A refused decision is never left with the agent: it stays listed until the team takes it. Refused twice, the store hands it to the team
     // when it persists this record (`refusalHandoff`), and the team notice follows (`case-handoff-notice.ts`).

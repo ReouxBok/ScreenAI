@@ -81,6 +81,9 @@ export async function v2DailyReport(raw: z.infer<typeof v2DailyReportInput>) {
         and entity_id=any(${ids}::text[]) limit ${MAX_HISTORY + 1}`);
     const anomalies = new Set<string>();
     const refusedByReason: Record<string, number> = {};
+    // SAV-217: the cases handed to the team, by stored reason; for `repeated_failure`, the last refusal's codes when a refused draft is identified,
+    // `indetermine` when the history cannot tell, nothing when no draft was refused (no progress, too many exchanges: in the total by reason only).
+    const handedToTeamByReason: Record<string, number> = {}, handedToTeamRefusalCodes: Record<string, number> = {};
     const crm = { notes: { confirmed: 0, uncertain: 0, refused: 0, absent: 0, pending: 0 }, statuses: { confirmed: 0, uncertain: 0, refused: 0, absent: 0, pending: 0 } };
     let failedTrialReturns = 0, overdueScheduledWakes = 0;
     let admitted = 0, admissionUnknown = 0, handedToTeam = 0, sent = 0, provenClosures = 0, reopenedSameIncident = 0, duplicateCycles = 0, cycleUnknown = 0, overdueWithoutWake = 0;
@@ -93,7 +96,14 @@ export async function v2DailyReport(raw: z.infer<typeof v2DailyReportInput>) {
       if (c.target === 'agent') admitted++;
       else if (c.target === null) admissionUnknown++;
       else { const reason = (SAV_CASE_ADMISSION_REASONS as readonly string[]).includes(c.reason ?? '') ? c.reason! : 'other_internal_reason'; refusedByReason[reason] = (refusedByReason[reason] ?? 0) + 1; }
-      if (row.state === 'handed_to_team') handedToTeam++;
+      if (row.state === 'handed_to_team') {
+        handedToTeam++;
+        const reason = row.handoffReason ?? 'unknown';
+        handedToTeamByReason[reason] = (handedToTeamByReason[reason] ?? 0) + 1;
+        const refusal = reason === 'repeated_failure' ? row.handoffRefusal : null;
+        for (const code of refusal?.kind === 'identified' ? refusal.codes : refusal?.kind === 'undetermined' ? ['indetermine'] : [])
+          handedToTeamRefusalCodes[code] = (handedToTeamRefusalCodes[code] ?? 0) + 1;
+      }
       const reopens = events.filter(e => e.caseId === c.id && object(object(decoded(e.payload).detail).relay).route === 'reopen');
       reopenedSameIncident += reopens.length;
       const own = effects.filter(e => e.caseId === c.id);
@@ -177,7 +187,7 @@ export async function v2DailyReport(raw: z.infer<typeof v2DailyReportInput>) {
         newMailOnUncertainThread: { count: held[0]?.count ?? 0 },
         parkedOperations: { count: parked.reduce((total, row) => total + row.count, 0), byFamily: Object.fromEntries(parked.map(row => [row.family, row.count])) } } : {}), ...(unifiedCaseEntryOn() ? { overdueActiveCases: rows.filter(row => row.operational?.clock?.overdue).length,
       clockUnknown: rows.filter(row => row.operational?.clock?.activeMs == null).length } : {}), window: input, observedAt, cohort: 'created_at_[from,until)', coverage: { expected: cases.length, checked: rows.length, complete: true },
-      admitted, refusedByReason, admissionUnknown, handedToTeam, repliesSent: sent,
+      admitted, refusedByReason, admissionUnknown, handedToTeam, handedToTeamByReason, handedToTeamRefusalCodes, repliesSent: sent,
       mailToSend: { ...reportDistribution(mailDelays), unverified: sent - mailDelays.length }, validationToSend: { ...reportDistribution(validationDelays), unverified: sent - validationDelays.length }, overdueWithoutWake, overdueScheduledWakes,
       provenClosures, reopenedSameIncident, stillBlockedReturns: { confirmedFailedTrialMessages: failedTrialReturns, exhaustiveCount: null }, duplicateCycles, repliesWithUnknownCycle: cycleUnknown, crm, perCase,
       validatorRefusals: rows.reduce((n, r) => n + r.validatorRefusals, 0), anomalies: [...anomalies].sort(),
