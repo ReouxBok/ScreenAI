@@ -361,6 +361,17 @@ async function closedUnderConfiguration(tx: Pick<Tx, "select">, messageId: strin
   const [row] = await tx.select({ closed: sql<boolean>`${closedUnderConfigurationSql(sql`${savMessages.id}`, configHash)}` }).from(savMessages).where(eq(savMessages.id, messageId));
   return row?.closed === true;
 }
+/** SAV-217 (Astra): at most one failure row per mail and per SAV_INTAKE_CATCHUP_RETRY_MS, even when passes overlap: the lock orders them,
+ * the second one sees the first one's committed row and writes nothing. Returns whether a row was written. Exported for the native test. */
+export async function recordSavIntakeCatchupFailure(messageId: string, failure: { messageId: string; sqlState?: string; constraint?: string; errorCode: string }) {
+  return requireDb().transaction(async tx => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`${SAV_INTAKE_CATCHUP_FAILED}:${messageId}`}))`);
+    const [recent] = await tx.select({ recorded: sql<boolean>`${recentCatchupFailureSql(sql`${messageId}`)}` }).from(savMessages).where(eq(savMessages.id, messageId));
+    if (recent?.recorded === true) return false;
+    await tx.insert(auditLogs).values({ actorEmail: "system", action: SAV_INTAKE_CATCHUP_FAILED, entityType: "sav_message", entityId: messageId, technicalMetadata: failure });
+    return true;
+  });
+}
 /** SAV-217: one mail of a catch-up batch never stops the others. Its failure is logged and recorded (ids and Postgres cause only);
  * the mail then waits SAV_INTAKE_CATCHUP_RETRY_MS before it is selected again. Returns whether this call created a version
  * (an existing version reused by a concurrent pass is not counted). At most one failure row per mail and per delay, even when passes overlap. */
@@ -369,12 +380,7 @@ async function enqueueIsolated(messageId: string, config: IntakeRuntimeConfig) {
   catch (error) {
     const failure = { messageId, ...postgresErrorCause(error), errorCode: error instanceof Error && /^SAV_[A-Z0-9_]+$/.test(error.message) ? error.message : "QUERY_FAILED" };
     console.error("sav_intake_catchup_mail_failed", failure);
-    await requireDb().transaction(async tx => {
-      // Overlapping passes on the same failing mail: the lock orders them, the second one sees the first one's row and writes nothing.
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`${SAV_INTAKE_CATCHUP_FAILED}:${messageId}`}))`);
-      const [recent] = await tx.select({ recorded: sql<boolean>`${recentCatchupFailureSql(sql`${messageId}`)}` }).from(savMessages).where(eq(savMessages.id, messageId));
-      if (recent?.recorded !== true) await tx.insert(auditLogs).values({ actorEmail: "system", action: SAV_INTAKE_CATCHUP_FAILED, entityType: "sav_message", entityId: messageId, technicalMetadata: failure });
-    }).catch(() => {
+    await recordSavIntakeCatchupFailure(messageId, failure).catch(() => {
         // The audit is down too: this process still holds the mail back for the same delay (another instance may retry it once).
         catchupFailuresHeld.set(messageId, Date.now() + SAV_INTAKE_CATCHUP_RETRY_MS);
         console.error("sav_intake_catchup_mail_failed", { messageId, errorCode: "SAV_INTAKE_CATCHUP_FAILURE_NOT_RECORDED" });
