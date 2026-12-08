@@ -70,7 +70,9 @@ export async function operatorResumeStep(guard: Awaited<ReturnType<typeof guardO
     const next = Math.min(...eligible.map(e => e.nextReconcileAt?.getTime() ?? now.getTime()));
     return { step: "verify_only", nextAt: new Date(Math.max(now.getTime(), next)).toISOString() };
   }
-  if (execution) return { step: "execution" };
+  // SAV-217: a resume of an execution HubSpot asked to wait is accepted and runs at that time (never before Retry-After).
+  const limitedUntil = execution?.state === "waiting" ? decryptSavPayload<ExecutionPayload>(execution.payloadCiphertext).rateLimitedUntil : undefined;
+  if (execution) return limitedUntil && Date.parse(limitedUntil) > now.getTime() ? { step: "execution", nextAt: limitedUntil } : { step: "execution" };
   if (run.state === "observed" && payload.plan) return { step: "admission" };
   if (payload.readRecovery) {
     const retry = readRecoveryDue(payload.readRecovery, config, now, true);

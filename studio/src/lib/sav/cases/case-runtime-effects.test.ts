@@ -1150,6 +1150,22 @@ describe("reply summary note (SAV_V2_REPLY_NOTE=on, policy grants append_case_no
     expect(sends).toBe(1);
   });
 
+  it("SAV-217: a HubSpot 429 in a V2 stage pass keeps main's journaled reason (the V1 rate-limit reason is never applied to V2)", async () => {
+    noteOn(); stagesOn();
+    const s = await scenario("answer"), { id } = await admit(s);
+    expect((await pass()).supervised).toEqual([{ executionId: id, state: "confirmed", reason: null }]);
+    const [stage] = await stageRows(s.caseId);
+    const { createTicketStageDriver } = await import("./case-ticket-stage-store");
+    const { SavCrmReadError } = await import("../hubspot-transport");
+    environment.SAV_V2_HUBSPOT_OWNER_ID = "2002";
+    // HubSpot answers 429 to the stage write itself (the owner read succeeds).
+    const limited = (async () => { throw new SavCrmReadError({ code: "HUBSPOT_HTTP_429", origin: "http", attempts: 1, status: 429, durationMs: 1, retryAt: Date.now() + 600_000 }, "HUBSPOT_HTTP_429"); }) as unknown as ExecutorAdapters["dispatch"];
+    await executeIntakePass(stage!.id, { ...options, adapters: { ...options.adapters, dispatch: limited } }, {}, createTicketStageDriver({ env: () => environment, readTicketOwner: async () => "v2" }));
+    const [after] = await stageRows(s.caseId);
+    expect(after!.reason).not.toBe("SAV_INTAKE_EXECUTION_CRM_READ_HUBSPOT_HTTP_429");
+    expect(after).toMatchObject({ state: "uncertain", reason: "SAV_INTAKE_EXECUTION_INTERRUPTED" });
+  });
+
   it("[P1] the note cannot be created (CRM unreadable after the reply): the receipt and the stage are already recorded; a later pass writes ONE note, no resend", async () => {
     noteOn(); stagesOn();
     const s = await scenario("answer"), { id } = await admit(s);

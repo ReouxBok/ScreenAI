@@ -35,6 +35,9 @@ import { OPERATOR_COMMAND_ACTION } from "../intake/operator-information-contract
 import { recordOperatorCommand, readOperatorReceipt, readOperatorPanel } from "./operator-commands";
 import type { OperatorCommand } from "./operator-contract";
 import type { ExecutionOptions } from "../intake/execution-types";
+import { readUxMessageControls } from "./message-controls";
+import { markSavDossiersHandledExternally, readSavCompletionBlockers } from "../external-completion";
+import { SAV_V0_CUTOVER_KEY } from "../cutover";
 let db: Awaited<ReturnType<typeof createSavTestDb>>, p: ReturnType<typeof executionProvider>, options: ExecutionOptions;
 let environment: Record<string, string | undefined>, mailboxId: string, threadId: string, messageId: string, runId: string, actorId: string;
 const stubs = () => { for (const [key, value] of Object.entries(environment)) if (value !== undefined) vi.stubEnv(key, value); };
@@ -120,6 +123,37 @@ it("resumes the observed plan through existing admission/execution with no model
   expect(effects.length).toBeGreaterThan(0); expect(effects.every(e => e.state === "confirmed")).toBe(true);
   expect(await consumeOperatorResume(receipt.id, { env: () => environment, adapters: options.adapters })).toMatchObject({ reason: "not_claimed" });
   expect(await db.db.select().from(savIntakeEffects)).toEqual(effects); expect(await db.db.select().from(savIntakeExecutionBudget)).toEqual(budget);
+});
+it("SAV-217: during a HubSpot 429 wait (no write yet) a person can still resume and close; the resume runs at HubSpot's due time; a real lease still blocks", async () => {
+  await observed(); const execution = (await admitIntakeExecution(runId, options))!;
+  let refused = 0;
+  const limiting: typeof fetch = async () => { refused++; return new Response(null, { status: 429, headers: { "Retry-After": "600" } }); };
+  const before = Date.now();
+  await executeIntakePass(execution.id, { ...options, adapters: createIntakeExecutorAdapters({ network: limiting, gmailRequest: p.gmail, gmailPermissions: async () => {}, env: () => environment }) });
+  const [waiting] = await db.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, execution.id));
+  expect(waiting).toMatchObject({ state: "waiting", leaseToken: null, leaseUntil: null }); expect(refused).toBe(1);
+  expect(await getExecutionEffects(execution.id)).toHaveLength(0);
+  const due = decryptSavPayload<{ rateLimitedUntil?: string }>(waiting.payloadCiphertext).rateLimitedUntil!;
+  expect(Date.parse(due)).toBeGreaterThanOrEqual(before + 600_000);
+  // Console and closure: nobody holds the dossier.
+  expect((await readUxMessageControls(threadId, messageId)).reason ?? "").not.toContain("détient");
+  expect(await readSavCompletionBlockers(threadId, db.db)).toEqual([]);
+  // A real worker's lease is still protected (command refused, closure blocked).
+  await db.db.update(savIntakeExecutions).set({ leaseUntil: new Date(Date.now() + 60_000) }).where(eq(savIntakeExecutions.id, execution.id));
+  expect(await readSavCompletionBlockers(threadId, db.db)).toEqual(["active_worker"]);
+  await expect(recordOperatorCommand(await command())).rejects.toThrow();
+  await db.db.update(savIntakeExecutions).set({ leaseUntil: null }).where(eq(savIntakeExecutions.id, execution.id));
+  // Resume: accepted now, executed only at HubSpot's due time.
+  const receipt = await recordOperatorCommand(await command());
+  expect(receipt).toMatchObject({ step: "execution", nextAt: due });
+  expect(await consumeOperatorResume(receipt.id, { env: () => environment, adapters: options.adapters })).toMatchObject({ reason: "not_claimed" });
+  expect(await getExecutionEffects(execution.id)).toHaveLength(0);
+  // Closure « traité ailleurs » during the wait: not skipped as an active worker.
+  vi.stubEnv("SAV_RELEASE_STAGE", "v0"); vi.stubEnv("SAV_PILOT_MODE", "false");
+  await db.db.insert(savSyncState).values({ key: SAV_V0_CUTOVER_KEY, status: "active", cursor: JSON.stringify({ mailboxEmail: "support@example.invalid", receivedAfter: new Date(Date.now() - 3600_000).toISOString() }) });
+  const closed = await markSavDossiersHandledExternally({ batchId: randomUUID(), receivedBefore: new Date().toISOString(), messages: [{ threadId, messageId }] }, "ugo@limova.ai");
+  expect(closed.skipped.active_worker ?? 0).toBe(0);
+  expect({ ...closed, batchId: null }).toEqual({ batchId: null, requested: 1, marked: 1, alreadyCompleted: 0, skipped: {} });
 });
 it("uncertain effects use only the verifier; planned effects are not sent during this manual pass", async () => {
   await observed(); const execution = (await admitIntakeExecution(runId, options))!;
