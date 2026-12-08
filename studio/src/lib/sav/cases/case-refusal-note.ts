@@ -56,9 +56,9 @@ const reasons: Readonly<Record<string, string>> = {
   "avis non verifie": "l’avis de transfert au client n’a pas pu être vérifié",
   "rédaction illisible": "la réponse rédigée est illisible",
   // SAV-217: the rest of the brain's closed codes (`SAV_SMART_CHECK_CODES`, `SAV_SMART_VERIFY_CODES`, the counter-read's `non_conforme`), legacy ones included.
-  "fact sentence missing": "une information citée n’apparaît pas dans la réponse",
+  "fact sentence missing": "la formulation du fait cité n’a pas été retrouvée dans la réponse",
   "third party named": "la réponse cite un autre service sans source",
-  "kernel in reply": "la réponse annonce une action sensible sur le compte",
+  "kernel in reply": "la réponse mentionne un sujet sensible",
   "verdict invalide": "la vérification de la réponse est illisible",
   "non conforme": "la relecture a jugé la réponse non conforme",
   inconnu: "le motif du refus n’a pas été enregistré",
