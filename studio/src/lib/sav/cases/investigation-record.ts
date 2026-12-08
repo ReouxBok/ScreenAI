@@ -58,6 +58,18 @@ const storedSchema = z.object({
   progress: progressSchema, decision: z.record(z.string(), z.unknown()).nullable(),
 }).strict();
 
+/** SAV-217: where a refused draft was refused. */
+export const SAV_SMART_REFUSAL_STAGES = ["reponse", "avis_transfert", "lecture", "redaction", "enregistrement", "inconnue"] as const;
+/**
+ * SAV-217 (display only, never read by a decision): the real reason of a smart hand-over after a refused draft, the hand-over reason staying
+ * `repeated_failure`. Stored beside `validation` in the decision of this record (`handoffRefusal`), never in the proposal: the proposal keeps the
+ * strict contract any earlier code re-validates. `codes`: the last refusal's codes (`inconnu` when none was recorded). Absent on records written before.
+ */
+export const smartHandoffRefusalSchema = z.object({
+  codes: z.array(z.string().trim().min(1).max(120)).min(1).max(6), stage: z.enum(SAV_SMART_REFUSAL_STAGES),
+}).strict();
+export type SmartHandoffRefusal = z.infer<typeof smartHandoffRefusalSchema>;
+
 export type CaseInvestigationStoredRecord = { kind: typeof SAV_CASE_INVESTIGATION_RECORD_KIND; inputKey: string; progress: CaseInvestigationProgress; decision: CaseInvestigationRecord | null };
 
 /** The `record` given to `recordCaseObservation` at the end of a claim. Refused, never truncated, when too large. */

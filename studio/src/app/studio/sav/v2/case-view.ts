@@ -3,7 +3,7 @@ import { describeCaseModelTransportDiagnostic } from "@/lib/sav/cases/investigat
 import { caseAwaitsV2Attribution, caseRequestSubject, currentCaseFacts, SAV_CASE_ADMISSION_REASON_LABELS, type CaseAdmissionReason, type CaseEvent, type CaseSnapshot, type CaseTimer, type KnowledgeRef } from "@/lib/sav/cases/case-types";
 import { caseDecisionProposalSchema, caseDecisionRejectionLabels, caseDecisionSignalLabels, caseDecisionUnverifiedLabels, type CaseDecisionProposal } from "@/lib/sav/cases/decision-contract";
 import { caseDecisionNextStepLabels } from "@/lib/sav/cases/decision-recovery";
-import { caseTechnicalHandoffWait, investigationHandoffCommand, readCaseInvestigationProgress } from "@/lib/sav/cases/investigation-record";
+import { caseTechnicalHandoffWait, investigationHandoffCommand, readCaseInvestigationProgress, smartHandoffRefusalSchema, type SmartHandoffRefusal } from "@/lib/sav/cases/investigation-record";
 import { latestInvestigationInput } from "@/lib/sav/cases/investigation-runner";
 import { caseInvestigationWaitLabels } from "@/lib/sav/cases/investigation-waits";
 import { describeJ2Timer } from "@/lib/sav/cases/timer-lifecycle";
@@ -243,6 +243,19 @@ function investigationProgressKey(events: readonly CaseEvent[]): string | null {
   return read.state === "found" && read.caseVersion === recorded!.caseVersion && read.record.decision === null && caseTechnicalHandoffWait(read.record.progress) === transfer.detail.reason ? inputKey : key;
 }
 
+/**
+ * SAV-217: the real reason of the effective hand-over after a refused draft, read on the observation that hand-over followed (same pairing as the team
+ * notice: the store's `owner_changed` right after the record), never on the latest input, which moves once the team owns the case. Null before SAV-217.
+ */
+function transferRefusal(events: readonly CaseEvent[]): SmartHandoffRefusal | null {
+  const transfer = events.findLast(event => event.kind === "owner_changed" && event.detail?.transition === "handoff" && event.detail.reason === "repeated_failure"
+    && event.dedupeKey === `cmd:${investigationHandoffCommand(event.caseVersion - 1)}`);
+  const recorded = transfer && events.find(event => event.caseVersion === transfer.caseVersion - 1 && event.kind === "observation_recorded");
+  const decision = (recorded?.detail?.record as { decision?: { handoffRefusal?: unknown } | null } | undefined)?.decision;
+  const kept = smartHandoffRefusalSchema.safeParse(decision?.handoffRefusal);
+  return kept.success ? kept.data : null;
+}
+
 export function buildCasePilotView(input: { snapshot: CaseSnapshot; events: readonly CaseEvent[]; timers: readonly CaseTimer[]; pause: SavAgentPauseState; now: Date; blockHold?: CasePilotBlockHold;
   continuationStop?: ContinuationStop | null; teamPartWait?: CasePilotTeamPartWait }) {
   const { snapshot, events, timers, pause, now } = input, body = snapshot.body;
@@ -251,6 +264,7 @@ export function buildCasePilotView(input: { snapshot: CaseSnapshot; events: read
   const progressKey = investigationProgressKey(events);
   const read = progressKey ? readCaseInvestigationProgress(events, progressKey) : { state: "none" as const };
   let proposal: CasePilotProposal = { state: "none" };
+  const refusal = body.handoff?.reason === "repeated_failure" ? transferRefusal(events) : null;
   if (read.state === "unreadable") proposal = { state: "unreadable", recordedOn: read.caseVersion };
   else if (read.state === "found" && read.record.progress.proposal) {
     const parsed = caseDecisionProposalSchema.safeParse(read.record.progress.proposal.output);
@@ -289,7 +303,7 @@ export function buildCasePilotView(input: { snapshot: CaseSnapshot; events: read
   if (awaitingAttribution) waits.push({ label: "En attente du propriétaire V2 : l’agent prend le dossier dès que le propriétaire actuel du ticket HubSpot est lu comme V2. Ticket sans propriétaire ou tenu par une personne : il reste à l’équipe, rien n’est écrit.", needsPerson: false });
   else if (snapshot.owner !== "agent") waits.push({ label: `Responsable : ${caseOwnerLabels[snapshot.owner]}. L’agent n’agit pas sur ce dossier.`, needsPerson: snapshot.owner === "human" });
   if (body.handoff && !awaitingAttribution) waits.push({ label: body.handoff.humanSince ? "Transféré à l’équipe, pris en charge." : "Équipe requise, pas encore pris en charge.",
-    detail: `Motif ${body.handoff.reason}${body.handoff.humanSince ? `, pris le ${body.handoff.humanSince}` : ""}`, needsPerson: !body.handoff.humanSince });
+    detail: `Motif ${body.handoff.reason}${refusal ? ` (motif réel : ${refusal.codes.join(", ")}, étape ${refusal.stage})` : ""}${body.handoff.humanSince ? `, pris le ${body.handoff.humanSince}` : ""}`, needsPerson: !body.handoff.humanSince });
   const admission = snapshot.admission;
   if (!admission) waits.push({ label: "Aucune admission enregistrée : l’agent ne peut pas prendre ce dossier.", needsPerson: true });
   else {

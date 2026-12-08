@@ -1,5 +1,6 @@
 import type { CaseDecisionProposal } from "../decision-contract";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
+import type { SmartHandoffRefusal } from "../investigation-record";
 import type { SmartKnowledgePort, SmartTurnResult } from "./smart-agent";
 import type { SmartAttachmentTrace } from "./smart-attachments";
 import { smartDiagnosisSkill } from "./smart-diagnosis-skill";
@@ -36,7 +37,9 @@ export type SmartCaseTrace = Readonly<{
   outcome: string | null; sensitiveStop: string | null; reasons: readonly string[];
   needs: readonly Readonly<{ id: string; ask: string; search: string; theme: string | null }>[];
   searches: readonly SmartTraceSearch[];
-  decision: Readonly<{ kind: "answer" | "ask" | "handoff" | "technical"; handoffReason: string | null; brainOutcome: string | null; brainHandoffReason: string | null; noteReason: string | null }>;
+  decision: Readonly<{ kind: "answer" | "ask" | "handoff" | "technical"; handoffReason: string | null; brainOutcome: string | null; brainHandoffReason: string | null; noteReason: string | null;
+    /** SAV-217: the real reason kept beside `repeated_failure` (absent on traces written before, and on any other decision). */
+    refusal?: Readonly<{ codes: readonly string[]; stage: string }> }>;
   cited: readonly Readonly<{ id: string; version: string; title: string }>[];
   replyProposed: string | null; question: string | null; teamNote: string | null;
   checks: Readonly<{ first: readonly string[] | null; second: readonly string[] | null }>;
@@ -80,7 +83,7 @@ type Request = Pick<CaseInvestigationModelRequest, "caseId" | "inputKey" | "call
 
 /** The trace of one turn (or of the second refusal, `result` null). Bounded: lists capped, texts cut, then the reply and note shortened to fit. */
 export function buildSmartCaseTrace(input: Readonly<{ request: Request; result: SmartTurnResult | null; proposal: CaseDecisionProposal | null; searches: readonly SmartTraceSearch[]; at: Date;
-  attachments?: SmartAttachmentTrace; unread?: string }>): SmartCaseTrace {
+  attachments?: SmartAttachmentTrace; unread?: string; handoffRefusal?: SmartHandoffRefusal }>): SmartCaseTrace {
   const { request, result, proposal } = input;
   const diagnosisSkill = result ? smartDiagnosisSkill() : null;
   const titleOf = (id: string, version: string) => cut(request.knowledge.find(card => card.id === id && card.contentVersionId === version)?.title ?? "", 160);
@@ -100,7 +103,7 @@ export function buildSmartCaseTrace(input: Readonly<{ request: Request; result: 
     searches: input.searches.slice(0, 6),
     decision: { kind: action ? action.kind === "answer" || action.kind === "ask" || action.kind === "handoff" ? action.kind : "technical" : "technical",
       handoffReason: action?.kind === "handoff" ? action.reason : null, brainOutcome: decision?.outcome ?? null, brainHandoffReason: decision?.handoffReason ?? null,
-      noteReason: result?.teamNote?.raison ?? null },
+      noteReason: result?.teamNote?.raison ?? null, ...(input.handoffRefusal ? { refusal: input.handoffRefusal } : {}) },
     cited: cited.slice(0, 10).map(ref => ({ id: ref.knowledgeId, version: ref.contentVersionId, title: titleOf(ref.knowledgeId, ref.contentVersionId) })),
     replyProposed: proposal?.reply?.text ? cutKeep(proposal.reply.text, 6000) : null,
     question: action?.kind === "ask" ? cutKeep(action.questions[0]?.text, 600) || null : null,
@@ -142,7 +145,7 @@ export function summarizeSmartCaseTraces(traces: readonly SmartCaseTrace[]) {
   for (const trace of traces) for (const card of [...trace.cited, ...trace.searches.flatMap(search => search.found.flatMap(row => row.cards))]) if (!fiches.has(card.id)) fiches.set(card.id, { id: card.id, title: card.title });
   const known = traces.every(trace => trace.costMicroUsd !== null);
   return {
-    turns: traces.length, lastDecision: last.decision.kind, lastOutcome: last.outcome, handoffReason: last.decision.handoffReason,
+    turns: traces.length, lastDecision: last.decision.kind, lastOutcome: last.outcome, handoffReason: last.decision.handoffReason, handoffRefusal: last.decision.refusal ?? null,
     cited: last.cited.map(card => ({ id: card.id, title: card.title })), fiches: [...fiches.values()].slice(0, 12),
     checkCodes: [...new Set(traces.flatMap(trace => [...(trace.checks.first ?? []), ...(trace.checks.second ?? []), ...(trace.verdicts.first?.problems ?? []), ...(trace.verdicts.second?.problems ?? [])]))].slice(0, 20),
     modelCalls: traces.reduce((sum, trace) => sum + trace.modelCalls, 0),

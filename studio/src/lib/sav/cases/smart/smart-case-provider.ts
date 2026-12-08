@@ -11,6 +11,7 @@ import { smartAutonomyEnabled } from "./smart-autonomy";
 import { smartUnwrapOutput } from "./smart-contract";
 import { SAV_CASE_LEXICAL_RECALL } from "../investigation-knowledge";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
+import type { SmartHandoffRefusal } from "../investigation-record";
 import type { CaseV2ModelTransport, CaseV2SpendUsage } from "../investigation-v2-spend";
 import { SAV_SMART_ENTRY_ADMISSION, savV2EntrySmartOn } from "../smart-entry-switch";
 import { runSmartTurn, SAV_SMART_THREAD_MESSAGES, type SmartKnowledgePort, type SmartThreadMessage, type SmartTurnInput, type SmartTurnPorts, type SmartTurnResult } from "./smart-agent";
@@ -138,6 +139,16 @@ export function smartModelWithFeedback(model: SmartModelPort, feedback: CaseInve
 }
 
 const cut = (value: string, max: number) => value.trim().slice(0, max);
+/** SAV-217: the code written when a refusal left no code (never an empty list). */
+export const SAV_SMART_REFUSAL_UNKNOWN = "inconnu";
+/**
+ * SAV-217: the real reason kept beside `repeated_failure`: the last refusal's codes, bounded, or `inconnu`. Given beside the proposal (`handoffRefusal`),
+ * never in it. Display only: the hand-over reason, its moment and `silentHandoff` are unchanged.
+ */
+export function smartRefusalReason(refusal: SmartTurnResult["refusal"]): SmartHandoffRefusal {
+  const codes = [...new Set((refusal?.codes ?? []).map(code => cut(code, 120)).filter(Boolean))].slice(0, 6);
+  return { codes: codes.length ? codes : [SAV_SMART_REFUSAL_UNKNOWN], stage: refusal?.stage ?? "inconnue" };
+}
 const HANDOFF_REASON: Readonly<Record<string, Extract<CaseDecisionProposal["nextAction"], { kind: "handoff" }>["reason"]>> = {
   wants_human: "explicit_human_request", sensitive: "sensitive_request", no_source: "knowledge_missing", pas_de_progres: "repeated_failure", trop_d_echanges: "repeated_failure",
 };
@@ -483,14 +494,14 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       ? smartLiveKnowledge({ circuit, circuitCards: request.knowledge, search: noRepeat ? smartLiveSearchWithGuidance(deps.liveSearch(request)) : deps.liveSearch(request) }) : null;
     const knowledge = live?.port ?? circuit;
     const refusalWriteFailed = new Error("SAV_SMART_REFUSAL_WRITE_FAILED");
-    let refusedPass = 0;
+    let refusedPass = 0, refusedCodes: string[] = [];
     const result = await runSmartTurn({ ...input, ...(unansweredEarlier.length ? { unansweredEarlier } : {}) }, {
       ...(deps.refused ? { refused: async draft => {
         try {
           await deps.refused!({ ...draft, caseId: request.caseId, inputKey: request.inputKey, call: request.call }, deps.now(), autonomy && draft.next === "reecriture");
         } catch (error) {
           if (!autonomy || draft.next !== "reecriture") throw error;
-          refusedPass = draft.pass;
+          refusedPass = draft.pass; refusedCodes = draft.problems.map(problem => problem.code);
           throw refusalWriteFailed;
         }
       } } : {}),
@@ -509,7 +520,8 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     if (!result) {
       const output = smartHandoffProposal(request, { reason: "repeated_failure", note: null,
         noteText: "La réécriture n’a pas démarré car le refus n’a pas pu être enregistré." });
-      return { result: { status: "ok", output: { ...output, smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true, refusalsUsed: refusedPass } } }, usage: null };
+      return { result: { status: "ok", output: { ...output, smartAutonomy: { revision: "sav-smart-autonomy.v2", silentHandoff: true, refusalsUsed: refusedPass } },
+        handoffRefusal: smartRefusalReason({ codes: refusedCodes, stage: "enregistrement" }) }, usage: null };
     }
     deps.observe?.(result);
     if (autonomy && (result.outcome === "failed" || result.outcome === "handoff") && result.reasons.includes("input:too_long")) {
@@ -539,7 +551,8 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
     }
     const attachments = files ? { admitted: files.trace.admitted, sentWith: result.attachments?.sentWith ?? [],
       refused: [...files.trace.refused, ...(result.attachments?.dropped ?? [])].slice(0, SAV_SMART_ATTACHMENT_TRACE_CODES) } : null;
-    await recordSmartTrace(deps.trace, () => buildSmartCaseTrace({ request: seen, result, proposal, searches, at: deps.now(), ...(attachments ? { attachments } : {}) }));
+    const handoffRefusal = proposal?.smartAutonomy?.silentHandoff && result.reasons.includes("refused_after_correction") ? smartRefusalReason(result.refusal) : null;
+    await recordSmartTrace(deps.trace, () => buildSmartCaseTrace({ request: seen, result, proposal, searches, at: deps.now(), ...(attachments ? { attachments } : {}), ...(handoffRefusal ? { handoffRefusal } : {}) }));
     if (!proposal) return { result: { status: "failed",
       ...(autonomy && (result.refusalsUsed || result.calls.some(call => ["verify", "reverify", "correct"].includes(call.kind)))
         ? { pendingReview: { draft: result.decision?.reply ?? request.pendingReview?.draft ?? "",
@@ -548,6 +561,6 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
           refusalsUsed: result.refusalsUsed ?? 0 } } : {}),
       uncertain: result.calls.some(call => call.uncertain),
       diagnostic: { stage: "content", code: "empty_response", networkAttempted: result.calls.some(call => call.sent) } }, usage };
-    return { result: { status: "ok", output: proposal }, usage };
+    return { result: { status: "ok", output: proposal, ...(handoffRefusal ? { handoffRefusal } : {}) }, usage };
   };
 }
