@@ -35,6 +35,8 @@ export type ExecutionPayload = {
     crmDelta?: import("./execution-context").CrmDeltaDiagnostic;
     /** CRM wait schedule of the current episode (SAV-45); the journal is the durable source. */
     crmRecheck?: import("./crm-recheck").CrmRecheckState;
+    /** SAV-217: ISO due time HubSpot gave on its last 429, shown in the console; the schedule itself is the journal (CRM_RATE_LIMIT_JOURNAL). */
+    rateLimitedUntil?: string;
     lastRunId: string;
     acceptedFingerprint: string;
     originalRequestTicket?: { messageId: string; address: string };

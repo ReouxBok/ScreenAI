@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createSavHubspotTransport, isSavHubspotRead } from "./hubspot-transport";
+import { createSavHubspotTransport, isSavHubspotRead, SavCrmReadError } from "./hubspot-transport";
 const summarize = (status: number) => `HUBSPOT_HTTP_${status}`;
 beforeEach(() => { vi.spyOn(console, "info").mockImplementation(() => {}); });
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -74,7 +74,7 @@ describe("classified CRM reads", () => {
     const controller = new AbortController();
     let cancelled = false;
     const cancelledRead = transport(phase === "backoff" ? "/cancel/read" : "/crm/v3/objects/tickets/search", { signal: controller.signal }, summarize)
-      .catch(error => { expect(error.message).toBe("SAV_HUBSPOT_READ_CANCELLED"); cancelled = true; });
+      .catch(error => { expect(error.message).toBe(phase === "backoff" ? "HUBSPOT_HTTP_429" : "SAV_HUBSPOT_READ_CANCELLED"); cancelled = true; }); // SAV-217: a cancel in the backoff of a 429 keeps the 429
     await vi.advanceTimersByTimeAsync(0);
     const waiting = Array.from({ length: 2 }, () => transport("/crm/v3/pipelines/tickets", {}, summarize));
     await vi.advanceTimersByTimeAsync(phase === "backoff" ? 8000 : 100);
@@ -162,4 +162,38 @@ it("propagates cancellation from an injected wait without dispatching or retaini
   expect(network).toHaveBeenCalledTimes(1);
   await Promise.all(Array.from({ length: 3 }, () => request("/crm/v3/pipelines/tickets", {}, summarize)));
   expect(network).toHaveBeenCalledTimes(4);
+});
+
+describe("SAV-217: a 429 keeps its cause and HubSpot's due time", () => {
+  const limited = (seconds: string) => vi.fn<typeof fetch>().mockResolvedValue(new Response("", { status: 429, headers: { "Retry-After": seconds } }));
+  const caught = async (promise: Promise<unknown>) => { try { await promise; } catch (error) { return error; } throw Error("expected a rejection"); };
+  it("the pass ends during the wait after a 429: the error stays a 429 with its due time, never « cancelled »", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(1_000_000);
+    const pass = new AbortController(), network = limited("5");
+    const pending = caught(createSavHubspotTransport(network)("/crm/v3/objects/contacts/search", { method: "POST", signal: pass.signal }, summarize));
+    await vi.advanceTimersByTimeAsync(1_000);
+    pass.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    const error = await pending;
+    expect(error).toBeInstanceOf(SavCrmReadError);
+    expect((error as SavCrmReadError).diagnostic).toMatchObject({ code: "HUBSPOT_HTTP_429", attempts: 1, retryAt: 1_005_000 });
+    expect(network).toHaveBeenCalledOnce();
+  });
+  it("the pass ends while HubSpot answers 429: still a 429 with its due time", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(2_000_000);
+    const pass = new AbortController();
+    const network = vi.fn<typeof fetch>(async () => { pass.abort(); return new Response("", { status: 429, headers: { "Retry-After": "30" } }); });
+    const error = await caught(createSavHubspotTransport(network)("/crm/v3/objects/contacts/1", { signal: pass.signal }, summarize));
+    expect((error as SavCrmReadError).diagnostic).toMatchObject({ code: "HUBSPOT_HTTP_429", retryAt: 2_030_000 });
+  });
+  it("a Retry-After beyond the read's deadline ends the read at once with that due time; without Retry-After, no due time", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(3_000_000);
+    const far = await caught(createSavHubspotTransport(limited("600"))("/crm/v3/objects/contacts/1", {}, summarize));
+    expect((far as SavCrmReadError).diagnostic).toMatchObject({ code: "HUBSPOT_HTTP_429", attempts: 1, retryAt: 3_600_000 });
+    const network = vi.fn<typeof fetch>().mockResolvedValue(new Response("", { status: 429 }));
+    const pending = caught(createSavHubspotTransport(network)("/crm/v3/objects/contacts/1", {}, summarize));
+    await vi.advanceTimersByTimeAsync(1_000);
+    const none = await pending;
+    expect((none as SavCrmReadError).diagnostic).toMatchObject({ code: "HUBSPOT_HTTP_429", attempts: 2 });
+    expect((none as SavCrmReadError).diagnostic.retryAt).toBeUndefined();
+  });
 });

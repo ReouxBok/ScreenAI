@@ -40,7 +40,9 @@ import { executionPolicySchema, executionAdministrator, intakeExecutionConfig, a
 import { enqueueSavIntakeMessage, claimSavIntakeRun, saveSavIntakeResult, catchupSavIntake, pendingSavIntakeRuns } from "./runtime-store";
 import { createIntakeExecutorAdapters } from "./execution-adapters";
 import { analyseSavIntakeRuntime } from "./runtime";
-import { admitIntakeExecution, getExecutionEffects, occupationSchemaInstalled, releaseNeverDispatchedIntakeScopes, assertNoLegacyConflict, claimExecution, endExecutionPass, occupyKeys, finishVerifiedIdentityRecovery } from "./execution-store";
+import { admitIntakeExecution, getExecutionEffects, occupationSchemaInstalled, releaseNeverDispatchedIntakeScopes, assertNoLegacyConflict, claimExecution, claimExecutionOrBlock, endExecutionPass, occupyKeys, finishVerifiedIdentityRecovery } from "./execution-store";
+import { CRM_RATE_LIMIT_JOURNAL, SAV_INTAKE_CRM_RATE_LIMITED_REASON } from "./crm-recheck";
+import { intakeRateLimitLabel } from "./console-presentation";
 import { executeIntakePass, readIntakeExecutionProgress, reconcileIntakeEffectsReadOnly, reconcileIntakeExecutor, reconcileIntakeEffectCandidate, scanIntakeExecutionCandidates, pendingIntakeEffectRecoveries } from "./executor";
 import { reconcileIntakeUncertainEffect } from "./effect-reconciliation";
 import { guardLegacyIntakeOccupation, withLegacyOccupationAction, markLegacyIntakeDispatch, releaseLegacyIntakeIfConfirmed } from "./legacy-occupation";
@@ -691,6 +693,93 @@ it.each(["claim", "marker", "ack"])("real cron resumes expired running after %s 
             state: "confirmed"
         });
     expect(p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets"))).toHaveLength(stage === "marker" ? 0 : 1);
+});
+/** SAV-217: HubSpot's due time is a journal row (created_at), never a lease. */
+const rateLimitedUntil = async (rowId: string) => (await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.executionId, rowId)))
+    .filter(j => j.kind === CRM_RATE_LIMIT_JOURNAL).map(j => j.createdAt.getTime());
+const rateCrmJournal = async (rowId: string) => (await f.db.select().from(savIntakeEffectJournal).where(eq(savIntakeEffectJournal.executionId, rowId)))
+    .map(j => j.kind).filter(kind => kind === "crm_recheck" || kind === "crm_review_required");
+it("SAV-217: the pass ends during the wait after a HubSpot 429: rate limited, no CRM recheck consumed, no write, resumed at HubSpot's due time", async () => {
+    const row = await admission(), before = Date.now(), writes: string[] = [];
+    // The pass deadline fires while HubSpot answers 429 (this file's transport does not really wait: the wait itself is covered in hubspot-transport.test.ts).
+    const pass = new AbortController();
+    const limiting: typeof fetch = async (_url, init) => {
+        if ((init?.method ?? "GET") !== "GET" && !String(_url).endsWith("/search") && !String(_url).includes("/batch/read")) writes.push(String(_url));
+        pass.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+        return new Response(null, { status: 429, headers: { "Retry-After": "5" } });
+    };
+    options.adapters = createIntakeExecutorAdapters({ network: limiting, gmailRequest: p.gmail, env: () => environment });
+    options.signal = pass.signal;
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "waiting", reason: SAV_INTAKE_CRM_RATE_LIMITED_REASON });
+    expect(writes).toEqual([]);
+    expect(await getExecutionEffects(row.id)).toHaveLength(0);
+    expect(await rateCrmJournal(row.id)).toEqual([]);
+    expect((await readIntakeExecutionProgress(messageId))?.crmRecheck ?? null).toBeNull();
+    const [deferred] = await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id));
+    expect(deferred.leaseUntil).toBeNull();
+    expect(Math.min(...await rateLimitedUntil(row.id))).toBeGreaterThanOrEqual(before + 5_000);
+}, 20_000);
+it("SAV-217: a verification after an acknowledged write that gets a 429 keeps the effect uncertain, consumes no attempt and waits for Retry-After", async () => {
+    const row = await admission(), lease = (await claimExecution(row.id))!;
+    const intent: EffectIntent = {
+        kind: "ticket_create", permission: "create_ticket", key: `create:${messageId}`, sourceMessageId: messageId, contactId: "101", marker: "synthetic-limited", properties: {
+            subject: "Synthetic limited", content: "Synthetic limited synthetic-limited", hs_pipeline: "0", hs_pipeline_stage: "1", source_type: "EMAIL"
+        }
+    };
+    intent.ticketHistory = await options.adapters.prepareTicketHistory!(intent.contactId!, options.signal);
+    const { ensureExecutionEffect, markEffectDispatched, recordEffectAck } = await import("./execution-store");
+    const effect = await markEffectDispatched(lease, await ensureExecutionEffect(lease, intent));
+    await recordEffectAck(effect, await options.adapters.dispatch(intent, options.signal));
+    const posts = p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets")).length;
+    await f.db.update(savIntakeExecutions).set({ leaseUntil: new Date(Date.now() - 1) }).where(eq(savIntakeExecutions.id, row.id));
+    let refused = 0;
+    const limited = createIntakeExecutorAdapters({ network: async () => { refused++; return new Response(null, { status: 429, headers: { "Retry-After": "600" } }); }, gmailRequest: p.gmail, env: () => environment });
+    const before = Date.now();
+    for (let pass = 0; pass < 3; pass++) {
+        await reconcileIntakeEffectsReadOnly(row.id, limited);
+        await f.db.update(savIntakeEffects).set({ nextReconcileAt: new Date(Date.now() - 1) }).where(eq(savIntakeEffects.executionId, row.id));
+    }
+    expect(refused).toBeGreaterThan(0);
+    const [after] = await getExecutionEffects(row.id);
+    expect(after).toMatchObject({ state: "uncertain", reconcileAttempts: 0 });
+    // One more refused pass, without moving the schedule back: the next read waits for HubSpot's due time.
+    await reconcileIntakeEffectsReadOnly(row.id, limited);
+    const [scheduled] = await getExecutionEffects(row.id);
+    expect(scheduled.nextReconcileAt!.getTime()).toBeGreaterThanOrEqual(before + 600_000);
+    expect(p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets"))).toHaveLength(posts);
+    // HubSpot answers again: the same effect is confirmed by reading, never re-sent.
+    await f.db.update(savIntakeEffects).set({ nextReconcileAt: new Date(Date.now() - 1) }).where(eq(savIntakeEffects.executionId, row.id));
+    await reconcileIntakeEffectsReadOnly(row.id, options.adapters);
+    expect((await getExecutionEffects(row.id))[0].state).toBe("confirmed");
+    expect(p.calls.filter(c => c.method === "POST" && c.path.endsWith("/tickets"))).toHaveLength(posts);
+});
+it("SAV-217: a 429 on the real ticket-history read before creation waits for Retry-After under the rate-limit reason, nothing consumed", async () => {
+    const row = await admission(), history = /^\/crm\/v4\/objects\/contacts\/\d+\/associations\/(?:calls|emails|notes|meetings|tasks)$/;
+    let refused = 0;
+    const limiting: typeof fetch = async (url, init) => {
+        if (history.test(new URL(String(url)).pathname)) { refused++; return new Response(null, { status: 429, headers: { "Retry-After": "600" } }); }
+        return p.network(url, init);
+    };
+    options.adapters = createIntakeExecutorAdapters({ network: limiting, gmailRequest: p.gmail, env: () => environment });
+    const before = Date.now();
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "waiting", reason: SAV_INTAKE_CRM_RATE_LIMITED_REASON });
+    expect(refused).toBe(1);
+    expect(await getExecutionEffects(row.id)).toHaveLength(0);
+    expect(await rateCrmJournal(row.id)).toEqual([]);
+    const [deferred] = await f.db.select().from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id));
+    expect(deferred.leaseUntil).toBeNull();
+    const [due] = await rateLimitedUntil(row.id);
+    expect(due).toBeGreaterThanOrEqual(before + 600_000);
+    expect((await readIntakeExecutionProgress(messageId))?.rateLimitedUntil).toBe(new Date(due).toISOString());
+    const time = new Date(due).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Paris" });
+    expect(intakeRateLimitLabel(new Date(due).toISOString())).toContain(`HubSpot limite le débit, nouvel essai à ${time}.`);
+    await f.db.update(savIntakeExecutions).set({ updatedAt: new Date(Date.now() - 61_000) }).where(eq(savIntakeExecutions.id, row.id));
+    // Not selected nor claimed directly before HubSpot's due time (so it never holds the cron's pass).
+    expect(await reconcileIntakeExecutor({ env: () => environment, adapters: options.adapters })).toMatchObject({ skipped: "no_execution" });
+    expect(await claimExecutionOrBlock(row.id)).toEqual({ blocked: "rate_limited" });
+    expect(refused).toBe(1);
+    // At the due time it is selected again (the CRM read is retried once, nothing was consumed in between).
+    expect(await claimExecutionOrBlock(row.id, new Date(due + 1))).toHaveProperty("lease");
 });
 it("RO scheduler ignores exhausted/backoff effects and reaches a due running ACK while OFF", async () => {
     const row = await admission();

@@ -13,11 +13,16 @@ export type CrmRecheckDecision = { decision: "recheck" | "human"; cause: "busine
 /** Which waiting passes follow the CRM schedule. A change of a fact the decision relied
  * on goes to a person at once; a read failure, an unattributed email or an unknown
  * detail is re-read a bounded number of times. Anything else keeps its current path. */
+/** SAV-217: journal row of a waiting execution HubSpot asked to wait; its created_at IS the due time (never a lease: humans keep acting). */
+export const CRM_RATE_LIMIT_JOURNAL = "crm_rate_limited_until";
+export const SAV_INTAKE_CRM_RATE_LIMITED_REASON = "SAV_INTAKE_EXECUTION_CRM_READ_HUBSPOT_HTTP_429";
 export function crmRecheckDecision(reason: string, delta?: CrmDeltaDiagnostic): CrmRecheckDecision | null {
   if (delta) {
     const cause = delta.classification ?? "unknown";
     return { decision: cause === "business_change" ? "human" : "recheck", cause };
   }
+  // SAV-217: a HubSpot rate limit is never a fault: it consumes no recheck and never leads to a person.
+  if (reason === SAV_INTAKE_CRM_RATE_LIMITED_REASON) return null;
   if (/^SAV_INTAKE_EXECUTION_CRM_READ_/.test(reason)) return { decision: "recheck", cause: "read_incomplete" };
   if (/^SAV_INTAKE_EXECUTION_(?:ADDRESS_PROOF_UNRESOLVED|ASSOCIATION_INCOMPLETE)$/.test(reason)) return { decision: "human", cause: "deterministic" };
   return null;

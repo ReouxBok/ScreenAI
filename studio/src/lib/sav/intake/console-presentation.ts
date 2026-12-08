@@ -26,6 +26,7 @@ const reasons: Array<[RegExp, string]> = [
   [/AUTOMATED_REPLY/, "Accusé de réception automatique classé sans appel à l’IA. Le mail est conservé."],
   [/SUPPORT_DELIVERY_FAILURE/, "Avis de distribution concernant un mail du support. Consulter l’avis pour vérifier son état."],
   [/ADDRESS_PROOF_UNRESOLVED/, "L’adresse retenue par l’analyse ne peut plus être prouvée à partir du mail. Aucune action n’est envoyée ; une décision humaine est nécessaire."],
+  [/CRM_READ_HUBSPOT_HTTP_429/, "HubSpot limite le débit, nouvel essai prévu. Aucune tentative n’est consommée et aucune action n’est renvoyée."],
   [/CRM_READ_/, "La lecture HubSpot est incomplète ou indisponible. Les actions déjà confirmées sont conservées ; la reprise vérifie le contexte sans les recréer."],
   [/MESSAGE_METADATA_INVALID/, "L’adresse de l’expéditeur ou la liste des destinataires est invalide ou dépasse les limites. Ce mail reste à vérifier ; les autres dossiers peuvent continuer."],
   [/DAILY_BUDGET_DEFERRED/, "Plafond quotidien d’analyse IA atteint : reprise automatique au prochain jour (minuit UTC), aucune tentative consommée."],
@@ -174,6 +175,11 @@ export function intakeBlockedRowLabel(row: IntakeBlockedRow) {
   return sub ? intakeSubCauseLabel(sub) : intakeBlockedCauseLabel(row.blockedCause);
 }
 
+/** SAV-217: a waiting execution HubSpot asked to wait, with the Paris time of the next attempt. */
+export function intakeRateLimitLabel(retryAt: string | Date) {
+  const time = new Date(retryAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Paris" });
+  return `HubSpot limite le débit, nouvel essai à ${time}. Aucune tentative n’est consommée ; la reprise et la clôture restent possibles.`;
+}
 /** Paris time of the next automatic retry, for the processing list. */
 export function intakeRetryLabel(retryAt: string | Date) {
   const time = new Date(retryAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Paris" });
