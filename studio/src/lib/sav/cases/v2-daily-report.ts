@@ -7,6 +7,7 @@ import { requireDb } from "@/db";
 import { decryptSavPayload } from "../crypto";
 import { SAV_CASE_ADMISSION_REASONS, caseBodySchema } from "./case-types";
 import { readV2Cases, type V2ReadTx } from "./v2-inventory";
+import { parseSetupReleaseState, SETUP_RELEASE_STATE_KEY } from "./setup-release-rules";
 
 export const v2DailyReportInput = z.object({
   from: z.iso.datetime({ offset: true }), until: z.iso.datetime({ offset: true }),
@@ -183,7 +184,12 @@ export async function v2DailyReport(raw: z.infer<typeof v2DailyReportInput>) {
         union all select 'assignment_or_reminder', key, updated_at from sav.sync_state where last_error = ${SAV_RECOVERY_REASON}
       ) as parked where parked_at >= ${input.from}::timestamptz and parked_at < ${input.until}::timestamptz
       group by family order by family`) : [];
-    return { ...(recovery ? { beforeRecoveryCutoff: { count: preCutoffCaseIds.length, ids: preCutoffCaseIds },
+    // SAV-223: the last Setup sweep (only once SAV_V2_SETUP_RELEASE ran): open tickets owned by Setup with no active dossier for 30 min, ids and codes only.
+    const [setupRow] = await batch<{ cursor: string | null }>(tx, sql`select cursor from sav.sync_state where key = ${SETUP_RELEASE_STATE_KEY}`);
+    const setupPass = parseSetupReleaseState(setupRow?.cursor).last;
+    const setupTickets = setupPass ? { observedAt: setupPass.at, mode: setupPass.mode, status: setupPass.status, staleOver30Min: setupPass.stale.length,
+      tickets: setupPass.stale, releasedLastPass: setupPass.released, skipped: setupPass.skipped } : undefined;
+    return { ...(setupTickets ? { setupTickets } : {}), ...(recovery ? { beforeRecoveryCutoff: { count: preCutoffCaseIds.length, ids: preCutoffCaseIds },
         newMailOnUncertainThread: { count: held[0]?.count ?? 0 },
         parkedOperations: { count: parked.reduce((total, row) => total + row.count, 0), byFamily: Object.fromEntries(parked.map(row => [row.family, row.count])) } } : {}), ...(unifiedCaseEntryOn() ? { overdueActiveCases: rows.filter(row => row.operational?.clock?.overdue).length,
       clockUnknown: rows.filter(row => row.operational?.clock?.activeMs == null).length } : {}), window: input, observedAt, cohort: 'created_at_[from,until)', coverage: { expected: cases.length, checked: rows.length, complete: true },
