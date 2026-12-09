@@ -48,7 +48,12 @@ export async function enqueueConfiguredSavIntake(messageId: string) {
   if (launch && "archived" in launch) return launch;
   const config = savIntakeRuntimeConfig();
   if (!config) return launch ?? { skipped: "off" as const };
-  if (await intakeMessageHistorical(messageId)) return { archived: true as const };
+  if (await intakeMessageHistorical(messageId)) {
+    // SAV-223 (exit 1): a historical mail stays outside the automation; a ticket Setup still holds goes back to the team (off: nothing written). Never blocks.
+    try { await (await import("../cases/setup-release-request")).requestSetupReleaseForMessage(messageId, "intake_historical"); }
+    catch (error) { console.warn("sav_v2_setup_release", { status: "request_failed", source: "historical", error: error instanceof Error ? error.name : "unknown" }); }
+    return { archived: true as const };
+  }
   if (!await intakeLaunchMatches(config)) throw Error("SAV_INTAKE_LAUNCH_MISMATCH");
   const runId=await enqueueSavIntakeMessage(messageId, config);
   // The run is committed; the wake is a non-throwing hint, cron stays the fallback.

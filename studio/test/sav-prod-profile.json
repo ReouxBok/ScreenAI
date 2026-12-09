@@ -85,6 +85,7 @@
       ]
     },
     "SAV_V2_ACCESS_SKILL": "on",
+    "SAV_V2_SETUP_RELEASE": "off",
     "SAV_V2_ENTRY_SMART": "on",
     "SAV_V2_SMART_SUPPORT_MODE": "auto",
     "SAV_V2_SMART_ACADEMY": "on",
