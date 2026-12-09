@@ -14,6 +14,7 @@ function receiptReason(reason:string){
  const labels:Record<string,string>={
   off:"Le traitement automatique est désactivé.",execution_off:"L’exécution automatique est désactivée.",event_dispatch_off:"Le déclenchement de cette reprise est désactivé.",
   SAV_INTAKE_EXECUTION_DISABLED:"Les écritures sont désactivées par la configuration existante.",
+  SAV_INTAKE_EXECUTION_PASS_EXPIRED:"Le temps de ce passage est écoulé ; aucune action n’a été perdue, le dossier reprend au passage suivant.",
   SAV_INTAKE_OPERATOR_VERIFICATION_BUSY:"Un autre traitement occupe la vérification. Aucun contrôle n’a été effectué par cette demande.",
   SAV_INTAKE_EXECUTION_RECONCILIATION_REQUIRED:"Un résultat externe reste incertain ; il doit être vérifié avant toute poursuite.",
   SAV_INTAKE_OPERATOR_REVALIDATION_REQUIRED:"La version, les sources ou l’autorisation ont changé ; une nouvelle vérification du dossier est nécessaire.",

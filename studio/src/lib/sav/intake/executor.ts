@@ -21,12 +21,19 @@ import { intakeTicketDescription, intakeUnreadAttachmentNotice } from "./ticket-
 import { savEffectiveReceivedAt } from "../message-order";
 import { assertOriginalExecutionCrm, assertExecutionCrmUnchanged, IntakeCrmDeltaError, publicIntakeCrmDelta } from "./execution-context";
 import { publicCrmRecheck } from "./execution-diagnostic";
-import { crmRecheckDecision } from "./crm-recheck";
-import { crmRecheckDueSql, admitIntakeExecution, claimExecutionOrBlock, claimEffectRecovery, withEffectRecoveryLease, releaseEffectRecovery, activeExecutionEffects, adoptCurrentExecutionVersion, rejectUndispatchedSenderFallback, assertExecutionLocal, saveExecutionPayload, expandExecutionScope, getExecutionEffects, ensureExecutionEffect, markEffectDispatched, refreshCreationHistory, withdrawUndispatchedEffect, withdrawCreationOwner, recordEffectAck, verificationIntent, confirmExecutionEffect, deferExecutionEffect, endExecutionPass, identityEpisodeEffect, finishExecution, executionJournal, releaseRecoveredExecutionScope, occupationSchemaInstalled, type ExecutionLease, type ExecutionTx } from "./execution-store";
+import { crmRecheckDecision, SAV_INTAKE_CRM_RATE_LIMITED_REASON } from "./crm-recheck";
+import { SavCrmReadError } from "../hubspot-transport";
+import { crmRecheckDueSql, crmRateLimitWaitSql, admitIntakeExecution, claimExecutionOrBlock, claimEffectRecovery, withEffectRecoveryLease, releaseEffectRecovery, activeExecutionEffects, adoptCurrentExecutionVersion, rejectUndispatchedSenderFallback, assertExecutionLocal, saveExecutionPayload, expandExecutionScope, getExecutionEffects, ensureExecutionEffect, markEffectDispatched, refreshCreationHistory, withdrawUndispatchedEffect, withdrawCreationOwner, recordEffectAck, verificationIntent, confirmExecutionEffect, deferExecutionEffect, endExecutionPass, identityEpisodeEffect, finishExecution, executionJournal, releaseRecoveredExecutionScope, occupationSchemaInstalled, type ExecutionLease, type ExecutionTx } from "./execution-store";
 import type { Effect, EffectIntent, EffectAck, ExecutorAdapters, ExecutionOptions, ExecutionPayload, EffectKind } from "./execution-types";
 const fault = (code: string): never => { throw Error(`SAV_INTAKE_EXECUTION_${code}`); };
 const retrySenderIntent = Symbol("retrySenderIntent");
 const pauseCodes: ReadonlySet<string> = new Set(Object.values(SAV_AGENT_PAUSE_CODES));
+/** SAV-217: a HubSpot 429, from readCrm (its reason) or from a direct read of the executor (the transport error), with HubSpot's due time if given. */
+function hubspotRateLimit(error: unknown): { retryAt?: number } | null {
+  if (error instanceof SavCrmReadError) return error.diagnostic.code === "HUBSPOT_HTTP_429" ? { retryAt: error.diagnostic.retryAt } : null;
+  if (!(error instanceof Error) || error.message !== SAV_INTAKE_CRM_RATE_LIMITED_REASON) return null;
+  return { retryAt: "retryAt" in error && typeof error.retryAt === "number" ? error.retryAt : undefined };
+}
 const code = (e: unknown) => e instanceof Error && /^SAV_[A-Z0-9_]+$/.test(e.message) ? e.message : "SAV_INTAKE_EXECUTION_INTERRUPTED";
 const ack = (e: Effect) => e.ackCiphertext ? decryptSavPayload<EffectAck>(e.ackCiphertext) : null;
 const effectIntent = (e: Effect) => decryptSavPayload<EffectIntent>(e.intentCiphertext);
@@ -291,7 +298,9 @@ async function creationOwnerStillGranted(lease: ExecutionLease, options: Executi
 }
 async function live(lease: ExecutionLease, options: ExecutionOptions, permission?: string) {
     const config = intakeExecutionConfig(options.env()), runtime = savIntakeRuntimeConfig(options.env());
-    if (!config || !runtime || lease.row.policyId !== options.config.policyId || lease.row.policyHash !== options.config.policyHash || options.signal.aborted || config.policyId !== options.config.policyId || config.policyHash !== options.config.policyHash || runtime.configHash !== options.runtime.configHash)
+    // SAV-217: a pass whose 55 s are over says so (same resumption), not "writes disabled by the configuration".
+    if (options.signal.aborted) return fault("PASS_EXPIRED");
+    if (!config || !runtime || lease.row.policyId !== options.config.policyId || lease.row.policyHash !== options.config.policyHash || config.policyId !== options.config.policyId || config.policyHash !== options.config.policyHash || runtime.configHash !== options.runtime.configHash)
         return fault("DISABLED");
     // SAV-195 (195-4): switch on, an execution admitted under a configuration bound to today's (same routing key) goes on; absent, equality only.
     if (lease.payload.runtimeConfigHash !== options.runtime.configHash && !await intakeRunBound(requireDb(), { configHash: lease.payload.runtimeConfigHash }, options.runtime))
@@ -400,7 +409,7 @@ export type PassDriver = {
     preflight(lease: ExecutionLease, options: ExecutionOptions, intent?: EffectIntent): Promise<unknown>;
     live(lease: ExecutionLease, options: ExecutionOptions, permission?: string): Promise<unknown>;
     finish(lease: ExecutionLease, effects: Effect[]): Promise<void>;
-    end(lease: ExecutionLease, state: "waiting" | "uncertain", reason: string, crm?: Parameters<typeof endExecutionPass>[3]): Promise<void>;
+    end(lease: ExecutionLease, state: "waiting" | "uncertain", reason: string, crm?: Parameters<typeof endExecutionPass>[3], notBefore?: Date): Promise<void>;
     /** OPTIONAL. A driver that provides it settles a read-only verification itself: the provider read has finished (outside any transaction) and this call
      * re-checks the lease and the exact effect that was read, then confirms or defers in ONE transaction. `stale` = the lease or the effect moved while the
      * provider answered: nothing was written and the result is discarded. Without it (V1 intake, supervised case driver) the protocol below is unchanged. */
@@ -545,18 +554,21 @@ export async function executeIntakePass(executionId: string, options: ExecutionO
         };
     }
     catch (error) {
-        const reason = code(error), delta = error instanceof IntakeCrmDeltaError ? error.diagnostic : undefined;
+        // SAV-217: V1 only. A V2 driver (it settles its own effects) keeps main's reason and attempt count.
+        const limited = driver.deferEffect ? null : hubspotRateLimit(error);
+        const reason = limited ? SAV_INTAKE_CRM_RATE_LIMITED_REASON : code(error), delta = error instanceof IntakeCrmDeltaError ? error.diagnostic : undefined;
         if(delta){lease.payload.crmDelta=delta;await saveExecutionPayload(lease);}
         if (current && current.state !== "planned") {
             const [row] = (await getExecutionEffects(executionId)).filter(e => e.id === current!.id);
             if (row?.state !== "confirmed") {
                 if (driver.deferEffect) await driver.deferEffect(lease, current, reason);
-                else await deferExecutionEffect(row ?? current, reason);
+                else await deferExecutionEffect(row ?? current, reason, undefined, limited);
             }
         }
         const uncertain = (await getExecutionEffects(executionId)).some(e => ["dispatched", "acked", "uncertain"].includes(e.state));
         // CRM waits follow a durable, bounded schedule; a real change goes to a person.
-        await driver.end(lease, uncertain ? "uncertain" : "waiting", reason, uncertain ? undefined : crmRecheckDecision(reason, delta) ?? undefined);
+        await driver.end(lease, uncertain ? "uncertain" : "waiting", reason, uncertain ? undefined : crmRecheckDecision(reason, delta) ?? undefined,
+            !uncertain && limited?.retryAt ? new Date(limited.retryAt) : undefined);
         return {
             state: uncertain ? "uncertain" : "waiting", reason, executionId
         };
@@ -583,17 +595,20 @@ export async function reconcileIntakeEffectsReadOnly(executionId: string, adapte
             if (!effect) continue;
             checked++;
             let proof: Awaited<ReturnType<ExecutorAdapters["verify"]>> | undefined;
-            let reason = "SAV_INTAKE_EXECUTION_RECONCILIATION_REQUIRED";
+            let reason = "SAV_INTAKE_EXECUTION_RECONCILIATION_REQUIRED", limited: ReturnType<typeof hubspotRateLimit> = null;
             try {
                 proof = await adapters.verify(await verificationIntent(effect, savIntakeEmailVerifyReceiptEnabled(process.env)), ack(effect), effect.dispatchedAt!, AbortSignal.timeout(Math.max(1, Math.min(15000, deadlineMs - Date.now()))));
-            } catch { reason = "SAV_INTAKE_EXECUTION_RECONCILIATION_UNAVAILABLE"; }
+            } catch (error) {
+                limited = hubspotRateLimit(error);
+                reason = limited ? SAV_INTAKE_CRM_RATE_LIMITED_REASON : "SAV_INTAKE_EXECUTION_RECONCILIATION_UNAVAILABLE";
+            }
             // The provider read may outlive its lease or another owner may win.
             // Such a stale read cannot confirm, defer, or consume a retry.
             await withEffectRecoveryLease(lease, async tx => {
                 const current = await lockedRecoveryEffect(tx, executionId, effect.id);
                 if (!current || current.attemptId !== effect.attemptId || current.reconcileAttempts !== effect.reconcileAttempts) return;
                 if (proof?.confirmed && proof.attributed) await confirmExecutionEffect(current, proof, proof.ack, tx);
-                else await deferExecutionEffect(current, reason, tx);
+                else await deferExecutionEffect(current, reason, tx, limited);
             });
         }
     } finally {
@@ -767,7 +782,7 @@ async function nextIntakeExecution(policyId: string, mailboxId: string, seen: st
     const notHandled = handledIds.length ? sql`${savIntakeExecutions.messageId} not in (${sql.join(handledIds.map(id => sql`${id}::uuid`), sql`, `)})` : undefined;
     const notSeen = seen.length ? sql`${savIntakeExecutions.id} not in (${sql.join(seen.map(id => sql`${id}::uuid`), sql`, `)})` : undefined;
     const [execution] = await requireDb().select({ id: savIntakeExecutions.id }).from(savIntakeExecutions).where(and(notHandled, notSeen, sql`not exists(select 1 from sav.intake_effect_journal parked
-        where parked.execution_id = ${savIntakeExecutions.id} and parked.kind = 'before_recovery_cutoff')`, eq(savIntakeExecutions.policyId, policyId), or(eq(savIntakeExecutions.state, "pending"), and(eq(savIntakeExecutions.state, "waiting"), lte(savIntakeExecutions.updatedAt, new Date(Date.now() - 60000)), crmRecheckDueSql(sql`${savIntakeExecutions.id}`, sql`${savIntakeExecutions.messageId}`)), and(eq(savIntakeExecutions.state, "running"), or(sql`${savIntakeExecutions.leaseUntil} is null`, lte(savIntakeExecutions.leaseUntil, new Date()))), and(eq(savIntakeExecutions.state, "uncertain"), sql `(exists(select 1 from sav.intake_effects f where f.execution_id=${savIntakeExecutions.id} and f.state in ('dispatched','acked','uncertain') and f.reconcile_attempts<5 and (f.next_reconcile_at is null or f.next_reconcile_at<=now())) or not exists(select 1 from sav.intake_effects f where f.execution_id=${savIntakeExecutions.id} and f.state in ('dispatched','acked','uncertain')))`)), sql `exists(select 1 from sav.threads t where t.id=${savIntakeExecutions.threadId} and not t.ai_paused)`, sql `not exists(select 1 from sav.messages m where m.thread_id=${savIntakeExecutions.threadId} and m.direction='inbound' and m.id<>${savIntakeExecutions.messageId} and (least(m.received_at,m.created_at),m.created_at,m.id)>(select least(s.received_at,s.created_at),s.created_at,s.id from sav.messages s where s.id=${savIntakeExecutions.messageId}))`)).orderBy(savIntakeExecutions.updatedAt, savIntakeExecutions.id).limit(1);
+        where parked.execution_id = ${savIntakeExecutions.id} and parked.kind = 'before_recovery_cutoff')`, eq(savIntakeExecutions.policyId, policyId), or(eq(savIntakeExecutions.state, "pending"), and(eq(savIntakeExecutions.state, "waiting"), lte(savIntakeExecutions.updatedAt, new Date(Date.now() - 60000)), sql`not ${crmRateLimitWaitSql(sql`${savIntakeExecutions.id}`, new Date())}`, crmRecheckDueSql(sql`${savIntakeExecutions.id}`, sql`${savIntakeExecutions.messageId}`)), and(eq(savIntakeExecutions.state, "running"), or(sql`${savIntakeExecutions.leaseUntil} is null`, lte(savIntakeExecutions.leaseUntil, new Date()))), and(eq(savIntakeExecutions.state, "uncertain"), sql `(exists(select 1 from sav.intake_effects f where f.execution_id=${savIntakeExecutions.id} and f.state in ('dispatched','acked','uncertain') and f.reconcile_attempts<5 and (f.next_reconcile_at is null or f.next_reconcile_at<=now())) or not exists(select 1 from sav.intake_effects f where f.execution_id=${savIntakeExecutions.id} and f.state in ('dispatched','acked','uncertain')))`)), sql `exists(select 1 from sav.threads t where t.id=${savIntakeExecutions.threadId} and not t.ai_paused)`, sql `not exists(select 1 from sav.messages m where m.thread_id=${savIntakeExecutions.threadId} and m.direction='inbound' and m.id<>${savIntakeExecutions.messageId} and (least(m.received_at,m.created_at),m.created_at,m.id)>(select least(s.received_at,s.created_at),s.created_at,s.id from sav.messages s where s.id=${savIntakeExecutions.messageId}))`)).orderBy(savIntakeExecutions.updatedAt, savIntakeExecutions.id).limit(1);
     return execution?.id ?? null;
 }
 export async function readIntakeExecutionProgress(messageId: string) {
@@ -777,7 +792,7 @@ export async function readIntakeExecutionProgress(messageId: string) {
     const payload = decryptSavPayload<ExecutionPayload>(row.payloadCiphertext), effects = await getExecutionEffects(row.id), required = requiredExecutionKinds(payload);
     const confirmed = row.state === "confirmed" && required.length > 0 && required.every(k => effects.some(e => e.kind === k && e.state === "confirmed")) && (!payload.originalRequestTicket || [row.messageId, payload.originalRequestTicket.messageId].every(id => effects.some(e => e.kind === "email_associate" && e.state === "confirmed" && effectIntent(e).sourceMessageId === id)));
     return {
-        executionId: row.id, runId: row.runId, version: row.runVersion, actorType: "ai", completionSourceHash: payload.completion?.sourceHash ?? null, state: row.state, ticketId: row.ticketId, confirmed, reason: payload.reason ?? null, ...(payload.crmDelta?{crmDelta:publicIntakeCrmDelta(payload.crmDelta)}:{}), ...(payload.crmRecheck?{crmRecheck:publicCrmRecheck(payload.crmRecheck)}:{}), effects: effects.map(e => ({
+        executionId: row.id, runId: row.runId, version: row.runVersion, actorType: "ai", completionSourceHash: payload.completion?.sourceHash ?? null, state: row.state, ticketId: row.ticketId, confirmed, reason: payload.reason ?? null, ...(payload.rateLimitedUntil ? { rateLimitedUntil: payload.rateLimitedUntil } : {}), ...(payload.crmDelta?{crmDelta:publicIntakeCrmDelta(payload.crmDelta)}:{}), ...(payload.crmRecheck?{crmRecheck:publicCrmRecheck(payload.crmRecheck)}:{}), effects: effects.map(e => ({
             id: e.id, kind: e.kind, state: e.state, attemptId: e.attemptId, ack: ack(e), dispatchedAt: e.dispatchedAt, confirmedAt: e.confirmedAt
         })), learning: payload.plan.decision.classification === "finance" || payload.plan.decision.classification === "cancellation" ? "excluded" : "not_started", followupStarted: false
     };

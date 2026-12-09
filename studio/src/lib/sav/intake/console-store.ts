@@ -17,7 +17,7 @@ import { SAV_INTAKE_ATTEMPT_POLICY, SAV_INTAKE_BLOCKED_AFTER_MINUTES, intakeActi
 import { readSavAgentPause, type SavAgentPauseState } from "./agent-pause";
 import { savIntakeSourceSnapshot, intakeSourceMatches } from "./runtime-store";
 import { intakeDossierSensitive } from "./observation-binding";
-import { intakeBlockedSubCause, intakeContextRequiredRoute, intakeExecutionDecisionRoute, intakeRoutingNotAppliedRoute, intakeSensitiveRoute } from "./console-presentation";
+import { intakeBlockedSubCause, intakeContextRequiredRoute, intakeExecutionDecisionRoute, intakeRateLimitLabel, intakeRoutingNotAppliedRoute, intakeSensitiveRoute } from "./console-presentation";
 import { observationConsoleCoverage, observationLimitsLabel, publicObservationSourceCodes } from "../observation-coverage";
 import { readIntakeExecutionProgress } from "./executor";
 import { invalidIntakeAddressMetadata, SAV_INTAKE_INVALID_SOURCE } from "./source-validation";
@@ -103,7 +103,8 @@ export async function projectIntakeThread(threadId: string, beforePublish?: () =
       && (payload.input as {humanResolution?:{suppressOutbound?:boolean}} | undefined)?.humanResolution?.suppressOutbound)
       result = {view:"to_validate",status:"identity_pending_approval",reason:"Demande analysée. Le mail d’identification attend votre accord ; aucun envoi par la reprise."};
     // SAV-92 (C): an execution stopped for a human decision goes to the team's queue; an older one is shown obsolete.
-    else if (progress) result = intakeExecutionDecisionRoute({ progress, run, rerunUndispatched: zero }) ?? { view: null, status: progress.state, reason: progress.reason };
+    else if (progress) result = intakeExecutionDecisionRoute({ progress, run, rerunUndispatched: zero }) ?? { view: null, status: progress.state,
+      reason: progress.state === "waiting" && progress.rateLimitedUntil ? intakeRateLimitLabel(progress.rateLimitedUntil) : progress.reason };
     else if (zero && routing?.mode === "live" && routing.action !== "keep") result = { view: null, status: "observed", reason: "Routage automatique en attente de confirmation." };
     else if (plan?.progress.view === "to_validate") result = { view: "to_validate", status: "human_choice", reason: payload.reason ?? null };
     else if (plan?.progress.kind === "qualified_other") result = { view: "other", status: "qualified_other", reason: payload.other ? `${payload.other.label} · règle ${payload.other.ruleId}`

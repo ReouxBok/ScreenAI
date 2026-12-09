@@ -33,6 +33,35 @@ const reasons: Readonly<Record<string, string>> = {
   "sensitive commitment": "la réponse promet une intervention qui relève de l’équipe",
   "account action": "la réponse annonce une intervention sur le compte",
   "instruction followed": "la réponse reprend une consigne du message reçu",
+  // SAV-217: the brain's own refusal codes (`SAV_SMART_CHECK_CODES`, the transfer notice's codes), fixed words only.
+  "excerpt not found": "une citation de fiche est introuvable",
+  "fact source invalid": "une information n’a pas de source valable",
+  "card not retrieved for need": "une fiche citée ne concerne pas la demande",
+  "third party fact unsourced": "une information sur un autre service n’a pas de source",
+  "promise unsourced": "la réponse contient une promesse non vérifiée",
+  "need not covered": "une demande du client reste sans réponse",
+  "reply missing": "la réponse est vide",
+  "coverage invalid": "les demandes couvertes par la réponse sont incohérentes",
+  "link not allowed": "la réponse contient un lien non autorisé",
+  "other platform recommended": "la solution concerne une autre plateforme",
+  "credential request": "la réponse demande une information confidentielle",
+  "account action claimed": "la réponse annonce une intervention sur le compte",
+  "team note missing": "la note pour l’équipe manque",
+  "diagnostic evidence missing": "il manque le lien de la conversation ou une capture pour transmettre le problème",
+  "question repeated": "information déjà fournie redemandée",
+  "trial repeated": "la solution a déjà été essayée",
+  "commercial in reply": "la réponse traite une demande commerciale",
+  "repeated reply": "la réponse répète un message déjà envoyé",
+  "avis non valide": "l’avis de transfert au client n’a pas pu être validé",
+  "avis non verifie": "l’avis de transfert au client n’a pas pu être vérifié",
+  "rédaction illisible": "la réponse rédigée est illisible",
+  // SAV-217: the rest of the brain's closed codes (`SAV_SMART_CHECK_CODES`, `SAV_SMART_VERIFY_CODES`, the counter-read's `non_conforme`), legacy ones included.
+  "fact sentence missing": "la formulation du fait cité n’a pas été retrouvée dans la réponse",
+  "third party named": "la réponse cite un autre service sans source",
+  "kernel in reply": "la réponse mentionne un sujet sensible",
+  "verdict invalide": "la vérification de la réponse est illisible",
+  "non conforme": "la relecture a jugé la réponse non conforme",
+  inconnu: "le motif du refus n’a pas été enregistré",
 };
 
 // A validator refusal carries its closed label, optionally followed by an untrusted detail in parentheses.
@@ -112,6 +141,8 @@ export function refusalNoteReasons(diagnostics: readonly string[]): string[] {
       const key = detail.replaceAll("_", " ");
       if (Object.hasOwn(reasons, key)) labels.add(reasons[key]!);
       else if (key.startsWith("correction illisible (")) labels.add("correction illisible");
+      // SAV-217: an unreadable model output (`output_json_invalid`, `output_json_invalid:<form>`); the form stays in the journal.
+      else if (key === "output json invalid" || key.startsWith("output json invalid:")) labels.add("la réponse rédigée est illisible");
     }
   }
   return [...labels];

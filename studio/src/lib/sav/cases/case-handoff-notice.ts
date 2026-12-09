@@ -16,7 +16,7 @@ import { caseRequestSearchText, caseTeamPartRequests, SAV_CASE_AGENT_REQUESTS_PE
 import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
 import { readSmartTeamTask } from "./case-smart-team-tasks";
 import { buildCaseHandoffSummary, caseHandoffExchangeLines, type CaseHandoffSummary } from "./case-handoff-summary";
-import { caseTechnicalHandoffWait, investigationHandoffCommand, readCaseInvestigationProgress, SAV_CASE_INVESTIGATION_RECORD_KIND, type CaseInvestigationJournalEvent, type CaseTechnicalHandoffWait } from "./investigation-record";
+import { caseTechnicalHandoffWait, investigationHandoffCommand, readCaseInvestigationProgress, SAV_CASE_INVESTIGATION_RECORD_KIND, smartHandoffRefusalSchema, type CaseInvestigationJournalEvent, type CaseTechnicalHandoffWait } from "./investigation-record";
 import type { SAV_SMART_HANDOFF_REASONS } from "./smart/smart-contract";
 
 export const HANDOFF_NOTICE_CONTRACT = "sav-v2-handoff-notice.v1";
@@ -308,9 +308,12 @@ export function handoffNoticeTrigger(snapshot: Pick<CaseSnapshot, "caseId" | "ti
   if (!INPUT_KEY.test(inputKey)) return { ok: false, why: "no_record" };
   const { report } = action;
   const brainRefusal = action.reason === "repeated_failure" && decision.validation.outcome === "accepted" && decision.validation.decision.smartAutonomy?.silentHandoff;
+  // SAV-217: the real reason of a brain refusal, stored beside the validation (its codes, written with spaces: the notice drops underscores), is shown as
+  // « Motifs des refus ». Absent on a record written before: the report as it was.
+  const kept = brainRefusal ? smartHandoffRefusalSchema.safeParse(decision.handoffRefusal) : null, refusal = kept?.success ? kept.data : undefined;
   return { ok: true, caseId: snapshot.caseId, ticketId: snapshot.ticketId, inputKey, recordedAtVersion, reason: brainRefusal ? "decision_refused" : action.reason,
     report: { need: report.need, expected: report.expected, observed: report.observed, trialIds: report.trialIds, hypotheses: report.hypotheses,
-      missingInformation: report.missingInformation, expectedIntervention: report.expectedIntervention } };
+      missingInformation: refusal ? refusal.codes.map(code => code.replaceAll("_", " ")) : report.missingInformation, expectedIntervention: report.expectedIntervention } };
 }
 
 /**

@@ -313,7 +313,7 @@ export function createIntakeExecutorAdapters(options: {
             onRead: trace => {
                 if (trace.status !== "complete") {
                     const reason = trace.reason && /^[a-z0-9_]+$/i.test(trace.reason) ? trace.reason.toUpperCase() : "UNAVAILABLE";
-                    throw Error(`SAV_INTAKE_EXECUTION_CRM_READ_${reason}`);
+                    throw Object.assign(Error(`SAV_INTAKE_EXECUTION_CRM_READ_${reason}`), trace.transport?.retryAt ? { retryAt: trace.transport.retryAt } : {});
                 }
             },
         }), signal, (savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()))

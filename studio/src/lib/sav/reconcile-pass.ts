@@ -7,6 +7,7 @@ import { reconcileIntakeExecutor } from "@/lib/sav/intake/executor";
 import { reconcileTicketSafetyNet } from "@/lib/sav/intake/ticket-safety-net";
 import { reconcileSavIntakeRuntime } from "@/lib/sav/intake/runtime";
 import { dispatchPendingSavIntakeWakes } from "@/lib/sav/intake/event-dispatch";
+import { postgresErrorCause } from "@/lib/sav/pg-error-cause";
 import { reconcileSavTranslations } from "@/lib/sav/translations";
 import { processPendingGmailReceipts, processPendingGmailSendActions } from "@/lib/sav/gmail";
 import { continueHubspotBackfill, getHubspotBackfillState, processPendingHubspotActions, processPendingHubspotReceipts, processPendingPilotHubspotActionsAcrossBatches, shouldAttemptHubspotBackfill } from "@/lib/sav/hubspot";
@@ -28,8 +29,10 @@ export type SavReconcilePassOptions = { trigger: SavReconcileTrigger; pulseId?: 
 /** The cron's log shape stays exactly as before; only a fallback pass names its trigger. */
 const triggerField = (trigger: SavReconcileTrigger) => trigger === "vercel_cron" ? {} : { trigger };
 
+/** SAV-217: a failed query keeps its Postgres cause (SQLSTATE, constraint) in front, so the 160-character cut never loses it. */
 function safeErrorCode(error: unknown) {
-  return (error instanceof Error ? error.message : "UNKNOWN_ERROR").replace(/[^A-Z0-9_.:-]/gi, "_").slice(0, 160);
+  const cause = postgresErrorCause(error), prefix = cause.sqlState ? `PG_${cause.sqlState}:${cause.constraint ? `${cause.constraint}:` : ""}` : "";
+  return (prefix + (error instanceof Error ? error.message : "UNKNOWN_ERROR")).replace(/[^A-Z0-9_.:-]/gi, "_").slice(0, 160);
 }
 
 /** V2 catch-up (SAV-11): the wake relays only the executions it confirms itself. An execution this worker confirms, or a wake that crashed after

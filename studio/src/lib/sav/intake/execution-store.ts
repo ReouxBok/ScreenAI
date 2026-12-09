@@ -17,7 +17,7 @@ import { savIntakeDecisionSchema } from "./contract";
 import { savIntakePlanFingerprint } from "./engine";
 import type { ExecutionPayload, Effect, EffectIntent, EffectAck, ExecutionOptions } from "./execution-types";
 import { savEffectiveReceivedAt } from "@/lib/sav/message-order";
-import { CRM_EPISODE_JOURNALS, CRM_RECHECK_JOURNAL, CRM_RECHECK_POLICY, CRM_REVIEW_JOURNAL, crmRecheckDelayMs, type CrmRecheckDecision } from "./crm-recheck";
+import { CRM_EPISODE_JOURNALS, CRM_RATE_LIMIT_JOURNAL, CRM_RECHECK_JOURNAL, CRM_RECHECK_POLICY, CRM_REVIEW_JOURNAL, crmRecheckDelayMs, type CrmRecheckDecision } from "./crm-recheck";
 export type ExecutionTx = Parameters<Parameters<ReturnType<typeof requireDb>["transaction"]>[0]>[0];
 export const admissionLock = async (tx: ExecutionTx) => { await tx.execute(sql `select pg_advisory_xact_lock(hashtext('sav-intake-common-admission-v1'))`); };
 export const executionJournal = async (tx: ExecutionTx, id: string, kind: string, payload: unknown, effectId?: string) => {
@@ -245,7 +245,9 @@ export async function admitIntakeExecution(runId: string, options: ExecutionOpti
         return execution;
     });
 }
-export type ExecutionClaimBlock = "before_recovery_cutoff" | "occupied" | "crm_recheck_pending" | "crm_review_required";
+export type ExecutionClaimBlock = "before_recovery_cutoff" | "occupied" | "crm_recheck_pending" | "crm_review_required" | "rate_limited";
+/** SAV-217: HubSpot asked this execution to wait until a time still to come (selector and direct claim; never a lease). */
+export const crmRateLimitWaitSql = (executionId: SQL, now: Date) => sql`exists(select 1 from sav.intake_effect_journal rl where rl.execution_id=${executionId} and rl.kind=${CRM_RATE_LIMIT_JOURNAL} and rl.created_at>${now.toISOString()}::timestamptz)`;
 /** The one claim every continuation goes through (cron selector, Workflow wake, tests).
  * A waiting execution under a CRM schedule is claimed only when the durable journal says
  * it is due, checked under the admission lock with the selector's own SQL: a wake is a
@@ -273,6 +275,8 @@ export async function claimExecutionOrBlock(id: string, now = new Date()) {
         }
         const payload = decryptSavPayload<ExecutionPayload>(row.payloadCiphertext);
         if (row.state === "waiting") {
+            const [limited] = await tx.select({ wait: sql<boolean>`${crmRateLimitWaitSql(sql`${savIntakeExecutions.id}`, now)}` }).from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id));
+            if (limited?.wait) return { blocked: "rate_limited" };
             const [schedule] = await tx.select({ due: sql<boolean>`${crmRecheckDueSql(sql`${savIntakeExecutions.id}`, sql`${savIntakeExecutions.messageId}`)}` })
                 .from(savIntakeExecutions).where(eq(savIntakeExecutions.id, row.id));
             if (!schedule?.due) return { blocked: payload.crmRecheck?.humanRequired === false ? "crm_recheck_pending" : "crm_review_required" };
@@ -621,12 +625,14 @@ export async function finishVerifiedIdentityRecovery(executionId: string) {
         return true;
     });
 }
-export async function deferExecutionEffect(effect: Effect, reason: string, transaction?: ExecutionTx) {
+/** `limited` (SAV-217): HubSpot answered 429. The effect stays uncertain (never re-sent); the next read waits for HubSpot's due time
+ * (at least 60 s) and consumes no attempt. */
+export async function deferExecutionEffect(effect: Effect, reason: string, transaction?: ExecutionTx, limited?: { retryAt?: number } | null) {
     const write = async (tx: ExecutionTx) => {
         const [row] = await tx.select().from(savIntakeEffects).where(eq(savIntakeEffects.id, effect.id)).for("update");
         if (row?.state !== "confirmed") {
             await tx.update(savIntakeEffects).set({
-                state: "uncertain", reconcileAttempts: (row?.reconcileAttempts ?? 0) + 1, nextReconcileAt: new Date(Date.now() + 60000)
+                state: "uncertain", reconcileAttempts: (row?.reconcileAttempts ?? 0) + (limited ? 0 : 1), nextReconcileAt: new Date(Math.max(Date.now() + 60000, limited?.retryAt ?? 0))
             }).where(eq(savIntakeEffects.id, effect.id));
             await executionJournal(tx, effect.executionId, "uncertain", {
                 reason
@@ -665,12 +671,16 @@ async function crmRecheckState(tx: ExecutionTx, lease: ExecutionLease, crm: CrmR
     const humanRequired = crm.decision === "human" || attempts >= CRM_RECHECK_POLICY.maxRechecks;
     return { attempts, max: CRM_RECHECK_POLICY.maxRechecks, humanRequired, cause: crm.cause, nextAt: humanRequired ? null : new Date(now.getTime() + crmRecheckDelayMs(attempts)).toISOString() };
 }
-export async function endExecutionPass(lease: ExecutionLease, state: "waiting" | "uncertain", reason: string, crm?: CrmRecheckDecision) {
+/** `notBefore` (SAV-217): a waiting execution HubSpot asked to wait is not selected or claimed before that time. It is a journal row
+ * (CRM_RATE_LIMIT_JOURNAL, created_at = due time), never lease_until: operator commands and « traité ailleurs » stay available. */
+export async function endExecutionPass(lease: ExecutionLease, state: "waiting" | "uncertain", reason: string, crm?: CrmRecheckDecision, notBefore?: Date) {
     await requireDb().transaction(async (tx) => {
         await admissionLock(tx);
         const now = new Date();
         // The schedule replaces any earlier one; a non-CRM wait leaves no stale schedule.
         if (crm && state === "waiting") lease.payload.crmRecheck = await crmRecheckState(tx, lease, crm, now); else delete lease.payload.crmRecheck;
+        const until = state === "waiting" && notBefore && notBefore > now ? notBefore : null;
+        if (until) lease.payload.rateLimitedUntil = until.toISOString(); else delete lease.payload.rateLimitedUntil;
         const rows = await tx.update(savIntakeExecutions).set({
             state, leaseToken: null, leaseUntil: null, payloadCiphertext: encryptSavPayload({
                 ...lease.payload, reason
@@ -687,6 +697,7 @@ export async function endExecutionPass(lease: ExecutionLease, state: "waiting" |
                     reason, confirmedEffects: effects.filter(e => e.state === "confirmed").map(e => e.id)
                 });
             }
+            if (until) await tx.insert(savIntakeEffectJournal).values({ executionId: lease.row.id, kind: CRM_RATE_LIMIT_JOURNAL, payloadCiphertext: encryptSavPayload({ reason }), createdAt: until });
             const schedule = lease.payload.crmRecheck;
             if (schedule) await executionJournal(tx, lease.row.id, schedule.humanRequired ? CRM_REVIEW_JOURNAL : CRM_RECHECK_JOURNAL, {
                 reason, cause: schedule.cause, attempt: schedule.attempts, nextAt: schedule.nextAt, deltaHash: lease.payload.crmDelta?.currentHash ?? null

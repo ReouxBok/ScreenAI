@@ -1,4 +1,5 @@
 import type { SmartRefusal } from "./smart-refusal-store";
+import type { SmartHandoffRefusal } from "../investigation-record";
 import { incompleteFinalReply, replyTextHash } from "./smart-reply-form";
 import { savReplyFooter } from "../../reply-format";
 import { savRetrievalCardSizeFixOn, SAV_RETRIEVAL_TRUNCATION_MARKER, truncateSavRetrievalText } from "../../request-retrieval";
@@ -152,6 +153,8 @@ export type SmartTurnResult = Readonly<{
   attachments?: Readonly<{ sentWith: readonly SmartCallKind[]; dropped: readonly string[] }>;
   /** 26/11 (`commercialForward` only): the commercial asks to forward to sales while this reply or question goes out. Absent otherwise. */
   commercialForward?: Readonly<{ asks: readonly string[] }>;
+  /** SAV-217: on a hand-over after a refused draft (`refused_after_correction`), the last refusal's codes and where it happened. Display only. */
+  refusal?: Readonly<{ codes: readonly string[]; stage: SmartHandoffRefusal["stage"] }>;
 }>;
 
 export const SAV_SMART_THREAD_MESSAGES = 3;
@@ -268,7 +271,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const alreadySent = noRepeat ? { alreadySent: noRepeat.view } : {};
   const caseRequests = autonomy && ports.caseRequests ? { caseRequests: ports.caseRequests } : {};
 
-  const end = (outcome: SmartTurnOutcome, reasons: readonly string[], extra: Readonly<{ sensitiveStop?: "net" | "understand"; replyWithFooter?: string | null; note?: SmartTeamNote | null; noteText?: string | null }> = {}): SmartTurnResult => {
+  const end = (outcome: SmartTurnOutcome, reasons: readonly string[], extra: Readonly<{ sensitiveStop?: "net" | "understand"; replyWithFooter?: string | null; note?: SmartTeamNote | null; noteText?: string | null;
+    refusal?: SmartTurnResult["refusal"] }> = {}): SmartTurnResult => {
     // The memory: merged on every ending that read the mail (a failure or an interruption leaves it unchanged: the mail will be replayed).
     const merged = outcome === "failed" || outcome === "interrupted" ? { memory: memoryBefore, progressed: false }
       : smartMergeMemory({ memory: memoryBefore, reading, latestCustomerText, recordOwn: Boolean(ports.recordOwn) && outcome !== "team_sensitive",
@@ -289,11 +293,12 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       teamNote: note, teamNoteText: extra.noteText ?? (note ? renderSmartTeamNote(note) : null), memory: merged.memory, progressed: merged.progressed,
       ...(files ? { attachments: { sentWith: [...new Set(calls.filter(row => row.media).map(row => row.kind))], dropped: [...filesDropped] } } : {}),
       ...(forward ? { commercialForward: { asks: [...commercialAsks] } } : {}),
+      ...(extra.refusal ? { refusal: { codes: [...new Set(extra.refusal.codes)], stage: extra.refusal.stage } } : {}),
     };
   };
-  const rejectedWithoutReply = (reason: string, context: readonly string[]) =>
+  const rejectedWithoutReply = (reason: string, context: readonly string[], stage: SmartHandoffRefusal["stage"] = "redaction") =>
     end("handoff", [...context, "refused_after_correction", reason], {
-      note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }), prochaineVerification: reason },
+      note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }), prochaineVerification: reason }, refusal: { codes: [reason], stage },
     });
   function judgeFinalReply(output: unknown, text: string) {
     const schema = smartVerdictSchemaFor({ ...promptSet, noRepeat: Boolean(noRepeat) });
@@ -357,7 +362,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       await ports.refused?.({ body: reply, control, pass: refusalsUsed, next: refusalsUsed >= 2 ? "equipe" : "reecriture", sources: [], problems });
     }
     const lastReason = problems.map(row => row.code).join(", ");
-    return end("handoff", [...reasons, "refused_after_correction"], { note: { ...note, prochaineVerification: lastReason || note.prochaineVerification } });
+    return end("handoff", [...reasons, "refused_after_correction"], { note: { ...note, prochaineVerification: lastReason || note.prochaineVerification },
+      refusal: { codes: problems.map(row => row.code), stage: "avis_transfert" } });
   };
   const call = async (kind: Exclude<SmartCallKind, "embed">, system: string, payload: unknown, temperature: number, withFiles = false): Promise<SmartCallResult> => {
     const media = withFiles && files ? files.media : null;
@@ -396,7 +402,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const hasReadingField = (key: string) => readingFields !== null && typeof readingFields === "object" && Object.hasOwn(readingFields, key);
   const parsedReading = parseSmartOutput(autonomy ? smartAutonomyReadingSchema : smartReadingSchema, understood.output);
   if (!parsedReading.ok && autonomy && hasReadingField("transferThanks") && typeof (readingFields as Record<string, unknown>).transferThanks !== "boolean")
-    return rejectedWithoutReply("jugement invalide : transferThanks", hints);
+    return rejectedWithoutReply("jugement invalide : transferThanks", hints, "lecture");
   if (!parsedReading.ok) return end("failed", ["understand:output_invalid"]);
   const { closure, ...legacyReading } = parsedReading.value;
   reading = ports.smartClose && closure ? parsedReading.value : legacyReading;
@@ -435,7 +441,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   if (!reading.needs.length && (!autonomy || customer.mail.trim())) {
     if (autonomy && reading.transferThanks) return end("wait", [...hints, "understand:no_need", "thanks_for_transfer"]);
     if (autonomy && reading.transferThanks === undefined)
-      return rejectedWithoutReply("jugement absent : transferThanks", [...hints, "understand:no_need"]);
+      return rejectedWithoutReply("jugement absent : transferThanks", [...hints, "understand:no_need"], "lecture");
     const canClose = ports.smartClose && closure?.kind === "close" && hasCurrentQuote(closure.quote);
     return end(canClose ? "close" : "wait", [...hints, "understand:no_need"]);
   }
@@ -651,7 +657,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     const reason = codes.map(code => code === "question_repeated" ? "information déjà fournie redemandée" : code.replaceAll("_", " ")).join(", ") || "contre-lecture non conforme";
     return end("handoff", [...reasons, "refused_after_correction", ...details], {
       note: { ...smartFallbackNote({ reason: "unsure", reading, memory: memoryBefore }), prochaineVerification: `Vérifier la réponse refusée : ${reason}.` },
-      noteText: `Réponse refusée après réécriture : ${codes.join(", ") || reason}.`,
+      noteText: `Réponse refusée après réécriture : ${codes.join(", ") || reason}.`, refusal: { codes, stage: "reponse" },
     });
   };
   const remember = async (result: Awaited<ReturnType<typeof review>>, draft: SmartDecision, pass: number, next: SmartRefusal["next"]) => {
