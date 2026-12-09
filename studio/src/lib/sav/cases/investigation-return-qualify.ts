@@ -88,9 +88,11 @@ export function caseInvestigationReturnAwareQualify(v1Qualify: CaseInvestigation
     const messageId = event.detail?.messageId, relay = event.detail?.relay as { messageId?: unknown } | undefined;
     if (event.kind !== "inbound_confirmed" || event.caseVersion !== inputVersion || typeof messageId !== "string" || relay?.messageId !== messageId) throw refuse("relay_proof_invalid");
     const db = requireDb();
-    const smartOpen = caseSmartSupportOpen(snapshot) || (deps.smartRequalify?.() === true && caseSmartRequalifiable(snapshot, events));
-    const smart = deps.smartSupport?.() === true && smartOpen;
     const autonomyEnabled = smartAutonomyEnabled(process.env);
+    // SAV-224: the case's history, as the runner reads it (`investigation-runner.ts`): after a reopen the admission in force names the reopening mail's
+    // requests, while the open ones are the earlier cycle's, admitted by an earlier smart admission. Without it, a second return withdrew the case.
+    const smartOpen = caseSmartSupportOpen(snapshot, autonomyEnabled ? events : undefined) || (deps.smartRequalify?.() === true && caseSmartRequalifiable(snapshot, events));
+    const smart = deps.smartSupport?.() === true && smartOpen;
     const autonomy = smart && autonomyEnabled;
     let text = "", sender: string, subject: string, storedMail: typeof savMessages.$inferSelect;
     try {
