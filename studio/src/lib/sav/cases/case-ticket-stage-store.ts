@@ -23,12 +23,12 @@ import { savIntakeRuntimeConfig } from "../intake/runtime-contract";
 import { ownedExecution, settleVerification } from "./case-effect-driver";
 import { caseEffectSchemaInstalled } from "./case-effect-recovery";
 import { buildTicketStageIntent, TICKET_STAGE_KEY_PREFIX, type TicketStagePayload } from "./case-ticket-stage";
-import { caseTeamPartPending, lastCustomerInboundAt, legacyHandBackStage, openHandoffVersion, stageIsOwnerHandBack } from "./case-ticket-stage-queue";
+import { agentRepliedAfter, caseTeamPartPending, lastCustomerInboundAt, legacyHandBackStage, openHandoffVersion, stageIsOwnerHandBack } from "./case-ticket-stage-queue";
 import { createCaseTicketStageAdapters, TICKET_STAGE_NOT_APPLIED_PREFIX } from "./case-ticket-stage-hubspot";
 import { v2HubspotOwnerId } from "./intake-boundary";
 import { lockCaseForWrite, readCase } from "./case-store";
 import { readCaseTicketId, type CaseTicketOwnerPort } from "./case-ticket-owner";
-import { caseHandoffStageEnabled, decideCaseTicketStage, planCaseTicketStage, readCaseTicketStageConfig, type CustomerReturnOwnerNow } from "./customer-return";
+import { caseHandoffStageEnabled, customerReplyStageMode, decideCaseTicketStage, planCaseTicketStage, readCaseTicketStageConfig, type CustomerReturnOwnerNow } from "./customer-return";
 import { buildCaseNoteAssociateIntent, buildCaseNoteIntent, type CaseNoteCreateIntent } from "./case-effect-intents";
 import { caseNoteAssociationKey, caseNoteKey, caseReplyKey, SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
 import { SMART_CLOSURE_NOTE, smartCloseEnabled } from "./case-terminal-reply";
@@ -121,6 +121,9 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
     // SAV-92 (17/11): the hand-over stage's own switch, turned off since the plan: held, nothing lost (never cancelled by the switch alone).
     const handoff = payload.trigger.kind === "handoff_recorded";
     if (handoff && !caseHandoffStageEnabled(deps.env())) return fault("HOLD_HANDOFF_STAGE_OFF");
+    // SAV-224: « Nouveau » after a customer reply, under its own setting: turned off since the plan, held (never cancelled by the switch alone).
+    const customerReply = payload.trigger.kind === "customer_reply_recorded";
+    if (customerReply && customerReplyStageMode(deps.env()) !== "on") return fault("HOLD_CUSTOMER_REPLY_STAGE_OFF");
     const transfer = snapshot.body.handoff?.smartTransfer;
     if (handoff && ownerNow === "v2" && transfer?.sent && transfer.inputKey.startsWith("ticket:")) {
       // Logging the confirmed first mail in HubSpot still requires the V2 owner.
@@ -137,6 +140,8 @@ export function createTicketStageDriver(deps: TicketStageDriverDeps): PassDriver
         config, caseId, ticketId: snapshot.ticketId, case: { owner: snapshot.owner, phase: snapshot.phase, sensitivity: snapshot.sensitivity, cycle: snapshot.body.cycle,
         ...(!handoff && await caseTeamPartPending(tx, snapshot) ? { teamPartPending: true } : {}), ...(handoffVersion === undefined ? {} : { handoffVersion }) },
         trigger: payload.trigger, lastCustomerInboundAt: null, ...(handoff ? { handoffStage: true } : {}),
+        // SAV-224: an agent reply observed since the customer mail cancels « Nouveau » for good: « attente de contact » is the latest intent.
+        ...(payload.trigger.kind === "customer_reply_recorded" ? { customerReplyStage: true, agentRepliedSince: await agentRepliedAfter(tx, caseId, payload.trigger.caseVersion) } : {}),
       });
       still = planned.plan && planned.intent.key === intent.key && planned.intent.stageId === intent.stageId && planned.intent.ticketId === intent.ticketId;
     } catch { still = false; }

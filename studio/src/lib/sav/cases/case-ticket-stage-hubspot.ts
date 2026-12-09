@@ -5,7 +5,7 @@
 // behind). HubSpot offers no conditional write, so the read-then-write gap is the residual limit, declared in the report. Anything unclear AFTER the PATCH may have applied:
 // it stays uncertain and is only verified. The token comes from the injected environment and appears nowhere else.
 import type { EffectAck, EffectIntent, ExecutorAdapters } from "../intake/execution-types";
-import { caseHandoffStageEnabled, caseTicketStageWrites, readCaseTicketStageConfig, verifyCaseTicketStage, type CaseTicketStageIntent } from "./customer-return";
+import { caseHandoffStageEnabled, caseTicketStageWrites, customerReplyStageMode, readCaseTicketStageConfig, verifyCaseTicketStage, type CaseTicketStageIntent } from "./customer-return";
 import { ticketStageTarget } from "./case-ticket-stage";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 
@@ -67,6 +67,8 @@ export function createCaseTicketStageAdapters(deps: CaseTicketStageDeps): Pick<E
       // The stage sealed in the intent must still be the one the configuration names for this target: a configuration changed since the plan writes nothing.
       // SAV-92 (17/11): the hand-over writes V1's own « Nouveau » stage, under its own switch.
       if (stage.target === "handoff" && !caseHandoffStageEnabled(deps.env())) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}HANDOFF_STAGE_OFF`);
+      // SAV-224: « Nouveau » with the owner kept, under its own setting (exact `on`).
+      if (stage.target === "customer_reply" && customerReplyStageMode(deps.env()) !== "on") return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}CUSTOMER_REPLY_STAGE_OFF`);
       const expectedStage = stage.target === "waiting_customer" ? config.waitingCustomer : stage.target === "closed" ? config.closed : SAV_HUBSPOT_SUPPORT.stages.new;
       if (stage.stageId !== expectedStage) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}STAGE_CONFIG_CHANGED`);
       // The last look at the ticket itself, before the only write.
@@ -78,7 +80,7 @@ export function createCaseTicketStageAdapters(deps: CaseTicketStageDeps): Pick<E
       if (!caseTicketStageWrites(stage.target, current.ownerId === intent.expectedOwnerId)) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}OWNER_CHANGED`);
       if (stage.target === "waiting_customer" && current.stage === config.closed) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
       // SAV-92 (17/11): a closed ticket (stage 4, or the configured closed stage) is never reopened by a hand-over.
-      if (stage.target === "handoff" && (current.stage === config.closed || current.stage === SAV_HUBSPOT_SUPPORT.stages.closed)) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
+      if ((stage.target === "handoff" || stage.target === "customer_reply") && (current.stage === config.closed || current.stage === SAV_HUBSPOT_SUPPORT.stages.closed)) return fault(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
       // The hand-over is the only write that also clears the owner (empty value = no owner in HubSpot); every other target writes the stage alone.
       // Ugo (25/11): under `SAV_V2_HANDOFF_PRIORITY=high`, the hand-over also sets the ticket's priority to HIGH (V1's value at ticket creation). Off: unchanged.
       // SAV-190 r6 (Ugo 04/12): never for the hand-back of an assignment the agent did not take (`keepPriority`): « Nouveau » and its note only.
