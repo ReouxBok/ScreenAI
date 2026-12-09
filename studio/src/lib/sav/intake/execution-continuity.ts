@@ -12,6 +12,7 @@ import { executionAdministrator, executionPolicySchema, intakeExecutionConfig } 
 import { addedMutations, continuityAddedRightsEnabled, policyContinuity } from "./execution-policy-compat";
 import { savIntakeMutationSchema } from "./contract";
 import { SAV_INTAKE_BUDGET_BOUNDS, SAV_INTAKE_OPERATIONAL_PROFILE } from "./budget-profile";
+import { SAV_INTAKE_SAFE_ARCHIVE_PREVIOUS_REVISIONS, SAV_INTAKE_SAFE_ARCHIVE_REVISION } from "./to-validate-rules";
 import { intakeRunConfigurationBound } from "./human-binding";
 import { admissionLock, executionMessageHash, executionJournal, assertNoLegacyConflict } from "./execution-store";
 import { savIntakeSourceSnapshot, intakeSourceMatches } from "./runtime-store";
@@ -49,7 +50,9 @@ export function continuitySourceRuntime(runtime: IntakeRuntimeConfig, codeRevisi
   void releaseBinding; void mode; void policy; void configHash; void model; void pipeline; void pdfReading; void noiseFilter; void routing;
   const pins = savIntakeRuntimePins.parse({ ...rest, codeRevision });
   const prompts = [undefined, "sav-intake-semantic-2026-10-23.v5", "sav-intake-semantic-2026-10-24.v6", "sav-intake-semantic-2026-10-25.v8"];
-  const matches = (maxCalls: number) => prompts.some(revision => intakeRuntimeConfigurationHash({ ...pins, maxCalls }, env, revision) === oldHash);
+  // SAV-222: a change of the safe-archive guideline wording keeps in-flight work, exactly like the prompt revisions above; every other pin stays identical.
+  const safeArchive = [SAV_INTAKE_SAFE_ARCHIVE_REVISION, ...SAV_INTAKE_SAFE_ARCHIVE_PREVIOUS_REVISIONS];
+  const matches = (maxCalls: number) => prompts.some(revision => safeArchive.some(archive => intakeRuntimeConfigurationHash({ ...pins, maxCalls }, env, revision, archive) === oldHash));
   // Ugo 30/11: a daily call ceiling changed between deployments (500 -> 1500) keeps in-flight work. Only maxCalls may differ,
   // within the profile's current bound; every other pin must be identical. Tried only when the exact hash does not match.
   const bound = pins.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE ? SAV_INTAKE_BUDGET_BOUNDS.operational.maxCalls : SAV_INTAKE_BUDGET_BOUNDS.qualification.maxCalls;

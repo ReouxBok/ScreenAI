@@ -74,16 +74,28 @@ describe("SAV-139 safe archive through the runtime (shadow)", () => {
     const payload = (await readSavIntakeCurrent(threadId, config))!.payload;
     expect(payload.plan?.senderContact).toBe("none");
     expect(payload.routing).toMatchObject({ action: "archive", class: "demarchage", mode: "shadow", performed: false });
-    expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive).toEqual({ noRequest: true, sender: "none", productMention: false, customerSignalAbsenceVerified: true });
+    expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive).toEqual({ noRequest: true, modelNoise: true, sender: "none", productMention: false, customerSignalAbsenceVerified: true });
   });
-  it("an inherited reply subject (not in the authored text) reaches the product veto, in the analysis and in the live re-read", async () => {
+  it("an inherited reply subject (not in the authored text) reaches the product veto when the model does not call it noise, in the analysis and in the live re-read", async () => {
+    vi.stubEnv("SAV_INTAKE_SAFE_ARCHIVE", "on");
+    const environment = env(mailboxId, on), config = savIntakeRuntimeConfig(environment)!;
+    const m = await stored("Re: Offre spéciale clients Limova"), id = (await enqueueSavIntakeMessage(m.id, config))!;
+    const p = provider(m.id, { analysis: { nature: "indeterminate", requests: [],
+      routing: { class: "demarchage", confidence: "high", justification: "Offre promotionnelle.", customerSignal: false, customerSignalQuote: "Pour ne plus recevoir nos offres" } } });
+    await analyseSavIntakeRuntime(id, config, { env: () => environment, network: p.network });
+    const payload = (await readSavIntakeCurrent(threadId, config))!.payload;
+    expect(payload.routing).toMatchObject({ action: "keep", reason: "safe_archive_product_mention" });
+    expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive?.productMention).toBe(true);
+  });
+  it("SAV-222: the same inherited product subject on what the model calls a newsletter is archived (shadow); the live re-read agrees", async () => {
     vi.stubEnv("SAV_INTAKE_SAFE_ARCHIVE", "on");
     const environment = env(mailboxId, on), config = savIntakeRuntimeConfig(environment)!;
     const m = await stored("Re: Offre spéciale clients Limova"), id = (await enqueueSavIntakeMessage(m.id, config))!, p = provider(m.id);
     await analyseSavIntakeRuntime(id, config, { env: () => environment, network: p.network });
     const payload = (await readSavIntakeCurrent(threadId, config))!.payload;
-    expect(payload.routing).toMatchObject({ action: "keep", reason: "safe_archive_product_mention" });
-    expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive?.productMention).toBe(true);
+    expect(payload.routing).toMatchObject({ action: "archive" });
+    const facts = (await readIntakeRoutingFacts(m.id))?.facts.safeArchive;
+    expect(facts).toMatchObject({ modelNoise: true, productMention: true });
   });
   it("switch off: no sender lookup, no senderContact, today's routing reason", async () => {
     const environment = env(mailboxId, { SAV_INTAKE_ROUTING_MODE: "shadow" }), config = savIntakeRuntimeConfig(environment)!;
