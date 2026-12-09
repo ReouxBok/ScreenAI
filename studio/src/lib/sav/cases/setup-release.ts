@@ -74,6 +74,11 @@ const rateLimit = (error: unknown) => error instanceof SavCrmReadError && error.
   ? { retryAt: error.diagnostic.retryAt ?? null } : null;
 /** A write HubSpot answered with a refusal (nothing applied). Anything else after a write was sent may have applied. */
 const rejected = (error: unknown) => error instanceof SavCrmReadError && error.diagnostic.origin === "http" && error.diagnostic.status >= 400 && error.diagnostic.status < 500;
+const httpStatus = (error: unknown) => error instanceof SavCrmReadError && error.diagnostic.origin === "http" ? error.diagnostic.status : null;
+/** The ticket is gone from HubSpot (merged, deleted): nothing to release, ever. */
+const gone = (error: unknown) => [404, 410].includes(httpStatus(error) ?? 0);
+/** The token or the app's rights (401, 403): says nothing about the ticket. The pass stops, no failure is counted, the next pass retries a minute later. */
+const accessDenied = (error: unknown) => [401, 403].includes(httpStatus(error) ?? 0);
 
 /**
  * One pass at a time across the cron and its fallback: a lease on the pass's own row (same pattern as the owner handover poll). Null: another pass holds it;
@@ -187,6 +192,11 @@ async function releaseTicket(input: { ticketId: string; owner: string; motive: S
     console.warn("sav_v2_setup_release", { status: "ticket_failed", ticketId, code });
     return "failed" as const;
   };
+  const denied = (error: unknown) => {
+    console.warn("sav_v2_setup_release", { status: "hubspot_access_denied", ticketId, code: httpStatus(error) });
+    input.onRateLimit(null);
+    return "rate_limited" as const;
+  };
   const headers = { Accept: "application/json", "Content-Type": "application/json" };
   // The last look at the ticket, just before the first write.
   let current: z.infer<typeof ticketSchema>;
@@ -196,8 +206,9 @@ async function releaseTicket(input: { ticketId: string; owner: string; motive: S
   } catch (error) {
     const limited = rateLimit(error);
     if (limited) { input.onRateLimit(limited.retryAt); return "rate_limited"; }
-    // A ticket HubSpot does not have (merged, deleted: 4xx) is parked at once; a 5xx or an unreadable answer counts one failure.
-    return await failed(error instanceof SavCrmReadError ? error.diagnostic.code : "ticket_unreadable", rejected(error));
+    if (accessDenied(error)) return denied(error);
+    // A ticket HubSpot does not have (404, 410) is parked at once; any other failure (other 4xx, 5xx, unreadable answer) counts one, three park it.
+    return await failed(error instanceof SavCrmReadError ? error.diagnostic.code : "ticket_unreadable", gone(error));
   }
   const properties = current.properties;
   if (current.id !== ticketId || properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId || properties.hubspot_owner_id !== input.owner
@@ -232,6 +243,10 @@ async function releaseTicket(input: { ticketId: string; owner: string; motive: S
         input.onRateLimit(limited.retryAt);
         return "rate_limited";
       }
+      if (accessDenied(error)) {
+        await writeLedger(ticketId, "failing", data, failures, "HUBSPOT_ACCESS_DENIED", now());
+        return denied(error);
+      }
       if (rejected(error)) return await failed("note_rejected");
       // Lost answer: the note may exist. Recorded as « unknown » (never written again) and the stage goes on.
       data = { ...data, note: "unknown" };
@@ -249,6 +264,7 @@ async function releaseTicket(input: { ticketId: string; owner: string; motive: S
   } catch (error) {
     const limited = rateLimit(error);
     if (limited) { input.onRateLimit(limited.retryAt); return "rate_limited"; }
+    if (accessDenied(error)) return denied(error);
     if (rejected(error)) return await failed("stage_rejected");
     // The PATCH may have applied. A ticket it did move leaves the search; one it did not comes back, is read again (still Setup) and gets the same PATCH,
     // never a second note.

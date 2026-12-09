@@ -16,13 +16,18 @@ import { savAgentPauseKey } from "../intake/agent-pause";
 import { emptyCaseBody, SAV_CASE_AWAITING_V2_ATTRIBUTION, SAV_CASE_CONTRACT_REVISION, type CaseOwner, type CasePhase } from "./case-types";
 import { ownerHandoverMarkerKey } from "./owner-handover-markers";
 import { checkSetupTickets, drainSetupReleaseRequests, type SetupReleaseRequest } from "./setup-release";
-import { requestSetupRelease, requestSetupReleaseForCase, requestSetupReleaseForMessage, SETUP_RELEASE_TICKET_PREFIX, setupReleaseTicketKey } from "./setup-release-request";
+import { requestSetupRelease, requestSetupReleaseForCase, requestSetupReleaseForMessage, SETUP_RELEASE_TICKET_PREFIX, setupReleaseTicketKey, threadTicketIds } from "./setup-release-request";
 import { enqueueHandoffStages } from "./case-handoff-stage";
 import { decideRequestedRelease, decideSetupRelease, parseSetupReleaseState, SETUP_RELEASE_STATE_KEY, setupReleaseMode, setupReleaseNoteText, type SetupReleaseFacts } from "./setup-release-rules";
 import { v2DailyReport } from "./v2-daily-report";
 
 const fixture = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => fixture.db }));
+// The real functions, observed: the « off » test proves the manual close never reads the thread tickets.
+vi.mock("./setup-release-request", async original => {
+  const actual = await original<typeof import("./setup-release-request")>();
+  return { ...actual, threadTicketIds: vi.fn(actual.threadTicketIds) };
+});
 
 const MAILBOX = "support@exemple.invalid", SETUP = "7001", HUMAN = "7002", KEY = "synthetic-setup-release-fixture-key-32";
 const { new: NEW, awaitingContact: WAITING, closed: CLOSED } = SAV_HUBSPOT_SUPPORT.stages;
@@ -443,6 +448,57 @@ describe("SAV-223 review corrections (Astra 09/12)", () => {
     for (const target of gone) expect((await ledger(target.id))?.status).toBe("parked");
     expect(fake.notes.map(note => note.ticketId)).toEqual([alive.id]);
     expect(fake.patches.map(patch => patch.ticketId)).toEqual([alive.id]);
+  });
+
+  it("r2: a 401 or 403 (token, rights) parks nothing and stops the pass; after recovery the three tickets are released", async () => {
+    const targets = [ticket(), ticket(), ticket()];
+    for (const target of targets) await requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test" });
+    const fake = hubspot(targets);
+    fake.failNext("GET /crm/v3/objects/tickets/:id", { status: 401 });
+    await expect(drain(fake.request)).resolves.toMatchObject({ status: "rate_limited", released: 0, failed: 0 });
+    expect(fake.calls).toHaveLength(1);
+    for (const target of targets) expect((await ledger(target.id))?.status).toBe("requested");
+    const [hold] = await database.db.select().from(savSyncState).where(eq(savSyncState.key, "sav-v2-setup-release.drain.v1"));
+    const due = parseSetupReleaseState(hold?.cursor).retryAt!;
+    fake.failNext("GET /crm/v3/objects/tickets/:id", { status: 403 });
+    await expect(drain(fake.request, () => new Date(due + 1_000))).resolves.toMatchObject({ status: "rate_limited", failed: 0 });
+    for (const target of targets) expect((await ledger(target.id))?.status).toBe("requested");
+    const [again] = await database.db.select().from(savSyncState).where(eq(savSyncState.key, "sav-v2-setup-release.drain.v1"));
+    const recovered = parseSetupReleaseState(again?.cursor).retryAt! + 1_000;
+    await expect(drain(fake.request, () => new Date(recovered))).resolves.toMatchObject({ status: "ok", released: 3 });
+    for (const target of targets) expect((await ledger(target.id))?.status).toBe("released");
+  });
+
+  it("r2: a ticket read that fails with a 5xx counts one failure per pass and is parked at the third, with nothing written", async () => {
+    const target = ticket(), { threadId, messageId } = await thread(target.id);
+    await closeByHand(threadId, messageId);
+    const fake = hubspot([target]);
+    fake.failNext("GET /crm/v3/objects/tickets/:id", ...Array.from({ length: 12 }, () => ({ status: 503 })));
+    const statuses: string[] = [];
+    for (let pass = 0; pass < 3; pass++) {
+      await expect(drain(fake.request)).resolves.toMatchObject({ released: 0, failed: 1 });
+      statuses.push((await ledger(target.id))!.status);
+    }
+    expect(statuses).toEqual(["failing", "failing", "parked"]);
+    expect((await ledger(target.id))?.processedCount).toBe(3);
+    await expect(drain(fake.request)).resolves.toMatchObject({ requests: 0 });
+    expect(fake.notes).toEqual([]);
+    expect(fake.patches).toEqual([]);
+  });
+
+  it("r2: with the setting off, the manual close reads nothing more (same queries as without this code) and writes no request", async () => {
+    vi.stubEnv("SAV_V2_SETUP_RELEASE", "off");
+    const target = ticket(), { threadId, messageId } = await thread(target.id);
+    await intakeExecution(target.id, threadId);
+    vi.mocked(threadTicketIds).mockClear();
+    await expect(closeByHand(threadId, messageId)).resolves.toMatchObject({ marked: 1 });
+    expect(threadTicketIds).not.toHaveBeenCalled();
+    // The same close with the setting on does read them (the check above is not vacuous).
+    vi.stubEnv("SAV_V2_SETUP_RELEASE", "on");
+    const other = await thread(ticket().id);
+    await closeByHand(other.threadId, other.messageId);
+    expect(threadTicketIds).toHaveBeenCalledTimes(1);
+    expect(await ledger(target.id)).toBeUndefined();
   });
 
   it("P2: a stage HubSpot applied but whose answer was lost is recorded as released at the next read, with no second write", async () => {
