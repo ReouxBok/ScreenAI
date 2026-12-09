@@ -184,6 +184,10 @@ describe("SAV-224 cause 1: a customer reply on a Setup ticket sets it back to «
       expect(await routeCustomerReturn(reply.id, ports())).toMatchObject({ route: { route: "continue" }, written: true });
       expect(await stageKeys(t.caseId)).toEqual([]);
       expect((await readCase(t.caseId))!.owner).toBe("agent");
+      // Observe logs what it would queue (read without the case's row lock), and only observe does.
+      const logged = vi.mocked(console.info).mock.calls.filter(call => call[0] === "sav_v2_customer_reply_stage");
+      expect(logged).toEqual(value === "observe" ? [["sav_v2_customer_reply_stage", { status: "observe", wouldQueue: true, reason: null }]] : []);
+      vi.mocked(console.info).mockClear();
     }
     await pass();
     expect(patches).toEqual([]);

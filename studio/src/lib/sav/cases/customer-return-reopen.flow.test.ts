@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, like } from "drizzle-orm";
 import { createSavTestDb } from "../../../../test/sav-db";
-import { savCaseEffectExecutions, savIntakeExecutionPolicies, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
+import { savCaseEffectExecutions, savCaseReplyValidations, savIntakeExecutionPolicies, savMailboxes, savMessages, savThreads, staffUsers } from "@/db/schema";
 const state = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
 // Nothing here may reach HubSpot or Gmail: the owner is a simulated port, the stage is only QUEUED (its executor is not run), and `fetch` throws.
@@ -16,6 +16,10 @@ import { caseInvestigationReturnAwareQualify } from "./investigation-return-qual
 import { caseAdmissionNamesLatestInput } from "./investigation-runner";
 import { caseInvestigationStorePorts, type CaseInvestigationStoreDeps } from "./investigation-store-ports";
 import { caseSmartSupportOpen } from "./smart-support-scope";
+import type { SavRetrievalBackend } from "../request-retrieval";
+import { selectCaseKnowledge } from "./investigation-knowledge";
+import { runCaseInvestigation, type CaseInvestigationModelRequest } from "./investigation-runner";
+import { smartHandoffProposal } from "./smart/smart-case-provider";
 
 /*
  * SAV-224 (09/12, real cases « Modules » and « Brevo »): a customer answers on a Setup ticket « En attente de contact » and nothing happens. The real sequence,
@@ -206,5 +210,49 @@ describe("SAV-224 bug 3: a hand-over decided in the flow queues its stage at onc
     const later = await storeMail(c.threadId, T_SECOND, "Une relance fictive.");
     expect(await routeCustomerReturn(later.id, ports())).toMatchObject({ route: { route: "leave_to_owner", reason: "case_with_team" }, written: false });
     expect(await stageRows(c.caseId)).toHaveLength(1);
+  });
+});
+
+describe("SAV-224 (review Astra P2-2): a 2nd return after a reopen that asks for a cancellation or a refund, autonomy on", () => {
+  const backend: SavRetrievalBackend = { readRevision: async () => "kb-224", search: async queries => queries.map(() => []) };
+  /** The runner on pole A's stores with the production return qualification; the model double answers what the smart brain answers on a sensitive mail. */
+  async function investigate(caseId: string, text: string, models: string[]) {
+    // Past the inbound settling window (5 min), as `case-handoff-entry.flow.test.ts` does.
+    const now = () => new Date(Date.now() + 6 * 60_000);
+    const storePorts = caseInvestigationStorePorts({
+      readTicketOwner: async () => "v2", holder: "sav-v2-investigation", scope: { locale: "fr-FR", audience: "support" }, now, pauseState: async () => "running",
+      knowledge: snapshot => selectCaseKnowledge(snapshot, backend, { locale: "fr-FR", audience: "support", now: now() }),
+      customerTexts: async (_caseId, refs) => Object.fromEntries(refs.map(row => [`${row.type}:${row.id}`, text])),
+      revisions: async () => ({ rules: "rules-224", playbookId: "playbook-224", model: "model-fixture", prompt: "prompt-224" }),
+      callModel: async (request: CaseInvestigationModelRequest) => {
+        models.push(request.snapshot.caseId);
+        return { status: "ok", output: smartHandoffProposal(request, { reason: "sensitive_request", noteText: null, note: { raison: "sensitive", besoin: "Le client demande une résiliation et un remboursement.",
+          compris: "Demande sensible : à l'équipe.", verifie: [], essaye: [], hypotheses: [], prochaineVerification: "Traiter la demande de résiliation.", ditAuClient: null } }) };
+      },
+      admissionPolicyRevision: async () => POLICY.revision, qualify,
+    });
+    return runCaseInvestigation(caseId, "observe", { ...storePorts, smartSupport: () => true });
+  }
+
+  it.each([
+    ["cancellation", "Bonjour, je veux résilier mon abonnement fictif."],
+    ["refund", "Bonjour, je demande le remboursement de ma dernière facture fictive."],
+  ])("%s: the case goes to the team, no reply is proposed or queued", async (_name, text) => {
+    const r = await reopened();
+    const afterReopen = (await readCase(r.caseId))!;
+    await updateCaseRecord({ caseId: r.caseId, expectedVersion: afterReopen.version, actor: { type: "agent" }, phase: "awaiting_customer" });
+    const second = await storeMail(r.threadId, T_SECOND, text);
+    expect(await routeCustomerReturn(second.id, ports())).toMatchObject({ route: { route: "continue" }, written: true });
+    const models: string[] = [];
+    // First run: the return is requalified (smart path, history read), second run: the runner, the brain's hand-over and the validator.
+    const reports: Array<{ status: string }> = [];
+    for (let run = 0; run < 3 && (await readCase(r.caseId))!.owner === "agent"; run++) reports.push(await investigate(r.caseId, text, models));
+    expect(models.length).toBeGreaterThan(0);
+    expect(reports.map(report => report.status)).not.toContain("claim_refused");
+    expect(await readCase(r.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    expect(await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.caseId, r.caseId))).toEqual([]);
+    expect(await f.db.select().from(savCaseEffectExecutions).where(and(eq(savCaseEffectExecutions.caseId, r.caseId), like(savCaseEffectExecutions.replyKey, "reply:%")))).toEqual([]);
+    // Its ticket goes back to the team in the same flow (bug 3).
+    expect(await stageRows(r.caseId)).toHaveLength(1);
   });
 });

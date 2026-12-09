@@ -228,6 +228,8 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         if (error instanceof Error && error.message === "SAV_CASE_CLAIM_LOST" && (await readCase(caseId))?.owner !== "agent") return;
         throw error;
       }
+      // SAV-224: the investigation's own hand-over queues its stage now too (refused while a hand-over reply is still due: its receipt queues it).
+      if (handoffReason) await handoffStageNow(caseId);
       if ((decided || handoffReason) && deps.afterDecisionRecorded) {
         try { await deps.afterDecisionRecorded(caseId); } catch { /* the decision is durable; the notice sweep admits it later */ }
       }

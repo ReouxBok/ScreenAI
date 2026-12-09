@@ -8,7 +8,7 @@ import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
 import { savCaseEvents } from "@/db/schema";
 import { intakeExecutionConfig } from "../intake/execution-policy";
-import { lockCaseForWrite } from "./case-store";
+import { lockCaseForWrite, readCase } from "./case-store";
 import { enqueueCaseTicketStage, planCaseTicketStageNow, type EnqueueTicketStageResult } from "./case-ticket-stage-queue";
 import { caseDedupeKey } from "./case-types";
 import { customerReplyStageMode } from "./customer-return";
@@ -24,7 +24,9 @@ export async function enqueueCustomerReplyStage(input: Readonly<{ caseId: string
     if (!config) return null;
     const inboundKey = caseDedupeKey.inbound(input.gmailMessageId);
     return await requireDb().transaction(async (tx): Promise<EnqueueTicketStageResult> => {
-      const snapshot = await lockCaseForWrite(tx, input.caseId);
+      // Observe only logs: the case is read without its row lock; `on` locks it, as every stage queued under the case lock.
+      const snapshot = mode === "observe" ? await readCase(input.caseId, tx) : await lockCaseForWrite(tx, input.caseId);
+      if (!snapshot) return { ok: false, reason: "case_unknown" };
       const [event] = await tx.select({ version: savCaseEvents.caseVersion }).from(savCaseEvents)
         .where(and(eq(savCaseEvents.caseId, input.caseId), eq(savCaseEvents.dedupeKey, inboundKey))).limit(1);
       if (!event) return { ok: false, reason: "customer_mail_not_recorded" };
