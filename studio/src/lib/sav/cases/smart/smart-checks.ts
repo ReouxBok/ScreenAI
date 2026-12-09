@@ -267,9 +267,17 @@ const firstLetterForms = (key: string) => key ? [...new Set([key, key.charAt(0).
  * the word boundaries of `savEvidenceContains` (no fuzzy match, no accent removal, no word dropped).
  */
 export function smartExcerptInSource(source: string, excerpt: string): boolean {
-  if (savEvidenceContains(source, excerpt)) return true;
-  return firstLetterForms(sentenceKey(excerpt)).some(form => savEvidenceContains(source, form));
+  if (exactOrFirstLetter(source, excerpt)) return true;
+  const plainSource = withoutCodeSpans(source), plainExcerpt = withoutCodeSpans(excerpt);
+  return (plainSource !== source || plainExcerpt !== excerpt) && exactOrFirstLetter(plainSource, plainExcerpt);
 }
+const exactOrFirstLetter = (source: string, excerpt: string) =>
+  savEvidenceContains(source, excerpt) || firstLetterForms(sentenceKey(excerpt)).some(form => savEvidenceContains(source, form));
+/*
+ * 09/12 (prod, `excerpt_not_found` after the rewrite): the customer wrote an error code as a markdown code span (`code`) and the excerpt quoted it
+ * without the backticks. The backticks of a closed span on one line are formatting, not words: removed on both sides, every other rule unchanged.
+ */
+const withoutCodeSpans = (value: string) => value.replace(/`([^`\n]+)`/g, "$1");
 
 /*
  * SAV-122 (prod bench 21/11, 98 conversations: 12 turns `fact_source_invalid`, dominant shape `fait_limova:fiche:card_n:excerpt_y`, then
