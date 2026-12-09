@@ -1,6 +1,10 @@
 // SAV-223 (Ugo 09/12): a HubSpot ticket owned by Setup (the Agent SAV's owner) is either being handled by the agent right now, or waiting for the customer after
 // a real reply of the agent. Otherwise it goes back to the team: stage « Nouveau », NO owner, and one note with the real reason. Never « En attente de nous ».
-// This file is the PURE part: the setting, the facts the sweep reads, the decision and the fixed note texts. No clock, no I/O. The sweep is `setup-release.ts`.
+// Ugo (09/12, second decision): the fix lives in the dossier's own flow. Each exit RECORDS a release request in its own transaction (`setup-release-request.ts`):
+// « Traité hors Studio » / « Autres » / « À valider » (external completion), a historical mail, a V2 hand-over whose stage will never be written (attribution pending,
+// qualification refusal) or was not written after one hour. The reconcile pass (every 5 min) carries the requests out (`drainSetupReleaseRequests`). The HubSpot
+// search runs ONCE A DAY and only REPORTS (open, Setup, no active dossier for 30 min) in the daily V2 report: it never writes.
+// This file is the PURE part: the setting, the facts, the decisions and the fixed note texts. No clock, no I/O.
 import { z } from "zod";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { SAV_CASE_ADMISSION_REASON_LABELS, SAV_CASE_AWAITING_V2_ATTRIBUTION, type CaseAdmissionReason, type CaseOwner, type CasePhase } from "./case-types";
@@ -9,8 +13,8 @@ type Env = Readonly<Record<string, string | undefined>>;
 export type SetupReleaseMode = "off" | "observe" | "on";
 
 /**
- * `SAV_V2_SETUP_RELEASE`: `observe` logs and records what the sweep WOULD release (reads only, never a write); `on` releases. Absent or any other value: off,
- * not one call. Production only, like the owner handover poll: a preview deployment never touches HubSpot through it.
+ * `SAV_V2_SETUP_RELEASE`: `observe` records the requests, logs what WOULD be released (never a HubSpot write) and runs the daily check; `on` also releases.
+ * Absent or any other value: off, nothing recorded, not one call. Production only, like the owner handover poll: a preview never touches HubSpot through it.
  */
 export function setupReleaseMode(env: Env = process.env): SetupReleaseMode {
   if (env.VERCEL_ENV !== "production") return "off";
@@ -55,6 +59,13 @@ export type SetupReleaseMotive = `intake_${IntakeExit}` | "no_v2_case" | "attrib
   | "human_took_over" | "case_finished" | "case_blocked";
 export type SetupReleaseDecision = Readonly<{ release: true; motive: SetupReleaseMotive }> | Readonly<{ release: false; reason: SetupReleaseSkip }>;
 
+/** The motive of a V2 hand-over the ticket stage will not carry out: attribution never confirmed, an admission refusal, or a stage not written. */
+export function caseHandoffMotive(handoffReason: string | null): SetupReleaseMotive {
+  if (handoffReason === SAV_CASE_AWAITING_V2_ATTRIBUTION) return "attribution_pending";
+  const reason = admissionReason(handoffReason);
+  return reason && reason !== "admitted" && reason !== "admitted_smart_mixed" ? `admission_${reason}` : "handoff_not_written";
+}
+
 const ACTIVE_AGENT_PHASES: readonly CasePhase[] = ["queued", "acting", "awaiting_customer", "deferred_budget", "technical_wait", "reconciling"];
 const FINISHED_AGENT_PHASES: readonly CasePhase[] = ["closed_no_reply", "resolved"];
 const skip = (reason: SetupReleaseSkip): SetupReleaseDecision => ({ release: false, reason });
@@ -73,9 +84,7 @@ function motiveFor(facts: SetupReleaseFacts, quietMs: number): SetupReleaseDecis
     }
     if (current.phase === "human_owned") return release("human_took_over");
     if (quietMs < SETUP_RELEASE_HANDOFF_MS) return skip("handoff_recent");
-    if (current.handoffReason === SAV_CASE_AWAITING_V2_ATTRIBUTION) return release("attribution_pending");
-    const reason = admissionReason(current.handoffReason);
-    return release(reason && reason !== "admitted" && reason !== "admitted_smart_mixed" ? `admission_${reason}` : "handoff_not_written");
+    return release(caseHandoffMotive(current.handoffReason));
   }
   if (!facts.intake.threads) return skip("unlinked");
   if (facts.intake.exit) return release(`intake_${facts.intake.exit}`);
@@ -96,6 +105,25 @@ export function decideSetupRelease(facts: SetupReleaseFacts, nowMs: number): Set
   const decision = motiveFor(facts, quietMs);
   if (decision.release && facts.stage === SAV_HUBSPOT_SUPPORT.stages.awaitingContact && quietMs < SETUP_RELEASE_WAITING_CUSTOMER_MS) return skip("awaiting_customer_window");
   return decision;
+}
+
+/**
+ * A request recorded by an exit, at the moment it is carried out. No quiet window (the exit is explicit), only the safety guards: `wait` keeps the request for a
+ * later pass, `drop` ends it because the automation has the dossier again (a later exit records a new request).
+ */
+export type RequestedReleaseDecision = Readonly<{ release: true }> | Readonly<{ release: false; reason: SetupReleaseSkip; drop: boolean }>;
+export function decideRequestedRelease(facts: SetupReleaseFacts, nowMs: number): RequestedReleaseDecision {
+  const wait = (reason: SetupReleaseSkip) => ({ release: false as const, reason, drop: false });
+  const drop = (reason: SetupReleaseSkip) => ({ release: false as const, reason, drop: true });
+  if (facts.ownerHandoverPending) return wait("owner_handover_pending");
+  if (facts.effectEngaged) return wait("effect_engaged");
+  const current = facts.case;
+  if (current?.owner === "system_hold") return wait("case_held");
+  if (current?.owner === "agent" && ACTIVE_AGENT_PHASES.includes(current.phase)) return drop("case_active");
+  // The attribution may still come: one hour from the case's last change, as for the daily check.
+  if (current?.owner === "human" && current.handoffReason === SAV_CASE_AWAITING_V2_ATTRIBUTION && nowMs - current.updatedAtMs < SETUP_RELEASE_HANDOFF_MS) return wait("handoff_recent");
+  if (!current && facts.intake.active) return drop("intake_active");
+  return { release: true };
 }
 
 const INTAKE_MOTIVES: Record<IntakeExit, string> = {

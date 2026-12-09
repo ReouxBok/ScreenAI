@@ -1,16 +1,13 @@
-// SAV-223 (Ugo 09/12): ONE mechanism for every way the automation lets go of a dossier (historical, « Traité hors Studio », the agent de tri stopped after
-// creating the ticket, a hand-over decided and never written, an admission refusal that wrote nothing). Rather than patching each exit, each reconcile pass
-// runs one bounded HubSpot search of the OPEN Support tickets owned by Setup and quiet for 30 min, reads what is left locally for each (V2 case, V1 threads,
-// owner handover marker, effects in flight) and applies `decideSetupRelease`. A ticket to release gets, in this order, one note with the real motive (while
-// Setup still owns it) then one PATCH: stage « Nouveau », owner empty. Never « En attente de nous », never the priority.
+// SAV-223 (Ugo 09/12): carries out the release requests the exits recorded (`setup-release-request.ts`), and the DAILY read-only check of the tickets owned by
+// Setup. A release is, in this order, one note with the real motive (while Setup still owns the ticket) then one PATCH: stage « Nouveau », owner empty. Never
+// « En attente de nous », never the priority.
 //
-// Safety: the ticket is read again just before the write (Support pipeline, owner still Setup, stage still the one searched, not closed); a ticket a person
-// owns is never in the search and is refused again at that last read. Idempotent: a durable row per ticket in `sav.sync_state` (the table the owner handover
-// poll already uses for its per-ticket rows) records note then stage, so a replay, a stale search index or a crash between the two writes never writes a
-// second note or a second stage. A 429 (or any HubSpot answer through the shared transport, `requestSavHubspot`) stops the pass and holds the next one until
-// HubSpot's due time. `observe` reads, decides and records what it WOULD release (no write to HubSpot, no per-ticket row). Off: not one call.
+// Safety: the ticket is read again just before the first write (Support pipeline, owner still Setup, an open stage); a ticket a person owns is never written.
+// The local guards are read again too (`decideRequestedRelease`): an owner handover or an effect in flight waits, a dossier the automation took back drops the
+// request. Idempotent: the per-ticket row records note then stage, so a replay or a crash between the two writes never writes a second note or a second stage.
+// A 429 (through the shared transport, `requestSavHubspot`) stops the pass and holds the next one until HubSpot's due time. `observe`: no HubSpot write.
 import "server-only";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savIntakeConsole, savIntakeEffects, savIntakeExecutions, savMessages, savSyncState, savThreads } from "@/db/schema";
@@ -23,25 +20,27 @@ import { savEffectiveReceivedAt } from "../message-order";
 import { readCaseByTicket } from "./case-store";
 import { v2HubspotOwnerId } from "./intake-boundary";
 import { ownerHandoverMarkerKey } from "./owner-handover-markers";
-import { decideSetupRelease, parseSetupReleaseState, SETUP_RELEASE_OPEN_STAGES, SETUP_RELEASE_QUIET_MS, SETUP_RELEASE_STATE_KEY, setupReleaseMode, setupReleaseNoteText,
-  type IntakeExit, type SetupReleaseFacts, type SetupReleaseMode, type SetupReleaseMotive, type SetupReleaseState as PassState } from "./setup-release-rules";
+import { SETUP_RELEASE_OPEN, SETUP_RELEASE_TICKET_PREFIX, setupReleaseTicketKey } from "./setup-release-request";
+import { decideRequestedRelease, decideSetupRelease, parseSetupReleaseState, SETUP_RELEASE_OPEN_STAGES, SETUP_RELEASE_QUIET_MS, SETUP_RELEASE_STATE_KEY, setupReleaseMode,
+  setupReleaseNoteText, type IntakeExit, type SetupReleaseFacts, type SetupReleaseMode, type SetupReleaseMotive, type SetupReleaseState as PassState } from "./setup-release-rules";
 
 type Env = Record<string, string | undefined>;
 type Db = ReturnType<typeof requireDb>;
 export type SetupReleaseRequest = <T>(path: string, init: RequestInit, summarize: (status: number, payload: unknown) => string) => Promise<T>;
 export type SetupReleaseDeps = { env?: Env; now?: () => Date; deadlineMs?: number; request?: SetupReleaseRequest };
 
-export const SETUP_RELEASE_TICKET_PREFIX = "sav-v2-setup-release.ticket:";
-export const setupReleaseTicketKey = (ticketId: string) => SETUP_RELEASE_TICKET_PREFIX + ticketId;
 const PAGE_SIZE = 100;
-/** At most this many tickets released per pass (2 writes each). Every ticket of the search page is examined (local reads only). */
+/** The daily check reads at most this many pages (500 tickets); the rest is counted from HubSpot's total. */
+const MAX_PAGES = 5;
+/** At most this many tickets released per pass (2 writes each), out of at most DRAIN_BATCH requests read. */
 export const SETUP_RELEASE_MAX_WRITES = 5;
-const MAX_EXAMINED = PAGE_SIZE;
+const DRAIN_BATCH = 20;
 const MAX_LISTED = 100;
+/** The check runs once a day (Ugo 09/12): a pass less than this long after the last one does nothing. */
+const CHECK_EVERY_MS = 23 * 3_600_000;
+const DRAIN_STATE_KEY = "sav-v2-setup-release.drain.v1";
 const MAX_THREADS = 20;
 const LEASE_MS = 240_000;
-/** A ticket released less than this long ago is never released again (a stale search index, a replay). Later, a new assignment to Setup is a new cycle. */
-const RELEASED_HOLD_MS = 24 * 3_600_000;
 const DEFAULT_RETRY_MS = 60_000;
 const MAX_TICKET_FAILURES = 3;
 const CRM_ID = /^\d{1,30}$/;
@@ -50,6 +49,7 @@ const NOTE_TO_TICKET = 228;
 
 
 const searchSchema = z.object({
+  total: z.number().int().nonnegative().optional(),
   results: z.array(z.object({ id: z.string().regex(CRM_ID), properties: z.object({
     hubspot_owner_id: z.string().nullish(), hs_pipeline: z.string().nullish(), hs_pipeline_stage: z.string().nullish(), hs_lastmodifieddate: z.string().nullish() }) })),
   paging: z.object({ next: z.object({ after: z.union([z.string().min(1), z.number().int().nonnegative()]).transform(String) }).optional() }).optional(),
@@ -59,10 +59,12 @@ const ticketSchema = z.object({ id: z.string(), properties: z.object({
 /** `note`: « written » (HubSpot answered with its id) or « unknown » (sent, answer lost: it may exist). Either way it is never written again in this cycle. */
 const ledgerSchema = z.object({ motive: z.string(), note: z.enum(["written", "unknown"]).optional(), noteId: z.string().optional() }).strict();
 
-export type SetupReleaseResult =
-  | { skipped: "off" | "owner_unconfigured" | "token_missing" | "deadline" | "leased" | "rate_limited" }
-  | { status: "ok" | "partial" | "rate_limited" | "search_failed"; mode: Exclude<SetupReleaseMode, "off">; found: number; examined: number; released: number;
-      wouldRelease: number; notApplied: number; failed: number; writesHeld: string | null; skipped: Record<string, number> };
+type Skipped = { skipped: "off" | "owner_unconfigured" | "token_missing" | "deadline" | "leased" | "rate_limited" | "not_due" };
+export type SetupReleaseDrainResult = Skipped
+  | { status: "ok" | "partial" | "rate_limited"; mode: Exclude<SetupReleaseMode, "off">; requests: number; released: number; wouldRelease: number; notApplied: number;
+      dropped: number; failed: number; writesHeld: string | null; skipped: Record<string, number> };
+export type SetupCheckResult = Skipped
+  | { status: "ok" | "partial" | "rate_limited" | "search_failed"; mode: Exclude<SetupReleaseMode, "off">; total: number; found: number; stale: number; skipped: Record<string, number> };
 
 const fault = (status: number) => `HUBSPOT_HTTP_${status}`;
 const rateLimit = (error: unknown) => error instanceof SavCrmReadError && error.diagnostic.code === "HUBSPOT_HTTP_429"
@@ -70,23 +72,27 @@ const rateLimit = (error: unknown) => error instanceof SavCrmReadError && error.
 /** A write HubSpot answered with a refusal (nothing applied). Anything else after a write was sent may have applied. */
 const rejected = (error: unknown) => error instanceof SavCrmReadError && error.diagnostic.origin === "http" && error.diagnostic.status >= 400 && error.diagnostic.status < 500;
 
-/** One sweep at a time across the cron and its fallback: a lease on the state row (same pattern as the owner handover poll). */
-async function claim(now: Date) {
+/**
+ * One pass at a time across the cron and its fallback: a lease on the pass's own row (same pattern as the owner handover poll). Null: another pass holds it;
+ * `leaseAt` null: HubSpot asked to wait (429) and its due time has not come, or (daily check) the last pass is less than a day old.
+ */
+async function claim(key: string, now: Date, notBefore?: (state: PassState) => boolean) {
   return requireDb().transaction(async tx => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${SETUP_RELEASE_STATE_KEY}))`);
-    const [row] = await tx.select().from(savSyncState).where(eq(savSyncState.key, SETUP_RELEASE_STATE_KEY)).for("update");
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${key}))`);
+    const [row] = await tx.select().from(savSyncState).where(eq(savSyncState.key, key)).for("update");
     if (row?.status === "running" && row.updatedAt.getTime() > now.getTime() - LEASE_MS) return null;
     const state = parseSetupReleaseState(row?.cursor);
-    if (state.retryAt && state.retryAt > now.getTime()) return { state, leaseAt: null };
+    if (state.retryAt && state.retryAt > now.getTime()) return { state, leaseAt: null, reason: "rate_limited" as const };
+    if (notBefore?.(state)) return { state, leaseAt: null, reason: "not_due" as const };
     const values = { status: "running", cursor: JSON.stringify(state), updatedAt: now, startedAt: now };
-    await tx.insert(savSyncState).values({ key: SETUP_RELEASE_STATE_KEY, ...values }).onConflictDoUpdate({ target: savSyncState.key, set: values });
-    return { state, leaseAt: now };
+    await tx.insert(savSyncState).values({ key, ...values }).onConflictDoUpdate({ target: savSyncState.key, set: values });
+    return { state, leaseAt: now, reason: null };
   });
 }
 
-async function finish(leaseAt: Date, state: PassState, error: string | null, now: Date) {
+async function finish(key: string, leaseAt: Date, state: PassState, error: string | null, now: Date) {
   await requireDb().update(savSyncState).set({ status: error ? "failed" : "idle", cursor: JSON.stringify(state), lastError: error, updatedAt: now, completedAt: now })
-    .where(and(eq(savSyncState.key, SETUP_RELEASE_STATE_KEY), eq(savSyncState.status, "running"), eq(savSyncState.updatedAt, leaseAt)));
+    .where(and(eq(savSyncState.key, key), eq(savSyncState.status, "running"), eq(savSyncState.updatedAt, leaseAt)));
 }
 
 type ThreadState = IntakeExit | "done" | "active";
@@ -146,7 +152,7 @@ export async function readSetupReleaseFacts(ticket: Readonly<{ id: string; stage
   };
 }
 
-type TicketOutcome = "released" | "already_released" | "not_applied" | "rate_limited" | "failed" | "uncertain";
+type TicketOutcome = "released" | "not_applied" | "rate_limited" | "failed" | "uncertain";
 
 async function readLedger(ticketId: string) {
   const [row] = await requireDb().select().from(savSyncState).where(eq(savSyncState.key, setupReleaseTicketKey(ticketId)));
@@ -164,15 +170,13 @@ async function writeLedger(ticketId: string, status: string, data: z.infer<typeo
  * The two writes of one release, each recorded before it is sent. A note already written (or whose answer was lost) is never written again; the stage is the
  * write that matters, so a note that could not be confirmed never blocks it. A refusal before applying (4xx) counts a failure; three of them park the ticket.
  */
-async function releaseTicket(input: { ticketId: string; stage: string; owner: string; motive: SetupReleaseMotive; request: SetupReleaseRequest; now: () => Date;
+async function releaseTicket(input: { ticketId: string; owner: string; motive: SetupReleaseMotive; request: SetupReleaseRequest; now: () => Date;
   onRateLimit: (retryAt: number | null) => void }): Promise<TicketOutcome> {
   const { ticketId, request, now } = input;
   const ledger = await readLedger(ticketId);
-  if (ledger?.status === "released" && ledger.updatedAt.getTime() > now().getTime() - RELEASED_HOLD_MS) return "already_released";
-  if (ledger?.status === "parked") return "failed";
+  if (!ledger || !SETUP_RELEASE_OPEN.includes(ledger.status)) return "not_applied";
   // A cycle is open until the stage is confirmed: its note (written or unknown) is never written twice, whatever the earlier pass left.
-  const cycleOpen = ledger && ["note_pending", "note_written", "failing", "stage_uncertain"].includes(ledger.status);
-  const failures = cycleOpen ? ledger.failures : 0;
+  const failures = ledger.failures;
   const failed = async (code: string) => {
     await writeLedger(ticketId, failures + 1 >= MAX_TICKET_FAILURES ? "parked" : "failing", data, failures + 1, code, now());
     console.warn("sav_v2_setup_release", { status: "ticket_failed", ticketId, code });
@@ -191,13 +195,15 @@ async function releaseTicket(input: { ticketId: string; stage: string; owner: st
   }
   const properties = current.properties;
   if (current.id !== ticketId || properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId || properties.hubspot_owner_id !== input.owner
-    || properties.hs_pipeline_stage !== input.stage || !SETUP_RELEASE_OPEN_STAGES.includes(properties.hs_pipeline_stage ?? "")) {
-    console.info("sav_v2_setup_release", { status: "ticket_not_applied", ticketId, reason: properties.hubspot_owner_id !== input.owner ? "owner_changed" : "ticket_changed" });
+    || !SETUP_RELEASE_OPEN_STAGES.includes(properties.hs_pipeline_stage ?? "")) {
+    const reason = properties.hubspot_owner_id !== input.owner ? "owner_changed" : "ticket_changed";
+    await writeLedger(ticketId, "not_applied", ledger.data ?? { motive: input.motive }, 0, reason, now());
+    console.info("sav_v2_setup_release", { status: "ticket_not_applied", ticketId, reason });
     return "not_applied";
   }
-  let data: z.infer<typeof ledgerSchema> = cycleOpen && ledger.data ? ledger.data : { motive: input.motive };
+  let data: z.infer<typeof ledgerSchema> = ledger.data ?? { motive: input.motive };
   // « note_pending » left by a crashed pass: the POST may have been sent. Like a lost answer, it is never sent again.
-  if (cycleOpen && ledger.status === "note_pending" && !data.note) data = { ...data, note: "unknown" };
+  if (ledger.status === "note_pending" && !data.note) data = { ...data, note: "unknown" };
   if (!data.note) {
     await writeLedger(ticketId, "note_pending", data, failures, null, now());
     try {
@@ -242,9 +248,12 @@ async function releaseTicket(input: { ticketId: string; stage: string; owner: st
   return "released";
 }
 
-/** The pass, from the reconcile cron. Bounded: one search page, at most MAX_EXAMINED dossiers read and SETUP_RELEASE_MAX_WRITES tickets released. */
-export async function sweepSetupTickets(deps: SetupReleaseDeps = {}): Promise<SetupReleaseResult> {
-  const env = deps.env ?? process.env, clock = deps.now ?? (() => new Date());
+function hubspotRequest(deps: SetupReleaseDeps, env: Env): SetupReleaseRequest {
+  return deps.request ?? (<T,>(path: string, init: RequestInit, summarize: (status: number, payload: unknown) => string) =>
+    requestSavHubspot<T>(path, { ...init, headers: { ...init.headers as Record<string, string>, Authorization: `Bearer ${env.HUBSPOT_ACCESS_TOKEN}` } }, summarize));
+}
+function gate(deps: SetupReleaseDeps): { env: Env; mode: Exclude<SetupReleaseMode, "off">; owner: string; deadlineMs: number } | Skipped {
+  const env = deps.env ?? process.env;
   const mode = setupReleaseMode(env);
   if (mode === "off") return { skipped: "off" };
   const owner = v2HubspotOwnerId(env);
@@ -252,81 +261,136 @@ export async function sweepSetupTickets(deps: SetupReleaseDeps = {}): Promise<Se
   if (!deps.request && !env.HUBSPOT_ACCESS_TOKEN) return { skipped: "token_missing" };
   const deadlineMs = deps.deadlineMs ?? Date.now() + 120_000;
   if (Date.now() + 30_000 > deadlineMs) return { skipped: "deadline" };
-  const claimed = await claim(clock());
+  return { env, mode, owner, deadlineMs };
+}
+/** A paused agent (V1 or V2) writes nothing; `observe` neither. */
+async function writesHeldBy(mode: Exclude<SetupReleaseMode, "off">) {
+  if (mode !== "on") return "observe";
+  for (const agent of ["intake", "v2"] as const) if ((await readSavAgentPause(requireDb(), agent)).level !== "running") return `${agent}_paused`;
+  return null;
+}
+
+/** The requests the exits recorded, every reconcile pass. Bounded: DRAIN_BATCH requests read, SETUP_RELEASE_MAX_WRITES tickets released. */
+export async function drainSetupReleaseRequests(deps: SetupReleaseDeps = {}): Promise<SetupReleaseDrainResult> {
+  const gated = gate(deps);
+  if ("skipped" in gated) return gated;
+  const { mode, owner, deadlineMs } = gated, clock = deps.now ?? (() => new Date());
+  const pending = await requireDb().select({ key: savSyncState.key, status: savSyncState.status }).from(savSyncState)
+    .where(and(like(savSyncState.key, `${SETUP_RELEASE_TICKET_PREFIX}%`), inArray(savSyncState.status, [...SETUP_RELEASE_OPEN])))
+    .orderBy(asc(savSyncState.updatedAt)).limit(DRAIN_BATCH);
+  if (!pending.length) return { status: "ok", mode, requests: 0, released: 0, wouldRelease: 0, notApplied: 0, dropped: 0, failed: 0, writesHeld: null, skipped: {} };
+  const claimed = await claim(DRAIN_STATE_KEY, clock());
   if (!claimed) return { skipped: "leased" };
   if (!claimed.leaseAt) return { skipped: "rate_limited" };
-  const { leaseAt } = claimed, state: PassState = { ...claimed.state, retryAt: undefined };
-  const request: SetupReleaseRequest = deps.request ?? (<T,>(path: string, init: RequestInit, summarize: (status: number, payload: unknown) => string) =>
-    requestSavHubspot<T>(path, { ...init, headers: { ...init.headers as Record<string, string>, Authorization: `Bearer ${env.HUBSPOT_ACCESS_TOKEN}` } }, summarize));
-  const counts = { found: 0, examined: 0, released: 0, wouldRelease: 0, notApplied: 0, failed: 0 };
+  const request = hubspotRequest(deps, gated.env);
+  const counts = { requests: pending.length, released: 0, wouldRelease: 0, notApplied: 0, dropped: 0, failed: 0 };
   const skipped: Record<string, number> = {};
-  const stale: { ticketId: string; motive: string }[] = [];
-  let retryAt: number | null | undefined;
+  let retryAt: number | undefined, stopped = false, writes = 0;
   const holdUntil = (at: number | null) => { retryAt = at ?? clock().getTime() + DEFAULT_RETRY_MS; };
-  const nowMs = clock().getTime();
-
-  let page: z.infer<typeof searchSchema>;
-  try {
-    page = searchSchema.parse(await request("/crm/v3/objects/tickets/search", { method: "POST", cache: "no-store",
-      headers: { Accept: "application/json", "Content-Type": "application/json" }, body: JSON.stringify({
-        filterGroups: [{ filters: [
-          { propertyName: "hs_pipeline", operator: "EQ", value: SAV_HUBSPOT_SUPPORT.pipelineId },
-          { propertyName: "hubspot_owner_id", operator: "EQ", value: owner },
-          { propertyName: "hs_pipeline_stage", operator: "IN", values: SETUP_RELEASE_OPEN_STAGES },
-          { propertyName: "hs_lastmodifieddate", operator: "LTE", value: String(nowMs - SETUP_RELEASE_QUIET_MS) },
-        ] }],
-        sorts: [{ propertyName: "hs_lastmodifieddate", direction: "ASCENDING" }],
-        properties: ["hubspot_owner_id", "hs_pipeline", "hs_pipeline_stage", "hs_lastmodifieddate"], limit: PAGE_SIZE, ...(state.after ? { after: state.after } : {}),
-      }) }, fault));
-  } catch (error) {
-    const limited = rateLimit(error);
-    if (limited) holdUntil(limited.retryAt);
-    await finish(leaseAt, { ...state, ...(retryAt ? { retryAt } : {}) }, limited ? null : "setup_release_search_failed", clock());
-    console.warn("sav_v2_setup_release", { status: limited ? "rate_limited" : "search_failed", mode });
-    return { status: limited ? "rate_limited" : "search_failed", mode, ...counts, writesHeld: null, skipped };
-  }
-  // A paused agent (V1 or V2) writes nothing; the pass still measures.
-  let writesHeld: string | null = mode === "on" ? null : "observe";
-  if (!writesHeld) for (const agent of ["intake", "v2"] as const) if ((await readSavAgentPause(requireDb(), agent)).level !== "running") writesHeld = `${agent}_paused`;
-  let writes = 0, stopped = false;
-  for (const row of page.results) {
-    // The search filters; its rows are still checked, never trusted.
-    const modifiedMs = Date.parse(row.properties.hs_lastmodifieddate ?? "");
-    const stage = row.properties.hs_pipeline_stage ?? "";
-    if (row.properties.hubspot_owner_id !== owner || row.properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId || !SETUP_RELEASE_OPEN_STAGES.includes(stage)
-      || !Number.isSafeInteger(modifiedMs)) continue;
-    counts.found++;
-    if (counts.examined >= MAX_EXAMINED || Date.now() + 20_000 > deadlineMs || retryAt !== undefined) { stopped = true; continue; }
-    counts.examined++;
-    // An unreadable dossier (contract, payload) is never released on a guess: counted, left to the team's own view.
+  const writesHeld = await writesHeldBy(mode);
+  for (const row of pending) {
+    if (retryAt !== undefined || writes >= SETUP_RELEASE_MAX_WRITES || Date.now() + 20_000 > deadlineMs) { stopped = true; break; }
+    const ticketId = row.key.slice(SETUP_RELEASE_TICKET_PREFIX.length);
+    const ledger = await readLedger(ticketId);
+    if (!ledger || !CRM_ID.test(ticketId)) continue;
+    const motive = (ledger.data?.motive ?? "handoff_not_written") as SetupReleaseMotive;
     let facts: SetupReleaseFacts;
-    try { facts = await readSetupReleaseFacts({ id: row.id, stage, modifiedMs }); } catch {
+    try { facts = await readSetupReleaseFacts({ id: ticketId, stage: "", modifiedMs: 0 }); } catch {
       skipped.facts_unreadable = (skipped.facts_unreadable ?? 0) + 1;
       continue;
     }
-    const decision = decideSetupRelease(facts, clock().getTime());
-    if (!decision.release) { skipped[decision.reason] = (skipped[decision.reason] ?? 0) + 1; continue; }
-    if (writesHeld || writes >= SETUP_RELEASE_MAX_WRITES) {
+    const decision = decideRequestedRelease(facts, clock().getTime());
+    if (!decision.release) {
+      skipped[decision.reason] = (skipped[decision.reason] ?? 0) + 1;
+      // Only a request never started is dropped: a release between its note and its stage waits (its note is never written twice).
+      if (decision.drop && ledger.status === "requested") {
+        counts.dropped++;
+        await writeLedger(ticketId, "dropped", ledger.data ?? { motive }, 0, decision.reason, clock());
+      } else await writeLedger(ticketId, ledger.status, ledger.data ?? { motive }, ledger.failures, decision.reason, clock());
+      continue;
+    }
+    if (writesHeld) {
       counts.wouldRelease++;
-      if (stale.length < MAX_LISTED) stale.push({ ticketId: row.id, motive: decision.motive });
-      console.info("sav_v2_setup_release", { status: "would_release", ticketId: row.id, motive: decision.motive, held: writesHeld ?? "write_cap" });
+      await writeLedger(ticketId, ledger.status, ledger.data ?? { motive }, ledger.failures, `held_${writesHeld}`, clock());
+      console.info("sav_v2_setup_release", { status: "would_release", ticketId, motive, held: writesHeld });
       continue;
     }
     writes++;
-    const outcome = await releaseTicket({ ticketId: row.id, stage, owner, motive: decision.motive, request, now: clock, onRateLimit: holdUntil });
+    const outcome = await releaseTicket({ ticketId, owner, motive, request, now: clock, onRateLimit: holdUntil });
     if (outcome === "released") counts.released++;
-    else if (outcome === "already_released") skipped.already_released = (skipped.already_released ?? 0) + 1;
     else if (outcome === "not_applied") counts.notApplied++;
     else if (outcome !== "rate_limited") counts.failed++;
-    // Still open and owned by Setup after this pass: listed for the report.
-    if (outcome !== "released" && outcome !== "already_released" && outcome !== "not_applied" && stale.length < MAX_LISTED) stale.push({ ticketId: row.id, motive: decision.motive });
   }
-  const next = page.paging?.next?.after;
   const status = retryAt !== undefined ? "rate_limited" : stopped ? "partial" : "ok";
-  const nextState: PassState = { v: 1, ...(stopped || retryAt !== undefined ? (state.after ? { after: state.after } : {}) : next ? { after: next } : {}),
-    ...(retryAt !== undefined ? { retryAt: retryAt ?? undefined } : {}),
-    last: { at: clock().toISOString(), mode, status, found: counts.found, released: counts.released, stale, skipped } };
-  await finish(leaseAt, nextState, null, clock());
-  console.info("sav_v2_setup_release", { status, mode, writesHeld, ...counts, skipped });
+  await finish(DRAIN_STATE_KEY, claimed.leaseAt, { v: 1, ...(retryAt !== undefined ? { retryAt } : {}) }, null, clock());
+  console.info("sav_v2_setup_release", { pass: "drain", status, mode, writesHeld, ...counts, skipped });
   return { status, mode, ...counts, writesHeld, skipped };
+}
+
+/**
+ * The daily safety net (Ugo 09/12: once a day, a report with an alert). READ ONLY: one HubSpot search of the open Support tickets owned by Setup and quiet for
+ * 30 min, the local facts of each, and `decideSetupRelease`: the tickets no active dossier holds are listed (ids and motive codes) for the daily V2 report.
+ */
+export async function checkSetupTickets(deps: SetupReleaseDeps = {}): Promise<SetupCheckResult> {
+  const gated = gate(deps);
+  if ("skipped" in gated) return gated;
+  const { mode, owner, deadlineMs } = gated, clock = deps.now ?? (() => new Date());
+  const claimed = await claim(SETUP_RELEASE_STATE_KEY, clock(), state => !!state.last && Date.parse(state.last.at) > clock().getTime() - CHECK_EVERY_MS);
+  if (!claimed) return { skipped: "leased" };
+  if (!claimed.leaseAt) return { skipped: claimed.reason ?? "rate_limited" };
+  const request = hubspotRequest(deps, gated.env);
+  const nowMs = clock().getTime();
+  const skipped: Record<string, number> = {};
+  const stale: { ticketId: string; motive: string }[] = [];
+  let found = 0, total = 0, after: string | undefined, retryAt: number | undefined, failed = false, stopped = false;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    if (Date.now() + 20_000 > deadlineMs) { stopped = true; break; }
+    let result: z.infer<typeof searchSchema>;
+    try {
+      result = searchSchema.parse(await request("/crm/v3/objects/tickets/search", { method: "POST", cache: "no-store",
+        headers: { Accept: "application/json", "Content-Type": "application/json" }, body: JSON.stringify({
+          filterGroups: [{ filters: [
+            { propertyName: "hs_pipeline", operator: "EQ", value: SAV_HUBSPOT_SUPPORT.pipelineId },
+            { propertyName: "hubspot_owner_id", operator: "EQ", value: owner },
+            { propertyName: "hs_pipeline_stage", operator: "IN", values: SETUP_RELEASE_OPEN_STAGES },
+            { propertyName: "hs_lastmodifieddate", operator: "LTE", value: String(nowMs - SETUP_RELEASE_QUIET_MS) },
+          ] }],
+          sorts: [{ propertyName: "hs_lastmodifieddate", direction: "ASCENDING" }],
+          properties: ["hubspot_owner_id", "hs_pipeline", "hs_pipeline_stage", "hs_lastmodifieddate"], limit: PAGE_SIZE, ...(after ? { after } : {}),
+        }) }, fault));
+    } catch (error) {
+      const limited = rateLimit(error);
+      if (limited) retryAt = limited.retryAt ?? nowMs + DEFAULT_RETRY_MS; else failed = true;
+      break;
+    }
+    total = result.total ?? total;
+    for (const row of result.results) {
+      // The search filters; its rows are still checked, never trusted.
+      const modifiedMs = Date.parse(row.properties.hs_lastmodifieddate ?? "");
+      const stage = row.properties.hs_pipeline_stage ?? "";
+      if (row.properties.hubspot_owner_id !== owner || row.properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId || !SETUP_RELEASE_OPEN_STAGES.includes(stage)
+        || !Number.isSafeInteger(modifiedMs)) continue;
+      found++;
+      let facts: SetupReleaseFacts;
+      try { facts = await readSetupReleaseFacts({ id: row.id, stage, modifiedMs }); } catch {
+        skipped.facts_unreadable = (skipped.facts_unreadable ?? 0) + 1;
+        continue;
+      }
+      const decision = decideSetupRelease(facts, clock().getTime());
+      if (!decision.release) { skipped[decision.reason] = (skipped[decision.reason] ?? 0) + 1; continue; }
+      if (stale.length < MAX_LISTED) stale.push({ ticketId: row.id, motive: decision.motive });
+    }
+    after = result.paging?.next?.after;
+    if (!after) break;
+    if (page === MAX_PAGES - 1) stopped = true;
+  }
+  // A failed or rate-limited search keeps the previous summary: the report never shows a partial read as a clean day.
+  const status = retryAt !== undefined ? "rate_limited" : failed ? "search_failed" : stopped ? "partial" : "ok";
+  const last = retryAt !== undefined || failed ? claimed.state.last
+    : { at: clock().toISOString(), mode, status, found, released: 0, stale, skipped };
+  await finish(SETUP_RELEASE_STATE_KEY, claimed.leaseAt, { v: 1, ...(retryAt !== undefined ? { retryAt } : {}), ...(last ? { last } : {}) },
+    failed ? "setup_check_search_failed" : null, clock());
+  const log = stale.length ? console.warn : console.info;
+  log("sav_v2_setup_release", { pass: "daily_check", status, mode, total, found, stale: stale.length, skipped, ...(stale.length ? { alert: "setup_tickets_without_dossier" } : {}) });
+  return { status, mode, total, found, stale: stale.length, skipped };
 }

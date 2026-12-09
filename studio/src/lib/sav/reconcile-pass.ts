@@ -80,9 +80,13 @@ export async function runSavReconcilePass(options: SavReconcilePassOptions) {
     (await import("@/lib/sav/cases/owner-handover")).sweepDueOwnerHandovers(derivedDeadline)) : undefined;
   // SAV-223: a ticket left with Setup once the automation let go of its dossier goes back to the team (« Nouveau », no owner, one note with the motive).
   // SAV_V2_SETUP_RELEASE=observe|on; off (default): absent from the payload, not one call.
+  // SAV-223: the release requests the exits recorded, every pass; then the read-only Setup check, which itself runs once a day.
   const setupRelease = setupReleaseMode() !== "off"
-    ? await runStep<Awaited<ReturnType<typeof import("@/lib/sav/cases/setup-release").sweepSetupTickets>>>("v2_setup_release", async () =>
-      (await import("@/lib/sav/cases/setup-release")).sweepSetupTickets({ deadlineMs: derivedDeadline })) : undefined;
+    ? await runStep<Awaited<ReturnType<typeof import("@/lib/sav/cases/setup-release").drainSetupReleaseRequests>>>("v2_setup_release", async () =>
+      (await import("@/lib/sav/cases/setup-release")).drainSetupReleaseRequests({ deadlineMs: derivedDeadline })) : undefined;
+  const setupCheck = setupReleaseMode() !== "off"
+    ? await runStep<Awaited<ReturnType<typeof import("@/lib/sav/cases/setup-release").checkSetupTickets>>>("v2_setup_check", async () =>
+      (await import("@/lib/sav/cases/setup-release")).checkSetupTickets({ deadlineMs: derivedDeadline })) : undefined;
   // SAV-138: tickets created from the Limova app (no mail), SAV_APP_TICKETS_MODE=shadow|live; off (default): absent from the payload, not one call.
   const appTickets = savAppTicketsMode() !== "off" ? await runStep<Awaited<ReturnType<typeof import("@/lib/sav/cases/app-tickets").reconcileSavAppTickets>>>("v2_app_tickets", async () =>
     (await import("@/lib/sav/cases/app-tickets")).reconcileSavAppTickets({ deadlineMs: derivedDeadline })) : undefined;
@@ -182,7 +186,7 @@ export async function runSavReconcilePass(options: SavReconcilePassOptions) {
     return runSmartBenchSelfTestPass({ env: () => process.env, now: () => new Date(), deadlineMs: derivedDeadline });
   }) : undefined;
   // V2 effects (replies, handoff notices, ticket stages, closures) have their own worker: /api/cron/sav-v2-effects (11/11).
-  const payload = { ...(ownerHandoverPoll ? { ownerHandoverPoll } : {}), ...(ownerHandovers ? { ownerHandovers } : {}), ...(setupRelease ? { setupRelease } : {}), ...(appTickets ? { appTickets } : {}), ...(accessSkillSelfTest ? { accessSkillSelfTest } : {}), ...(smartShadow ? { smartShadow } : {}), ...(smartShadowReplay ? { smartShadowReplay } : {}), ...(smartBenchSelfTest ? { smartBenchSelfTest } : {}), caseReminders, ticketSafetyNet, ackClosures, intakeRouting, ...(commercialForwards ? { commercialForwards } : {}), intakeRead, intakeWakes, intakeTracking, intakeChoices, intakeConsole, intakeExecution, caseRelays, intakeObservation, gmail, hubspot, emailOpenings, contextRefreshes, trainings, evaluations, ticketActions, pilotActions, replies, statusActions, learningBackfill, observations, translations, retention, dashboardProjection };
+  const payload = { ...(ownerHandoverPoll ? { ownerHandoverPoll } : {}), ...(ownerHandovers ? { ownerHandovers } : {}), ...(setupRelease ? { setupRelease } : {}), ...(setupCheck ? { setupCheck } : {}), ...(appTickets ? { appTickets } : {}), ...(accessSkillSelfTest ? { accessSkillSelfTest } : {}), ...(smartShadow ? { smartShadow } : {}), ...(smartShadowReplay ? { smartShadowReplay } : {}), ...(smartBenchSelfTest ? { smartBenchSelfTest } : {}), caseReminders, ticketSafetyNet, ackClosures, intakeRouting, ...(commercialForwards ? { commercialForwards } : {}), intakeRead, intakeWakes, intakeTracking, intakeChoices, intakeConsole, intakeExecution, caseRelays, intakeObservation, gmail, hubspot, emailOpenings, contextRefreshes, trainings, evaluations, ticketActions, pilotActions, replies, statusActions, learningBackfill, observations, translations, retention, dashboardProjection };
   const hasStepFailure = Object.values(payload).some((step) => step.status === "error");
   await recordSavWorkerPulse(pulseId, pulseStartedAt, hasStepFailure);
   return { payload, hasStepFailure, pulseId };

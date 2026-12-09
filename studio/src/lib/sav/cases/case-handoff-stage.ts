@@ -18,6 +18,7 @@ import { nextSweepPage } from "./case-sweep-cursor";
 import { listCaseEvents, lockCaseForWrite, readCase } from "./case-store";
 import { terminalReplyEnabled, handoffReplyTrigger } from "./case-terminal-reply";
 import { enqueueCaseTicketStage, openHandoffVersion, type EnqueueTicketStageResult } from "./case-ticket-stage-queue";
+import { requestSetupReleaseForCase } from "./setup-release-request";
 import type { CaseEvent, CaseSnapshot } from "./case-types";
 import { caseHandoffStageEnabled, readCaseTicketStageConfig } from "./customer-return";
 
@@ -116,6 +117,7 @@ export async function enqueueHandoffStage(input: Readonly<{ caseId: string; poli
   });
 }
 
+const SETUP_RELEASE_NOT_AN_EXIT = new Set(["handoff_reply_pending", "version_moved", "case_unknown", "handoff_stage_off", "stages_off"]);
 export type HandoffStageSweepResult = Readonly<{ examined: number; created: number; existing: number; refused: Readonly<Record<string, number>>; windowEnded: boolean; stoppedByDeadline: boolean }>;
 /** The cases touched since `since`, at most `limit` per call from a durable cursor (no case starved). A case read twice queues nothing twice. */
 export async function enqueueHandoffStages(input: Readonly<{ policy: Policy; env: Env; since: Date; limit?: number; deadlineMs?: number; now?: () => number }>): Promise<HandoffStageSweepResult> {
@@ -126,6 +128,12 @@ export async function enqueueHandoffStages(input: Readonly<{ policy: Policy; env
     if (input.deadlineMs !== undefined && (input.now ?? Date.now)() >= input.deadlineMs) break;
     const result = await enqueueHandoffStage({ caseId: id, policy: input.policy, env: input.env });
     if (result.ok) { if (result.created) created++; else existing++; } else refused[result.reason] = (refused[result.reason] ?? 0) + 1;
+    // SAV-223 (exits 3 and 4): a hand-over whose stage will never be queued, or was queued more than an hour ago and not confirmed, records a release request
+    // (off: nothing). A reply still due, a case moved meanwhile or the stages switched off are not exits.
+    if (result.ok ? !result.created : !SETUP_RELEASE_NOT_AN_EXIT.has(result.reason)) {
+      await requestSetupReleaseForCase(id, { stageQueued: result.ok, env: input.env() }).catch((error: unknown) =>
+        console.warn("sav_v2_setup_release", { status: "request_failed", source: "handoff_stage", error: error instanceof Error ? error.name : "unknown" }));
+    }
     handled++;
   }
   await page.commit(handled);
