@@ -11,6 +11,7 @@ import { z } from "zod";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations } from "@/db/schema";
 import type { ExecutionTx } from "../intake/execution-store";
+import { intakeExecutionConfig } from "../intake/execution-policy";
 import { caseReplyKey } from "./case-effects";
 import { customerNoticeReplyState, customerNoticeWithTeamState } from "./case-customer-notice-store";
 import { smartTeamTaskKey } from "./case-smart-team-tasks";
@@ -114,6 +115,23 @@ export async function enqueueHandoffStage(input: Readonly<{ caseId: string; poli
     if (locked.version !== snapshot.version) return { ok: false, reason: "version_moved" };
     return enqueueCaseHandoffStage(tx, { snapshot: locked, policy: input.policy, env: input.env });
   });
+}
+
+/**
+ * SAV-224 (09/12): a flow that has just handed a case to the team (an admission withdrawn on a customer return, a return left unqualified, a sensitive request)
+ * queues its stage at once, through the sweep's own admission above (same checks, same key: the sweep and this call never queue it twice). The policy is the
+ * one the effects worker queues under (`v2-effects-binding.ts`). Never throws: the hand-over is already durable and the sweep remains the safety net.
+ */
+export async function enqueueHandoffStageNow(caseId: string, env: Env = () => process.env): Promise<EnqueueHandoffStageResult | null> {
+  try {
+    if (!caseHandoffStageEnabled(env())) return null;
+    const config = intakeExecutionConfig(env());
+    if (!config) return null;
+    return await enqueueHandoffStage({ caseId, policy: { id: config.policyId, hash: config.policyHash }, env });
+  } catch (error: unknown) {
+    console.warn("sav_v2_handoff_stage_now", { status: "failed", error: error instanceof Error ? error.message.slice(0, 120) : "unknown" });
+    return null;
+  }
 }
 
 export type HandoffStageSweepResult = Readonly<{ examined: number; created: number; existing: number; refused: Readonly<Record<string, number>>; windowEnded: boolean; stoppedByDeadline: boolean }>;
