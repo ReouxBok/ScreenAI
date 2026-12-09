@@ -48,4 +48,4 @@ export function buildTicketStageIntent(plan: CaseTicketStageIntent, v2OwnerId: s
 
 export const ticketStageTarget = (intent: Pick<EffectIntent, "key">): CaseTicketStageTarget | null =>
   /^case-stage:[^:]+:waiting_customer:/.test(intent.key) ? "waiting_customer" : /^case-stage:[^:]+:closed:/.test(intent.key) ? "closed"
-    : /^case-stage:[^:]+:handoff:/.test(intent.key) ? "handoff" : null;
+    : /^case-stage:[^:]+:handoff:/.test(intent.key) ? "handoff" : /^case-stage:[^:]+:customer_reply:/.test(intent.key) ? "customer_reply" : null;

@@ -56,6 +56,7 @@
     "SAV_V2_AUTO_REPLY": "access",
     "SAV_V2_TICKET_STAGES": "on",
     "SAV_V2_HANDOFF_STAGE": "on",
+    "SAV_V2_CUSTOMER_REPLY_STAGE_NEW": "off",
     "SAV_V2_HANDOFF_PRIORITY": "high",
     "SAV_V2_J2": "on",
     "SAV_V2_J2_AUTO": "on",

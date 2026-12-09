@@ -1139,6 +1139,48 @@ describe("SAV-92 (Ugo 17/11): a V2 hand-over gives the ticket back to the team, 
     expect(await readCase(made.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
   });
 
+  /** SAV-224 (review Astra C-1): the investigation's own hand-over queues its stage in the flow, read from the PROCESS env (as in production). */
+  const processEnv = () => {
+    environment = { ...environment, SAV_V2_HANDOFF_STAGE: "on", SAV_V2_HANDOFF_STAGE_SINCE: new Date(Date.now() - 60_000).toISOString() };
+    for (const [name, value] of Object.entries(environment)) vi.stubEnv(name, value);
+  };
+
+  it("SAV-224 C-1: a hand-over with a reply due queues NO stage at the end of the investigation; the reply's receipt queues ONE, same key; a later sweep adds nothing", async () => {
+    processEnv();
+    const made = await newCase("gm-ho-224-reply", "waiting");
+    await afterAgentReply(made, "gm-ho-224-reply-2");
+    expect(await investigate(made.caseId, [handoff])).toMatchObject({ outcome: "accepted" });
+    expect(await readCase(made.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    // 1. Right after the release: nothing queued, the ticket stays with Setup until the reply leaves.
+    expect(await handoffStages(made.caseId)).toHaveLength(0);
+    const input = { caseId: made.caseId, policy: { id: policyId, hash: policyHash }, env: () => process.env };
+    expect(await enqueueHandoffStage(input)).toEqual({ ok: false, reason: "handoff_reply_pending" });
+    expect(ticketPatches(made.ticketId)).toHaveLength(0);
+    // 2. The reply leaves; 3. its receipt queues exactly one stage, under the hand-over's key.
+    expect(await autoReply(made.caseId)).toMatchObject({ queued: { ok: true } });
+    await wake(); await wake(); await wake();
+    expect(sends).toBe(1);
+    expect(mimeText(sentBodies[0]!)).toContain(HANDOFF_REPLY);
+    const stages = await handoffStages(made.caseId);
+    expect(stages).toMatchObject([{ state: "confirmed" }]);
+    expect(await enqueueHandoffStage(input)).toMatchObject({ ok: true, created: false, key: stages[0]!.replyKey });
+    expect(ticketPatches(made.ticketId)).toEqual([expect.objectContaining({ body: { properties: { hs_pipeline_stage: "1", hubspot_owner_id: "" } } })]);
+    // 4. A later sweep (fresh window) queues nothing more.
+    await f.client.exec("DELETE FROM sav.sync_state WHERE key LIKE 'sav-v2-sweep.v1:%'");
+    expect(await enqueueHandoffStages({ policy: { id: policyId, hash: policyHash }, env: () => environment, since })).toMatchObject({ created: 0 });
+    await wake();
+    expect(await handoffStages(made.caseId)).toHaveLength(1);
+    expect(ticketPatches(made.ticketId)).toHaveLength(1);
+  });
+
+  it("SAV-224 C-1 (control): the same env with no reply due (sensitive) queues the stage at the end of the investigation, before any wake", async () => {
+    processEnv();
+    const made = await newCase("gm-ho-224-sensitive");
+    expect(await investigate(made.caseId, [sensitiveHandoff])).toMatchObject({ outcome: "accepted" });
+    expect(await handoffStages(made.caseId)).toHaveLength(1);
+    expect(sends).toBe(0);
+  });
+
   it("SAV-133 ON, sensitive hand-over exactly at the bound: no message and one stage; replays add nothing", async () => {
     environment.SAV_V2_HANDOFF_STAGE = "on";
     const made = await newCase("gm-ho-stage-sensitive");

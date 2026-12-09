@@ -13,7 +13,7 @@ import type { CaseAdmissionInput } from "./admission-policy";
 import { CaseVersionStaleError, listCaseEvents, caseMailPosition, readCase, recordCustomerReturn, savCaseRecordingEnabled, type CaseTx, type CustomerReturnRecord } from "./case-store";
 import { caseDedupeKey } from "./case-types";
 import {
-  customerMailOrder, customerReturnNeedsOwner, decideAccessAutoApproval, decideCustomerReturn, readAccessAutoApprovalConfig,
+  caseHandoffStageEnabled, customerMailOrder, customerReplyStageMode, customerReturnNeedsOwner, decideAccessAutoApproval, decideCustomerReturn, readAccessAutoApprovalConfig,
   type AccessAutoApprovalFacts, type CustomerReturnFacts, type CustomerReturnOwnerNow, type CustomerReturnRoute,
 } from "./customer-return";
 import type { CaseReplyAuthorizationRequest, CaseReplyAuthorizer } from "./case-reply-validation";
@@ -150,6 +150,17 @@ export async function routeCustomerReturn(messageId: string, deps: CustomerRetur
         messageId: read.message.id, gmailMessageId: read.message.gmailMessageId, receivedAt: read.message.receivedAt.toISOString(),
         ...(admission ? { admission } : {}), ...(route.route === "continue" && deps.fence ? { fence: deps.fence } : {}),
       });
+      // SAV-224: this mail's own admission withdrew the case: its ticket goes back to the team now, not at the sweep's next lap (never throws).
+      if (record.admission === "withdrawn" && caseHandoffStageEnabled(deps.env ?? process.env)) {
+        try { await (await import("./case-handoff-stage")).enqueueHandoffStageNow(read.case.caseId, () => deps.env ?? process.env); }
+        catch (error: unknown) { console.warn("sav_v2_handoff_stage_now", { status: "failed", error: error instanceof Error ? error.name : "unknown" }); }
+      }
+      // SAV-224 (Ugo 09/12): the V2 took this customer reply on its open case: the ticket goes back to « Nouveau », owner kept (setting off: nothing loaded).
+      if (route.route === "continue" && !record.replayed && record.case.owner === "agent" && customerReplyStageMode(deps.env ?? process.env) !== "off") {
+        await (await import("./case-customer-reply-stage")).enqueueCustomerReplyStage({ caseId: read.case.caseId, gmailMessageId: read.message.gmailMessageId,
+          threadId: read.message.threadId, env: () => deps.env ?? process.env }).catch((error: unknown) =>
+          console.warn("sav_v2_customer_reply_stage", { status: "failed", error: error instanceof Error ? error.name : "unknown" }));
+      }
       return { route, caseId: read.case.caseId, written: true, record };
     } catch (error) {
       if (!(error instanceof CaseVersionStaleError)) throw error;

@@ -6,6 +6,7 @@ import { caseReplyTriggerOf } from "./investigation-intent";
 import { readSmartTeamTask } from "./case-smart-team-tasks";
 import { hasMultiQuestionWait, reconcileCaseQuestionAnswers } from "./case-question-followup";
 import { requireDb } from "@/db";
+import { caseHandoffStageEnabled } from "./customer-return";
 import type { CaseAdmissionInput } from "./admission-policy";
 import {
   CaseVersionStaleError, claimCaseForDecision, listCaseEvents, listCaseIdsForPolicyRevalidation, readCase, recordCaseObservation, reevaluateCaseAdmission,
@@ -65,6 +66,13 @@ function typedQualificationRefusal(error: unknown): CaseQualificationUnavailable
   try { return serializeCaseQualificationUnavailable(error); } catch { return null; }
 }
 
+/** SAV-224: the hand-over's ticket stage, queued right after the hand-over committed. Switch off: nothing loaded, nothing read. Never throws: the sweep stays the safety net. */
+async function handoffStageNow(caseId: string) {
+  if (!caseHandoffStageEnabled(process.env)) return;
+  try { await (await import("./case-handoff-stage")).enqueueHandoffStageNow(caseId); }
+  catch (error: unknown) { console.warn("sav_v2_handoff_stage_now", { status: "failed", error: error instanceof Error ? error.name : "unknown" }); }
+}
+
 export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): CaseInvestigationPorts {
   let policyRevision: string | null = null;
   let pending: { inputKey: string; progress: CaseInvestigationProgress } | null = null, decision: CaseInvestigationRecord | null = null;
@@ -85,13 +93,16 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
       try { qualified = await deps.qualify(snapshot, events); } catch (error) { return { unavailable: typedQualificationRefusal(error) }; }
       try {
         if (qualified) {
-          await reevaluateCaseAdmission({ caseId: snapshot.caseId, expectedVersion: snapshot.version, ...qualified });
+          const decided = await reevaluateCaseAdmission({ caseId: snapshot.caseId, expectedVersion: snapshot.version, ...qualified });
+          // SAV-224: a withdrawn admission gives the ticket back now, not at the sweep's next lap.
+          if (snapshot.owner === "agent" && decided.owner !== "agent") await handoffStageNow(snapshot.caseId);
           return "reevaluated";
         }
         // Q10: what no approved rule qualifies is out of scope and goes to the team, once per version (the command key
         // dedupes a replay). A pole A exit reason, counted as a business transfer in the Q11 measure.
         await transitionCaseOwner({ caseId: snapshot.caseId, expectedVersion: snapshot.version, transition: "handoff", actor: { type: "agent" },
           commandKey: `q10-unqualified-${snapshot.caseId}-v${snapshot.version}`, reason: "out_of_scope" });
+        await handoffStageNow(snapshot.caseId);
         return "handed_off";
       } catch (error) {
         if (error instanceof CaseVersionStaleError) return "version_moved";
@@ -131,6 +142,7 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
                 need: "Prévenir le client par e-mail que l'équipe reprend sa demande." }, sourceRef);
           }
         });
+        await handoffStageNow(snapshot.caseId);
         return "handed_off";
       } catch (error) {
         if (error instanceof CaseVersionStaleError) return "version_moved";
@@ -216,6 +228,8 @@ export function caseInvestigationStorePorts(deps: CaseInvestigationStoreDeps): C
         if (error instanceof Error && error.message === "SAV_CASE_CLAIM_LOST" && (await readCase(caseId))?.owner !== "agent") return;
         throw error;
       }
+      // SAV-224: the investigation's own hand-over queues its stage now too (refused while a hand-over reply is still due: its receipt queues it).
+      if (handoffReason) await handoffStageNow(caseId);
       if ((decided || handoffReason) && deps.afterDecisionRecorded) {
         try { await deps.afterDecisionRecorded(caseId); } catch { /* the decision is durable; the notice sweep admits it later */ }
       }

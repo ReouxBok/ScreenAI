@@ -98,8 +98,13 @@ export const customerReturnNeedsOwner = (route: CustomerReturnRoute) => route.ro
 // Ticket stages: « attente client » after a confirmed V2 reply, « fermé » after a proven resolution
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/** SAV-92 (Ugo 17/11): « handoff » = the V2 hand-over gives the ticket back to the team: stage « Nouveau » (V1's new stage) and NO owner. */
-export type CaseTicketStageTarget = "waiting_customer" | "closed" | "handoff";
+/** SAV-92 (Ugo 17/11): « handoff » = the V2 hand-over gives the ticket back to the team: stage « Nouveau » (V1's new stage) and NO owner.
+ * SAV-224 (Ugo 09/12): « customer_reply » = a customer reply the V2 took on its ticket: stage « Nouveau », the V2 owner (Setup) KEPT. */
+export type CaseTicketStageTarget = "waiting_customer" | "closed" | "handoff" | "customer_reply";
+/** SAV-224: `SAV_V2_CUSTOMER_REPLY_STAGE_NEW` = `off` (default, anything else), `observe` (logs what it would queue, writes nothing) or `on`. */
+export type CustomerReplyStageMode = "off" | "observe" | "on";
+export const customerReplyStageMode = (env: Readonly<Record<string, string | undefined>>): CustomerReplyStageMode =>
+  env.SAV_V2_CUSTOMER_REPLY_STAGE_NEW === "on" ? "on" : env.SAV_V2_CUSTOMER_REPLY_STAGE_NEW === "observe" ? "observe" : "off";
 /** SAV-92 (Ugo 17/11): the hand-over stage has its own switch (exact `on`), on top of `SAV_V2_TICKET_STAGES=on`. Off: nothing differs from before. */
 export const caseHandoffStageEnabled = (env: Readonly<Record<string, string | undefined>>) => env.SAV_V2_HANDOFF_STAGE === "on";
 export type CaseTicketStageConfig =
@@ -132,7 +137,9 @@ export type CaseTicketStageTrigger =
   | Readonly<{ kind: "resolution_recorded"; cycle: number }>
   | Readonly<{ kind: "j2_confirmed"; replyKey: string; sentAt: string; cycle: number; caseVersion: number }>
   /** SAV-92 (17/11): the V2 hand-over recorded at `caseVersion` (its `owner_changed` event): one « Nouveau, no owner » per hand-over. */
-  | Readonly<{ kind: "handoff_recorded"; caseVersion: number }>;
+  | Readonly<{ kind: "handoff_recorded"; caseVersion: number }>
+  /** SAV-224: the customer mail `inboundKey` (`inbound:<Gmail id>`) the V2 took on its open case, recorded at `caseVersion`. */
+  | Readonly<{ kind: "customer_reply_recorded"; inboundKey: string; caseVersion: number }>;
 export type CaseTicketStagePlanInput = Readonly<{
   config: CaseTicketStageConfig;
   caseId: string;
@@ -145,6 +152,9 @@ export type CaseTicketStagePlanInput = Readonly<{
   trigger: CaseTicketStageTrigger;
   /** SAV-92 (17/11): `SAV_V2_HANDOFF_STAGE=on`. Read only for a hand-over trigger. */
   handoffStage?: boolean;
+  /** SAV-224: `SAV_V2_CUSTOMER_REPLY_STAGE_NEW=on`, and whether an agent reply was observed on the case after the customer mail. Read only for that trigger. */
+  customerReplyStage?: boolean;
+  agentRepliedSince?: boolean;
   /** Date of the latest customer mail of the case, if any: one received after the reply makes « attente client » stale. */
   lastCustomerInboundAt: string | null;
 }>;
@@ -164,6 +174,13 @@ export function planCaseTicketStage(input: CaseTicketStagePlanInput): CaseTicket
   // A person's or the team's ticket is never moved by V2, whatever its stage.
   if (current.owner !== "agent") return { plan: false, reason: "owner_not_agent" };
   if (current.sensitivity !== "none") return { plan: false, reason: "sensitive" };
+  // SAV-224 (Ugo 09/12): a customer reply sets the ticket back to « Nouveau », owner kept; an agent reply since then wins (« attente de contact »), never the reverse.
+  if (trigger.kind === "customer_reply_recorded") {
+    if (!input.customerReplyStage) return { plan: false, reason: "customer_reply_stage_off" };
+    if (caseReturnPhaseClosed(current.phase)) return { plan: false, reason: "case_closed" };
+    if (input.agentRepliedSince) return { plan: false, reason: "agent_replied_since" };
+    return { plan: true, intent: { key: caseTicketStageKey(input.caseId, "customer_reply", trigger.inboundKey), target: "customer_reply", stageId: SAV_HUBSPOT_SUPPORT.stages.new, ticketId: input.ticketId, caseId: input.caseId } };
+  }
   // SAV-92: neither « attente client » nor « fermé » while the team still has its part of the customer's message on this ticket.
   if (current.teamPartPending) return { plan: false, reason: "team_part_pending" };
   if (trigger.kind === "reply_confirmed") {
