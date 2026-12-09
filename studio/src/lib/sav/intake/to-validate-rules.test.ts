@@ -11,7 +11,7 @@ import { intakeRuntimeConfigurationHash } from "./runtime-contract";
 import { savIntakeNoiseVerdict, type SavIntakeNoiseInput } from "./noise-filter";
 import {
   savIntakeDeliveryReport, savIntakeCustomerSignalAbsenceVerified, savIntakeMentionsProduct, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeSenderContact,
-  savIntakeSupportDefaultApplies, savIntakeToValidatePolicy, type SavIntakeSafeArchiveFacts,
+  savIntakeSameSenderThread, savIntakeSupportDefaultApplies, savIntakeToValidatePolicy, type SavIntakeSafeArchiveFacts,
 } from "./to-validate-rules";
 
 // SAV-139 (Ugo 25/11): « À valider » rules. Fictional data only (@exemple.invalid).
@@ -67,6 +67,48 @@ describe("SAV-139 safe archive of a mail without any request (routing rule)", ()
     expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: footer, fromEmail: "collegue@limova.ai" }, routing: model() })?.productMentionAddressOnly).toBeUndefined();
     expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: `${footer} Votre essai Limova se termine.`, fromEmail: "news@exemple.invalid" }, routing: model() })?.productMentionAddressOnly).toBeUndefined();
     expect(route({ safeArchive: safe({ productMention: true }) })).toMatchObject({ action: "keep", reason: "safe_archive_product_mention" });
+  });
+  it("SAV-222 round 2: on the model's noise judgement, a known contact or the product's name no longer keeps the mail; our own domain as sender still does", () => {
+    const noise = (over: Partial<SavIntakeSafeArchiveFacts> = {}) => safe({ modelNoise: true, ...over });
+    expect(route({ safeArchive: noise({ sender: "known", productMention: true }) })).toMatchObject({ action: "archive" });
+    expect(route({ safeArchive: noise({ sender: "unknown" }) })).toMatchObject({ action: "archive" });
+    expect(route({ safeArchive: noise({ ownDomainSender: true }) })).toMatchObject({ action: "keep", reason: "safe_archive_own_domain_sender" });
+    expect(route({ safeArchive: noise({ customerSignalAbsenceVerified: false }) })).toMatchObject({ action: "keep", reason: "safe_archive_customer_signal" });
+    expect(route({ safeArchive: noise({ unreadAttachment: true }) })).toMatchObject({ action: "keep", reason: "safe_archive_unread_attachment" });
+    expect(route({ safeArchive: noise(), model: model({ confidence: "medium" }) })).toMatchObject({ action: "keep", reason: "confidence_medium" });
+    expect(route({ safeArchive: noise(), model: model({ class: "finance" }) })).toMatchObject({ action: "keep", reason: "sensitive_request" });
+    // Without the model's noise judgement, the strict checks of SAV-139 stay.
+    expect(route({ safeArchive: safe({ sender: "known" }) })).toMatchObject({ action: "keep", reason: "safe_archive_sender_known" });
+    // A thread: only a series of the same sender, and only on the noise judgement.
+    const series = { ...firstMail, conversationLength: 3, sameSenderThread: true };
+    expect(route({ safeArchive: noise(), thread: series })).toMatchObject({ action: "archive" });
+    expect(route({ safeArchive: safe(), thread: series })).toMatchObject({ action: "keep", reason: "thread_history" });
+    expect(route({ safeArchive: noise(), thread: { ...series, sameSenderThread: false } })).toMatchObject({ action: "keep", reason: "thread_history" });
+    expect(route({ safeArchive: noise(), thread: { ...series, ticketId: "301" } })).toMatchObject({ action: "keep", reason: "thread_ticket" });
+    expect(route({ safeArchive: noise(), thread: { ...series, humanContext: true } })).toMatchObject({ action: "keep", reason: "human_context" });
+  });
+  it("SAV-222 round 2: the noise fact needs zero request and a newsletter or information nature; the same-sender thread needs only inbound mails of that address", () => {
+    const plan = (kinds: string[]) => ({ decision: { requests: kinds.map(k => ({ kind: k })), disposition: { kind: "collect_context", reasons: ["classification_incomplete"] } }, senderContact: "known" as const });
+    const message = { currentText: newsletter, fromEmail: "news@exemple.invalid" };
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), nature: "newsletter" })?.modelNoise).toBe(true);
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), nature: "information" })?.modelNoise).toBe(true);
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), nature: "request" })?.modelNoise).toBeUndefined();
+    expect(savIntakeSafeArchiveFacts({ plan: plan(["other"]), message, routing: model(), nature: "newsletter" })?.modelNoise).toBeUndefined();
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model() })?.modelNoise).toBeUndefined();
+    const row = (id: string, fromEmail = "news@exemple.invalid", direction = "inbound") => ({ id, fromEmail, direction });
+    expect(savIntakeSameSenderThread([row("a"), row("b", "NEWS@exemple.invalid"), row(mid)], mid, "news@exemple.invalid")).toBe(true);
+    expect(savIntakeSameSenderThread([row("a", "autre@exemple.invalid"), row(mid)], mid, "news@exemple.invalid")).toBe(false);
+    expect(savIntakeSameSenderThread([row("a", "news@exemple.invalid", "outbound"), row(mid)], mid, "news@exemple.invalid")).toBe(false);
+    expect(savIntakeSameSenderThread([row("a")], mid, "news@exemple.invalid")).toBe(false);
+  });
+  it("SAV-222 round 2: the guideline changes only with the switch on (customer signal, nature of unsolicited mail, supplier invoices)", () => {
+    const off = savIntakeRoutingGuideline(false), on = savIntakeRoutingGuideline(true);
+    expect(off).toContain("Every payment, invoice, failed charge, card or direct debit (prélèvement) notification is finance, even when a machine sent it");
+    expect(off).not.toContain("SUPPLIER INVOICES");
+    expect(on).toContain("SUPPLIER INVOICES");
+    expect(off).not.toContain("NATURE OF UNSOLICITED MAIL");
+    expect(on).toContain("NATURE OF UNSOLICITED MAIL");
+    expect(on).not.toContain("- finance: invoice, payment, refund");
   });
   it("finance, cancellation and support are never archived, whatever the facts", () => {
     expect(route({ model: model({ class: "finance" }) })).toMatchObject({ action: "keep", reason: "sensitive_request" });

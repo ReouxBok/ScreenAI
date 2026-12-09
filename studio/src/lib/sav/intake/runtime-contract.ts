@@ -59,8 +59,9 @@ export function savIntakePdfReading(env: Record<string, string | undefined>) {
 }
 /** Pure, explicit binding used also to verify a previous deployment receipt.
  * A historical hash never grants permission to run a model under a new build. */
-export function intakeRuntimeConfigurationHash(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION) {
-  return intakeRuntimeHash(intakeRuntimeConfigurationParts(p, env, prompts));
+export function intakeRuntimeConfigurationHash(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION,
+  safeArchive = SAV_INTAKE_SAFE_ARCHIVE_REVISION) {
+  return intakeRuntimeHash(intakeRuntimeConfigurationParts(p, env, prompts, safeArchive));
 }
 /** SAV-195: what the configuration hash covers that is NOT routing: the code (revisions), the authority and budget pins
  * (renewed at every release) and the access keys (decision 5). Everything else, including any part added later, is routing. */
@@ -86,7 +87,8 @@ export function intakeRuntimeRoutingKey(p: z.infer<typeof savIntakeRuntimePins>,
     parts: Object.fromEntries(Object.entries(parts).filter(([name]) => !SAV_INTAKE_NON_ROUTING_PARTS.has(name))),
     settings: Object.fromEntries(SAV_INTAKE_ROUTING_SETTINGS.map(name => [name, env[name] ?? null])) });
 }
-function intakeRuntimeConfigurationParts(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION) {
+function intakeRuntimeConfigurationParts(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION,
+  safeArchive = SAV_INTAKE_SAFE_ARCHIVE_REVISION) {
   p = savIntakeRuntimePins.parse(p);
   return ({ ...p, revision: SAV_INTAKE_RUNTIME_REVISION, prompts, readers: SAV_INTAKE_READERS_REVISION, context: SAV_MESSAGE_CONTEXT_REVISION,
     otherRulesHash: intakeRuntimeHash(env.SAV_OTHER_OBSERVATION_RULES_JSON ?? null),
@@ -103,7 +105,7 @@ function intakeRuntimeConfigurationParts(p: z.infer<typeof savIntakeRuntimePins>
     ...(savIntakeZeroToValidateEnabled(env) ? { zeroToValidate: true } : {}),
     ...(savIntakeRoutingMode(env) !== "off" ? { routing: SAV_INTAKE_ROUTING_REVISION } : {}),
     // SAV-139: the safe-archive guideline changes the understanding prompt, only with routing on; off keeps the previous hash.
-    ...(savIntakeRoutingMode(env) !== "off" && savIntakeSafeArchiveEnabled(env) ? { routingSafeArchive: SAV_INTAKE_SAFE_ARCHIVE_REVISION } : {}),
+    ...(savIntakeRoutingMode(env) !== "off" && savIntakeSafeArchiveEnabled(env) ? { routingSafeArchive: safeArchive } : {}),
     // SAV-139 phase 3: both change what the model is sent.
     ...(savIntakeCitationRepairEnabled(env) ? { citationRepair: SAV_INTAKE_CITATION_REPAIR_REVISION } : {}),
     ...(savIntakeBoundedConversationEnabled(env) ? { boundedConversation: SAV_INTAKE_BOUNDED_CONVERSATION_REVISION } : {}),

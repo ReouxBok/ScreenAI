@@ -2,19 +2,20 @@
 // the model for ONE dossier-level routing class with its confidence. The request kinds V1 already returns are unchanged; this class only feeds the routing
 // decision (`routing-rules.ts`). Examples are invented and generic: never paste a real customer mail here (public repository).
 
-import { savIntakeSafeArchiveGuideline } from "./to-validate-rules";
+import { savIntakeSafeArchiveFinanceLine, savIntakeSafeArchiveGuideline } from "./to-validate-rules";
 
 /** Bumped on every wording change: it enters the launch hash with the switch on (`runtime-contract.ts`). */
 export const SAV_INTAKE_ROUTING_REVISION = "sav-intake-routing-2026-11-23.v2";
 
-/** SAV-139: `safeArchive` (`SAV_INTAKE_SAFE_ARCHIVE=on`) appends the phishing class and the customer-signal judgement; off, the text is unchanged. */
+/** SAV-139: `safeArchive` (`SAV_INTAKE_SAFE_ARCHIVE=on`) appends the phishing class and the customer-signal judgement, and (SAV-222) states which invoices
+ * are finance; off, the text is unchanged. */
 export function savIntakeRoutingGuideline(safeArchive = false) {
   return [
     "ROUTING CLASS GUIDELINE (dossier level). Also return `routing` = {class, confidence, justification}: the ONE class that best describes what the sender of the CURRENT authored message wants from Limova. It does not replace the request kinds; keep them exactly as you would without this field.",
     "Key distinction: they want to BUY from us or USE Limova = lead_commercial; they want to SELL us something = demarchage; they want to BUILD something together with Limova = partenariat.",
     "Classes:",
     "- support: an existing user's product, technical or account question or problem (how-to, bug, access, configuration).",
-    "- finance: invoice, payment, refund, billing error, VAT, receipt. Every payment, invoice, failed charge, card or direct debit (prélèvement) notification is finance, even when a machine sent it (Stripe, a bank, a payment provider): never notification_auto.",
+    safeArchive ? savIntakeSafeArchiveFinanceLine() : "- finance: invoice, payment, refund, billing error, VAT, receipt. Every payment, invoice, failed charge, card or direct debit (prélèvement) notification is finance, even when a machine sent it (Stripe, a bank, a payment provider): never notification_auto.",
     "- cancellation: wants to cancel, unsubscribe from a paid plan, close the account or stop a renewal.",
     "- acknowledgement: only thanks / ok / received, nothing to do.",
     "- lead_commercial: someone interested in buying or using Limova who is not yet in an exchange with us: wants to subscribe, asks for information, a price, a quote, a demo, a trial, or whether Limova fits their need. Ex: « Bonjour, je dirige un cabinet de 5 personnes, combien coûte votre offre et peut-on avoir une démo ? »; « Votre assistant peut-il gérer les appels de mon agence ? Je souhaite m'abonner ».",
