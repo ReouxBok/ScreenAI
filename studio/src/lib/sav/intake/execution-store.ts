@@ -247,7 +247,7 @@ export async function admitIntakeExecution(runId: string, options: ExecutionOpti
 }
 export type ExecutionClaimBlock = "before_recovery_cutoff" | "occupied" | "crm_recheck_pending" | "crm_review_required" | "rate_limited";
 /** SAV-217: HubSpot asked this execution to wait until a time still to come (selector and direct claim; never a lease). */
-export const crmRateLimitWaitSql = (executionId: SQL, now: Date) => sql`exists(select 1 from sav.intake_effect_journal rl where rl.execution_id=${executionId} and rl.kind=${CRM_RATE_LIMIT_JOURNAL} and rl.created_at>${now})`;
+export const crmRateLimitWaitSql = (executionId: SQL, now: Date) => sql`exists(select 1 from sav.intake_effect_journal rl where rl.execution_id=${executionId} and rl.kind=${CRM_RATE_LIMIT_JOURNAL} and rl.created_at>${now.toISOString()}::timestamptz)`;
 /** The one claim every continuation goes through (cron selector, Workflow wake, tests).
  * A waiting execution under a CRM schedule is claimed only when the durable journal says
  * it is due, checked under the admission lock with the selector's own SQL: a wake is a
