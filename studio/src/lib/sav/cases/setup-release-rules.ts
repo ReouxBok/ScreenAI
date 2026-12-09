@@ -49,6 +49,8 @@ export type SetupReleaseFacts = Readonly<{
     exit: IntakeExit | null;
     /** A linked thread is still analysed, executed, waiting or held: the agent de tri still has it. */
     active: boolean;
+    /** A linked thread the agent de tri finished and relayed to the Agent SAV (its V2 case may not exist yet). */
+    relayed?: boolean;
     lastActivityMs: number | null;
   }>;
 }>;
@@ -123,6 +125,8 @@ export function decideRequestedRelease(facts: SetupReleaseFacts, nowMs: number):
   // The attribution may still come: one hour from the case's last change, as for the daily check.
   if (current?.owner === "human" && current.handoffReason === SAV_CASE_AWAITING_V2_ATTRIBUTION && nowMs - current.updatedAtMs < SETUP_RELEASE_HANDOFF_MS) return wait("handoff_recent");
   if (!current && facts.intake.active) return drop("intake_active");
+  // A relay of the agent de tri whose V2 case is not created yet: one hour, as for the daily check.
+  if (!current && facts.intake.relayed && nowMs - (facts.intake.lastActivityMs ?? 0) < SETUP_RELEASE_HANDOFF_MS) return wait("relay_recent");
   return { release: true };
 }
 

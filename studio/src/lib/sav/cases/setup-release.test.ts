@@ -31,22 +31,22 @@ let database: Awaited<ReturnType<typeof createSavTestDb>>;
 let mailboxId: string, policyId: string;
 let nextTicket = Date.now() * 100, nextVersion = 0;
 
-type Ticket = { id: string; owner: string; stage: string; pipeline?: string; modifiedAt: number };
-type Fault = { status: number; retryAfter?: string } | "network";
+type Ticket = { id: string; owner: string; stage: string; pipeline?: string; modifiedAt: number; missing?: boolean };
+type Fault = { status: number; retryAfter?: string } | "network" | "applied_then_lost";
 /** A fictional HubSpot behind the REAL shared transport (429 handling included). Only search, ticket GET/PATCH and note POST exist; anything else fails. */
 function hubspot(tickets: Ticket[], options: { staleIndex?: boolean } = {}) {
   const calls: string[] = [], notes: { ticketId: string; body: string }[] = [], patches: { ticketId: string; properties: Record<string, string> }[] = [];
   const faults: Record<string, Fault[]> = {};
-  const answer = (fault: Fault | undefined) => {
+  const answer = (fault: Exclude<Fault, "applied_then_lost">) => {
     if (fault === "network") throw new TypeError("synthetic network failure");
-    return Response.json({ message: "synthetic" }, { status: fault!.status, headers: fault!.retryAfter ? { "retry-after": fault!.retryAfter } : {} });
+    return Response.json({ message: "synthetic" }, { status: fault.status, headers: fault.retryAfter ? { "retry-after": fault.retryAfter } : {} });
   };
   const network = vi.fn(async (url: string, init?: RequestInit) => {
     const request = new globalThis.URL(url), method = init?.method ?? "GET";
     const call = `${method} ${request.pathname}`;
     calls.push(call);
     const fault = faults[call.replace(/[0-9]{6,}/, ":id")]?.shift();
-    if (fault) return answer(fault);
+    if (fault && fault !== "applied_then_lost") return answer(fault);
     if (call === "POST /crm/v3/objects/tickets/search") {
       const body = JSON.parse(String(init?.body)) as { filterGroups: { filters: { propertyName: string; value?: string; values?: string[] }[] }[] };
       const filter = (name: string) => body.filterGroups[0]!.filters.find(row => row.propertyName === name)!;
@@ -64,11 +64,14 @@ function hubspot(tickets: Ticket[], options: { staleIndex?: boolean } = {}) {
     }
     const ticket = tickets.find(row => request.pathname === `/crm/v3/objects/tickets/${row.id}`);
     expect(ticket, `unexpected HubSpot call ${call}`).toBeDefined();
+    // Merged or deleted in HubSpot: every read answers 404.
+    if (ticket!.missing) return Response.json({ message: "synthetic not found" }, { status: 404 });
     if (method === "PATCH") {
       const { properties } = JSON.parse(String(init?.body)) as { properties: Record<string, string> };
       patches.push({ ticketId: ticket!.id, properties });
       ticket!.stage = properties.hs_pipeline_stage!;
       ticket!.owner = properties.hubspot_owner_id!;
+      if (fault === "applied_then_lost") throw new TypeError("synthetic answer lost after applying");
       return Response.json({ id: ticket!.id, properties });
     }
     expect(method).toBe("GET");
@@ -188,6 +191,8 @@ describe("SAV-223 setting", () => {
     expect(pass).toMatch(/setupReleaseMode\(\) !== "off"\s*\n?\s*\? await runStep[^\n]*\n[^\n]*drainSetupReleaseRequests/);
     expect(pass).toMatch(/setupReleaseMode\(\) !== "off"\s*\n?\s*\? await runStep[^\n]*\n[^\n]*checkSetupTickets/);
     expect(read("../external-completion.ts")).toContain("await requestSetupRelease(tx, { ticketIds: await threadTicketIds(tx, closedThreads)");
+    // Off: the manual close does not even read the thread tickets.
+    expect(read("../external-completion.ts")).toContain("const closedThreads = setupReleaseMode() === \"off\" ? [] :");
     expect(read("../intake/runtime.ts")).toContain("requestSetupReleaseForMessage(messageId, \"intake_historical\")");
     expect(read("./case-handoff-stage.ts")).toContain("await requestSetupReleaseForCase(id, { stageQueued: result.ok, env: input.env() })");
     expect(read("../../mcp/sav-flags.ts")).toContain("\"SAV_V2_SETUP_RELEASE\"");
@@ -425,6 +430,54 @@ describe("SAV-223 idempotency and HubSpot rate limits", () => {
   });
 });
 
+describe("SAV-223 review corrections (Astra 09/12)", () => {
+  it("P1: tickets HubSpot no longer has (404) are parked and never hold the queue: the sixth request is released within 3 passes", async () => {
+    const gone = Array.from({ length: 5 }, () => ticket({ missing: true })), alive = ticket();
+    // The five missing tickets are requested first: they head the queue.
+    for (const [index, target] of [...gone, alive].entries()) {
+      await requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test", now: new Date(Date.now() - (60 - index) * 60_000) });
+    }
+    const fake = hubspot([...gone, alive]);
+    for (let pass = 0; pass < 3 && (await ledger(alive.id))?.status !== "released"; pass++) await drain(fake.request);
+    expect((await ledger(alive.id))?.status).toBe("released");
+    for (const target of gone) expect((await ledger(target.id))?.status).toBe("parked");
+    expect(fake.notes.map(note => note.ticketId)).toEqual([alive.id]);
+    expect(fake.patches.map(patch => patch.ticketId)).toEqual([alive.id]);
+  });
+
+  it("P2: a stage HubSpot applied but whose answer was lost is recorded as released at the next read, with no second write", async () => {
+    const target = ticket(), { threadId, messageId } = await thread(target.id);
+    await closeByHand(threadId, messageId);
+    const fake = hubspot([target]);
+    fake.failNext("PATCH /crm/v3/objects/tickets/:id", "applied_then_lost");
+    await expect(drain(fake.request)).resolves.toMatchObject({ released: 0, failed: 1 });
+    expect((await ledger(target.id))?.status).toBe("stage_uncertain");
+    await expect(drain(fake.request)).resolves.toMatchObject({ released: 1, notApplied: 0 });
+    expect((await ledger(target.id))?.status).toBe("released");
+    expect(fake.patches).toHaveLength(1);
+    expect(fake.notes).toHaveLength(1);
+  });
+
+  it("P2: a request never started for more than 24 h (observe then on, a request left behind) is dropped, nothing written", async () => {
+    const target = ticket();
+    await requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test", now: new Date(Date.now() - 25 * HOUR) });
+    const fake = hubspot([target]);
+    await expect(drain(fake.request)).resolves.toMatchObject({ released: 0, dropped: 1, skipped: { request_expired: 1 } });
+    expect(fake.calls).toEqual([]);
+    expect((await ledger(target.id))?.status).toBe("dropped");
+  });
+
+  it("P2: a relay of the agent de tri whose V2 case is not created yet waits an hour", async () => {
+    const target = ticket();
+    await thread(target.id, { receivedAt: new Date(Date.now() - 10 * 60_000), console: { status: "confirmed" } });
+    await requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test" });
+    const fake = hubspot([target]);
+    await expect(drain(fake.request)).resolves.toMatchObject({ released: 0, skipped: { relay_recent: 1 } });
+    expect(fake.calls).toEqual([]);
+    expect((await ledger(target.id))?.status).toBe("requested");
+  });
+});
+
 describe("SAV-223 daily check (read only) and the daily report", () => {
   it("runs once a day, writes nothing to HubSpot, and the daily report raises the alert with ids and codes only", async () => {
     const target = ticket(), { threadId, messageId } = await thread(target.id);
@@ -478,6 +531,7 @@ describe("SAV-223 rule (pure)", () => {
     ["an agent case at work", { case: { owner: "agent", phase: "awaiting_customer", updatedAtMs: now, handoffReason: null } }, { release: false, reason: "case_active", drop: true }],
     ["a dossier back in the agent de tri", { intake: { ...base.intake, exit: null, active: true } }, { release: false, reason: "intake_active", drop: true }],
     ["an attribution 10 min old", { case: { owner: "human", phase: "handoff_pending", updatedAtMs: now - 10 * 60_000, handoffReason: SAV_CASE_AWAITING_V2_ATTRIBUTION } }, { release: false, reason: "handoff_recent", drop: false }],
+    ["a relay without its V2 case, 10 min old", { intake: { threads: 1, exit: null, active: false, relayed: true, lastActivityMs: now - 10 * 60_000 } }, { release: false, reason: "relay_recent", drop: false }],
     ["a manual close 1 min ago (no quiet window for an exit)", { ticketModifiedMs: now - 60_000, intake: { ...base.intake, lastActivityMs: now - 60_000 } }, { release: true }],
   ] as const)("a recorded request: %s", (_label, patch, expected) => {
     expect(decideRequestedRelease({ ...base, ...patch } as SetupReleaseFacts, now)).toEqual(expected);

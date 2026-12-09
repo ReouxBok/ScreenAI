@@ -39,6 +39,9 @@ const MAX_LISTED = 100;
 /** The check runs once a day (Ugo 09/12): a pass less than this long after the last one does nothing. */
 const CHECK_EVERY_MS = 23 * 3_600_000;
 const DRAIN_STATE_KEY = "sav-v2-setup-release.drain.v1";
+const TICKET_MARGIN_MS = 65_000;
+/** A request still not started after this long is dropped (the switch from observe to on, a request left behind): a later exit records a new one. */
+const REQUEST_EXPIRY_MS = 24 * 3_600_000;
 const MAX_THREADS = 20;
 const LEASE_MS = 240_000;
 const DEFAULT_RETRY_MS = 60_000;
@@ -147,7 +150,7 @@ export async function readSetupReleaseFacts(ticket: Readonly<{ id: string; stage
     ownerHandoverPending: !!marker && ["pending", "running", "waiting"].includes(marker.status),
     effectEngaged: caseEngaged.length > 0 || intakeEngaged.length > 0,
     case: snapshot ? { owner: snapshot.owner, phase: snapshot.phase, updatedAtMs: Date.parse(snapshot.updatedAt), handoffReason: snapshot.body.handoff?.reason ?? null } : null,
-    intake: { threads: threadIds.length, active, exit: active ? null : exits.find((exit): exit is IntakeExit => exit !== "done" && exit !== "active") ?? null,
+    intake: { threads: threadIds.length, active, relayed: exits.includes("done"), exit: active ? null : exits.find((exit): exit is IntakeExit => exit !== "done" && exit !== "active") ?? null,
       lastActivityMs: times.length ? Math.max(...times) : null },
   };
 }
@@ -158,7 +161,7 @@ async function readLedger(ticketId: string) {
   const [row] = await requireDb().select().from(savSyncState).where(eq(savSyncState.key, setupReleaseTicketKey(ticketId)));
   if (!row) return null;
   const data = ledgerSchema.safeParse((() => { try { return JSON.parse(row.cursor ?? ""); } catch { return null; } })());
-  return { status: row.status, updatedAt: row.updatedAt, failures: row.processedCount, data: data.success ? data.data : null };
+  return { status: row.status, updatedAt: row.updatedAt, startedAt: row.startedAt ?? row.updatedAt, failures: row.processedCount, data: data.success ? data.data : null };
 }
 
 async function writeLedger(ticketId: string, status: string, data: z.infer<typeof ledgerSchema>, failures: number, lastError: string | null, now: Date) {
@@ -177,8 +180,10 @@ async function releaseTicket(input: { ticketId: string; owner: string; motive: S
   if (!ledger || !SETUP_RELEASE_OPEN.includes(ledger.status)) return "not_applied";
   // A cycle is open until the stage is confirmed: its note (written or unknown) is never written twice, whatever the earlier pass left.
   const failures = ledger.failures;
-  const failed = async (code: string) => {
-    await writeLedger(ticketId, failures + 1 >= MAX_TICKET_FAILURES ? "parked" : "failing", data, failures + 1, code, now());
+  let data: z.infer<typeof ledgerSchema> = ledger.data ?? { motive: input.motive };
+  // Every failure moves the row (its `updatedAt` rotates the queue) and counts; three park it, and a definitive one (`park`) parks it at once.
+  const failed = async (code: string, park = false) => {
+    await writeLedger(ticketId, park || failures + 1 >= MAX_TICKET_FAILURES ? "parked" : "failing", data, failures + 1, code, now());
     console.warn("sav_v2_setup_release", { status: "ticket_failed", ticketId, code });
     return "failed" as const;
   };
@@ -191,17 +196,24 @@ async function releaseTicket(input: { ticketId: string; owner: string; motive: S
   } catch (error) {
     const limited = rateLimit(error);
     if (limited) { input.onRateLimit(limited.retryAt); return "rate_limited"; }
-    return "failed";
+    // A ticket HubSpot does not have (merged, deleted: 4xx) is parked at once; a 5xx or an unreadable answer counts one failure.
+    return await failed(error instanceof SavCrmReadError ? error.diagnostic.code : "ticket_unreadable", rejected(error));
   }
   const properties = current.properties;
   if (current.id !== ticketId || properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId || properties.hubspot_owner_id !== input.owner
     || !SETUP_RELEASE_OPEN_STAGES.includes(properties.hs_pipeline_stage ?? "")) {
+    // A stage whose answer was lost and that HubSpot did apply: the release is done, not refused.
+    if (ledger.status === "stage_uncertain" && current.id === ticketId && properties.hs_pipeline === SAV_HUBSPOT_SUPPORT.pipelineId
+      && !properties.hubspot_owner_id && properties.hs_pipeline_stage === SAV_HUBSPOT_SUPPORT.stages.new) {
+      await writeLedger(ticketId, "released", data, 0, null, now());
+      console.info("sav_v2_setup_release", { status: "ticket_released", ticketId, motive: data.motive, confirmedBy: "read" });
+      return "released";
+    }
     const reason = properties.hubspot_owner_id !== input.owner ? "owner_changed" : "ticket_changed";
     await writeLedger(ticketId, "not_applied", ledger.data ?? { motive: input.motive }, 0, reason, now());
     console.info("sav_v2_setup_release", { status: "ticket_not_applied", ticketId, reason });
     return "not_applied";
   }
-  let data: z.infer<typeof ledgerSchema> = ledger.data ?? { motive: input.motive };
   // « note_pending » left by a crashed pass: the POST may have been sent. Like a lost answer, it is never sent again.
   if (ledger.status === "note_pending" && !data.note) data = { ...data, note: "unknown" };
   if (!data.note) {
@@ -289,11 +301,18 @@ export async function drainSetupReleaseRequests(deps: SetupReleaseDeps = {}): Pr
   const holdUntil = (at: number | null) => { retryAt = at ?? clock().getTime() + DEFAULT_RETRY_MS; };
   const writesHeld = await writesHeldBy(mode);
   for (const row of pending) {
-    if (retryAt !== undefined || writes >= SETUP_RELEASE_MAX_WRITES || Date.now() + 20_000 > deadlineMs) { stopped = true; break; }
+    // One ticket can take up to ~64 s (GET with its retry, note, stage): never started without that margin.
+    if (retryAt !== undefined || writes >= SETUP_RELEASE_MAX_WRITES || Date.now() + TICKET_MARGIN_MS > deadlineMs) { stopped = true; break; }
     const ticketId = row.key.slice(SETUP_RELEASE_TICKET_PREFIX.length);
     const ledger = await readLedger(ticketId);
     if (!ledger || !CRM_ID.test(ticketId)) continue;
     const motive = (ledger.data?.motive ?? "handoff_not_written") as SetupReleaseMotive;
+    if (ledger.status === "requested" && ledger.startedAt.getTime() < clock().getTime() - REQUEST_EXPIRY_MS) {
+      counts.dropped++;
+      skipped.request_expired = (skipped.request_expired ?? 0) + 1;
+      await writeLedger(ticketId, "dropped", ledger.data ?? { motive }, 0, "request_expired", clock());
+      continue;
+    }
     let facts: SetupReleaseFacts;
     try { facts = await readSetupReleaseFacts({ id: ticketId, stage: "", modifiedMs: 0 }); } catch {
       skipped.facts_unreadable = (skipped.facts_unreadable ?? 0) + 1;
@@ -371,6 +390,8 @@ export async function checkSetupTickets(deps: SetupReleaseDeps = {}): Promise<Se
       if (row.properties.hubspot_owner_id !== owner || row.properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId || !SETUP_RELEASE_OPEN_STAGES.includes(stage)
         || !Number.isSafeInteger(modifiedMs)) continue;
       found++;
+      // Each row reads its dossier: the deadline is checked on every row, not only per page.
+      if (Date.now() + 20_000 > deadlineMs) { stopped = true; break; }
       let facts: SetupReleaseFacts;
       try { facts = await readSetupReleaseFacts({ id: row.id, stage, modifiedMs }); } catch {
         skipped.facts_unreadable = (skipped.facts_unreadable ?? 0) + 1;
@@ -380,6 +401,7 @@ export async function checkSetupTickets(deps: SetupReleaseDeps = {}): Promise<Se
       if (!decision.release) { skipped[decision.reason] = (skipped[decision.reason] ?? 0) + 1; continue; }
       if (stale.length < MAX_LISTED) stale.push({ ticketId: row.id, motive: decision.motive });
     }
+    if (stopped) break;
     after = result.paging?.next?.after;
     if (!after) break;
     if (page === MAX_PAGES - 1) stopped = true;
