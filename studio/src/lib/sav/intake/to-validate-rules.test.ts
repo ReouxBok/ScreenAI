@@ -57,6 +57,17 @@ describe("SAV-139 safe archive of a mail without any request (routing rule)", ()
     ];
     for (const [over, reason] of cases) expect(route(over)).toMatchObject({ action: "keep", reason });
   });
+  it("SAV-222: our own address alone (a « sent to contact@limova.ai » footer) is not a product mention; the sender's own domain never is « address only »", () => {
+    for (const cls of ["demarchage", "notification_auto", "phishing"] as const)
+      expect(route({ model: model({ class: cls }), safeArchive: safe({ productMention: true, productMentionAddressOnly: true }) })).toMatchObject({ action: "archive", class: cls });
+    const plan = { decision: { requests: [], disposition: { kind: "collect_context", reasons: ["classification_incomplete"] } }, senderContact: "none" as const };
+    const footer = `${newsletter} Cet email a été envoyé à contact@limova.ai.`;
+    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: footer, fromEmail: "news@exemple.invalid" }, routing: model() }))
+      .toMatchObject({ productMention: true, productMentionAddressOnly: true });
+    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: footer, fromEmail: "collegue@limova.ai" }, routing: model() })?.productMentionAddressOnly).toBeUndefined();
+    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: `${footer} Votre essai Limova se termine.`, fromEmail: "news@exemple.invalid" }, routing: model() })?.productMentionAddressOnly).toBeUndefined();
+    expect(route({ safeArchive: safe({ productMention: true }) })).toMatchObject({ action: "keep", reason: "safe_archive_product_mention" });
+  });
   it("finance, cancellation and support are never archived, whatever the facts", () => {
     expect(route({ model: model({ class: "finance" }) })).toMatchObject({ action: "keep", reason: "sensitive_request" });
     expect(route({ plan: { ...collectPlan, requestKinds: ["cancellation"] } })).toMatchObject({ action: "keep", reason: "sensitive_request" });

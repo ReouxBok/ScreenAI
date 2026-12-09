@@ -346,3 +346,119 @@ describe("the safety ticket when HubSpot is down", () => {
     expect(plan.newTicket?.title).toBe("Résumé synthétique");
   });
 });
+
+describe("SAV-222: in zero mode, advertising, notifications and phishing without any request are archived (« Autre »), never a ticket", () => {
+  // The footer every mailing tool adds: our own address is the only « limova » in the mail.
+  const footerText = "Invitation au petit-déjeuner des partenaires de l'école. Merci de confirmer votre présence via le lien. Cet email a été envoyé à contact@limova.ai. Se désinscrire.";
+  const quote = "Cet email a été envoyé à contact@limova.ai";
+  const archiveModel = (cls: SavIntakeRoutingAnalysis["class"], over: Partial<SavIntakeRoutingAnalysis> = {}): SavIntakeRoutingAnalysis =>
+    ({ ...route(cls), customerSignal: false, customerSignalQuote: quote, ...over });
+  /** A first mail from a sender HubSpot does not know, read in zero mode with live routing (prod profile). */
+  function zeroMail(kinds: Kind[], model: SavIntakeRoutingAnalysis, text = footerText) {
+    const f = fixture(kinds, model); delete f.contacts["101"];
+    f.input.message.fromEmail = "relations@exemple.invalid"; f.input.message.currentText = text;
+    f.input.conversation = read([f.input.message]);
+    f.analysis.nature = "newsletter";
+    f.policy.toValidate = zeroOn;
+    return f;
+  }
+  /** The routing decision the runtime stores, with the same server facts (`savIntakeSafeArchiveFacts`) and thread facts. */
+  const decide = (plan: IntakePlan, message: EngineInput["message"], model: SavIntakeRoutingAnalysis, thread: Partial<{ conversationLength: number; ticketId: string | null }> = {}) => {
+    const safeArchive = savIntakeSafeArchiveFacts({ plan, message, routing: model });
+    return decideIntakeRouting({ messageId: mid, analysisWaiting: plan.decision.disposition.kind === "collect_context" && plan.progress.kind !== "human_choice",
+      zeroToValidate: true, identifyAndRoute: true, model, plan: intakeRoutingPlanFacts(plan), ...(safeArchive ? { safeArchive } : {}),
+      thread: { conversationLength: 1, ticketId: null, humanContext: false, quotedReply: false, supportReply: false, ...thread } });
+  };
+  const archivedWithoutWrite = (plan: IntakePlan) => {
+    expect(plan.decision.disposition.kind).toBe("collect_context");
+    expect(plan.steps).toEqual([]);
+    expect(plan.newTicket).toBeUndefined();
+    expect(plan.noteText).toBeNull();
+    expect(plan.senderContact).toBe("none");
+  };
+
+  it.each(["demarchage", "notification_auto", "phishing"] as const)("%s high, no request, unknown sender, our address in the footer: archived, no ticket, no HubSpot write", async cls => {
+    const f = zeroMail([], archiveModel(cls));
+    const plan = await f.run();
+    archivedWithoutWrite(plan);
+    expect(plan.steps.map(step => step.mutation)).not.toContain("create_ticket");
+    expect(decide(plan, f.input.message, archiveModel(cls))).toMatchObject({ action: "archive", class: cls, recipient: null });
+  });
+
+  it("every other server check still keeps today's « Demande à qualifier » ticket", async () => {
+    const ticketed = async (f: ReturnType<typeof zeroMail>) => {
+      const plan = await f.run();
+      expect(["sender_ticket", "ticket"]).toContain(plan.decision.disposition.kind);
+      return plan;
+    };
+    // A known HubSpot contact is never archived.
+    const known = zeroMail([], archiveModel("demarchage")); known.contacts["101"] = { id: "101", emails: ["relations@exemple.invalid"] };
+    expect((await ticketed(known)).decision.disposition.kind).toBe("ticket");
+    // The model sees a customer signal.
+    await ticketed(zeroMail([], archiveModel("demarchage", { customerSignal: true, customerSignalQuote: undefined })));
+    // A real mention of the product (text or subject), beyond our address.
+    const named = await ticketed(zeroMail([], archiveModel("phishing"), `Votre compte Limova sera suspendu. ${footerText}`));
+    expect(named.noteText).toContain("Demande à qualifier.");
+    // Confidence below high.
+    await ticketed(zeroMail([], archiveModel("demarchage", { confidence: "medium" })));
+    // A file V1 could not read.
+    const unread = zeroMail([], archiveModel("demarchage"));
+    unread.input.message.unreadAttachments = [{ sourceId: "attachment-1", reason: "unsupported_type" }]; unread.input.conversation = read([unread.input.message]);
+    await ticketed(unread);
+    // A sender of our own domain (a colleague's forward) never counts as « our address only ».
+    const colleague = zeroMail([], archiveModel("demarchage")); colleague.input.message.fromEmail = "collegue@limova.ai"; colleague.input.conversation = read([colleague.input.message]);
+    await ticketed(colleague);
+  });
+
+  it("a thread with a ticket, an earlier message or a reply to the mailbox keeps today's path, and the routing never archives it", async () => {
+    const withTicket = zeroMail([], archiveModel("demarchage")); withTicket.policy.toValidate = { ...zeroOn, threadTicketId: "301" };
+    const ticketPlan = await withTicket.run();
+    expect(ticketPlan.decision.disposition.kind).not.toBe("collect_context");
+    expect(decide(ticketPlan, withTicket.input.message, archiveModel("demarchage"), { ticketId: "301" }).action).toBe("keep");
+    const history = zeroMail([], archiveModel("demarchage"));
+    const earlier = { ...history.input.message, id: otherMid, receivedAt: "2026-10-19T10:00:00.000Z" };
+    history.input.conversation = read([earlier, history.input.message]);
+    const historyPlan = await history.run();
+    expect(historyPlan.decision.disposition.kind).not.toBe("collect_context");
+    expect(decide(historyPlan, history.input.message, archiveModel("demarchage"), { conversationLength: 2 }).action).toBe("keep");
+    const reply = zeroMail([], archiveModel("demarchage")); reply.policy.quotedMailboxReply = true;
+    expect((await reply.run()).decision.disposition.kind).not.toBe("collect_context");
+  });
+
+  it.each(["finance", "cancellation"] as const)("%s, alone or mixed with an archive class and our footer: team ticket, never archived", async kind => {
+    for (const kinds of [[kind], [kind, "other"], [kind, "support"]] as Kind[][]) {
+      const f = zeroMail(kinds, archiveModel("demarchage"));
+      const plan = await f.run();
+      expect(plan.decision.classification).toBe(kind);
+      expect(plan.decision.disposition.kind).toBe("sender_ticket");
+      expect(plan.steps.map(step => step.mutation)).not.toContain("send_identity_template");
+      expect(decide(plan, f.input.message, archiveModel("demarchage"))).toMatchObject({ action: "keep", reason: "sensitive_request" });
+    }
+    // The model's routing class alone (no typed request) is enough to keep it for the team.
+    const routed = zeroMail([], archiveModel(kind));
+    const plan = await routed.run();
+    expect(plan.decision.classification).toBe(kind);
+    expect(decide(plan, routed.input.message, archiveModel(kind)).action).toBe("keep");
+  });
+
+  it.each([["candidature", "sacha@limova.ai"], ["lead_commercial", "sacha@limova.ai"], ["partenariat", "nathan@limova.ai"]] as const)(
+    "%s with our footer: still forwarded to %s, no ticket", async (cls, recipient) => {
+      const f = zeroMail([], archiveModel(cls));
+      const plan = await f.run();
+      noTicketWrite(plan);
+      expect(decide(plan, f.input.message, archiveModel(cls))).toMatchObject({ action: "forward", recipient });
+    });
+
+  it("old stock: a mail already planned as a « Demande à qualifier » sender ticket by the previous code is never archived", async () => {
+    // The plan the previous code stored for such a mail (same facts, product veto on our footer): a sender ticket for support.
+    const f = zeroMail([], archiveModel("demarchage"));
+    const stored = await f.run();
+    const oldPlan: IntakePlan = { ...stored, decision: { ...stored.decision, classification: "support",
+      requests: [{ id: "triage-support", kind: "support", evidenceIds: stored.decision.evidence.map(e => e.id).slice(0, 1) }],
+      disposition: { kind: "sender_ticket", requestIds: ["triage-support"], requiredPermissions: ["create_ticket", "associate_email", "append_ticket_note"],
+        renderedNoteHash: "0".repeat(64), evidenceIds: stored.decision.evidence.map(e => e.id).slice(0, 1) } } };
+    // The routing re-read of a ticketed plan keeps it (its HubSpot effects stay confirmed, nothing is archived afterwards).
+    expect(decide(oldPlan, f.input.message, archiveModel("demarchage"))).toMatchObject({ action: "keep", reason: "support_request" });
+  });
+
+});

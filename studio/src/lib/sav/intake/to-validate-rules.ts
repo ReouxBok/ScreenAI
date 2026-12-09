@@ -114,7 +114,8 @@ export type SavIntakeSafeArchiveFacts = Readonly<{
   unreadAttachment?: boolean;
   /** SAV-92's noise verdict on THIS message: strong noise for a delivery status report or a mailer-daemon non-delivery (absent: no). */
   deliveryReport?: boolean;
-  /** « limova » appears only inside @limova.ai addresses (text, subject, sender): a bounce of our own mail. Absent: no. */
+  /** « limova » appears only inside @limova.ai addresses of the text or subject (a bounce of our own mail, a « sent to contact@limova.ai » footer),
+   * never in the sender's address. Absent: no. */
   productMentionAddressOnly?: boolean;
   sender: SavIntakeSenderContact;
   productMention: boolean;
@@ -150,7 +151,8 @@ export function savIntakeSafeArchiveFacts(input: {
   const admitted = input.deliveryReport && unreadAttachment ? [...NO_REQUEST_REASONS, "history_incomplete"] : NO_REQUEST_REASONS;
   const noRequest = disposition.kind === "collect_context" && (disposition.reasons ?? []).every(reason => admitted.includes(reason))
     && plan.decision.requests.every(request => request.kind === "other");
-  const ownAddressOnly = addressOnly(message.currentText, message.subject ?? "", message.fromEmail);
+  // SAV-222: a sender of our own domain (a colleague's forward) never counts as « our address only ».
+  const ownAddressOnly = !/limova/iu.test(message.fromEmail) && addressOnly(message.currentText, message.subject ?? "");
   return { noRequest, ...(unreadAttachment ? { unreadAttachment } : {}), ...(input.deliveryReport ? { deliveryReport: true } : {}),
     ...(ownAddressOnly ? { productMentionAddressOnly: true } : {}), sender: plan.senderContact ?? "unknown", productMention: savIntakeMentionsProduct(message.currentText, message.fromEmail, message.subject ?? ""),
     customerSignalAbsenceVerified: savIntakeCustomerSignalAbsenceVerified(input.routing, message.currentText) };
@@ -166,11 +168,12 @@ export function savIntakeSafeArchiveRefusal(facts: { model: SavIntakeRoutingAnal
   if (!model) return "model_routing_missing";
   if (!ARCHIVE_ONLY.includes(model.class)) return "v1_collect_context";
   if (model.confidence !== "high") return `confidence_${model.confidence}`;
-  // A delivery report (SAV-92) lifts two checks only, for a high-confidence automatic notification: its returned copy, and our own addresses.
+  // A delivery report (SAV-92) lifts one check only, for a high-confidence automatic notification: its returned copy.
   const bounce = safe.deliveryReport === true && model.class === "notification_auto";
   if (safe.unreadAttachment && !bounce) return "safe_archive_unread_attachment";
   if (safe.sender !== "none") return `safe_archive_sender_${safe.sender}`;
-  if (safe.productMention && !(bounce && safe.productMentionAddressOnly)) return "safe_archive_product_mention";
+  // SAV-222 (Ugo 09/12): our own address alone (« Cet email a été envoyé à contact@limova.ai ») is not a mention of the product; any other « limova » is.
+  if (safe.productMention && !safe.productMentionAddressOnly) return "safe_archive_product_mention";
   if (!safe.customerSignalAbsenceVerified) return "safe_archive_customer_signal";
   return null;
 }
