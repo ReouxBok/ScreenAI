@@ -129,7 +129,7 @@ export async function enqueueHandoffStageNow(caseId: string, env: Env = () => pr
     if (!config) return null;
     return await enqueueHandoffStage({ caseId, policy: { id: config.policyId, hash: config.policyHash }, env });
   } catch (error: unknown) {
-    console.warn("sav_v2_handoff_stage_now", { status: "failed", error: error instanceof Error ? error.message.slice(0, 120) : "unknown" });
+    console.warn("sav_v2_handoff_stage_now", { status: "failed", error: error instanceof Error ? error.name : "unknown" });
     return null;
   }
 }
