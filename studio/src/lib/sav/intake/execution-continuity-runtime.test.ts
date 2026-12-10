@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { intakeRuntimeConfigurationHash, intakeRuntimeHash, savIntakeRuntimeConfig, savIntakeRuntimePins } from "./runtime-contract";
 import { continuitySourceRuntime } from "./execution-continuity";
+import { SAV_INTAKE_NOISE_ARCHIVE_REVISION, SAV_INTAKE_SAFE_ARCHIVE_REVISION } from "./to-validate-rules";
 
 /** Continuity rebuilds the previous runtime with the old code revision. Synthetic fixtures only. */
 const OLD = "b".repeat(40), NEW = "a".repeat(40);
@@ -13,11 +14,11 @@ function env(extra: Record<string, string> = {}) {
       expiresAt: new Date(Date.now() + 3600_000).toISOString(), codeRevision: NEW, policyHash: intakeRuntimeHash(policy), resourcesHash: intakeRuntimeHash([]), maxNanoUsd: 3_000_000_000, maxCalls: 30 }),
     ...extra };
 }
-function oldHashOf(environment: Record<string, string>) {
+function oldHashOf(environment: Record<string, string>, safeArchive?: string) {
   const runtime = savIntakeRuntimeConfig(environment)!;
   const pins = savIntakeRuntimePins.parse({ mailboxId: runtime.mailboxId, createdAfter: runtime.createdAfter, receivedAfter: runtime.receivedAfter, expiresAt: runtime.expiresAt,
     codeRevision: OLD, resourcesHash: runtime.resourcesHash, policyHash: runtime.policyHash, maxNanoUsd: runtime.maxNanoUsd, maxCalls: runtime.maxCalls });
-  return { runtime, oldHash: intakeRuntimeConfigurationHash(pins, environment) };
+  return { runtime, oldHash: intakeRuntimeConfigurationHash(pins, environment, undefined, safeArchive) };
 }
 
 describe("continuitySourceRuntime", () => {
@@ -34,6 +35,17 @@ describe("continuitySourceRuntime", () => {
     const environment = env();
     const { runtime, oldHash } = oldHashOf(environment);
     expect(continuitySourceRuntime(runtime, OLD, oldHash, environment).configHash).toBe(oldHash);
+  });
+  it.each<[string, Record<string, string>, string]>([
+    ["off, an execution committed while the noise archive was on (v2 wording)", {}, SAV_INTAKE_NOISE_ARCHIVE_REVISION],
+    ["on, an execution committed before it (v1 wording)", { SAV_INTAKE_ZERO_TO_VALIDATE: "on", SAV_INTAKE_NOISE_ARCHIVE_ZERO: "on" }, SAV_INTAKE_SAFE_ARCHIVE_REVISION],
+  ])("SAV-222: resumes an execution committed under the other safe-archive wording (%s), and only a known one", (_label, extra, other) => {
+    const environment = env({ SAV_INTAKE_ROUTING_MODE: "live", SAV_INTAKE_SAFE_ARCHIVE: "on", ...extra });
+    const { runtime, oldHash } = oldHashOf(environment, other);
+    expect(oldHash).not.toBe(oldHashOf(environment).oldHash);
+    expect(continuitySourceRuntime(runtime, OLD, oldHash, environment).configHash).toBe(oldHash);
+    const unknown = oldHashOf(environment, "sav-intake-safe-archive-fictive.v0").oldHash;
+    expect(() => continuitySourceRuntime(runtime, OLD, unknown, environment)).toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
   });
   it("still refuses a runtime whose configuration changed", () => {
     const environment = env({ SAV_INTAKE_ROUTING_MODE: "live" });

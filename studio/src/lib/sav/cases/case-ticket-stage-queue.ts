@@ -11,7 +11,7 @@ import { executionJournal, type ExecutionTx } from "../intake/execution-store";
 import { TICKET_STAGE_CONTRACT, TICKET_STAGE_GENERATION, TICKET_STAGE_LEGACY_CANCELLED, type TicketStagePayload } from "./case-ticket-stage";
 import { caseThreadlessHandoffNoteText } from "./case-reply-summary-note";
 import { caseDedupeKey, caseTeamPartRequests, SAV_CASE_ADMISSION_TEAM_REASONS, SAV_CASE_AWAITING_V2_ATTRIBUTION, SAV_CASE_OWNER_RETURN_COMMAND, type CaseSnapshot } from "./case-types";
-import { caseHandoffStageEnabled, planCaseTicketStage, readCaseTicketStageConfig, type CaseTicketStageTrigger } from "./customer-return";
+import { caseHandoffStageEnabled, customerReplyStageMode, planCaseTicketStage, readCaseTicketStageConfig, type CaseTicketStageTrigger } from "./customer-return";
 
 
 export type EnqueueTicketStageResult =
@@ -29,6 +29,13 @@ export async function caseTeamPartPending(tx: ExecutionTx, snapshot: Pick<CaseSn
   const [reply] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, snapshot.caseId), eq(savCaseEvents.kind, "outbound_observed"),
     eq(savCaseEvents.direction, "human_outbound"), gt(savCaseEvents.caseVersion, snapshot.admission?.version ?? 0))).limit(1);
   return !reply;
+}
+
+/** SAV-224: an agent reply observed on the case after the customer mail recorded at `version` (the « attente de contact » that must win over « Nouveau »). */
+export async function agentRepliedAfter(tx: Pick<ExecutionTx, "select">, caseId: string, version: number): Promise<boolean> {
+  const [row] = await tx.select({ id: savCaseEvents.id }).from(savCaseEvents).where(and(eq(savCaseEvents.caseId, caseId), eq(savCaseEvents.direction, "agent_outbound"),
+    gt(savCaseEvents.caseVersion, version))).limit(1);
+  return Boolean(row);
 }
 
 /** Date of the latest customer mail recorded on the case, read in the caller's transaction. */
@@ -139,6 +146,8 @@ export async function planCaseTicketStageNow(tx: ExecutionTx, input: Readonly<{ 
         ...(!handoff && await caseTeamPartPending(tx, snapshot) ? { teamPartPending: true } : {}), ...(handoffVersion === undefined ? {} : { handoffVersion }) },
       trigger: input.trigger, lastCustomerInboundAt: handoff ? null : await lastCustomerInboundAt(tx, snapshot.caseId),
       ...(handoff ? { handoffStage: caseHandoffStageEnabled(input.env()) } : {}),
+      ...(input.trigger.kind === "customer_reply_recorded" ? { customerReplyStage: customerReplyStageMode(input.env()) === "on",
+        agentRepliedSince: await agentRepliedAfter(tx, snapshot.caseId, input.trigger.caseVersion) } : {}),
     });
   } catch { return null; }
 }

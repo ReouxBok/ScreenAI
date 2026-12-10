@@ -10,6 +10,8 @@ import { executionAdministrator } from "./intake/execution-policy";
 import { canAccessSav } from "./access";
 import { savEffectiveReceivedAt, savEffectiveReceivedAtOfRow } from "@/lib/sav/message-order";
 import type { SavCompletionBlocker, SavCompletionPrecheck } from "./completion-blockers";
+import { requestSetupRelease, threadTicketIds } from "./cases/setup-release-request";
+import { setupReleaseMode } from "./cases/setup-release-rules";
 export { savCompletionBlockerLabels, type SavCompletionBlocker } from "./completion-blockers";
 
 export const SAV_EXTERNAL_COMPLETION = "sav_dossier_completed_externally";
@@ -324,6 +326,10 @@ async function applyExternalCompletion(raw: unknown, actorEmail: string, actor?:
     if (rows.length) {
       await tx.insert(auditLogs).values(rows);
       await invalidateCompletionProjection(tx, rows.map(row => row.entityId!));
+      // SAV-223 (exits 1 and 2): the dossier leaves the automation by this disposition; a ticket Setup still holds goes back to the team (off: nothing written).
+      const closedThreads = setupReleaseMode() === "off" ? [] : latest.filter(message => rows.some(row => row.entityId === message.id)).map(message => message.threadId);
+      if (closedThreads.length) await requestSetupRelease(tx, { ticketIds: await threadTicketIds(tx, closedThreads), source: "external_completion",
+        motive: input.disposition === "other" ? "intake_human_other" : input.disposition === "to_validate" ? "intake_human_review" : "intake_handled_externally" });
     }
     return { batchId: input.batchId, requested: input.messages.length, marked: rows.length, alreadyCompleted, skipped };
   });

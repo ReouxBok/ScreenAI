@@ -16,8 +16,8 @@ import { readSavExternalCompletion } from "../external-completion";
 import { assertSavAgentActionsAllowed } from "./agent-pause";
 import { intakeExecutionConfig, readIntakeExecutionAuthority } from "./execution-policy";
 import type { GmailRequest } from "./execution-adapters";
-import { savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
-import { intakeRoutingModelFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingMode, SAV_INTAKE_ROUTING_MAILBOX, SAV_INTAKE_ROUTING_PERMISSION,
+import { savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { intakeRoutingModelFromSemantics, intakeRoutingNatureFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingMode, SAV_INTAKE_ROUTING_MAILBOX, SAV_INTAKE_ROUTING_PERMISSION,
   type SavIntakeRoutingDecision } from "./routing-rules";
 import { INTAKE_ROUTING_FINAL_STEPS, routeIntakeMessage, type IntakeRoutingDeps, type IntakeRoutingGmail, type IntakeRoutingLiveFacts, type IntakeRoutingStep,
   type IntakeRoutingStore } from "./routing-effect";
@@ -107,7 +107,7 @@ export async function readIntakeRoutingFacts(messageId: string): Promise<IntakeR
   if (!thread || !mailbox) return null;
   const [run] = await db.select().from(savIntakeRuns).where(and(eq(savIntakeRuns.threadId, thread.id), eq(savIntakeRuns.isCurrent, true)));
   const payload = run && run.messageId === messageId ? decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext) : null;
-  const all = await db.select({ id: savMessages.id, direction: savMessages.direction }).from(savMessages).where(eq(savMessages.threadId, thread.id))
+  const all = await db.select({ id: savMessages.id, direction: savMessages.direction, fromEmail: savMessages.fromEmail }).from(savMessages).where(eq(savMessages.threadId, thread.id))
     .orderBy(desc(savEffectiveReceivedAt), desc(savMessages.createdAt), desc(savMessages.id));
   const latestInbound = all.find(row => row.direction === "inbound");
   const [v2] = await db.select({ id: savCases.id }).from(savCases)
@@ -120,8 +120,11 @@ export async function readIntakeRoutingFacts(messageId: string): Promise<IntakeR
   const analysed = typeof input?.message?.currentText === "string" && typeof input.message.fromEmail === "string" ? { currentText: input.message.currentText,
     fromEmail: input.message.fromEmail, subject: message.subject, unreadAttachments: input.message.unreadAttachments, attachmentInputs: input.message.attachmentInputs } : null;
   const zero = savIntakeZeroToValidateEnabled();
+  // SAV-222: the noise-archive rule only with `SAV_INTAKE_NOISE_ARCHIVE_ZERO=on`; off and observe re-read main's facts.
+  const noiseArchive = savIntakeNoiseArchiveZero(process.env) === "on";
   const safeArchive = savIntakeSafeArchiveEnabled(process.env) || zero ? savIntakeSafeArchiveFacts({ plan: payload?.plan, message: analysed, routing: model,
-    deliveryReport: savIntakeDeliveryReport(payload?.noise, messageId) }) : null;
+    deliveryReport: savIntakeDeliveryReport(payload?.noise, messageId), ...(noiseArchive ? { noiseArchive, nature: intakeRoutingNatureFromSemantics(payload?.semantics, messageId) } : {}) }) : null;
+  const sameSenderThread = noiseArchive && savIntakeSameSenderThread(all, messageId, message.fromEmail);
   return {
     stored,
     facts: { messageId, model, ...(zero ? { zeroToValidate: true } : {}), ...(zero && savIntakeIdentifyAndRouteEnabled() ? { identifyAndRoute: true } : {}), plan: intakeRoutingPlanFacts(payload?.plan), ...(safeArchive ? { safeArchive } : {}),
@@ -130,7 +133,7 @@ export async function readIntakeRoutingFacts(messageId: string): Promise<IntakeR
         humanContext: Boolean(thread.aiPaused || thread.humanRequestedAt || run?.humanChoiceCiphertext || input?.message?.operatorInformation || input?.humanResolution || input?.priorRequestReview),
         // Checked on the analysed mail (its quote headers); a stored routed decision proves it passed.
         quotedReply: stored?.reason === "reply_to_team",
-        ...(zero ? { supportReply: all.some(row => row.direction === "outbound") } : {}),
+        ...(zero ? { supportReply: all.some(row => row.direction === "outbound") } : {}), ...(sameSenderThread ? { sameSenderThread } : {}),
         v2Case: Boolean(v2), newerMessage: latestInbound?.id !== messageId, handledExternally: Boolean(await readSavExternalCompletion(message)) } },
     source: { mailboxEmail: mailbox.email.toLowerCase(), gmailMessageId: message.gmailMessageId, gmailThreadId: thread.gmailThreadId, fromEmail: message.fromEmail,
       subject: message.subject, receivedAt: message.receivedAt.toISOString(), text: decryptSavPayload<{ text: string }>(message.bodyCiphertext).text },

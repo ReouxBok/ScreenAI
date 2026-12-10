@@ -10,7 +10,7 @@ import { savEvidenceContains } from "../evidence-text";
 import { savIntakeAccountConflict, savIntakeDeclaredAccount } from "./registration-declaration";
 import { intakeCrmTransientFailure } from "./read-recovery";
 import { SAV_INTAKE_ROUTING_ARCHIVED, SAV_INTAKE_ROUTING_RECIPIENTS } from "./routing-rules";
-import { savIntakeDecideTicketChoice, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
+import { savIntakeDecideTicketChoice, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeNoiseNature, savIntakeSameSenderThread, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
 import {
   intakeMessageSchema, intakeContactSchema, intakeAssociationSchema, intakeTicketSchema, intakeHistorySchema,
   messageAnalysisSchema, issueAssessmentSchema, identityAssessmentSchema,
@@ -470,16 +470,30 @@ export async function planSavIntake(
     const archiveByModel = identifyAndRoute && analysis.routing?.confidence === "high" && SAV_INTAKE_ROUTING_ARCHIVED.includes(analysis.routing.class)
       && requests.every(request => ["other", "unknown", "acknowledgement"].includes(request.kind));
     const archiveRequests = archiveByModel ? requests.map(request => ({ ...request, kind: "other" as const })) : requests;
-    if (zero && toValidate?.liveRouting && conversation.length === 1 && !supportThread && !policy.quotedTeamReply
-      && (archiveByModel || analysis.nature !== "request") && archiveRequests.every(request => request.kind === "other") && analysis.routing) {
-      const reason = toValidate.deliveryReport ? "history_incomplete" : archiveRequests.length ? "other_rule_not_applicable" : "classification_incomplete";
-      const facts = savIntakeSafeArchiveFacts({ plan: { decision: { requests: archiveRequests, disposition: { kind: "collect_context", reasons: [reason] } },
-        senderContact: await lookupSender() }, message: { ...message, subject: toValidate.sourceSubject }, routing: analysis.routing, deliveryReport: toValidate.deliveryReport });
-      if (facts && !savIntakeSafeArchiveRefusal({ model: analysis.routing, safeArchive: facts })) {
+    // SAV-222 (`SAV_INTAKE_NOISE_ARCHIVE_ZERO`): a series of mails from one sender (every earlier message inbound from the same address) is read like a
+    // first mail, for noise only. Off: main's rule exactly (first mail only, main's facts). Observe: main's decision, the new rule only logged.
+    const noiseArchive = toValidate?.noiseArchive;
+    const noiseSeries = Boolean(noiseArchive) && savIntakeSameSenderThread(conversation, message.id, message.fromEmail) && !archiveRequests.length && savIntakeNoiseNature(analysis.nature);
+    const archiveGate = zero && toValidate?.liveRouting && !supportThread && !policy.quotedTeamReply
+      && (archiveByModel || analysis.nature !== "request") && archiveRequests.every(request => request.kind === "other") && analysis.routing;
+    const archiveReason = toValidate?.deliveryReport ? "history_incomplete" : archiveRequests.length ? "other_rule_not_applicable" : "classification_incomplete";
+    const archiveFacts = (senderContact: SavIntakeSenderContact, noise: boolean) => savIntakeSafeArchiveFacts({ plan: { decision: { requests: archiveRequests,
+      disposition: { kind: "collect_context", reasons: [archiveReason] } }, senderContact }, message: { ...message, subject: toValidate?.sourceSubject }, routing: analysis.routing,
+      deliveryReport: toValidate?.deliveryReport, ...(noise ? { noiseArchive: true, nature: analysis.nature } : {}) });
+    if (archiveGate && (conversation.length === 1 || noiseArchive === "on" && noiseSeries)) {
+      const facts = archiveFacts(await lookupSender(), noiseArchive === "on");
+      if (facts && !savIntakeSafeArchiveRefusal({ model: analysis.routing ?? null, safeArchive: facts }) && (conversation.length === 1 || facts.modelNoise)) {
         if (archiveByModel && archiveRequests.length) { requests = archiveRequests; classification = "other"; }
-        const plan = context(reason);
+        const plan = context(archiveReason);
         return { ...plan, progress: { kind: "processing", phase: "decision", view: null } };
       }
+    }
+    if (noiseArchive === "observe" && archiveGate && (conversation.length === 1 || noiseSeries)) {
+      // Never a new CRM read: a first mail's sender was read just above; a series is judged on the model's noise only, where the sender does not count.
+      const facts = archiveFacts(conversation.length === 1 ? await lookupSender() : senderContact ?? "unknown", true);
+      if (facts && !savIntakeSafeArchiveRefusal({ model: analysis.routing ?? null, safeArchive: facts }) && (conversation.length === 1 || facts.modelNoise))
+        console.info("sav_intake_noise_archive_observe", { messageId: message.id, wouldArchive: true, series: conversation.length !== 1, routingClass: analysis.routing?.class ?? null,
+          nature: analysis.nature ?? null, modelNoise: Boolean(facts.modelNoise), sender: facts.sender, productMention: facts.productMention });
     }
     const checkAttachments = () => {
       if (message.attachmentInputs?.length) {

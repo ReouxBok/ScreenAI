@@ -84,6 +84,8 @@ export type SavIntakeRoutingFacts = Readonly<{
     /** The mail quotes a mail of the mailbox or of a colleague: it continues an exchange. */
     quotedReply: boolean;
     supportReply?: boolean;
+    /** SAV-222: every earlier message is an inbound mail from the current sender's address (`savIntakeSameSenderThread`). Absent: no. */
+    sameSenderThread?: boolean;
     /** Live only (re-read right before the effect). */
     v2Case?: boolean; newerMessage?: boolean; handledExternally?: boolean;
   }>;
@@ -133,7 +135,9 @@ export function decideIntakeRouting(facts: SavIntakeRoutingFacts): SavIntakeRout
     && OUTSIDE_KINDS.includes(plan.classification) && Boolean(SAV_INTAKE_ROUTING_RECIPIENTS[model.class]);
   if (model.confidence !== "high" && !(teamForward && model.confidence === "medium")) return keep(`confidence_${model.confidence}`);
   if (thread.ticketId) return keep("thread_ticket");
-  if (thread.conversationLength !== 1 && !teamForward) return keep("thread_history");
+  // SAV-222: a mail the model judged noise may follow earlier mails of the same sender only (a series of notifications), never an exchange.
+  const noiseSeries = safeArchive === null && facts.safeArchive?.modelNoise === true && thread.sameSenderThread === true;
+  if (thread.conversationLength !== 1 && !teamForward && !noiseSeries) return keep("thread_history");
   if (thread.humanContext) return keep("human_context");
   if (thread.supportReply || thread.quotedReply && (!teamForward || plan.classification === "commercial")) return keep("reply_to_team");
   if (thread.v2Case) return keep("v2_case");
@@ -172,6 +176,17 @@ export function intakeRoutingAgrees(cls: SavIntakeRoutingClass, plan: NonNullabl
 /** The plan facts of a V1 plan (decision classification, request kinds, disposition, progress), or null. */
 export function intakeRoutingPlanFacts(plan: { decision: { classification: string; requests: readonly { kind: string }[]; disposition: { kind: string } }; progress: { kind: string } } | undefined | null) {
   return plan ? { classification: plan.decision.classification, requestKinds: plan.decision.requests.map(r => r.kind), disposition: plan.decision.disposition.kind, progress: plan.progress.kind } : null;
+}
+
+/** SAV-222: the reader's `nature` from the accepted understanding of THIS mail (latest accepted record wins), or null. */
+export function intakeRoutingNatureFromSemantics(semantics: { records: readonly { method: string; result?: unknown }[] } | undefined | null, messageId: string): string | null {
+  for (const record of [...(semantics?.records ?? [])].reverse()) {
+    if (record.method !== "analyseMessage") continue;
+    const result = record.result as { messageId?: unknown; nature?: unknown } | null | undefined;
+    if (result?.messageId !== messageId) continue;
+    return typeof result.nature === "string" ? result.nature : null;
+  }
+  return null;
 }
 
 /** The model's routing class from the accepted understanding of THIS mail (latest accepted record wins), or null. */

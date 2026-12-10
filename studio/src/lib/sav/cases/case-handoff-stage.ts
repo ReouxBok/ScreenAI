@@ -11,6 +11,7 @@ import { z } from "zod";
 import { requireDb } from "@/db";
 import { savCaseEffectExecutions, savCaseEvents, savCaseReplyValidations } from "@/db/schema";
 import type { ExecutionTx } from "../intake/execution-store";
+import { intakeExecutionConfig } from "../intake/execution-policy";
 import { caseReplyKey } from "./case-effects";
 import { customerNoticeReplyState, customerNoticeWithTeamState } from "./case-customer-notice-store";
 import { smartTeamTaskKey } from "./case-smart-team-tasks";
@@ -18,6 +19,7 @@ import { nextSweepPage } from "./case-sweep-cursor";
 import { listCaseEvents, lockCaseForWrite, readCase } from "./case-store";
 import { terminalReplyEnabled, handoffReplyTrigger } from "./case-terminal-reply";
 import { enqueueCaseTicketStage, openHandoffVersion, type EnqueueTicketStageResult } from "./case-ticket-stage-queue";
+import { requestSetupReleaseForCase } from "./setup-release-request";
 import type { CaseEvent, CaseSnapshot } from "./case-types";
 import { caseHandoffStageEnabled, readCaseTicketStageConfig } from "./customer-return";
 
@@ -116,6 +118,24 @@ export async function enqueueHandoffStage(input: Readonly<{ caseId: string; poli
   });
 }
 
+/**
+ * SAV-224 (09/12): a flow that has just handed a case to the team (an admission withdrawn on a customer return, a return left unqualified, a sensitive request)
+ * queues its stage at once, through the sweep's own admission above (same checks, same key: the sweep and this call never queue it twice). The policy is the
+ * one the effects worker queues under (`v2-effects-binding.ts`). Never throws: the hand-over is already durable and the sweep remains the safety net.
+ */
+export async function enqueueHandoffStageNow(caseId: string, env: Env = () => process.env): Promise<EnqueueHandoffStageResult | null> {
+  try {
+    if (!caseHandoffStageEnabled(env())) return null;
+    const config = intakeExecutionConfig(env());
+    if (!config) return null;
+    return await enqueueHandoffStage({ caseId, policy: { id: config.policyId, hash: config.policyHash }, env });
+  } catch (error: unknown) {
+    console.warn("sav_v2_handoff_stage_now", { status: "failed", error: error instanceof Error ? error.name : "unknown" });
+    return null;
+  }
+}
+
+const SETUP_RELEASE_NOT_AN_EXIT = new Set(["handoff_reply_pending", "version_moved", "case_unknown", "handoff_stage_off", "stages_off"]);
 export type HandoffStageSweepResult = Readonly<{ examined: number; created: number; existing: number; refused: Readonly<Record<string, number>>; windowEnded: boolean; stoppedByDeadline: boolean }>;
 /** The cases touched since `since`, at most `limit` per call from a durable cursor (no case starved). A case read twice queues nothing twice. */
 export async function enqueueHandoffStages(input: Readonly<{ policy: Policy; env: Env; since: Date; limit?: number; deadlineMs?: number; now?: () => number }>): Promise<HandoffStageSweepResult> {
@@ -126,6 +146,12 @@ export async function enqueueHandoffStages(input: Readonly<{ policy: Policy; env
     if (input.deadlineMs !== undefined && (input.now ?? Date.now)() >= input.deadlineMs) break;
     const result = await enqueueHandoffStage({ caseId: id, policy: input.policy, env: input.env });
     if (result.ok) { if (result.created) created++; else existing++; } else refused[result.reason] = (refused[result.reason] ?? 0) + 1;
+    // SAV-223 (exits 3 and 4): a hand-over whose stage will never be queued, or was queued more than an hour ago and not confirmed, records a release request
+    // (off: nothing). A reply still due, a case moved meanwhile or the stages switched off are not exits.
+    if (result.ok ? !result.created : !SETUP_RELEASE_NOT_AN_EXIT.has(result.reason)) {
+      await requestSetupReleaseForCase(id, { stageQueued: result.ok, env: input.env() }).catch((error: unknown) =>
+        console.warn("sav_v2_setup_release", { status: "request_failed", source: "handoff_stage", error: error instanceof Error ? error.name : "unknown" }));
+    }
     handled++;
   }
   await page.commit(handled);

@@ -1370,6 +1370,39 @@ describe("SAV-163 smart autonomy", () => {
     expect(caseReplyEditableBody(decryptSavPayload<CaseReplyProposal>(row!.proposalCiphertext).text)).toBe(reply);
   });
 
+  it("SAV-224 C-1: the model's hand-over notice is due, so the investigation queues NO stage; the notice's receipt queues ONE, same key; a later sweep adds nothing", async () => {
+    const { env, effectPolicy } = await handoffPolicy();
+    const settings = { ...env, SAV_V2_CLOSING_HANDOFF_REPLY: "on" };
+    // The investigation's own call reads the process env, as in production.
+    for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
+    const mail = await smartMail();
+    const reply = "Un membre de l'équipe reprend votre demande.";
+    const script: SmartScript = { understand: { output: smartReading({ needs: [DIAGNOSTIC_NEED], upset: true }) },
+      correct: { output: { reply } }, verify: { output: SMART_CONFORME } };
+    const { deps } = wiring({ env: settings, script, cards: [] });
+    expect(await runCaseInvestigationRuntime(mail.caseId, deps)).toMatchObject({ outcome: "accepted" });
+    expect(await readCase(mail.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending" });
+    const stages = async () => (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId)))
+      .filter(row => row.replyKey.startsWith(`case-stage:${mail.caseId}:handoff:`));
+    const input = { caseId: mail.caseId, policy: effectPolicy, env: () => settings };
+    // 1. Right after the release: nothing queued (the notice is still due).
+    expect(await stages()).toHaveLength(0);
+    expect(await enqueueHandoffStage(input)).toEqual({ ok: false, reason: "handoff_reply_pending" });
+    // 2. The model's notice is proposed and queued, still no stage; 3. its receipt queues exactly one, under the hand-over's key.
+    const supervised = { ...settings, SAV_CASE_EFFECTS: "supervised" };
+    expect(await passCaseInvestigationToReplyPlan(mail.caseId, passage({ env: supervised }))).toMatchObject({ status: "queued" });
+    expect(await stages()).toHaveLength(0);
+    const execution = (await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, mail.caseId))).find(row => row.replyKey.startsWith("reply:"))!;
+    expect((await projectReplyReceipt(execution, supervised)).effect.state).toBe("confirmed");
+    const queued = await stages();
+    expect(queued).toHaveLength(1);
+    expect(await enqueueHandoffStage(input)).toMatchObject({ ok: true, created: false, key: queued[0]!.replyKey });
+    // 4. A later sweep queues nothing more: its per-case admission (what `enqueueHandoffStages` runs on each case) finds the same row. The global sweep is
+    // run in `case-v2-wake.flow.test.ts`; here other fixtures date cases in 2100 with unreadable bodies, so a window over every case cannot be isolated.
+    expect(await enqueueHandoffStage(input)).toMatchObject({ ok: true, created: false, key: queued[0]!.replyKey });
+    expect(await stages()).toHaveLength(1);
+  });
+
   it.each(CANCELLATION_SIGNATURE_CASES)("SAV-187: a cancellation P.S. on the second exchange, after the 800th character when long, sends nothing (SMART_CLOSE=%s, long mail=%s)", async (close, long) => {
     const mail = await smartMail({ verifiedBody: true });
     const ps = CANCELLATION_PS;
