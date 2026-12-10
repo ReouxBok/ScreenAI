@@ -74,7 +74,7 @@ describe("SAV-139 safe archive through the runtime (shadow)", () => {
     const payload = (await readSavIntakeCurrent(threadId, config))!.payload;
     expect(payload.plan?.senderContact).toBe("none");
     expect(payload.routing).toMatchObject({ action: "archive", class: "demarchage", mode: "shadow", performed: false });
-    expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive).toEqual({ noRequest: true, modelNoise: true, sender: "none", productMention: false, customerSignalAbsenceVerified: true });
+    expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive).toEqual({ noRequest: true, sender: "none", productMention: false, customerSignalAbsenceVerified: true });
   });
   it("an inherited reply subject (not in the authored text) reaches the product veto when the model does not call it noise, in the analysis and in the live re-read", async () => {
     vi.stubEnv("SAV_INTAKE_SAFE_ARCHIVE", "on");
@@ -87,15 +87,28 @@ describe("SAV-139 safe archive through the runtime (shadow)", () => {
     expect(payload.routing).toMatchObject({ action: "keep", reason: "safe_archive_product_mention" });
     expect((await readIntakeRoutingFacts(m.id))?.facts.safeArchive?.productMention).toBe(true);
   });
-  it("SAV-222: the same inherited product subject on what the model calls a newsletter is archived (shadow); the live re-read agrees", async () => {
-    vi.stubEnv("SAV_INTAKE_SAFE_ARCHIVE", "on");
-    const environment = env(mailboxId, on), config = savIntakeRuntimeConfig(environment)!;
+  it("SAV-222 (SAV_INTAKE_NOISE_ARCHIVE_ZERO=on): the same inherited product subject on what the model calls a newsletter is archived (shadow); the live re-read agrees", async () => {
+    const noise = { ...on, SAV_INTAKE_NOISE_ARCHIVE_ZERO: "on" };
+    for (const [name, value] of Object.entries(noise)) vi.stubEnv(name, value);
+    const environment = env(mailboxId, noise), config = savIntakeRuntimeConfig(environment)!;
     const m = await stored("Re: Offre spéciale clients Limova"), id = (await enqueueSavIntakeMessage(m.id, config))!, p = provider(m.id);
     await analyseSavIntakeRuntime(id, config, { env: () => environment, network: p.network });
     const payload = (await readSavIntakeCurrent(threadId, config))!.payload;
     expect(payload.routing).toMatchObject({ action: "archive" });
     const facts = (await readIntakeRoutingFacts(m.id))?.facts.safeArchive;
-    expect(facts).toMatchObject({ modelNoise: true, productMention: true });
+    expect(facts).toMatchObject({ noiseArchive: true, modelNoise: true, productMention: true });
+  });
+  it.each(["off", "observe"])("SAV-222 (SAV_INTAKE_NOISE_ARCHIVE_ZERO=%s): the same mail keeps main's path; the live re-read has main's facts", async value => {
+    const noise = { ...on, SAV_INTAKE_NOISE_ARCHIVE_ZERO: value };
+    for (const [name, v] of Object.entries(noise)) vi.stubEnv(name, v);
+    const environment = env(mailboxId, noise), config = savIntakeRuntimeConfig(environment)!;
+    const m = await stored("Re: Offre spéciale clients Limova"), id = (await enqueueSavIntakeMessage(m.id, config))!, p = provider(m.id);
+    await analyseSavIntakeRuntime(id, config, { env: () => environment, network: p.network });
+    const payload = (await readSavIntakeCurrent(threadId, config))!.payload;
+    expect(payload.routing).toMatchObject({ action: "keep", reason: "safe_archive_product_mention" });
+    const facts = (await readIntakeRoutingFacts(m.id))?.facts.safeArchive;
+    expect(facts?.modelNoise).toBeUndefined();
+    expect(facts?.noiseArchive).toBeUndefined();
   });
   it("switch off: no sender lookup, no senderContact, today's routing reason", async () => {
     const environment = env(mailboxId, { SAV_INTAKE_ROUTING_MODE: "shadow" }), config = savIntakeRuntimeConfig(environment)!;

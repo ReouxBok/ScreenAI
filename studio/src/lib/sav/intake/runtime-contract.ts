@@ -11,7 +11,7 @@ import { SAV_INTAKE_NOISE_FILTER_REVISION, savIntakeNoiseFilterMode } from "./no
 import { savAckClosureEnabled } from "./ack-closure-rules";
 import { SAV_ACK_CLOSURE_REVISION } from "./ack-closure-guidelines";
 import { SAV_INTAKE_ROUTING_REVISION, savIntakeRoutingMode } from "./routing-rules";
-import { SAV_INTAKE_BOUNDED_CONVERSATION_REVISION, SAV_INTAKE_CITATION_REPAIR_REVISION, SAV_INTAKE_SAFE_ARCHIVE_REVISION, savIntakeBoundedConversationEnabled,
+import { SAV_INTAKE_BOUNDED_CONVERSATION_REVISION, SAV_INTAKE_CITATION_REPAIR_REVISION, savIntakeSafeArchiveRevision, savIntakeBoundedConversationEnabled,
   savIntakeCitationRepairEnabled, savIntakeSafeArchiveEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 
 export const SAV_INTAKE_RUNTIME_REVISION = "sav-intake-runtime-2026-10-21.v1";
@@ -60,7 +60,7 @@ export function savIntakePdfReading(env: Record<string, string | undefined>) {
 /** Pure, explicit binding used also to verify a previous deployment receipt.
  * A historical hash never grants permission to run a model under a new build. */
 export function intakeRuntimeConfigurationHash(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION,
-  safeArchive = SAV_INTAKE_SAFE_ARCHIVE_REVISION) {
+  safeArchive = savIntakeSafeArchiveRevision(env)) {
   return intakeRuntimeHash(intakeRuntimeConfigurationParts(p, env, prompts, safeArchive));
 }
 /** SAV-195: what the configuration hash covers that is NOT routing: the code (revisions), the authority and budget pins
@@ -77,7 +77,9 @@ export const SAV_INTAKE_ROUTING_SETTINGS = ["SAV_INTAKE_SAFE_ARCHIVE", "SAV_INTA
   "SAV_INTAKE_BODYLESS_HISTORY", "SAV_INTAKE_ROUTING_MODE", "SAV_ACK_CLOSE", "SAV_INTAKE_ORIGINAL_REQUEST_TICKET", "SAV_INTAKE_NOISE_FILTER",
   "SAV_INTAKE_PDF_READING", "SAV_INTAKE_PIPELINE", "SAV_INTAKE_EXECUTION_MODE", "SAV_INTAKE_GMAIL_MARK_READ", "SAV_INTAKE_THREAD_ALWAYS_LINK",
   "SAV_INTAKE_ZERO_TO_VALIDATE", "SAV_INTAKE_EMAIL_VERIFY_RECEIPT", "SAV_INTAKE_IDENTIFY_AND_ROUTE", "SAV_INTAKE_AUTO_REPLY_STRICT"];
-export const SAV_INTAKE_NON_ROUTING_SETTINGS = ["SAV_INTAKE_RELEASE_BINDING", "SAV_INTAKE_EVENT_DISPATCH", "SAV_INTAKE_TICKET_SAFETY_NET"];
+/** SAV-222: `SAV_INTAKE_NOISE_ARCHIVE_ZERO` is listed here so that off and observe keep main's key exactly (a new name in the routing settings would
+ * move every key, even unset); its « on » moves the key through the `routingSafeArchive` part (wording v2) when the routing and the safe archive are on. */
+export const SAV_INTAKE_NON_ROUTING_SETTINGS = ["SAV_INTAKE_RELEASE_BINDING", "SAV_INTAKE_EVENT_DISPATCH", "SAV_INTAKE_TICKET_SAFETY_NET", "SAV_INTAKE_NOISE_ARCHIVE_ZERO"];
 /** SAV-195 routing key: the configuration hash's own parts minus the non-routing ones (so the two can never drift), plus the
  * routing settings above. Equal keys mean the same mailbox, rules, approved resources, model and routing settings: only the
  * code, the authority or a key changed. */
@@ -88,7 +90,7 @@ export function intakeRuntimeRoutingKey(p: z.infer<typeof savIntakeRuntimePins>,
     settings: Object.fromEntries(SAV_INTAKE_ROUTING_SETTINGS.map(name => [name, env[name] ?? null])) });
 }
 function intakeRuntimeConfigurationParts(p: z.infer<typeof savIntakeRuntimePins>, env: Record<string, string | undefined>, prompts = SAV_INTAKE_MODEL_REVISION,
-  safeArchive = SAV_INTAKE_SAFE_ARCHIVE_REVISION) {
+  safeArchive = savIntakeSafeArchiveRevision(env)) {
   p = savIntakeRuntimePins.parse(p);
   return ({ ...p, revision: SAV_INTAKE_RUNTIME_REVISION, prompts, readers: SAV_INTAKE_READERS_REVISION, context: SAV_MESSAGE_CONTEXT_REVISION,
     otherRulesHash: intakeRuntimeHash(env.SAV_OTHER_OBSERVATION_RULES_JSON ?? null),

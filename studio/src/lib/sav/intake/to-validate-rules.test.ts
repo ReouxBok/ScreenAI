@@ -25,6 +25,8 @@ const model = (over: Partial<SavIntakeRoutingAnalysis> = {}): SavIntakeRoutingAn
 const collectPlan = { classification: "unknown", requestKinds: [] as string[], disposition: "collect_context", progress: "human_choice" };
 const firstMail = { conversationLength: 1, ticketId: null, humanContext: false, quotedReply: false };
 const safe = (over: Partial<SavIntakeSafeArchiveFacts> = {}): SavIntakeSafeArchiveFacts => ({ noRequest: true, sender: "none", productMention: false, customerSignalAbsenceVerified: true, ...over });
+/** SAV-222: the routing guideline texts of origin/main (03c4be08a), with and without the safe archive. */
+const MAIN_GUIDELINE_SAFE_ARCHIVE_SHA = "d20aa6f9df3ce228803764e47256b8cb99d8680aa426113cecc446967d48fac2", MAIN_GUIDELINE_SHA = "db2c088af78bcd544b8a55c3415c4176623fe63a0f0b8b1d5204ea0f739b8a8f";
 const route = (over: Partial<SavIntakeRoutingFacts> = {}) => decideIntakeRouting({ messageId: mid, model: model(), plan: collectPlan, thread: firstMail, safeArchive: safe(), ...over });
 
 describe("SAV-139 safe archive of a mail without any request (routing rule)", () => {
@@ -57,19 +59,25 @@ describe("SAV-139 safe archive of a mail without any request (routing rule)", ()
     ];
     for (const [over, reason] of cases) expect(route(over)).toMatchObject({ action: "keep", reason });
   });
-  it("SAV-222: our own address alone (a « sent to contact@limova.ai » footer) is not a product mention; the sender's own domain never is « address only »", () => {
-    for (const cls of ["demarchage", "notification_auto", "phishing"] as const)
-      expect(route({ model: model({ class: cls }), safeArchive: safe({ productMention: true, productMentionAddressOnly: true }) })).toMatchObject({ action: "archive", class: cls });
+  it("SAV-222 on: our own address alone (a « sent to contact@limova.ai » footer) is not a product mention; the sender's own domain never is « address only »", () => {
+    for (const cls of ["demarchage", "notification_auto", "phishing"] as const) {
+      expect(route({ model: model({ class: cls }), safeArchive: safe({ noiseArchive: true, productMention: true, productMentionAddressOnly: true }) })).toMatchObject({ action: "archive", class: cls });
+      // Off (main's facts): our address alone is lifted for a delivery report only.
+      expect(route({ model: model({ class: cls }), safeArchive: safe({ productMention: true, productMentionAddressOnly: true }) })).toMatchObject({ action: "keep", reason: "safe_archive_product_mention" });
+    }
     const plan = { decision: { requests: [], disposition: { kind: "collect_context", reasons: ["classification_incomplete"] } }, senderContact: "none" as const };
     const footer = `${newsletter} Cet email a été envoyé à contact@limova.ai.`;
-    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: footer, fromEmail: "news@exemple.invalid" }, routing: model() }))
+    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: footer, fromEmail: "news@exemple.invalid" }, routing: model(), noiseArchive: true }))
       .toMatchObject({ productMention: true, productMentionAddressOnly: true });
-    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: footer, fromEmail: "collegue@limova.ai" }, routing: model() })?.productMentionAddressOnly).toBeUndefined();
-    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: `${footer} Votre essai Limova se termine.`, fromEmail: "news@exemple.invalid" }, routing: model() })?.productMentionAddressOnly).toBeUndefined();
+    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: footer, fromEmail: "collegue@limova.ai" }, routing: model(), noiseArchive: true })?.productMentionAddressOnly).toBeUndefined();
+    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: `${footer} Votre essai Limova se termine.`, fromEmail: "news@exemple.invalid" }, routing: model(), noiseArchive: true })?.productMentionAddressOnly).toBeUndefined();
+    // Off: main's facts exactly (our sender's address counts in « address only », no SAV-222 field).
+    expect(savIntakeSafeArchiveFacts({ plan, message: { currentText: footer, fromEmail: "collegue@limova.ai" }, routing: model(), nature: "newsletter" }))
+      .toEqual(safe({ productMention: true, productMentionAddressOnly: true, customerSignalAbsenceVerified: true }));
     expect(route({ safeArchive: safe({ productMention: true }) })).toMatchObject({ action: "keep", reason: "safe_archive_product_mention" });
   });
-  it("SAV-222 round 2: on the model's noise judgement, a known contact or the product's name no longer keeps the mail; our own domain as sender still does", () => {
-    const noise = (over: Partial<SavIntakeSafeArchiveFacts> = {}) => safe({ modelNoise: true, ...over });
+  it("SAV-222 round 2 (on): on the model's noise judgement, a known contact or the product's name no longer keeps the mail; our own domain as sender still does", () => {
+    const noise = (over: Partial<SavIntakeSafeArchiveFacts> = {}) => safe({ noiseArchive: true, modelNoise: true, ...over });
     expect(route({ safeArchive: noise({ sender: "known", productMention: true }) })).toMatchObject({ action: "archive" });
     expect(route({ safeArchive: noise({ sender: "unknown" }) })).toMatchObject({ action: "archive" });
     expect(route({ safeArchive: noise({ ownDomainSender: true }) })).toMatchObject({ action: "keep", reason: "safe_archive_own_domain_sender" });
@@ -87,22 +95,28 @@ describe("SAV-139 safe archive of a mail without any request (routing rule)", ()
     expect(route({ safeArchive: noise(), thread: { ...series, ticketId: "301" } })).toMatchObject({ action: "keep", reason: "thread_ticket" });
     expect(route({ safeArchive: noise(), thread: { ...series, humanContext: true } })).toMatchObject({ action: "keep", reason: "human_context" });
   });
-  it("SAV-222 round 2: the noise fact needs zero request and a newsletter or information nature; the same-sender thread needs only inbound mails of that address", () => {
+  it("SAV-222 round 2 (on): the noise fact needs zero request and a newsletter or information nature; the same-sender thread needs only inbound mails of that address", () => {
     const plan = (kinds: string[]) => ({ decision: { requests: kinds.map(k => ({ kind: k })), disposition: { kind: "collect_context", reasons: ["classification_incomplete"] } }, senderContact: "known" as const });
     const message = { currentText: newsletter, fromEmail: "news@exemple.invalid" };
-    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), nature: "newsletter" })?.modelNoise).toBe(true);
-    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), nature: "information" })?.modelNoise).toBe(true);
-    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), nature: "request" })?.modelNoise).toBeUndefined();
-    expect(savIntakeSafeArchiveFacts({ plan: plan(["other"]), message, routing: model(), nature: "newsletter" })?.modelNoise).toBeUndefined();
-    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model() })?.modelNoise).toBeUndefined();
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), noiseArchive: true, nature: "newsletter" })?.modelNoise).toBe(true);
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), noiseArchive: true, nature: "information" })?.modelNoise).toBe(true);
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), noiseArchive: true, nature: "request" })?.modelNoise).toBeUndefined();
+    expect(savIntakeSafeArchiveFacts({ plan: plan(["other"]), message, routing: model(), noiseArchive: true, nature: "newsletter" })?.modelNoise).toBeUndefined();
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), noiseArchive: true })?.modelNoise).toBeUndefined();
+    // Off: the nature is never read.
+    expect(savIntakeSafeArchiveFacts({ plan: plan([]), message, routing: model(), nature: "newsletter" })?.modelNoise).toBeUndefined();
     const row = (id: string, fromEmail = "news@exemple.invalid", direction = "inbound") => ({ id, fromEmail, direction });
     expect(savIntakeSameSenderThread([row("a"), row("b", "NEWS@exemple.invalid"), row(mid)], mid, "news@exemple.invalid")).toBe(true);
     expect(savIntakeSameSenderThread([row("a", "autre@exemple.invalid"), row(mid)], mid, "news@exemple.invalid")).toBe(false);
     expect(savIntakeSameSenderThread([row("a", "news@exemple.invalid", "outbound"), row(mid)], mid, "news@exemple.invalid")).toBe(false);
     expect(savIntakeSameSenderThread([row("a")], mid, "news@exemple.invalid")).toBe(false);
   });
-  it("SAV-222 round 2: the guideline changes only with the switch on (customer signal, nature of unsolicited mail, supplier invoices)", () => {
-    const off = savIntakeRoutingGuideline(false), on = savIntakeRoutingGuideline(true);
+  it("SAV-222 round 2: the guideline changes only with the noise archive on (customer signal, nature of unsolicited mail, supplier invoices)", () => {
+    const off = savIntakeRoutingGuideline(true), on = savIntakeRoutingGuideline(true, true);
+    // Off: main's text exactly (sha256 of origin/main 03c4be08a's `savIntakeRoutingGuideline(true)` and `(false)`).
+    expect(createHash("sha256").update(off).digest("hex")).toBe(MAIN_GUIDELINE_SAFE_ARCHIVE_SHA);
+    expect(createHash("sha256").update(savIntakeRoutingGuideline(false)).digest("hex")).toBe(MAIN_GUIDELINE_SHA);
+    expect(savIntakeRoutingGuideline(false, true)).toBe(savIntakeRoutingGuideline(false));
     expect(off).toContain("Every payment, invoice, failed charge, card or direct debit (prélèvement) notification is finance, even when a machine sent it");
     expect(off).not.toContain("SUPPLIER INVOICES");
     expect(on).toContain("SUPPLIER INVOICES");

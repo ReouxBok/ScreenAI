@@ -16,7 +16,7 @@ import { readSavExternalCompletion } from "../external-completion";
 import { assertSavAgentActionsAllowed } from "./agent-pause";
 import { intakeExecutionConfig, readIntakeExecutionAuthority } from "./execution-policy";
 import type { GmailRequest } from "./execution-adapters";
-import { savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import { intakeRoutingModelFromSemantics, intakeRoutingNatureFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingMode, SAV_INTAKE_ROUTING_MAILBOX, SAV_INTAKE_ROUTING_PERMISSION,
   type SavIntakeRoutingDecision } from "./routing-rules";
 import { INTAKE_ROUTING_FINAL_STEPS, routeIntakeMessage, type IntakeRoutingDeps, type IntakeRoutingGmail, type IntakeRoutingLiveFacts, type IntakeRoutingStep,
@@ -120,9 +120,11 @@ export async function readIntakeRoutingFacts(messageId: string): Promise<IntakeR
   const analysed = typeof input?.message?.currentText === "string" && typeof input.message.fromEmail === "string" ? { currentText: input.message.currentText,
     fromEmail: input.message.fromEmail, subject: message.subject, unreadAttachments: input.message.unreadAttachments, attachmentInputs: input.message.attachmentInputs } : null;
   const zero = savIntakeZeroToValidateEnabled();
+  // SAV-222: the noise-archive rule only with `SAV_INTAKE_NOISE_ARCHIVE_ZERO=on`; off and observe re-read main's facts.
+  const noiseArchive = savIntakeNoiseArchiveZero(process.env) === "on";
   const safeArchive = savIntakeSafeArchiveEnabled(process.env) || zero ? savIntakeSafeArchiveFacts({ plan: payload?.plan, message: analysed, routing: model,
-    deliveryReport: savIntakeDeliveryReport(payload?.noise, messageId), nature: intakeRoutingNatureFromSemantics(payload?.semantics, messageId) }) : null;
-  const sameSenderThread = savIntakeSameSenderThread(all, messageId, message.fromEmail);
+    deliveryReport: savIntakeDeliveryReport(payload?.noise, messageId), ...(noiseArchive ? { noiseArchive, nature: intakeRoutingNatureFromSemantics(payload?.semantics, messageId) } : {}) }) : null;
+  const sameSenderThread = noiseArchive && savIntakeSameSenderThread(all, messageId, message.fromEmail);
   return {
     stored,
     facts: { messageId, model, ...(zero ? { zeroToValidate: true } : {}), ...(zero && savIntakeIdentifyAndRouteEnabled() ? { identifyAndRoute: true } : {}), plan: intakeRoutingPlanFacts(payload?.plan), ...(safeArchive ? { safeArchive } : {}),

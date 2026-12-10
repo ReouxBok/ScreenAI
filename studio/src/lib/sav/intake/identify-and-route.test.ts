@@ -1,6 +1,6 @@
 /** 30/11 (Ugo): SAV_INTAKE_IDENTIFY_AND_ROUTE on top of SAV_INTAKE_ZERO_TO_VALIDATE. The base rules of the sorting agent, flag on, and flag off
  * strictly as SAV-164. Fictional data only. */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { planSavIntake } from "./engine";
 import { decideIntakeRouting, intakeRoutingPlanFacts, SAV_INTAKE_ROUTING_RECIPIENTS, type SavIntakeRoutingAnalysis } from "./routing-rules";
 import { savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeToValidatePolicy } from "./to-validate-rules";
@@ -347,21 +347,21 @@ describe("the safety ticket when HubSpot is down", () => {
   });
 });
 
-describe("SAV-222: in zero mode, what the model judges noise (advertising, notification, phishing, supplier invoice) is archived (« Autre »), never a ticket", () => {
+describe("SAV-222 (SAV_INTAKE_NOISE_ARCHIVE_ZERO=on): in zero mode, what the model judges noise (advertising, notification, phishing, supplier invoice) is archived (« Autre »), never a ticket", () => {
   // The footer every mailing tool adds: our own address is the only « limova » in the mail.
   const footerText = "Invitation au petit-déjeuner des partenaires de l'école. Merci de confirmer votre présence via le lien. Cet email a été envoyé à contact@limova.ai. Se désinscrire.";
   const quote = "Cet email a été envoyé à contact@limova.ai";
   const archiveModel = (cls: SavIntakeRoutingAnalysis["class"], over: Partial<SavIntakeRoutingAnalysis> = {}, q = quote): SavIntakeRoutingAnalysis =>
     ({ ...route(cls), customerSignal: false, customerSignalQuote: q, ...over });
   /** A first mail read in zero mode with live routing (prod profile); the sender is unknown to HubSpot unless `known`. */
-  function zeroMail(kinds: Kind[], model: SavIntakeRoutingAnalysis, text = footerText, nature: MessageAnalysis["nature"] = "newsletter", known = false) {
+  function zeroMail(kinds: Kind[], model: SavIntakeRoutingAnalysis, text = footerText, nature: MessageAnalysis["nature"] = "newsletter", known = false, noiseArchive: "on" | "observe" | null = "on") {
     const f = fixture(kinds, model);
     delete f.contacts["101"];
     if (known) f.contacts["101"] = { id: "101", emails: ["relations@exemple.invalid"] };
     f.input.message.fromEmail = "relations@exemple.invalid"; f.input.message.currentText = text;
     f.input.conversation = read([f.input.message]);
     f.analysis.nature = nature;
-    f.policy.toValidate = zeroOn;
+    f.policy.toValidate = noiseArchive ? { ...zeroOn, noiseArchive } : zeroOn;
     return f;
   }
   /** Earlier mails of the thread before the current one. */
@@ -374,8 +374,9 @@ describe("SAV-222: in zero mode, what the model judges noise (advertising, notif
   /** The routing decision the runtime stores: the same server facts (`savIntakeSafeArchiveFacts`, `savIntakeSameSenderThread`) as `runtime.ts`. */
   const decide = (f: ReturnType<typeof zeroMail>, plan: IntakePlan, model: SavIntakeRoutingAnalysis, thread: Partial<{ ticketId: string | null; supportReply: boolean }> = {}) => {
     const rows = f.input.conversation.status === "complete" ? f.input.conversation.data : [];
-    const safeArchive = savIntakeSafeArchiveFacts({ plan, message: f.input.message, routing: model, nature: f.analysis.nature });
-    const sameSenderThread = savIntakeSameSenderThread(rows, mid, f.input.message.fromEmail);
+    const on = f.policy.toValidate?.noiseArchive === "on";
+    const safeArchive = savIntakeSafeArchiveFacts({ plan, message: f.input.message, routing: model, ...(on ? { noiseArchive: true, nature: f.analysis.nature } : {}) });
+    const sameSenderThread = on && savIntakeSameSenderThread(rows, mid, f.input.message.fromEmail);
     return decideIntakeRouting({ messageId: mid, analysisWaiting: plan.decision.disposition.kind === "collect_context" && plan.progress.kind !== "human_choice",
       zeroToValidate: true, identifyAndRoute: true, model, plan: intakeRoutingPlanFacts(plan), ...(safeArchive ? { safeArchive } : {}),
       thread: { conversationLength: rows.length, ticketId: null, humanContext: false, quotedReply: false, supportReply: rows.some(row => row.direction === "outbound"),
@@ -465,7 +466,7 @@ describe("SAV-222: in zero mode, what the model judges noise (advertising, notif
     await kept(colleague, archiveModel("demarchage"));
   });
   it("a thread with a ticket keeps today's path, and the routing never archives it", async () => {
-    const f = zeroMail([], archiveModel("demarchage")); f.policy.toValidate = { ...zeroOn, threadTicketId: "301" };
+    const f = zeroMail([], archiveModel("demarchage")); f.policy.toValidate = { ...zeroOn, noiseArchive: "on", threadTicketId: "301" };
     const plan = await f.run();
     expect(plan.decision.disposition.kind).not.toBe("collect_context");
     expect(decide(f, plan, archiveModel("demarchage"), { ticketId: "301" }).action).toBe("keep");
@@ -494,6 +495,54 @@ describe("SAV-222: in zero mode, what the model judges noise (advertising, notif
       expect(decide(f, plan, archiveModel(cls))).toMatchObject({ action: "forward", recipient });
     });
 
+  /** The mails the SAV-222 rule archives above, each with its thread. */
+  const noiseCases = (mode: "observe" | null) => {
+    const text = "Votre espace de travail Limova.ai : 3 nouveaux messages non lus. Gérer vos notifications ou vous désabonner.";
+    const named = archiveModel("notification_auto", {}, "Gérer vos notifications ou vous désabonner");
+    return [
+      { label: "unknown sender, our footer", f: zeroMail([], archiveModel("demarchage"), footerText, "newsletter", false, mode), model: archiveModel("demarchage") },
+      { label: "known contact", f: zeroMail([], archiveModel("demarchage"), footerText, "newsletter", true, mode), model: archiveModel("demarchage") },
+      { label: "names Limova", f: zeroMail([], named, text, "information", false, mode), model: named },
+      { label: "series of one sender", f: withEarlier(zeroMail([], archiveModel("notification_auto"), footerText, "newsletter", false, mode), [{}, {}]), model: archiveModel("notification_auto") },
+    ];
+  };
+  it("off (setting absent): each of these mails keeps main's path (« Demande à qualifier » ticket or identification), never archived, and no observation is logged", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => { });
+    for (const { label, f, model } of noiseCases(null)) {
+      const plan = await f.run();
+      expect([label, plan.decision.disposition.kind]).not.toEqual([label, "collect_context"]);
+      expect([label, decide(f, plan, model).action]).toEqual([label, "keep"]);
+    }
+    expect(info.mock.calls.filter(([line]) => line === "sav_intake_noise_archive_observe")).toEqual([]);
+    info.mockRestore();
+  });
+  it("observe: the same decision as off for each mail, and one log line (ids and codes only) per mail the rule would archive", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => { });
+    const offPlans = await Promise.all(noiseCases(null).map(({ f }) => f.run()));
+    const observed = noiseCases("observe");
+    for (const [index, { label, f, model }] of observed.entries()) {
+      const plan = await f.run();
+      expect([label, plan.decision]).toEqual([label, offPlans[index]!.decision]);
+      expect([label, decide(f, plan, model).action]).toEqual([label, "keep"]);
+    }
+    const lines = info.mock.calls.filter(([line]) => line === "sav_intake_noise_archive_observe").map(([, detail]) => detail);
+    expect(lines).toHaveLength(observed.length);
+    expect(lines.map(detail => (detail as { series: boolean }).series)).toEqual([false, false, false, true]);
+    for (const detail of lines) {
+      expect(Object.keys(detail as object).sort()).toEqual(["messageId", "modelNoise", "nature", "productMention", "routingClass", "sender", "series", "wouldArchive"]);
+      expect(JSON.stringify(detail)).not.toMatch(/exemple\.invalid|Invitation|Limova\.ai|facture/);
+    }
+    info.mockRestore();
+  });
+  it("observe: a real request, a finance mail or a mail from another participant logs nothing", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => { });
+    await zeroMail(["support"], archiveModel("demarchage"), "Bonjour, mon assistant ne répond plus aux appels depuis hier, pouvez-vous m'aider ?", "request", true, "observe").run();
+    await zeroMail(["finance"], archiveModel("notification_auto"), "Bonjour, ma facture Limova de novembre est en double.", "request", true, "observe").run();
+    await withEarlier(zeroMail([], archiveModel("notification_auto"), footerText, "newsletter", false, "observe"), [{ fromEmail: "client@exemple.invalid" }]).run();
+    expect(info.mock.calls.filter(([line]) => line === "sav_intake_noise_archive_observe")).toEqual([]);
+    info.mockRestore();
+  });
+
   it("old stock: a mail the previous code already planned as a sender ticket is never archived, and an old analysis without nature keeps the strict checks", async () => {
     const f = zeroMail([], archiveModel("demarchage"), footerText, "newsletter", true);
     const stored = await f.run();
@@ -502,7 +551,7 @@ describe("SAV-222: in zero mode, what the model judges noise (advertising, notif
       disposition: { kind: "sender_ticket", requestIds: ["triage-support"], requiredPermissions: ["create_ticket", "associate_email", "append_ticket_note"], renderedNoteHash: "0".repeat(64), evidenceIds: first } } };
     expect(decide(f, oldPlan, archiveModel("demarchage"))).toMatchObject({ action: "keep", reason: "support_request" });
     // An analysis stored before this change has no nature for the routing re-read: the known contact keeps it (strict checks).
-    const facts = savIntakeSafeArchiveFacts({ plan: stored, message: f.input.message, routing: archiveModel("demarchage") });
+    const facts = savIntakeSafeArchiveFacts({ plan: stored, message: f.input.message, routing: archiveModel("demarchage"), noiseArchive: true });
     expect(facts?.modelNoise).toBeUndefined();
     expect(decideIntakeRouting({ messageId: mid, zeroToValidate: true, model: archiveModel("demarchage"), plan: intakeRoutingPlanFacts(stored), ...(facts ? { safeArchive: facts } : {}),
       thread: { conversationLength: 1, ticketId: null, humanContext: false, quotedReply: false } })).toMatchObject({ action: "keep", reason: "safe_archive_sender_known" });

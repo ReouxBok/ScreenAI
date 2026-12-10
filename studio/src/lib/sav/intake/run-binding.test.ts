@@ -40,9 +40,19 @@ const key = (change: Change = {}) => { const e = environment(change); return int
 const config = (change: Change = {}, now = new Date(T)) => savIntakeRuntimeConfig(environment(change), now)! as IntakeRuntimeConfig;
 
 describe("clé de routage", () => {
-  it("leaves the configuration hash formula unchanged (value recomputed for SAV-222: only the safe-archive revision moved)", () => {
+  it("leaves the configuration hash formula unchanged (value computed on 74aa794f)", () => {
     const e = environment();
-    expect(intakeRuntimeConfigurationHash(pins(e), e)).toBe("f34565a88fb4675b66f7f83e7606b3382be7874dbc5e5fe76bfb18a4a8bde6ff");
+    expect(intakeRuntimeConfigurationHash(pins(e), e)).toBe("53cea7bad876a41313467d3e07bcbdb8d6dc7c9cf9e19c5b9be812651e0fa7ef");
+  });
+  it("SAV-222: SAV_INTAKE_NOISE_ARCHIVE_ZERO off or observe keeps main's configuration hash and routing key; on moves both (wording v2: re-analysis)", () => {
+    for (const value of ["off", "observe", "ON", "yes"]) {
+      const e = environment({ env: { SAV_INTAKE_NOISE_ARCHIVE_ZERO: value } });
+      expect([value, intakeRuntimeConfigurationHash(pins(e), e)]).toEqual([value, "53cea7bad876a41313467d3e07bcbdb8d6dc7c9cf9e19c5b9be812651e0fa7ef"]);
+      expect([value, key({ env: { SAV_INTAKE_NOISE_ARCHIVE_ZERO: value } })]).toEqual([value, key()]);
+    }
+    const on = environment({ env: { SAV_INTAKE_NOISE_ARCHIVE_ZERO: "on" } });
+    expect(intakeRuntimeConfigurationHash(pins(on), on)).toBe("f34565a88fb4675b66f7f83e7606b3382be7874dbc5e5fe76bfb18a4a8bde6ff");
+    expect(key({ env: { SAV_INTAKE_NOISE_ARCHIVE_ZERO: "on" } })).not.toBe(key());
   });
   it.each<[string, Change]>([
     ["le code seul (nouvelle release)", { code: "b".repeat(40) }],

@@ -153,6 +153,8 @@ export function createSavIntakeSimpleReaders(options: {
   routing?: boolean;
   /** SAV-139: `SAV_INTAKE_SAFE_ARCHIVE=on` with routing only. Adds the phishing class and the customer-signal judgement to the routing field and guideline. */
   routingSafeArchive?: boolean;
+  /** SAV-222: `SAV_INTAKE_NOISE_ARCHIVE_ZERO=on` with the safe archive only. The v2 safe-archive wording (absent: v1, main's text). */
+  routingNoiseArchive?: boolean;
   zeroToValidate?: boolean;
   /** SAV-139 phase 3: `SAV_INTAKE_CITATION_REPAIR=on`. The one repair call of a refused citation names the failed check. */
   citationRepair?: boolean;
@@ -205,7 +207,7 @@ export function createSavIntakeSimpleReaders(options: {
     let repair = false;
     let citationRepair: string | null = null;
     for (;;) {
-      const body = { systemInstruction: { parts: [{ text: `${INSTRUCTION}${routing ? `\n${savIntakeRoutingGuideline(safeArchive)}` : ""}${repair ? "\nFORMAT REPAIR v1: the previous response did not match the required JSON schema. Read the SAME sources again and return one complete JSON object conforming exactly to it." : ""}${repair && citationRepair ? citationRepair : ""}` }] },
+      const body = { systemInstruction: { parts: [{ text: `${INSTRUCTION}${routing ? `\n${savIntakeRoutingGuideline(safeArchive, safeArchive && Boolean(options.routingNoiseArchive))}` : ""}${repair ? "\nFORMAT REPAIR v1: the previous response did not match the required JSON schema. Read the SAME sources again and return one complete JSON object conforming exactly to it." : ""}${repair && citationRepair ? citationRepair : ""}` }] },
         contents: [{ role: "user" as const, parts: [{ text: JSON.stringify(wireData) }] }],
         // Optional nested wire bounds can expand the provider's constrained decoder.
         // Keep every server bound and the compact output instructions; omitting

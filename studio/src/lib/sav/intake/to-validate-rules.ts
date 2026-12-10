@@ -18,6 +18,14 @@ const on = (env: Env, key: string) => env[key] === "on";
 export const savIntakeThreadAlwaysLinkEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_THREAD_ALWAYS_LINK");
 export const savIntakeZeroToValidateEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_ZERO_TO_VALIDATE");
 export const savIntakeSafeArchiveEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_SAFE_ARCHIVE");
+/** SAV-222 (Ugo 10/12): `SAV_INTAKE_NOISE_ARCHIVE_ZERO`. « off » (absent, anything else): origin/main exactly (wording v1, same hash and routing key).
+ * « observe »: the decision of main; the mails the SAV-222 rule WOULD archive are logged (ids and codes only), judged on today's analysis (wording v1).
+ * « on »: the SAV-222 rule and its guideline wording (v2, a new launch hash). Its engine part (a series of one sender) acts in zero mode only. */
+export type SavIntakeNoiseArchiveZero = "off" | "observe" | "on";
+export function savIntakeNoiseArchiveZero(env: Env = process.env): SavIntakeNoiseArchiveZero {
+  const value = env.SAV_INTAKE_NOISE_ARCHIVE_ZERO;
+  return value === "observe" || value === "on" ? value : "off";
+}
 /** 30/11 (Ugo): with `SAV_INTAKE_ZERO_TO_VALIDATE=on`, an unknown sender gets the identification email again, and a mail whose support is only V1's
  * default goes to the routing (Sacha/Nathan) when the model's routing class says so with high confidence. Off: SAV-164 exactly. */
 export const savIntakeIdentifyAndRouteEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_IDENTIFY_AND_ROUTE");
@@ -39,9 +47,13 @@ export function savIntakeAutoReplyMarker(headers: unknown, subject?: string | nu
     || AUTO_REPLY_SUBJECT.test(subject ?? "");
 }
 /** Bumped on every wording change of the safe-archive guideline: it enters the launch hash with the switch on. */
-export const SAV_INTAKE_SAFE_ARCHIVE_REVISION = "sav-intake-safe-archive-2026-12-09.v2";
-/** SAV-222: every earlier revision, so that an execution committed under one of them is still resumed (execution continuity); never used for new work. */
-export const SAV_INTAKE_SAFE_ARCHIVE_PREVIOUS_REVISIONS = ["sav-intake-safe-archive-2026-11-25.v1"];
+export const SAV_INTAKE_SAFE_ARCHIVE_REVISION = "sav-intake-safe-archive-2026-11-25.v1";
+/** SAV-222: the wording of `SAV_INTAKE_NOISE_ARCHIVE_ZERO=on` (finance line, customer signal, nature, supplier invoices). */
+export const SAV_INTAKE_NOISE_ARCHIVE_REVISION = "sav-intake-safe-archive-2026-12-09.v2";
+/** The safe-archive wording revision of this environment: v2 only with the noise archive « on ». */
+export const savIntakeSafeArchiveRevision = (env: Env = process.env) => savIntakeNoiseArchiveZero(env) === "on" ? SAV_INTAKE_NOISE_ARCHIVE_REVISION : SAV_INTAKE_SAFE_ARCHIVE_REVISION;
+/** SAV-222: every known revision, so that an execution committed under either (the setting switched on, then off, or the reverse) is still resumed. */
+export const SAV_INTAKE_SAFE_ARCHIVE_REVISIONS = [SAV_INTAKE_SAFE_ARCHIVE_REVISION, SAV_INTAKE_NOISE_ARCHIVE_REVISION];
 
 /** Engine switches and the per-mail thread facts they need (runtime facts, never model output). Absent: today's engine. */
 export type SavIntakeToValidatePolicy = {
@@ -69,6 +81,8 @@ export type SavIntakeToValidatePolicy = {
   autoReplyStrict?: true;
   /** `savIntakeAutoReplyMarker` on the stored headers and subject of this mail (absent: none). */
   autoReplyMarker?: true;
+  /** SAV-222: `SAV_INTAKE_NOISE_ARCHIVE_ZERO` when not off (absent: off, main's engine). */
+  noiseArchive?: "observe" | "on";
 };
 export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: string | null; threadV2Case?: boolean; deliveryReport?: boolean; sourceSubject?: string; autoReplyMarker?: boolean } = {}): SavIntakeToValidatePolicy | undefined {
   const safeArchive = savIntakeSafeArchiveEnabled(env), supportDefault = on(env, "SAV_INTAKE_SUPPORT_DEFAULT");
@@ -85,6 +99,7 @@ export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: st
     ...(zeroToValidate && env.SAV_INTAKE_ROUTING_MODE === "live" ? { liveRouting: true as const } : {}),
     ...(savIntakeIdentifyAndRouteEnabled(env) ? { identifyAndRoute: true as const } : {}),
     ...(savIntakeAutoReplyStrictEnabled(env) ? { autoReplyStrict: true as const, ...(facts.autoReplyMarker ? { autoReplyMarker: true as const } : {}) } : {}),
+    ...(savIntakeNoiseArchiveZero(env) !== "off" ? { noiseArchive: savIntakeNoiseArchiveZero(env) as "observe" | "on" } : {}),
     ...(facts.deliveryReport ? { deliveryReport: true as const } : {}),
     ...(facts.sourceSubject ? { sourceSubject: facts.sourceSubject } : {}),
     threadTicketId: ticketId, ...(facts.threadV2Case ? { threadV2Case: true as const } : {}) };
@@ -116,8 +131,8 @@ export type SavIntakeSafeArchiveFacts = Readonly<{
   unreadAttachment?: boolean;
   /** SAV-92's noise verdict on THIS message: strong noise for a delivery status report or a mailer-daemon non-delivery (absent: no). */
   deliveryReport?: boolean;
-  /** « limova » appears only inside @limova.ai addresses of the text or subject (a bounce of our own mail, a « sent to contact@limova.ai » footer),
-   * never in the sender's address. Absent: no. */
+  /** « limova » appears only inside @limova.ai addresses: of the text, subject and sender (main: a bounce of our own mail); under SAV-222's rule, of the
+   * text or subject only (a « sent to contact@limova.ai » footer), never with a sender of our domain. Absent: no. */
   productMentionAddressOnly?: boolean;
   sender: SavIntakeSenderContact;
   productMention: boolean;
@@ -128,6 +143,8 @@ export type SavIntakeSafeArchiveFacts = Readonly<{
   modelNoise?: boolean;
   /** SAV-222: the sender's own address is of our domain (a colleague, a forward): never archived on the model's judgement (absent: no). */
   ownDomainSender?: boolean;
+  /** SAV-222: built under the noise-archive rule (`SAV_INTAKE_NOISE_ARCHIVE_ZERO` on, or its observation). Absent: main's facts and main's refusal. */
+  noiseArchive?: true;
 }>;
 /** SAV-222: the reader's natures that describe a mail without anything to answer. */
 const NOISE_NATURES: readonly string[] = ["newsletter", "information"];
@@ -153,6 +170,8 @@ export function savIntakeSafeArchiveFacts(input: {
   routing: SavIntakeRoutingAnalysis | null | undefined;
   /** SAV-222: the reader's `nature` of this mail (absent: unknown, never noise). */
   nature?: string | null;
+  /** SAV-222: build the facts of the noise-archive rule. Absent: main's facts exactly (no nature read, the sender's address counts in « address only »). */
+  noiseArchive?: boolean;
 }): SavIntakeSafeArchiveFacts | null {
   const { plan, message } = input;
   if (!plan || !message) return null;
@@ -165,10 +184,11 @@ export function savIntakeSafeArchiveFacts(input: {
   const noRequest = disposition.kind === "collect_context" && (disposition.reasons ?? []).every(reason => admitted.includes(reason))
     && plan.decision.requests.every(request => request.kind === "other");
   // SAV-222: a sender of our own domain (a colleague's forward) never counts as « our address only ».
-  const ownDomainSender = /limova/iu.test(message.fromEmail);
-  const ownAddressOnly = !ownDomainSender && addressOnly(message.currentText, message.subject ?? "");
-  const modelNoise = noRequest && !plan.decision.requests.length && savIntakeNoiseNature(input.nature);
-  return { noRequest, ...(modelNoise ? { modelNoise } : {}), ...(ownDomainSender ? { ownDomainSender } : {}), ...(unreadAttachment ? { unreadAttachment } : {}), ...(input.deliveryReport ? { deliveryReport: true } : {}),
+  const noise = input.noiseArchive === true;
+  const ownDomainSender = noise && /limova/iu.test(message.fromEmail);
+  const ownAddressOnly = noise ? !ownDomainSender && addressOnly(message.currentText, message.subject ?? "") : addressOnly(message.currentText, message.subject ?? "", message.fromEmail);
+  const modelNoise = noise && noRequest && !plan.decision.requests.length && savIntakeNoiseNature(input.nature);
+  return { noRequest, ...(noise ? { noiseArchive: true as const } : {}), ...(modelNoise ? { modelNoise } : {}), ...(ownDomainSender ? { ownDomainSender } : {}), ...(unreadAttachment ? { unreadAttachment } : {}), ...(input.deliveryReport ? { deliveryReport: true } : {}),
     ...(ownAddressOnly ? { productMentionAddressOnly: true } : {}), sender: plan.senderContact ?? "unknown", productMention: savIntakeMentionsProduct(message.currentText, message.fromEmail, message.subject ?? ""),
     customerSignalAbsenceVerified: savIntakeCustomerSignalAbsenceVerified(input.routing, message.currentText) };
 }
@@ -183,10 +203,14 @@ export function savIntakeSafeArchiveRefusal(facts: { model: SavIntakeRoutingAnal
   if (!model) return "model_routing_missing";
   if (!ARCHIVE_ONLY.includes(model.class)) return "v1_collect_context";
   if (model.confidence !== "high") return `confidence_${model.confidence}`;
-  // A delivery report (SAV-92) lifts one check only, for a high-confidence automatic notification: its returned copy.
+  // A delivery report (SAV-92) lifts two checks only, for a high-confidence automatic notification: its returned copy, and our own addresses
+  // (SAV-222's rule lifts the second one for every mail).
   const bounce = safe.deliveryReport === true && model.class === "notification_auto";
   if (safe.unreadAttachment && !bounce) return "safe_archive_unread_attachment";
-  if (safe.modelNoise) {
+  if (!safe.noiseArchive) {
+    if (safe.sender !== "none") return `safe_archive_sender_${safe.sender}`;
+    if (safe.productMention && !(bounce && safe.productMentionAddressOnly)) return "safe_archive_product_mention";
+  } else if (safe.modelNoise) {
     // SAV-222 (Ugo 09/12, « c'est du bon sens »): the model judged it noise; only our own domain as sender keeps it here.
     if (safe.ownDomainSender) return "safe_archive_own_domain_sender";
   } else {
@@ -221,15 +245,21 @@ export function savIntakeSafeArchiveFinanceLine() {
   return "- finance: a Limova customer's own billing with Limova: invoice, payment, refund, billing error, VAT, receipt. Every payment, invoice, failed charge, card or direct debit (prélèvement) notification about a Limova customer's payment to Limova is finance, even when a machine sent it (Stripe, a bank, a payment provider): never notification_auto. An invoice, receipt or payment notice Limova receives from one of its own suppliers (a software, tool or service Limova pays for) is notification_auto, not finance.";
 }
 
-/** Safe-archive guideline lines (added to the routing guideline with the switch on). Examples are invented and generic. */
-export function savIntakeSafeArchiveGuideline() {
+/** Safe-archive guideline lines (added to the routing guideline with the switch on). Examples are invented and generic. SAV-222: `noiseArchive`
+ * (`SAV_INTAKE_NOISE_ARCHIVE_ZERO=on`) gives the v2 wording; absent, the v1 wording of main exactly. */
+export function savIntakeSafeArchiveGuideline(noiseArchive = false) {
+  if (!noiseArchive) return [PHISHING_LINE,
+    "CUSTOMER SIGNAL: also return `customerSignal` (boolean). true when the CURRENT message shows anything a Limova customer could need: it names Limova or its assistant, an account, a subscription, an invoice or a payment with us, a problem, or a question about the product; or when you are unsure. false only for a mail with none of these (an advertisement, a newsletter, a delivery report, a phishing attempt). With false, `customerSignalQuote` must copy verbatim a short passage (at least a few words) of the current message that shows what kind of mail it is (for example an unsubscribe line, the delivery-failure sentence, the offer). Never false for a mail that has a request.",
+  ].join("\n");
   return [
-    "- phishing: a fraudulent message trying to obtain credentials, a payment or a click by imitating a bank, a platform, a lawyer, a court, an authority or Limova itself (fake security alert, fake legal notice with a link or an attachment to open, fake invoice to pay). Ex: « Votre compte sera suspendu, confirmez vos identifiants ici ».",
+    PHISHING_LINE,
     "CUSTOMER SIGNAL: also return `customerSignal` (boolean). true only when the sender asks something of Limova as a customer: their own account, subscription, invoice or payment WITH Limova, a problem, or a question about the product; or when you are unsure. A newsletter, a promotion, a prospecting mail or a platform notification that merely names Limova (as its target, its recipient, an address of ours, or a workspace name) is NOT a customer signal: false. false also for a delivery report, a phishing attempt or an invoice Limova receives from its own supplier. With false, `customerSignalQuote` must copy verbatim a short passage (at least a few words) of the current message that shows what kind of mail it is (for example an unsubscribe line, the delivery-failure sentence, the offer). Never false for a mail that has a request.",
     "NATURE OF UNSOLICITED MAIL (this also applies to `nature`): unsolicited prospecting, advertising or a promotional offer addressed to Limova (even naming Limova in its subject or inviting a reply, a call or a click) is nature = newsletter with no request; an automatic platform notification or alert (a chat tool, a store, a service) is nature = information with no request; keep indeterminate only when you really cannot tell what kind of mail it is. A real question to Limova inside such a mail is still a request.",
     "SUPPLIER INVOICES (this also applies to `nature` and the request kinds): an invoice, receipt or payment notice that Limova RECEIVES from one of its own suppliers (a software, tool or service Limova pays for, e.g. a design tool's monthly invoice or a hosting receipt) is not a request of a Limova customer: nature = information, no request (never a finance request), routing class notification_auto. A Limova customer writing about their own billing with Limova stays finance. The « Rules » line about an invoice or a subscription concerns Limova's customers only, never these supplier invoices.",
   ].join("\n");
 }
+
+const PHISHING_LINE = "- phishing: a fraudulent message trying to obtain credentials, a payment or a click by imitating a bank, a platform, a lawyer, a court, an authority or Limova itself (fake security alert, fake legal notice with a link or an attachment to open, fake invoice to pay). Ex: « Votre compte sera suspendu, confirmez vos identifiants ici ».";
 
 // ---------- SAV-139 phase 3 ----------
 //   SAV_INTAKE_CITATION_REPAIR       : a citation the server refuses (request anchored outside the current mail, unproven registration, quote not found)

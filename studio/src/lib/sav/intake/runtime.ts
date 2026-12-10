@@ -19,7 +19,7 @@ import { intakeAutomationAdapters } from "./automated-message";
 import { SAV_INTAKE_NOISE_RESOURCE, savIntakeNoiseLogLine } from "./noise-filter";
 import { evaluateIntakeNoise } from "./noise-filter-runtime";
 import { decideIntakeRouting, intakeRoutingModelFromSemantics, intakeRoutingNatureFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingLogLine } from "./routing-rules";
-import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import type { IntakeLease } from "./runtime-store";
 import { intakeCrmEvidenceFingerprint, recordIntakeCrmReads } from "./crm-evidence-fingerprint";
 import { intakeResumeHoldReason, intakeResumeProof, newIntakeResumeObservation, observeIntakeReads } from "./resume-progress";
@@ -213,7 +213,7 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     const semanticReader = simple ? createSavIntakeSimpleReaders({ model: config.model, call, crm: reads, policy: config.policy, provenance: lease.provenance, historyPriorityTicketIds,
       ...(savIntakeThreadAlwaysLinkEnabled(env()) ? { threadTicketId: lease.threadTicketId ?? null } : {}),
       zeroToValidate: savIntakeZeroToValidateEnabled(env()),
-      ...(config.routing || savIntakeZeroToValidateEnabled(env()) ? { routing: true, ...(savIntakeSafeArchiveEnabled(env()) || savIntakeZeroToValidateEnabled(env()) ? { routingSafeArchive: true } : {}) } : {}),
+      ...(config.routing || savIntakeZeroToValidateEnabled(env()) ? { routing: true, ...(savIntakeSafeArchiveEnabled(env()) || savIntakeZeroToValidateEnabled(env()) ? { routingSafeArchive: true, ...(savIntakeNoiseArchiveZero(env()) === "on" ? { routingNoiseArchive: true } : {}) } : {}) } : {}),
       ...(savIntakeCitationRepairEnabled(env()) ? { citationRepair: true } : {}), ...(savIntakeBoundedConversationEnabled(env()) ? { boundedConversation: true } : {}),
       ...(attachments?.complete ? { attachments: { prepared: attachments.prepared, onRead: observations => {
         attachments.state.read = { ...attachments.state.read, observations, state: "complete", completedAt: new Date().toISOString() };
@@ -227,7 +227,7 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
       attachments.state.read = { ...attachments.state.read, observations, state: "complete", completedAt: new Date().toISOString() };
       payload.attachments = attachments.state;
       checkpoint();
-    } } } : {}), ...(savAckClosureEnabled(env()) ? { ackClosure: true } : {}), ...(config.routing || savIntakeZeroToValidateEnabled(env()) ? { routing: true, ...(savIntakeSafeArchiveEnabled(env()) || savIntakeZeroToValidateEnabled(env()) ? { routingSafeArchive: true } : {}) } : {}),
+    } } } : {}), ...(savAckClosureEnabled(env()) ? { ackClosure: true } : {}), ...(config.routing || savIntakeZeroToValidateEnabled(env()) ? { routing: true, ...(savIntakeSafeArchiveEnabled(env()) || savIntakeZeroToValidateEnabled(env()) ? { routingSafeArchive: true, ...(savIntakeNoiseArchiveZero(env()) === "on" ? { routingNoiseArchive: true } : {}) } : {}) } : {}),
       ...(savIntakeCitationRepairEnabled(env()) ? { citationRepair: true } : {}), model: config.model, call, provenance: lease.provenance, onValidatedEvidence: evidence => captureRequestQuotes(payload, evidence), onTrace: trace => {
       semanticFailureReason = trace.errorCode ?? undefined;
       if (trace.budgetLimit) readerBudgetLimit = trace.budgetLimit;
@@ -290,7 +290,8 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     // live effect (`routing-store.ts`, after the projection) may forward or archive, and it re-reads every fact first.
     if (config.routing) routeIntakeAnalysis(payload, lease, config.routing, state, Boolean(quotedMailboxReply || quotedTeamReply),
       savIntakeSafeArchiveEnabled(env()) || zeroToValidate, zeroToValidate,
-      Boolean(quotedMailboxReply || toValidate?.threadV2Case || lease.input.conversation.data.some(message => message.direction === "outbound")), savIntakeIdentifyAndRouteEnabled(env()));
+      Boolean(quotedMailboxReply || toValidate?.threadV2Case || lease.input.conversation.data.some(message => message.direction === "outbound")), savIntakeIdentifyAndRouteEnabled(env()),
+      savIntakeNoiseArchiveZero(env()) === "on");
     await saveSavIntakeResult(lease, config, payload, state);
     if (payload.routing) await (await import("./routing-store")).recordIntakeRoutingDecision(payload.routing).catch(() => undefined);
     // A provider outage is retried automatically at a durable due time, not left to wait.
@@ -366,14 +367,15 @@ export async function reconcileSavIntakeRuntime(options: { deadlineMs?: number }
 
 /** V1 routing (23/11): the decision of this analysed mail, stored on the run and logged (codes, class and team recipient only). Pure apart from the log
  * line; never throws (a failure only leaves the routing absent, i.e. today's path). */
-function routeIntakeAnalysis(payload: IntakeRuntimePayload, lease: Pick<IntakeLease, "run" | "input" | "threadTicketId" | "provenance">, mode: "shadow" | "live", state: "observed" | "waiting", quotedReply: boolean, safeArchiveOn = false, zeroToValidate = false, supportReply = false, identifyAndRoute = false) {
+function routeIntakeAnalysis(payload: IntakeRuntimePayload, lease: Pick<IntakeLease, "run" | "input" | "threadTicketId" | "provenance">, mode: "shadow" | "live", state: "observed" | "waiting", quotedReply: boolean, safeArchiveOn = false, zeroToValidate = false, supportReply = false, identifyAndRoute = false, noiseArchive = false) {
   try {
     const messageId = lease.run.messageId, input = lease.input;
     const model = intakeRoutingModelFromSemantics(payload.semantics, messageId);
     // SAV-139: server-checked safe-archive facts, only with `SAV_INTAKE_SAFE_ARCHIVE=on` (absent: today's rule).
     const safeArchive = safeArchiveOn ? savIntakeSafeArchiveFacts({ plan: payload.plan, message: { ...input.message, subject: lease.provenance.get(messageId)?.subject ?? null }, routing: model,
-      deliveryReport: savIntakeDeliveryReport(payload.noise, messageId), nature: intakeRoutingNatureFromSemantics(payload.semantics, messageId) }) : null;
-    const sameSenderThread = input.conversation.status === "complete" && savIntakeSameSenderThread(input.conversation.data, messageId, input.message.fromEmail);
+      deliveryReport: savIntakeDeliveryReport(payload.noise, messageId), ...(noiseArchive ? { noiseArchive, nature: intakeRoutingNatureFromSemantics(payload.semantics, messageId) } : {}) }) : null;
+    // SAV-222: only with `SAV_INTAKE_NOISE_ARCHIVE_ZERO=on` (off and observe: main's routing facts exactly; observe logs from the engine).
+    const sameSenderThread = noiseArchive && input.conversation.status === "complete" && savIntakeSameSenderThread(input.conversation.data, messageId, input.message.fromEmail);
     const decision = decideIntakeRouting({ messageId, analysisWaiting: state !== "observed", ...(safeArchive ? { safeArchive } : {}), ...(zeroToValidate ? { zeroToValidate: true } : {}),
       ...(zeroToValidate && identifyAndRoute ? { identifyAndRoute: true } : {}),
       model, plan: intakeRoutingPlanFacts(payload.plan),
