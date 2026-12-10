@@ -103,11 +103,13 @@
     "SAV_KNOWLEDGE_RELATED": "on",
     "SAV_V2_SMART_DIAGNOSIS_SKILL": "off",
     "SAV_HANDOFF_NOTICE": "on",
-    "SAV_HANDOFF_ANALYSIS_SIGNAL": "off"
+    "SAV_HANDOFF_ANALYSIS_SIGNAL": "off",
+    "SAV_HANDOFF_SLACK_WORKED_ONLY": "off"
   },
   "outOfCatalogue": {
     "_note": "Réglages lus par le code mais absents de get_sav_flags. Depuis le 05/12, get_sav_flags expose aussi SAV_INTAKE_IDENTIFY_AND_ROUTE, SAV_INTAKE_AUTO_REPLY_STRICT et SAV_V2_UNIFIED_ENTRY : la section est vide, les sources ci-dessous restent pour mémoire.",
     "_source_SAV_INTAKE_IDENTIFY_AND_ROUTE": "Actif en production : la console intake (lecture seule) montre des demandes d'identification envoyées (statut identity_sent), la plus récente le 2026-12-01 à 21:16 UTC. Relevé par l'orchestrateur le 2026-12-02.",
+    "_source_SAV_HANDOFF_SLACK_WORKED_ONLY": "SAV-227 (2026-12-10) : réglage lu par le code depuis le 30/11 mais pas exposé par get_sav_flags avant cette release ; valeur de production non lue, supposée absente (off). À relire avec get_sav_flags après la release.",
     "_source_SAV_V2_UNIFIED_ENTRY": "Nouveau réglage de la release 05-06/12 : absent en production avant l'allumage décidé par Ugo."
   }
 }

@@ -47,7 +47,7 @@ const STAFF = "20000000-0000-4000-8000-000000000002", AT = "2026-11-04T09:00:00.
 const CHANNEL = "CSYNCHANNEL1", TOKEN = "xoxb-" + "TEST".repeat(4), PORTAL = "1234567", V2_OWNER = "424242", TEAM_OWNER = "999111";
 const POLICY = { revision: "policy-r1", admittedFamilies: ["access"], qualifiedRules: [{ ruleId: "rule-access", revision: "r1", families: ["access"] }], approvedBy: STAFF, approvedAt: AT };
 const CONFIRMED: CaseAdmissionQualification["identity"] = { status: "confirmed", source: { type: "hubspot_object", id: "contact-syn" } };
-type Family = "access" | "cancellation" | "usage";
+type Family = "access" | "cancellation" | "usage" | "finance";
 const qualification = (requests: CaseAdmissionQualification["requests"]): CaseAdmissionQualification => ({ requests, identity: CONFIRMED, crmContext: "complete", teamSignals: [] });
 const ruled = (requestId: string, family: Family = "access") => ({ requestId, family, provenance: { kind: "qualified_rule" as const, ruleId: "rule-access", revision: "r1", at: AT } });
 const admissionOf = (requestId: string, family: Family): CaseAdmissionInput => ({ policy: POLICY, qualification: qualification([ruled(requestId, family)]) });
@@ -301,6 +301,76 @@ describe("E: SAV_HANDOFF_SLACK_WORKED_ONLY (Ugo 30/11): #sav-ia only for cases t
     expect(await noticePass()).toMatchObject({ skipped: null, processed: [{ state: "confirmed" }] });
     expect(posts()).toHaveLength(1);
     expect(notePosts().length).toBe(notesBefore * 2);
+  });
+
+  /** SAV-227: a mail with sensitive requests under autonomy (the smart team tasks of case-store, « Demande sensible à traiter » + « Avis de transfert »). */
+  async function sensitiveMail(gmail: string, families: readonly Family[], ticket?: { ticketId: string; threadId: string }) {
+    vi.stubEnv("SAV_V2_SMART_AUTONOMY", "on"); vi.stubEnv("SAV_V2_ENTRY_SMART", "on");
+    environment.SAV_V2_SMART_AUTONOMY = "on"; environment.SAV_V2_ENTRY_SMART = "on";
+    const ticketId = ticket?.ticketId ?? String(++ticketSeq), threadId = ticket?.threadId ?? randomUUID();
+    await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `gmail-thread-${threadId}`, customerEmail: CUSTOMER }).onConflictDoNothing();
+    const ids = families.map((_, index) => caseRequestId(gmail, `r${index + 1}`));
+    const opened = (await openCaseEvent({ ticketId, threadId, admission: { policy: POLICY, qualification: qualification(ids.map((id, index) => ruled(id, families[index]))) },
+      opens: ids.map(id => ({ id, summary: "Demande relevée par l'analyse V1.", subject: subject("Résilier mon abonnement.") })),
+      kind: "inbound_confirmed", dedupeKey: caseDedupeKey.inbound(gmail), sourceRef: { type: "email", id: gmail }, occurredAt: new Date().toISOString() })).case;
+    if (!ticket) p.seedTicket({ id: ticketId, ownerId: V2_OWNER, stage: "open" });
+    return { caseId: opened.caseId, ticketId, threadId };
+  }
+  /** A dispatched model call of the agent on the case, reserved at `caseVersion` (the production ledger row; the model itself is not called here). */
+  const dispatchedCall = (caseId: string, caseVersion: number) => f.db.insert(savCaseCalls).values({ callKey: `subject-${caseId}:call-${randomUUID()}`, subjectKey: `subject-${caseId}`,
+    caseId, caseVersion, purpose: "case_investigation", state: "dispatched", token: randomUUID(), holder: "sav-v2-investigation", dispatchedAt: new Date() });
+  /** The « Demande sensible » notices of the case (the customer-notice task may ride on one of them, folded, or have its own notice, which is always left out of Slack). */
+  const sensitiveNotices = async (caseId: string) => (await noticeRows(caseId)).map(row => decryptSavPayload<{ facts: { reason: string } }>(row.payloadCiphertext).facts.reason)
+    .filter(reason => reason === "smart_sensitive_task");
+
+  it("SAV-227 on: a cancellation refused at entry (the agent never worked the case) gets no Slack, even with a model call made after it; its notices end confirmed", async () => {
+    activate();
+    environment.SAV_HANDOFF_SLACK_WORKED_ONLY = "on";
+    const made = await sensitiveMail("gm-227-entry", ["cancellation"]);
+    // The agent may work the rest of a mixed mail AFTER the sensitive request: that call does not make the sensitive request « worked ».
+    await dispatchedCall(made.caseId, (await readCase(made.caseId))!.version);
+    expect(await enqueueHandoffNotice({ caseId: made.caseId, policy: policyRef(), env: () => environment })).toMatchObject({ ok: true });
+    expect(await sensitiveNotices(made.caseId)).toEqual(["smart_sensitive_task"]);
+    await noticePass();
+    expect(posts()).toEqual([]);
+    expect((await noticeRows(made.caseId)).every(row => row.state === "confirmed")).toBe(true);
+  });
+
+  it("SAV-227 on: the agent worked the case, then the customer writes « je résilie »: ONE Slack message (the sensitive request)", async () => {
+    activate();
+    environment.SAV_HANDOFF_SLACK_WORKED_ONLY = "on";
+    const first = await relayed("gm-227-worked-first", "access");
+    await dispatchedCall(first.caseId, (await readCase(first.caseId))!.version);
+    const made = await sensitiveMail("gm-227-worked-cancel", ["cancellation"], first);
+    expect(made.caseId).toBe(first.caseId);
+    expect(await enqueueHandoffNotice({ caseId: made.caseId, policy: policyRef(), env: () => environment })).toMatchObject({ ok: true });
+    expect(await sensitiveNotices(made.caseId)).toEqual(["smart_sensitive_task"]);
+    await noticePass();
+    expect(posts()).toHaveLength(1);
+    expect(JSON.stringify(posts()[0]!.body)).toContain("Demande sensible");
+    expect(await noticePass()).toEqual({ skipped: "nothing_due" });
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("SAV-227 on: two sensitive requests after the agent worked the case (cancellation and refund): two tasks, ONE Slack message", async () => {
+    activate();
+    environment.SAV_HANDOFF_SLACK_WORKED_ONLY = "on";
+    const first = await relayed("gm-227-two-first", "access");
+    await dispatchedCall(first.caseId, (await readCase(first.caseId))!.version);
+    const made = await sensitiveMail("gm-227-two-cancel", ["cancellation", "finance"], first);
+    expect(await enqueueHandoffNotice({ caseId: made.caseId, policy: policyRef(), env: () => environment })).toMatchObject({ ok: true });
+    expect(await sensitiveNotices(made.caseId)).toEqual(["smart_sensitive_task", "smart_sensitive_task"]);
+    await noticePass();
+    expect(posts()).toHaveLength(1);
+    expect((await noticeRows(made.caseId)).every(row => row.state === "confirmed")).toBe(true);
+  });
+
+  it("COUNTER-TEST off (unset): unchanged, the sensitive request refused at entry still posts", async () => {
+    activate();
+    const made = await sensitiveMail("gm-227-entry-off", ["cancellation"]);
+    expect(await enqueueHandoffNotice({ caseId: made.caseId, policy: policyRef(), env: () => environment })).toMatchObject({ ok: true });
+    await noticePass();
+    expect(posts().length).toBeGreaterThan(0);
   });
 
   it("COUNTER-TEST off (unset): unchanged, the case without a model call and the double are each posted", async () => {

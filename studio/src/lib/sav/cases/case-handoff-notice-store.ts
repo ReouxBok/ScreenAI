@@ -362,8 +362,10 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
   const writingSlack = new WeakSet<ExecutionLease>();
 
   /**
-   * Ugo (30/11): #sav-ia only carries cases the agent really worked. Under `SAV_HANDOFF_SLACK_WORKED_ONLY=on`, no Slack message for a sensitive request refused at
-   * entry (`smart_sensitive_task`), for a « Avis de transfert à vérifier » (`smart_customer_notice`), nor for a case without one dispatched model call (a knowledge embedding is not one).
+   * Ugo (30/11): #sav-ia only carries cases the agent really worked. Under `SAV_HANDOFF_SLACK_WORKED_ONLY=on`, no Slack message for a « Avis de transfert à vérifier »
+   * (`smart_customer_notice`), nor for a case without one dispatched model call (a knowledge embedding is not one).
+   * SAV-227 (Ugo 10/12): a sensitive request (`smart_sensitive_task`) is left out only when the agent never worked the case BEFORE it: no dispatched model call
+   * reserved at a case version lower than the task's. A cancellation refused at entry: no Slack; « je résilie » after an exchange with the agent: one Slack (one per case).
    */
   /** Ugo (30/11): one Slack message per case. Another notice of the case already posted (or posting): this one's Slack is left out, its note still goes. */
   async function caseAlreadyPosted(payload: HandoffNoticePayload): Promise<string | null> {
@@ -374,10 +376,12 @@ export function createHandoffNoticeDriver(deps: HandoffNoticeDriverDeps): PassDr
   }
 
   async function slackSkipWhy(payload: HandoffNoticePayload): Promise<string | null> {
-    if (payload.facts.reason === "smart_sensitive_task" || payload.facts.reason === "smart_customer_notice") return "sensitive_or_customer_notice";
+    if (payload.facts.reason === "smart_customer_notice") return "sensitive_or_customer_notice";
+    const sensitive = payload.facts.reason === "smart_sensitive_task";
     const [call] = await requireDb().select({ key: savCaseCalls.callKey }).from(savCaseCalls)
-      .where(and(eq(savCaseCalls.caseId, payload.facts.caseId), isNotNull(savCaseCalls.dispatchedAt), ne(savCaseCalls.purpose, SAV_CASE_KNOWLEDGE_EMBEDDING_PURPOSE))).limit(1);
-    return call ? null : "no_model_call";
+      .where(and(eq(savCaseCalls.caseId, payload.facts.caseId), isNotNull(savCaseCalls.dispatchedAt), ne(savCaseCalls.purpose, SAV_CASE_KNOWLEDGE_EMBEDDING_PURPOSE),
+        sensitive ? lt(savCaseCalls.caseVersion, payload.facts.recordedAtVersion) : undefined)).limit(1);
+    return call ? null : sensitive ? "sensitive_or_customer_notice" : "no_model_call";
   }
 
   /**
