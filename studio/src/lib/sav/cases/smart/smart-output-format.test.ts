@@ -102,6 +102,23 @@ describe("every field the server requires is named in the call's output format",
     expect(calls[0]!.system).toContain('"transferThanks":true|false');
   });
 
+  it("transferThanks written null on a mail with needs is read as absent: the good reply is not refused", async () => {
+    const { proposal, refusal, calls } = await run(AUTONOMY, { understand: { output: { ...READING, transferThanks: null } }, decide: { output: ANSWER },
+      verify: { output: SMART_CONFORME }, correct: { output: ANSWER }, reverify: { output: SMART_CONFORME } });
+    expect(calls.map(call => call.kind)).toEqual(["understand", "decide", "verify"]);
+    expect(refusal).toBeUndefined();
+    expect(proposal.nextAction.kind).not.toBe("handoff");
+    expect(proposal.reply?.text).toContain("Ouvrez Intégrations");
+  });
+
+  it("transferThanks written null on a mail without need is still refused at the reading (no draft)", async () => {
+    const { proposal, refusal, calls } = await run(AUTONOMY, { understand: { output: smartReading({ needs: [], transferThanks: null }) } }, "Merci beaucoup.");
+    expect(calls.map(call => call.kind)).toEqual(["understand"]);
+    expect(proposal.nextAction.kind).toBe("handoff");
+    expect(proposal.reply).toBeUndefined();
+    expect(refusal).toEqual({ codes: ["jugement absent : transferThanks"], stage: "lecture" });
+  });
+
   it("without autonomy, no prompt gets the closing format line (prompts unchanged)", async () => {
     const { calls } = await run({ SAV_V2_ENTRY_SMART: "on" }, { understand: { output: READING }, decide: { output: ANSWER }, verify: { output: SMART_CONFORME } });
     expect(calls.length).toBeGreaterThan(0);
