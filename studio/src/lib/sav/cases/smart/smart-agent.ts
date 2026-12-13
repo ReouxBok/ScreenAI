@@ -263,6 +263,12 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   const noRepeat = ports.noRepeat ? smartNoRepeatContext(ports.noRepeat, input.thread, input.body) : null, prompts = smartTurnPrompts(Boolean(noRepeat), promptSet);
   let reviewedTextHash: string | undefined;
   const finalReply = (body: string) => `${body}\n\n${savReplyFooter("fr", "automated")}`;
+  // 09/12 (prod 08-09/12, verify and reverify answered `{"verdict":"conforme","problems":[]}` in 19 output tokens): every fixed prompt ends with a
+  // JSON output format; a field asked only in a sentence after it was left out by the model, and the server read « jugement absent ». Autonomy only:
+  // the fields the server requires from this call are named in a closing format line. Without autonomy, no prompt changes.
+  const requiredFields = (fields: readonly string[]) => `\nFORMAT DE SORTIE COMPLET : ajoute toujours ces champs à l’objet JSON, même sans problème : {${fields.join(",")}}`;
+  const readingFormat = (withFiles: boolean) => autonomy
+    ? requiredFields(['"transferThanks":true|false', ...(withFiles ? ['"providedInformation":[{"id":"…","information":"…"}]'] : [])]) : "";
   const completenessInstruction = "Juge le texte final fourni, mention comprise. Rends completeness: complete ou incomplete. Une liste d’étapes vides est incomplète.";
   const readingPrompt = autonomy ? prompts.understand + '\nSans besoin, qualifie explicitement transferThanks (true si le client remercie pour un transfert, false sinon). Un merci de transfert ne propose aucune clôture.' : prompts.understand;
   const understandPrompt = ports.smartClose ? `${readingPrompt}
@@ -390,13 +396,13 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   // Smart images: the files go with the reading only when the turn's reservation covers it and the view and the instruction keep the text body
   // under the call's cap; else text only, with the reason.
   const fileReadingPrompt = withFilesInstruction(withInventory(withUnreadParts(understandPrompt))) + (autonomy
-    ? "\nLis les pièces jointes avec le mail. Dans providedInformation, décris ce que chacune fournit pour la demande, sous la forme {id, information}. Juge sur le contenu, jamais sur le nom du fichier." : "");
+    ? "\nLis les pièces jointes avec le mail. Dans providedInformation, décris ce que chacune fournit pour la demande, sous la forme {id, information}. Juge sur le contenu, jamais sur le nom du fichier." : "") + readingFormat(true);
   const understandBudget = filesFitBudget();
   const understandFiles = understandBudget && smartWireBytes(fileReadingPrompt, { customer: readingCustomer, ...filesView, ...inventoryView(true), ...alreadySent, ...caseRequests }) <= ports.maxInputBytes;
   if (files && !understandFiles) filesDropped.push(understandBudget ? "understand:input_budget" : "understand:turn_budget");
   const understood = understandFiles
     ? await call("understand", fileReadingPrompt, { customer: readingCustomer, ...filesView, ...inventoryView(true), ...alreadySent, ...caseRequests }, 0, true)
-    : await call("understand", withInventory(withUnreadParts(understandPrompt)), { customer: readingCustomer, ...inventoryView(false), ...alreadySent, ...caseRequests }, 0);
+    : await call("understand", withInventory(withUnreadParts(understandPrompt)) + readingFormat(false), { customer: readingCustomer, ...inventoryView(false), ...alreadySent, ...caseRequests }, 0);
   if (understood.status === "failed") return understood.problem === "deadline" ? end("interrupted", ["understand:deadline"]) : end("failed", [`understand:${understood.problem}`]);
   const readingFields = smartUnwrapOutput(understood.output);
   const hasReadingField = (key: string) => readingFields !== null && typeof readingFields === "object" && Object.hasOwn(readingFields, key);
@@ -609,7 +615,8 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       ? "\nJuge si le brouillon contient une réponse complète et utilisable. Si des étapes sont vides ou que la réponse s’interrompt, signale texte_incomplet avec le passage concerné. Compare le transfert annoncé par le texte à l’action prévue pour chaque besoin (outcome, coverage et requiredTeamParts). Signale promise si le texte annonce un transfert sans action correspondante, ou need_forgotten si un transfert prévu est absent du texte. La transmission commerciale marquée silencieuse doit rester absente du texte. Toute formulation claire convient. Cite la phrase en cause. Pour les réponses et questions, liste dans announcedTransfers les id des besoins dont le TEXTE annonce le transfert. Pour les demandes de requiredTeamParts, utilise leurs requestIds. Liste vide si aucun, unknown si la part est impossible à identifier."
       : "";
     const reviewText = autonomy && current.reply ? finalReply(current.reply) : current.reply;
-    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + (autonomy ? completenessInstruction : "") + transferInstruction + (autonomy && understandFiles ? "\nCompare le renseignement demandé au mail et aux observations providedInformation. Rends asksForProvidedInformation (true ou false). Si le client a déjà donné cette information, signale question_repeated avec la phrase concernée. Une vue différente peut être nécessaire." : ""), {
+    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + (autonomy ? completenessInstruction : "") + transferInstruction + (autonomy && understandFiles ? "\nCompare le renseignement demandé au mail et aux observations providedInformation. Rends asksForProvidedInformation (true ou false). Si le client a déjà donné cette information, signale question_repeated avec la phrase concernée. Une vue différente peut être nécessaire." : "") + (autonomy ? requiredFields([
+      '"completeness":"complete|incomplete"', ...(current.outcome !== "handoff" ? ['"announcedTransfers":["…"]'] : []), ...(understandFiles ? ['"asksForProvidedInformation":true|false'] : [])]) : ""), {
       customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
       ...filesSummary(), ...inventoryView(false), ...caseRequests,
       ...(autonomy && understandFiles ? { providedInformation: (reading!.providedInformation ?? []).filter(row => files!.files.some(file => file.id === row.id)) } : {}),

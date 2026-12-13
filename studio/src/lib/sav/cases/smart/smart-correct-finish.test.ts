@@ -74,6 +74,14 @@ describe("excerpt_not_found : même normalisation que la phrase du fait, l'extra
   it("le principe reste : un extrait absent, modifié ou coupé au milieu d'un mot est toujours refusé", () => {
     for (const excerpt of ["épingler l'extension via le menu", "Recharger la pag", "Redémarrer Chrome.", "", "1. "]) expect(smartExcerptInSource(STEPS, excerpt), excerpt).toBe(false);
   });
+  it("09/12 : un code d'erreur écrit entre accents graves (`code`) et cité sans eux est trouvé, dans les deux sens ; le reste du principe tient", () => {
+    const MAIL = "La tentative a échoué avec l’erreur\n`fictif.connexion_introuvable`, alors que tout marchait.";
+    expect(savEvidenceContains(MAIL, "La tentative a échoué avec l’erreur fictif.connexion_introuvable")).toBe(false);
+    for (const excerpt of ["La tentative a échoué avec l’erreur fictif.connexion_introuvable.", "l'erreur fictif.connexion_introuvable", "fictif.connexion_introuvable"])
+      expect(smartExcerptInSource(MAIL, excerpt), excerpt).toBe(true);
+    expect(smartExcerptInSource("L'erreur fictif.connexion_introuvable s'affiche", "l'erreur `fictif.connexion_introuvable`")).toBe(true);
+    for (const excerpt of ["l'erreur fictif.connexion_perdue", "l'erreur fictif.connexion_intro", "l'erreur `fictif.connexion_perdue`"]) expect(smartExcerptInSource(MAIL, excerpt), excerpt).toBe(false);
+  });
   it("mesure gratuite sur toutes les étapes des fiches du banc : refus avant → après, par forme", () => {
     const forms: Record<string, (step: string) => string> = {
       exacte: step => step, point_final: step => `${step}.`, minuscule: step => step.charAt(0).toLocaleLowerCase("fr") + step.slice(1), numero: step => `1. ${step}`,

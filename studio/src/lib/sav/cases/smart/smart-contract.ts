@@ -83,7 +83,7 @@ const smartReadingBase = z.object({
     ? value.map(item => typeof item === "string" ? item.trim().toLowerCase() : item).filter(item => !NO_FAMILY.has(item as string)) : value,
   z.array(z.enum(SAV_SMART_SENSITIVE_FAMILIES)).max(6).default([])),
   providedInformation: z.array(z.object({ id: text(20), information: clipped(300) })).max(6).optional().catch(undefined),
-  transferThanks: z.boolean().optional(),
+  transferThanks: nullAsAbsent(z.boolean().optional()),
   closure: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("close"), quote: z.string().trim().min(1).max(300) }),
     z.object({ kind: z.literal("wait") }),
