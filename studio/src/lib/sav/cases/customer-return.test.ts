@@ -122,6 +122,10 @@ describe("ticket stages: « attente client » after a confirmed reply, « fermé
     expect(decideCaseTicketStage("planned", "waiting_customer", { ...live, ownerNow: "unknown" })).toEqual({ action: "hold", code: "owner_unread" });
     expect(decideCaseTicketStage("planned", "closed", { ...live, ownerNow: "human" })).toEqual({ action: "cancel", code: "owner_changed" });
     expect(decideCaseTicketStage("planned", "closed", { ...live, ownerNow: "none" })).toEqual({ action: "cancel", code: "owner_changed" });
+    // SAV-232: the hand-over of a ticket nobody owns is written (« Nouveau », no owner); a person's is still cancelled.
+    expect(decideCaseTicketStage("planned", "handoff", { ...live, ownerNow: "none" })).toEqual({ action: "dispatch" });
+    expect(decideCaseTicketStage("planned", "handoff", { ...live, ownerNow: "human" })).toEqual({ action: "cancel", code: "owner_changed" });
+    expect(decideCaseTicketStage("planned", "waiting_customer", { ...live, ownerNow: "none" })).toEqual({ action: "cancel", code: "owner_changed" });
     expect(decideCaseTicketStage("planned", "waiting_customer", { ...live, customerRepliedSince: true })).toEqual({ action: "cancel", code: "new_input" });
     expect(decideCaseTicketStage("planned", "closed", { ...live, customerRepliedSince: true })).toEqual({ action: "dispatch" });
     expect(decideCaseTicketStage("planned", "closed", { ...live, caseStillTarget: false })).toEqual({ action: "cancel", code: "case_moved" });
