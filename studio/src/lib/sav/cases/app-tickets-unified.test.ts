@@ -1,0 +1,222 @@
+import { eq, like } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createSavTestDb } from "../../../../test/sav-db";
+import { savSyncState } from "@/db/schema";
+import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
+import type { AppTicketContact } from "./app-ticket-contact";
+import {
+  APP_TICKETS_MAX_ATTEMPTS, appTicketRowKey, appTicketsCursorKey, readSavAppTicketsReport, reconcileSavAppTickets, type AppTicketRead, type AppTicketsDeps,
+} from "./app-tickets";
+import type { ThreadlessEntryResult } from "./threadless-entry";
+
+const fixture = vi.hoisted(() => ({ db: null as unknown }));
+vi.mock("@/db", () => ({ requireDb: () => fixture.db }));
+
+/*
+ * SAV-233 (Ugo 14/12): app tickets under the unified entry, `SAV_APP_TICKETS_UNIFIED=on`. FICTIONAL HubSpot in memory, every port a spy, no network.
+ * Proven: live is no longer read as shadow; the contact rule a–e (shadow records it, the report counts it; live takes a and b, leaves c/d/e untouched);
+ * rule b needs its right and associates before any owner change; the category gate and a human owner come first; the catch-up is explicit and bounded; an
+ * old live cursor is never resumed; a row `main` left between two states is entered by this code; a pending row never carries a field `main` cannot read.
+ */
+const OWNER = "7101", HUMAN = "7102", APP_SOURCE = "FORM";
+const { billing, technical } = SAV_HUBSPOT_SUPPORT.categories;
+let database: Awaited<ReturnType<typeof createSavTestDb>>;
+let nextTicket = Date.now() * 100 + 50;
+
+type Ticket = Partial<Omit<AppTicketRead, "id">> & { id: string; createdAt: number; contact?: AppTicketContact };
+const ticket = (extra: Partial<Ticket> = {}): Ticket => ({ id: String(++nextTicket), createdAt: Date.now() - 60_000, ...extra });
+const A: AppTicketContact = { outcome: "contact_associated", contactId: "801" };
+const B: AppTicketContact = { outcome: "contact_found_by_email", contactId: "802", property: "app_user_email" };
+const C: AppTicketContact = { outcome: "contact_not_found", property: "app_user_email" };
+const D: AppTicketContact = { outcome: "contact_ambiguous" };
+const E: AppTicketContact = { outcome: "contact_missing" };
+
+function hubspot(tickets: Ticket[]) {
+  const search = vi.fn(async (body: unknown) => {
+    const from = Number((body as { filterGroups: { filters: { propertyName: string; value?: string }[] }[] }).filterGroups[0]!.filters
+      .find(filter => filter.propertyName === "createdate")!.value);
+    return { results: tickets.filter(row => !row.ownerId && row.createdAt >= from).map(row => ({ id: row.id, properties: {
+      hubspot_owner_id: null, hs_pipeline: "0", hs_pipeline_stage: "1", createdate: new Date(row.createdAt).toISOString() } })) };
+  });
+  const readTicket = vi.fn(async (id: string): Promise<AppTicketRead> => {
+    const row = tickets.find(item => item.id === id)!;
+    return { id, archived: false, ownerId: row.ownerId ?? null, pipeline: "0", stage: row.stage ?? "1", categories: row.categories ?? technical,
+      sourceType: APP_SOURCE, hasEmail: row.hasEmail ?? false };
+  });
+  const order: string[] = [];
+  const assign = vi.fn(async (id: string, owner: string) => { order.push(`assign:${id}`); tickets.find(item => item.id === id)!.ownerId = owner; });
+  const enter = vi.fn(async (input: { ticketId: string }): Promise<ThreadlessEntryResult> => ({ status: "queued", caseId: crypto.randomUUID(), validationId: "v", executionId: `e-${input.ticketId}` }));
+  const handBack = vi.fn(async (): Promise<ThreadlessEntryResult> => ({ status: "human_wait", caseId: crypto.randomUUID(), reason: "x" }));
+  const entryAvailable = vi.fn(async () => true);
+  const findContact = vi.fn(async (id: string) => tickets.find(item => item.id === id)!.contact ?? A);
+  const contactAllowed = vi.fn(async () => true);
+  const associateContact = vi.fn(async (id: string, contactId: string) => { order.push(`associate:${id}:${contactId}`); });
+  const deps: AppTicketsDeps = { search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, deadlineMs: Date.now() + 240_000 };
+  return { deps, search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, order };
+}
+
+const row = async (mode: "shadow" | "live", id: string) =>
+  (await database.db.select().from(savSyncState).where(eq(savSyncState.key, appTicketRowKey(mode, id))))[0] ?? null;
+
+beforeAll(async () => { database = await createSavTestDb(); fixture.db = database.db; }, 60_000);
+beforeEach(() => {
+  for (const [key, value] of Object.entries({ VERCEL_ENV: "production", SAV_APP_TICKETS_MODE: "live", SAV_V2_HUBSPOT_OWNER_ID: OWNER, SAV_APP_TICKETS_SOURCE_TYPES: APP_SOURCE,
+    HUBSPOT_ACCESS_TOKEN: "synthetic-token", SAV_V2_ENTRY_SMART: "on", SAV_V2_UNIFIED_ENTRY: "on", SAV_APP_TICKETS_UNIFIED: "on" })) vi.stubEnv(key, value);
+  vi.stubGlobal("fetch", vi.fn(async () => { throw Error("Unexpected external call"); }));
+  vi.spyOn(console, "info").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+afterEach(async () => {
+  await database.db.delete(savSyncState).where(like(savSyncState.key, "sav-app-ticket%"));
+  vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs();
+});
+afterAll(async () => { await database.client.close(); });
+
+/** Runs passes until nothing changes (one entry per pass). */
+async function passes(deps: AppTicketsDeps, count: number) { for (let index = 0; index < count; index++) await reconcileSavAppTickets(deps); }
+
+describe("setting off: main's behaviour", () => {
+  it("under the unified entry, live is read as shadow and no contact is looked up", async () => {
+    vi.stubEnv("SAV_APP_TICKETS_UNIFIED", "");
+    const one = ticket(), two = ticket({ contact: C });
+    const crm = hubspot([one, two]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ mode: "shadow", decided: { would_take: 2 } });
+    expect(crm.findContact).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled(); expect(crm.enter).not.toHaveBeenCalled();
+    for (const item of [one, two]) expect(JSON.parse((await row("shadow", item.id))!.cursor!)).not.toHaveProperty("contact");
+    expect(appTicketsCursorKey("live", process.env)).toBe("sav-app-tickets.v1:live");
+  });
+});
+
+describe("shadow: each contact case is recorded and counted (measure before live)", () => {
+  beforeEach(() => { vi.stubEnv("SAV_APP_TICKETS_MODE", "shadow"); });
+  it("a–e per ticket, in the report, without any address; nothing assigned or entered", async () => {
+    const tickets = [ticket({ contact: A }), ticket({ contact: B }), ticket({ contact: B }), ticket({ contact: C }), ticket({ contact: D }), ticket({ contact: E }),
+      ticket({ categories: billing, contact: A })];
+    const crm = hubspot(tickets);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ mode: "shadow", decided: { would_take: 6, team_category: 1 } });
+    expect(crm.assign).not.toHaveBeenCalled(); expect(crm.enter).not.toHaveBeenCalled(); expect(crm.associateContact).not.toHaveBeenCalled();
+    // The category gate comes first: no contact read for a billing ticket.
+    expect(crm.findContact).toHaveBeenCalledTimes(6);
+    const report = await readSavAppTicketsReport({ mode: "shadow", limit: 50 });
+    expect(report.contactCases).toEqual({ a: 1, b: 2, c: 1, d: 1, e: 1 });
+    const b = report.tickets.find(item => item.ticketId === tickets[1]!.id);
+    expect(b).toMatchObject({ decision: "would_take", contact: "b", contactProperty: "app_user_email" });
+    expect(JSON.stringify(report)).not.toMatch(/@/);
+  });
+  it("a contact read that fails waits, then is retried (never a guess)", async () => {
+    const one = ticket();
+    const crm = hubspot([one]);
+    crm.findContact.mockRejectedValueOnce(Error("HUBSPOT_HTTP_503"));
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { waiting: 1 } });
+    expect(await row("shadow", one.id)).toMatchObject({ status: "waiting", lastError: "contact_read_failed" });
+    await reconcileSavAppTickets(crm.deps);
+    expect(JSON.parse((await row("shadow", one.id))!.cursor!)).toMatchObject({ contact: "contact_associated" });
+  });
+});
+
+describe("live under the unified entry", () => {
+  it("a) associated contact: assigned once to Setup and entered; one new ticket per pass", async () => {
+    const first = ticket({ contact: A }), second = ticket({ contact: A });
+    const crm = hubspot([first, second]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ mode: "live", decided: { taken: 1 } });
+    expect(crm.enter).toHaveBeenCalledTimes(1);
+    expect(crm.assign).toHaveBeenCalledExactlyOnceWith(first.id, OWNER);
+    await reconcileSavAppTickets(crm.deps);
+    expect(crm.assign).toHaveBeenLastCalledWith(second.id, OWNER);
+    expect(crm.enter).toHaveBeenCalledTimes(2);
+    expect(crm.associateContact).not.toHaveBeenCalled();
+  });
+  it("b) one existing contact by email: associated BEFORE the owner changes, then entered", async () => {
+    const one = ticket({ contact: B });
+    const crm = hubspot([one]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { taken: 1 } });
+    expect(crm.order).toEqual([`associate:${one.id}:802`, `assign:${one.id}`]);
+    expect(crm.contactAllowed).toHaveBeenCalledTimes(1);
+  });
+  it("b) without the right: never associated nor assigned; waits, then stays with the team untouched", async () => {
+    const one = ticket({ contact: B });
+    const crm = hubspot([one]);
+    crm.contactAllowed.mockResolvedValue(false);
+    await passes(crm.deps, APP_TICKETS_MAX_ATTEMPTS + 1);
+    expect(crm.associateContact).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled(); expect(crm.enter).not.toHaveBeenCalled();
+    expect(await row("live", one.id)).toMatchObject({ status: "left_contact_right_missing" });
+  });
+  it("b) an association that fails is retried, never assigned in between", async () => {
+    const one = ticket({ contact: B });
+    const crm = hubspot([one]);
+    crm.associateContact.mockRejectedValueOnce(Error("HUBSPOT_HTTP_502"));
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { waiting: 1 } });
+    expect(crm.assign).not.toHaveBeenCalled();
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { taken: 1 } });
+  });
+  it.each([["c", C, "team_contact_not_found"], ["d", D, "team_contact_ambiguous"], ["e", E, "team_contact_missing"]] as const)(
+    "%s) stays with the team: no owner change, no entry, no mail, decided once", async (_letter, contact, decision) => {
+      const one = ticket({ contact });
+      const crm = hubspot([one]);
+      expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { [decision]: 1 } });
+      expect(crm.assign).not.toHaveBeenCalled(); expect(crm.enter).not.toHaveBeenCalled(); expect(crm.associateContact).not.toHaveBeenCalled();
+      expect(JSON.parse((await row("live", one.id))!.cursor!)).toMatchObject({ contact: contact.outcome });
+      crm.findContact.mockClear();
+      await reconcileSavAppTickets(crm.deps);
+      expect(crm.findContact).not.toHaveBeenCalled();
+    });
+  it("category billing / cancellation and a human owner come before any contact read: never touched", async () => {
+    const bill = ticket({ categories: billing }), human = ticket({ ownerId: HUMAN });
+    const crm = hubspot([bill, human]);
+    crm.search.mockImplementation(async () => ({ results: [bill, human].map(row => ({ id: row.id, properties: { hubspot_owner_id: null, hs_pipeline: "0", hs_pipeline_stage: "1",
+      createdate: new Date(row.createdAt).toISOString() } })) }));
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { team_category: 1, ignored_owned: 1 } });
+    expect(crm.findContact).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled(); expect(crm.enter).not.toHaveBeenCalled();
+  });
+  it("a pending row never carries the contact fields (main's strict schema can always read it back after a rollback)", async () => {
+    const one = ticket({ contact: B });
+    const crm = hubspot([one]);
+    crm.contactAllowed.mockResolvedValue(false);
+    await reconcileSavAppTickets(crm.deps);
+    const pending = await row("live", one.id);
+    expect(pending?.status).toBe("waiting");
+    expect(JSON.parse(pending!.cursor!)).not.toHaveProperty("contact");
+  });
+});
+
+describe("catch-up and cursors", () => {
+  it("default: only new tickets (the lookback); an old ticket since 11/12 is not read", async () => {
+    const old = ticket({ createdAt: Date.now() - 3 * 86_400_000 });
+    const crm = hubspot([old]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ found: 0 });
+  });
+  it("explicit catch-up date: the still-« Nouveau » unowned tickets since that date, one entry per pass", async () => {
+    vi.stubEnv("SAV_APP_TICKETS_CATCHUP_SINCE", new Date(Date.now() - 4 * 86_400_000).toISOString().slice(0, 10));
+    const older = ticket({ createdAt: Date.now() - 3 * 86_400_000 }), newer = ticket({ createdAt: Date.now() - 2 * 86_400_000 });
+    const crm = hubspot([older, newer]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ found: 2, decided: { taken: 1 } });
+    expect(crm.assign).toHaveBeenCalledExactlyOnceWith(older.id, OWNER);
+  });
+  it("a catch-up beyond 14 days is ignored", async () => {
+    vi.stubEnv("SAV_APP_TICKETS_CATCHUP_SINCE", new Date(Date.now() - 20 * 86_400_000).toISOString().slice(0, 10));
+    const crm = hubspot([ticket({ createdAt: Date.now() - 3 * 86_400_000 })]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ found: 0 });
+  });
+  it("an old live cursor of main (v1) is never resumed: the unified live pass starts on its own cursor", async () => {
+    const at = Date.now() - 10 * 86_400_000;
+    await database.db.insert(savSyncState).values({ key: appTicketsCursorKey("live"), status: "idle", cursor: JSON.stringify({ v: 1, after: at, floor: at }), updatedAt: new Date(at) });
+    const crm = hubspot([ticket({ createdAt: Date.now() - 5 * 86_400_000 })]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ found: 0 });
+    expect(appTicketsCursorKey("live", process.env)).toBe("sav-app-tickets.v2:live");
+    expect((await database.db.select().from(savSyncState).where(eq(savSyncState.key, "sav-app-tickets.v2:live")))[0]?.status).toBe("idle");
+  });
+});
+
+describe("old stock → new code", () => {
+  it("a live row main left `assigned` (old detail, no contact field) is entered by this code, no contact read again", async () => {
+    const one = ticket({ ownerId: OWNER });
+    const observedAt = new Date(Date.now() - 120_000).toISOString();
+    await database.db.insert(savSyncState).values({ key: appTicketRowKey("live", one.id), status: "assigned", processedCount: 0, updatedAt: new Date(Date.now() - 120_000),
+      cursor: JSON.stringify({ v: 1, sourceType: APP_SOURCE, categoryGated: false, createdAt: one.createdAt,
+        transition: { key: `hubspot-app-ticket:${one.id}:${Date.parse(observedAt)}:${OWNER}`, observedAt } }) });
+    const crm = hubspot([one]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ retried: 1, decided: { taken: 1 } });
+    expect(crm.enter).toHaveBeenCalledTimes(1);
+    expect(crm.findContact).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled();
+  });
+});

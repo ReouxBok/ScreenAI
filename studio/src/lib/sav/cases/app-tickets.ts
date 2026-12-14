@@ -6,7 +6,8 @@ import { requireDb } from "@/db";
 import { savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { requestSavHubspot } from "../hubspot-transport";
-import { APP_TICKET_TRANSITION_PREFIX, appTicketCategoryGated, appTicketSourceLabel, savAppTicketsMode, savAppTicketsSourceTypes } from "./app-tickets-config";
+import { APP_TICKET_CONTACT_PERMISSION, APP_TICKET_TRANSITION_PREFIX, appTicketCategoryGated, appTicketsCatchupSince, appTicketSourceLabel, appTicketsUnifiedOn, savAppTicketsMode, savAppTicketsSourceTypes } from "./app-tickets-config";
+import { APP_TICKET_CONTACT_CASE, appTicketHubspotCall, associateAppTicketContact, findAppTicketContact, type AppTicketContact, type AppTicketContactOutcome } from "./app-ticket-contact";
 import { hasLocalThreadForTicket, savCaseRecordingEnabled } from "./case-store";
 import { savV2EntrySmartOn } from "./smart-entry-switch";
 import { v2HubspotOwnerId } from "./intake-boundary";
@@ -33,7 +34,8 @@ import { readThreadlessAuthority, threadlessActionAllowed, threadlessSchemaInsta
 
 type Env = Record<string, string | undefined>;
 type Mode = "shadow" | "live";
-export const appTicketsCursorKey = (mode: Mode) => `sav-app-tickets.v1:${mode}`;
+/** SAV-233: under `SAV_APP_TICKETS_UNIFIED=on` the live pass has a new cursor, so an old live cursor is never resumed (no replay of old tickets). */
+export const appTicketsCursorKey = (mode: Mode, env: Env = {}) => mode === "live" && appTicketsUnifiedOn(env) ? "sav-app-tickets.v2:live" : `sav-app-tickets.v1:${mode}`;
 export const APP_TICKET_ROW_PREFIX = "sav-app-ticket.v1:";
 export const appTicketRowKey = (mode: Mode, ticketId: string) => `${APP_TICKET_ROW_PREFIX}${mode}:${ticketId}`;
 export const APP_TICKETS_PAGE_SIZE = 100;
@@ -56,6 +58,10 @@ type CursorState = z.infer<typeof cursorSchema>;
 const detailSchema = z.object({
   v: z.literal(1), sourceType: z.string().max(40).optional(), categoryGated: z.boolean().optional(), createdAt: z.number().int().nonnegative().optional(),
   transition: z.object({ key: z.string().max(420), observedAt: z.string().max(40) }).strict().optional(), entry: z.string().max(80).optional(),
+  // SAV-233: the contact case (a–e) and the property the address came from (never the address). Written on final rows only (a row `main` may read back is
+  // always one it can parse: its schema is strict).
+  contact: z.enum(["contact_associated", "contact_found_by_email", "contact_not_found", "contact_ambiguous", "contact_missing"]).optional(),
+  contactProperty: z.string().max(100).optional(),
 }).strict();
 export type AppTicketDetail = z.infer<typeof detailSchema>;
 
@@ -81,6 +87,10 @@ export type AppTicketsDeps = {
   assign?: (ticketId: string, ownerId: string) => Promise<void>;
   enter?: (input: Transition) => Promise<ThreadlessEntryResult>;
   handBack?: (input: Transition, reason: string) => Promise<ThreadlessEntryResult>;
+  /** SAV-233 (`SAV_APP_TICKETS_UNIFIED=on`): the contact rule a–e (`app-ticket-contact.ts`), the right of rule b, and its association. */
+  findContact?: (ticketId: string) => Promise<AppTicketContact>;
+  contactAllowed?: (observedAt: string) => Promise<boolean>;
+  associateContact?: (ticketId: string, contactId: string) => Promise<void>;
 };
 export type AppTicketsResult =
   | { skipped: "off" | "owner_unconfigured" | "token_missing" | "source_types_unconfigured" | "leased" | "deadline"; released?: number }
@@ -97,12 +107,14 @@ function parse<T>(schema: z.ZodType<T>, text: string | null | undefined): T | nu
 }
 
 async function claimPass(mode: Mode, env: Env, now: Date) {
-  const key = appTicketsCursorKey(mode);
+  const key = appTicketsCursorKey(mode, env);
   return requireDb().transaction(async tx => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${key}))`);
     const [row] = await tx.select().from(savSyncState).where(eq(savSyncState.key, key)).for("update");
     if (row?.status === "running" && row.updatedAt.getTime() > now.getTime() - LEASE_MS) return null;
-    const floor = now.getTime() - appTicketsLookbackMs(env);
+    // SAV-233: a new unified live cursor may start at the explicit, bounded catch-up date (Ugo's choice); otherwise the lookback, as before.
+    const catchup = mode === "live" && appTicketsUnifiedOn(env) ? appTicketsCatchupSince(env, now.getTime()) : null;
+    const floor = catchup ?? now.getTime() - appTicketsLookbackMs(env);
     // An unreadable cursor restarts from a fresh floor: never earlier than the lookback.
     const state = parse(cursorSchema, row?.cursor) ?? { v: 1 as const, after: floor, floor };
     const values = { status: "running", cursor: JSON.stringify(state), updatedAt: now, startedAt: row?.startedAt ?? now };
@@ -111,11 +123,11 @@ async function claimPass(mode: Mode, env: Env, now: Date) {
   });
 }
 
-async function finishPass(mode: Mode, leaseAt: Date, state: CursorState, error: string | null, decided: number, now: Date) {
+async function finishPass(mode: Mode, env: Env, leaseAt: Date, state: CursorState, error: string | null, decided: number, now: Date) {
   await requireDb().update(savSyncState).set({
     status: error ? "failed" : "idle", cursor: JSON.stringify(state), lastError: error, updatedAt: now, completedAt: now,
     processedCount: sql`${savSyncState.processedCount} + ${decided}`,
-  }).where(and(eq(savSyncState.key, appTicketsCursorKey(mode)), eq(savSyncState.status, "running"), eq(savSyncState.updatedAt, leaseAt)));
+  }).where(and(eq(savSyncState.key, appTicketsCursorKey(mode, env)), eq(savSyncState.status, "running"), eq(savSyncState.updatedAt, leaseAt)));
 }
 
 export function appTicketsSearchBody(from: number, after?: string) {
@@ -142,7 +154,7 @@ const ticketSchema = z.object({ id: z.string(), archived: z.boolean().optional()
 }) });
 const associationsSchema = z.object({ results: z.array(z.unknown()), paging: z.object({ next: z.unknown().optional() }).optional() });
 
-function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTicket" | "entryAvailable" | "assign" | "enter" | "handBack">> {
+function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTicket" | "entryAvailable" | "assign" | "enter" | "handBack" | "findContact" | "contactAllowed" | "associateContact">> {
   const call = <T,>(path: string, method: "GET" | "POST" | "PATCH", body?: unknown) => requestSavHubspot<T>(path, {
     method, cache: "no-store", headers: hubspotHeaders(env), signal: AbortSignal.timeout(20_000), ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }, status => `HUBSPOT_HTTP_${status}`);
@@ -164,6 +176,9 @@ function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTi
     async assign(ticketId, ownerId) { await call<unknown>(`/crm/v3/objects/tickets/${ticketId}`, "PATCH", { properties: { hubspot_owner_id: ownerId } }); },
     enter: async input => (await import("./threadless-entry")).startV2FromThreadlessTicket(input),
     handBack: async (input, reason) => (await import("./threadless-entry")).handBackOwnerHandoverTicket(input, reason),
+    findContact: ticketId => findAppTicketContact(ticketId, env, appTicketHubspotCall(env)),
+    contactAllowed: async observedAt => Boolean(await readThreadlessAuthority(env, APP_TICKET_CONTACT_PERMISSION, observedAt)),
+    associateContact: (ticketId, contactId) => associateAppTicketContact(ticketId, contactId, appTicketHubspotCall(env)),
   };
 }
 
@@ -185,6 +200,9 @@ async function writeRow(key: string, expected: Row | null, status: string, detai
     eq(savSyncState.updatedAt, expected.updatedAt))).returning({ key: savSyncState.key });
   return updated.length === 1;
 }
+
+/** SAV-233: the contact cases a live pass leaves with the team (c, d, e). */
+const APP_TICKET_TEAM_CONTACTS: readonly AppTicketContactOutcome[] = ["contact_not_found", "contact_ambiguous", "contact_missing"];
 
 type Context = { mode: Mode; env: Env; owner: string; sources: string[]; clock: () => Date; deps: ReturnType<typeof defaultDeps>;
   /** Whether this pass may still start an entry (a model call): under the per-pass bound, with the margin left. */
@@ -266,7 +284,7 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
   const detail: AppTicketDetail = { ...previous, sourceType: appTicketSourceLabel(ticket.sourceType), categoryGated: appTicketCategoryGated(ticket.categories) };
   // Our own assignment whose answer was lost: the agent owns it now, the entry follows.
   const ours = row?.status === "assigning" && ticket.ownerId === context.owner && Boolean(previous.transition);
-  const decision = ticket.archived || ticket.stage === SAV_HUBSPOT_SUPPORT.stages.closed ? "ignored_closed"
+  let decision: string = ticket.archived || ticket.stage === SAV_HUBSPOT_SUPPORT.stages.closed ? "ignored_closed"
     : ticket.pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId ? "ignored_pipeline"
       : ticket.ownerId && !ours ? "ignored_owned"
         : ticket.sourceType === SAV_HUBSPOT_SUPPORT.source ? "ignored_email_source"
@@ -276,10 +294,24 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
               : detail.categoryGated ? "team_category"
                 : mode === "shadow" ? "would_take"
                   : !ours && !context.sources.includes(ticket.sourceType ?? "") ? "ignored_source" : "take";
+  // SAV-233 (Ugo 14/12, `SAV_APP_TICKETS_UNIFIED=on`): the contact rule a–e, read before any owner change. Shadow records the case; live takes a and b only,
+  // c / d / e stay with the team, untouched (no owner change, nothing sent).
+  let contact: AppTicketContact | null = null;
+  if (appTicketsUnifiedOn(context.env) && !ours && (decision === "would_take" || decision === "take")) {
+    if (decision === "take" && !context.canEnter()) return "deferred";
+    contact = await deps.findContact(ticketId).catch(() => null);
+    if (!contact) {
+      const attempts = (row?.processedCount ?? 0) + 1, final = attempts >= APP_TICKETS_MAX_ATTEMPTS;
+      await writeRow(key, row, final ? "unreadable" : "waiting", previous, attempts, context.clock(), "contact_read_failed");
+      return final ? "unreadable" : "waiting";
+    }
+    if (decision === "take" && APP_TICKET_TEAM_CONTACTS.includes(contact.outcome)) decision = `team_${contact.outcome}`;
+  }
+  const finalDetail: AppTicketDetail = contact ? { ...detail, contact: contact.outcome, ...(contact.property ? { contactProperty: contact.property } : {}) } : detail;
   if (decision !== "take") {
     // Our own assignment, but the ticket no longer qualifies (category, mail, stage...): it is in the agent's name, it goes back to the team once.
     if (ours && decision !== "ignored_closed") return handBackRow(deps, key, row!, detail, `app_ticket_${decision}`, decision, row!.processedCount, context.clock());
-    await writeRow(key, row, decision, detail, row?.processedCount ?? 0, context.clock());
+    await writeRow(key, row, decision, finalDetail, row?.processedCount ?? 0, context.clock());
     return decision;
   }
 
@@ -292,6 +324,18 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
       const attempts = (row?.processedCount ?? 0) + 1, final = attempts >= APP_TICKETS_MAX_ATTEMPTS;
       await writeRow(key, row, final ? "left_entry_unavailable" : "waiting", detail, attempts, context.clock(), "entry_unavailable");
       return final ? "left_entry_unavailable" : "waiting";
+    }
+    // Rule b: the ONE existing contact found by the ticket's address is associated first (never created), under its own right. No right yet: the ticket
+    // waits (a renewal may grant it), then stays with the team, untouched.
+    if (contact?.outcome === "contact_found_by_email") {
+      const allowed = await deps.contactAllowed(observedAt).catch(() => false);
+      const associated = allowed && await deps.associateContact(ticketId, contact.contactId!).then(() => true, () => false);
+      if (!associated) {
+        const attempts = (row?.processedCount ?? 0) + 1, final = attempts >= APP_TICKETS_MAX_ATTEMPTS;
+        const left = allowed ? "left_contact_associate_failed" : "left_contact_right_missing";
+        await writeRow(key, row, final ? left : "waiting", final ? finalDetail : detail, attempts, context.clock(), allowed ? "contact_associate_failed" : "contact_right_missing");
+        return final ? left : "waiting";
+      }
     }
     const transition = { key: `${APP_TICKET_TRANSITION_PREFIX}${ticketId}:${Date.parse(observedAt)}:${context.owner}`, observedAt };
     // The claim: only the pass that writes `assigning` from the state it read may assign.
@@ -334,7 +378,7 @@ async function releaseLiveRows(mode: "shadow", env: Env, clock: () => Date, hand
     const outcome = await handBackRow({ handBack }, key, row, detail, `app_ticket_mode_${mode}`, `mode_${mode}`, row.processedCount, clock(), TRANSIENT_HAND_BACK);
     if (outcome !== "kept") released++;
   }
-  await finishPass("live", claimed.leaseAt, claimed.state, null, released, clock());
+  await finishPass("live", env, claimed.leaseAt, claimed.state, null, released, clock());
   return released;
 }
 
@@ -357,7 +401,8 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
   const defaults = defaultDeps(env);
   const deps = { search: options.search ?? defaults.search, readTicket: options.readTicket ?? defaults.readTicket,
     entryAvailable: options.entryAvailable ?? defaults.entryAvailable, assign: options.assign ?? defaults.assign,
-    enter: options.enter ?? defaults.enter, handBack: options.handBack ?? defaults.handBack };
+    enter: options.enter ?? defaults.enter, handBack: options.handBack ?? defaults.handBack, findContact: options.findContact ?? defaults.findContact,
+    contactAllowed: options.contactAllowed ?? defaults.contactAllowed, associateContact: options.associateContact ?? defaults.associateContact };
   let entries = 0;
   const context: Context = { mode, env, owner, sources, clock, deps, entered: () => { entries++; },
     canEnter: () => entries < APP_TICKETS_MAX_ENTRIES && Date.now() + APP_TICKETS_ENTRY_MARGIN_MS <= deadlineMs };
@@ -396,7 +441,7 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
       if (!after) { exhausted = true; break; }
     }
   } catch {
-    await finishPass(mode, leaseAt, state, "app_tickets_search_failed", 0, clock());
+    await finishPass(mode, env, leaseAt, state, "app_tickets_search_failed", 0, clock());
     console.warn("sav_v2_app_tickets", { mode, status: "search_failed" });
     return withReleased({ mode, status: "search_failed", found: 0, decided, retried, pages });
   }
@@ -423,7 +468,7 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
   const next: CursorState = complete ? { ...state, after: Math.max(state.after, tickets.at(-1)?.createdAt ?? state.after) }
     : { ...state, after: Math.max(state.floor, processedThrough ?? state.after) };
   const total = Object.values(decided).reduce((sum, value) => sum + value, 0);
-  await finishPass(mode, leaseAt, next, null, total, clock());
+  await finishPass(mode, env, leaseAt, next, null, total, clock());
   const status = complete ? "ok" : "partial";
   console.info("sav_v2_app_tickets", { mode, status, found: tickets.length, retried, pages, released, ...decided });
   return withReleased({ mode, status, found: tickets.length, decided, retried, pages });
@@ -432,22 +477,33 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
 /** Admin report (MCP `app_tickets_report`): the recorded decisions, no ticket content (ids, states, source type, gate, dates). */
 export async function readSavAppTicketsReport(input: { mode: Mode; limit: number }) {
   const db = requireDb();
-  const [cursor] = await db.select().from(savSyncState).where(eq(savSyncState.key, appTicketsCursorKey(input.mode)));
+  const [cursor] = await db.select().from(savSyncState).where(eq(savSyncState.key, appTicketsCursorKey(input.mode, process.env)));
   const prefix = APP_TICKET_ROW_PREFIX + input.mode + ":";
   const counts = await db.select({ status: savSyncState.status, total: sql<number>`count(*)::int` }).from(savSyncState)
     .where(sql`${savSyncState.key} like ${prefix + "%"}`).groupBy(savSyncState.status);
   const rows = await db.select().from(savSyncState).where(sql`${savSyncState.key} like ${prefix + "%"}`)
     .orderBy(sql`${savSyncState.updatedAt} desc`, asc(savSyncState.key)).limit(input.limit);
   const state = parse(cursorSchema, cursor?.cursor);
+  // SAV-233: the contact cases a–e recorded (rows written before it carry none and are not counted).
+  const contacts = await db.select({ contact: sql<string | null>`(${savSyncState.cursor}::jsonb)->>'contact'`, total: sql<number>`count(*)::int` })
+    .from(savSyncState).where(and(sql`${savSyncState.key} like ${prefix + "%"}`, sql`${savSyncState.cursor} like '{%'`))
+    .groupBy(sql`(${savSyncState.cursor}::jsonb)->>'contact'`);
+  const contactCases = Object.fromEntries(Object.values(APP_TICKET_CONTACT_CASE).map(letter => [letter, 0]));
+  for (const row of contacts) {
+    const letter = row.contact ? APP_TICKET_CONTACT_CASE[row.contact as AppTicketContactOutcome] : undefined;
+    if (letter) contactCases[letter] = (contactCases[letter] ?? 0) + Number(row.total);
+  }
   return {
     mode: input.mode, configuredMode: savAppTicketsMode(),
     pass: cursor ? { status: cursor.status, lastError: cursor.lastError, completedAt: cursor.completedAt?.toISOString() ?? null,
       after: state ? new Date(state.after).toISOString() : null, floor: state ? new Date(state.floor).toISOString() : null } : null,
     counts: Object.fromEntries(counts.map(row => [row.status, Number(row.total)])),
+    contactCases,
     tickets: rows.map(row => {
       const detail = parse(detailSchema, row.cursor);
       return { ticketId: row.key.slice(prefix.length), decision: row.status, attempts: row.processedCount, lastError: row.lastError,
         sourceType: detail?.sourceType ?? null, categoryGated: detail?.categoryGated ?? null, entry: detail?.entry ?? null,
+        ...(detail?.contact ? { contact: APP_TICKET_CONTACT_CASE[detail.contact], contactProperty: detail.contactProperty ?? null } : {}),
         createdAt: detail?.createdAt ? new Date(detail.createdAt).toISOString() : null, decidedAt: row.updatedAt.toISOString() };
     }),
   };

@@ -92,6 +92,9 @@ export const savIntakeMutationSchema = z.enum([
   // V1 routing (23/11, behind `SAV_INTAKE_ROUTING_MODE=live`): forward a lead/application/investor/partnership mail to a team address, or archive a
   // canvassing/automatic mail, then close the dossier (`routing-store.ts`); never a reply to the sender. Granted by no existing policy.
   "route_intake_mail",
+  // SAV-233 (behind `SAV_APP_TICKETS_UNIFIED=on`): associate a HubSpot ticket with ONE existing contact found by the exact address the ticket carries; never a
+  // contact created. Granted by no existing policy.
+  "associate_case_ticket_contact",
 ]);
 export type SavIntakeMutation = z.infer<typeof savIntakeMutationSchema>;
 
