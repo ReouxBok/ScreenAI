@@ -214,10 +214,13 @@ async function releaseTicket(input: { ticketId: string; owner: string; motive: S
   if (current.id !== ticketId || properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId || properties.hubspot_owner_id !== input.owner
     || !SETUP_RELEASE_OPEN_STAGES.includes(properties.hs_pipeline_stage ?? "")) {
     // A stage whose answer was lost and that HubSpot did apply: the release is done, not refused.
-    if (ledger.status === "stage_uncertain" && current.id === ticketId && properties.hs_pipeline === SAV_HUBSPOT_SUPPORT.pipelineId
-      && !properties.hubspot_owner_id && properties.hs_pipeline_stage === SAV_HUBSPOT_SUPPORT.stages.new) {
+    // SAV-232 (14/12): a ticket already « Nouveau » with NO owner (never Setup's, or handed over by the V2 stage) is already where a release puts it: done, no
+    // write (no second note). A person's ticket, or one in another stage, is still not written.
+    const alreadyReleased = current.id === ticketId && properties.hs_pipeline === SAV_HUBSPOT_SUPPORT.pipelineId
+      && !properties.hubspot_owner_id && properties.hs_pipeline_stage === SAV_HUBSPOT_SUPPORT.stages.new;
+    if (alreadyReleased) {
       await writeLedger(ticketId, "released", data, 0, null, now());
-      console.info("sav_v2_setup_release", { status: "ticket_released", ticketId, motive: data.motive, confirmedBy: "read" });
+      console.info("sav_v2_setup_release", { status: "ticket_released", ticketId, motive: data.motive, confirmedBy: ledger.status === "stage_uncertain" ? "read" : "already_unowned" });
       return "released";
     }
     const reason = properties.hubspot_owner_id !== input.owner ? "owner_changed" : "ticket_changed";

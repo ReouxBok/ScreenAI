@@ -298,6 +298,25 @@ describe("SAV-223 never touches", () => {
     await expect(drain(fake.request)).resolves.toMatchObject({ requests: 0 });
   });
 
+  it("SAV-232: a ticket already « Nouveau » WITHOUT owner (never Setup's) is already released: read once, counted released, no note, no PATCH", async () => {
+    const target = ticket({ owner: "" }), { threadId, messageId } = await thread(target.id);
+    await closeByHand(threadId, messageId);
+    const fake = hubspot([target]);
+    await expect(drain(fake.request)).resolves.toMatchObject({ released: 1, notApplied: 0, failed: 0 });
+    expect(fake.calls).toEqual([`GET /crm/v3/objects/tickets/${target.id}`]);
+    expect([fake.notes, fake.patches]).toEqual([[], []]);
+    expect((await ledger(target.id))?.status).toBe("released");
+  });
+
+  it("SAV-232 COUNTER-TEST: a ticket without owner in another stage is still not written by the release (the V2 hand-over stage owns that write)", async () => {
+    const target = ticket({ owner: "", stage: WAITING }), { threadId, messageId } = await thread(target.id);
+    await closeByHand(threadId, messageId);
+    const fake = hubspot([target]);
+    await expect(drain(fake.request)).resolves.toMatchObject({ released: 0, notApplied: 1 });
+    expect([fake.notes, fake.patches]).toEqual([[], []]);
+    expect((await ledger(target.id))?.status).toBe("not_applied");
+  });
+
   it("a ticket waiting for the customer after the agent's reply: the agent's case holds it, the request is dropped, nothing written", async () => {
     const target = ticket({ stage: WAITING });
     await caseFor(target.id, { owner: "agent", phase: "awaiting_customer" });

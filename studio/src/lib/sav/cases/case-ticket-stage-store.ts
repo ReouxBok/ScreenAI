@@ -416,6 +416,37 @@ export async function pendingTicketStageExecutions(limit = 5, now = new Date()) 
   )).orderBy(asc(e.updatedAt), asc(e.id)).limit(Math.min(Math.max(Math.trunc(limit), 1), 20));
 }
 
+/** SAV-232: the refusal the hand-over got before 14/12 on a ticket WITHOUT owner (read as « the owner changed »). */
+const TICKET_STAGE_OWNER_CHANGED_REFUSAL = "SAV_TICKET_STAGE_CANCELLED_OWNER_CHANGED";
+const TICKET_STAGE_REOPENED_JOURNAL = "ticket_stage_reopened";
+const REOPEN_BATCH = 20;
+
+/**
+ * SAV-232 (old stock → new code): a hand-over stage refused `CANCELLED_OWNER_CHANGED` is opened again ONCE (its journal entry), when nothing of its stage was
+ * sent (no effect engaged, the stage not confirmed). The pass then judges it with today's rule on the owner read now: no owner → « Nouveau » and no owner; a
+ * person → refused again, and never opened a second time. A confirmed note of the same execution stays confirmed (never written twice).
+ */
+async function reopenOwnerChangedHandoffStages(now = new Date()): Promise<number> {
+  const e = savCaseEffectExecutions, db = requireDb();
+  const engagedOrDone = db.select({ one: sql`1` }).from(savIntakeEffects).where(and(eq(savIntakeEffects.executionId, e.id),
+    or(inArray(savIntakeEffects.state, [...ENGAGED]), and(eq(savIntakeEffects.businessKey, e.replyKey), eq(savIntakeEffects.state, "confirmed")))));
+  const reopened = db.select({ one: sql`1` }).from(savIntakeEffectJournal)
+    .where(and(eq(savIntakeEffectJournal.executionId, e.id), eq(savIntakeEffectJournal.kind, TICKET_STAGE_REOPENED_JOURNAL)));
+  const rows = await db.select({ id: e.id }).from(e).where(and(like(e.replyKey, `${TICKET_STAGE_KEY_PREFIX}%:handoff:%`), eq(e.state, "refused"),
+    eq(e.reason, TICKET_STAGE_OWNER_CHANGED_REFUSAL), notExists(engagedOrDone), notExists(reopened))).orderBy(asc(e.updatedAt), asc(e.id)).limit(REOPEN_BATCH);
+  let count = 0;
+  for (const { id } of rows) {
+    const done = await db.transaction(async tx => {
+      const [row] = await tx.update(e).set({ state: "pending", reason: null, leaseToken: null, leaseUntil: null, updatedAt: now })
+        .where(and(eq(e.id, id), eq(e.state, "refused"), eq(e.reason, TICKET_STAGE_OWNER_CHANGED_REFUSAL))).returning({ id: e.id });
+      if (row) await executionJournal(tx, id, TICKET_STAGE_REOPENED_JOURNAL, { reason: TICKET_STAGE_OWNER_CHANGED_REFUSAL });
+      return Boolean(row);
+    });
+    if (done) count++;
+  }
+  return count;
+}
+
 export type TicketStageRuntimeDeps = Readonly<{
   env: () => Record<string, string | undefined>;
   network: typeof fetch;
@@ -463,6 +494,11 @@ export async function runCaseTicketStagePass(deps: TicketStageRuntimeDeps): Prom
     verify: (intent, ack, at, signal) => NOTE_KINDS.has(intent.kind) ? noteAdapters().verify(intent, ack, at, signal) : hubspot.verify(intent, ack, at, signal), readCrm: forbidden("readCrm"), gmailCurrent: forbidden("gmailCurrent"), gmailPermissions: forbidden("gmailPermissions"),
     scope: (() => { throw Error("SAV_TICKET_STAGE_FORBIDDEN_PORT_SCOPE"); }) as ExecutorAdapters["scope"],
   };
+  const reopened = await reopenOwnerChangedHandoffStages().catch((error: unknown) => {
+    console.warn("sav_v2_ticket_stage", { status: "reopen_failed", code: code(error) });
+    return 0;
+  });
+  if (reopened) console.info("sav_v2_ticket_stage", { status: "reopened_owner_changed", count: reopened });
   const due = await pendingTicketStageExecutions(Math.min(Math.max(Math.trunc(deps.limit ?? 3), 1), 5));
   if (!due.length) return { skipped: "nothing_due" };
   const processed: Array<{ executionId: string; state: string; reason: string | null }> = [];

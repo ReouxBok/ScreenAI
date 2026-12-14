@@ -216,13 +216,15 @@ export type CaseTicketStageDecision =
   | Readonly<{ action: "cancel"; code: "owner_changed" | "new_input" | "case_moved" }>;
 
 /**
- * SAV-190 (Ugo's answer pending; the default is `main`'s behaviour): a ticket stage, a hand-over included, is written only while the V2 owner (Setup) still has
- * the ticket. A person who took it before the read is left untouched: no stage, no note. The ONE place of this decision, read by the driver's fence (below) and
+ * SAV-190 (Ugo's answer pending; the default is `main`'s behaviour): a ticket stage is written only while the V2 owner (Setup) still has the ticket (a hand-over
+ * also on a ticket nobody owns, SAV-232). A person who took it before the read is left untouched: no stage, no note. The ONE place of this decision, read by the driver's fence (below) and
  * by the executor's last read (`case-ticket-stage-hubspot.ts`). Ugo's « non » (« Nouveau » and the note, the person keeps the ticket) = return true for a
  * `handoff` here, leave `hubspot_owner_id` out of that PATCH and confirm « Nouveau » whoever owns it (`verifyCaseTicketStage`).
  */
-export function caseTicketStageWrites(_target: CaseTicketStageTarget, heldByV2Owner: boolean): boolean {
-  return heldByV2Owner;
+export function caseTicketStageWrites(target: CaseTicketStageTarget, owner: Exclude<CustomerReturnOwnerNow, "unknown">): boolean {
+  // SAV-232 (14/12): the hand-over's own result is « Nouveau » and no owner. A ticket with NO owner (created by the tri without Setup: résiliation, finance)
+  // is nobody's: the hand-over writes it. A person's ticket is still never touched; every other target still needs Setup on the ticket.
+  return owner === "v2" || target === "handoff" && owner === "none";
 }
 
 /** Same order as the reply gate: confirmed is final; an engaged write (marker, ack, uncertain) is verified only, whatever changed since; only a planned one is judged. */
@@ -232,7 +234,7 @@ export function decideCaseTicketStage(state: CaseEffectLedgerState, target: Case
   if (live.config.mode !== "on") return { action: "hold", code: "stages_off" };
   if (live.pause.intake !== "running" || live.pause.v2 !== "running") return { action: "hold", code: "paused" };
   if (live.ownerNow === "unknown") return { action: "hold", code: "owner_unread" };
-  if (!caseTicketStageWrites(target, live.ownerNow === "v2")) return { action: "cancel", code: "owner_changed" };
+  if (!caseTicketStageWrites(target, live.ownerNow)) return { action: "cancel", code: "owner_changed" };
   if (target === "waiting_customer" && live.customerRepliedSince) return { action: "cancel", code: "new_input" };
   if (!live.caseStillTarget) return { action: "cancel", code: "case_moved" };
   return { action: "dispatch" };

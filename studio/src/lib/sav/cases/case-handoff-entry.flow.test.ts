@@ -57,13 +57,13 @@ const backend: SavRetrievalBackend = { readRevision: async () => "kb-r1", search
 const policyRef = () => ({ id: policyId, hash: policyHash });
 
 /** A customer mail relayed by V1: a cancellation is refused at entry (`sensitive_family`, born with the team), an access request is admitted for the agent. */
-async function relayed(gmail: string, family: Family, ticket?: { ticketId: string; threadId: string }) {
+async function relayed(gmail: string, family: Family, ticket?: { ticketId: string; threadId: string }, ownerId: string | null = V2_OWNER) {
   const ticketId = ticket?.ticketId ?? String(++ticketSeq), threadId = ticket?.threadId ?? randomUUID(), requestId = caseRequestId(gmail, "r1");
   await f.db.insert(savThreads).values({ id: threadId, mailboxId, gmailThreadId: `gmail-thread-${threadId}`, customerEmail: CUSTOMER }).onConflictDoNothing();
   const opened = (await openCaseEvent({ ticketId, threadId, admission: admissionOf(requestId, family),
     opens: [{ id: requestId, summary: "Demande relevée par l'analyse V1.", subject: subject(family === "cancellation" ? "Résilier mon abonnement." : "Connexion impossible à la plateforme.") }],
     kind: "inbound_confirmed", dedupeKey: caseDedupeKey.inbound(gmail), sourceRef: { type: "email", id: gmail }, occurredAt: new Date().toISOString() })).case;
-  if (!ticket) p.seedTicket({ id: ticketId, ownerId: V2_OWNER, stage: "open" });
+  if (!ticket) p.seedTicket({ id: ticketId, ownerId, stage: "open" });
   return { caseId: opened.caseId, ticketId, threadId };
 }
 
@@ -426,5 +426,76 @@ describe("D: the wake reaches a smart hand-over and an entry refusal at once, no
     expect(windowed.created).toBe(0);
     expect(await noticeRows(entry.caseId)).toEqual([]);
     expect(await enqueueHandoffStages({ policy: policyRef(), env: () => environment, since, limit: 200 })).toMatchObject({ created: 0, existing: 2 });
+  });
+});
+
+describe("SAV-232: the hand-over stage of a ticket the tri created WITHOUT Setup (résiliation, finance refused at entry)", () => {
+  const PERSON = "555777";
+  const OWNER_CHANGED = "SAV_TICKET_STAGE_CANCELLED_OWNER_CHANGED";
+  const reopenedJournal = async (executionId: string) => (await f.db.select().from(savIntakeEffectJournal)
+    .where(and(eq(savIntakeEffectJournal.executionId, executionId), eq(savIntakeEffectJournal.kind, "ticket_stage_reopened")))).length;
+  const ticketOf = (ticketId: string) => p.objects.tickets[ticketId]!.properties;
+  const executionIdOf = (queued: Awaited<ReturnType<typeof enqueueHandoffStage>>) => {
+    if (!queued.ok) throw Error(`STAGE_NOT_QUEUED:${queued.reason}`);
+    return queued.executionId;
+  };
+
+  it("REGRESSION: a cancellation refused at entry on a ticket without owner gets « Nouveau », no owner; zero mail to the customer, zero Slack", async () => {
+    activate();
+    const made = await relayed("gm-232-unowned", "cancellation", undefined, null);
+    expect(await readCase(made.caseId)).toMatchObject({ owner: "human", phase: "handoff_pending", body: { handoff: { reason: "sensitive_family" } } });
+    const result = await wake();
+    expect(result.failures).toEqual([]);
+    expect(ticketPatches(made.ticketId).map(call => call.body)).toEqual([{ properties: { hs_pipeline_stage: "1", hubspot_owner_id: "" } }]);
+    expect(ticketOf(made.ticketId)).toMatchObject({ hs_pipeline_stage: "1" });
+    // HubSpot's empty owner value (the fake keeps the empty string written by the PATCH).
+    expect(ticketOf(made.ticketId).hubspot_owner_id || null).toBeNull();
+    expect((await stageRows(made.caseId)).map(row => [row.state, row.reason])).toEqual([["confirmed", null]]);
+    // Invariant: finance / résiliation → the team, never an autonomous send.
+    expect(Object.keys(p.sent)).toEqual([]);
+    expect(posts()).toEqual([]);
+    expect(await noticeRows(made.caseId)).toEqual([]);
+  });
+
+  it("COUNTER-TEST: a ticket a PERSON owns is never touched (zero PATCH), and its refusal is re-judged at most once, never again", async () => {
+    activate();
+    const made = await relayed("gm-232-person", "finance", undefined, PERSON);
+    await wake();
+    expect(ticketPatches(made.ticketId)).toEqual([]);
+    const [row] = await stageRows(made.caseId);
+    expect([row!.state, row!.reason]).toEqual(["refused", OWNER_CHANGED]);
+    await wake(); await wake();
+    expect(ticketPatches(made.ticketId)).toEqual([]);
+    expect(ticketOf(made.ticketId)).toMatchObject({ hubspot_owner_id: PERSON });
+    expect((await stageRows(made.caseId)).map(stage => [stage.state, stage.reason])).toEqual([["refused", OWNER_CHANGED]]);
+    expect(await reopenedJournal(row!.id)).toBeLessThanOrEqual(1);
+    expect(Object.keys(p.sent)).toEqual([]);
+  });
+
+  it("OLD STOCK → NEW CODE: a hand-over stage `main` refused `CANCELLED_OWNER_CHANGED` on a ticket without owner is resumed once and written", async () => {
+    activate();
+    const made = await relayed("gm-232-old-stock", "cancellation", undefined, null);
+    const executionId = executionIdOf(await enqueueHandoffStage({ policy: policyRef(), env: () => environment, caseId: made.caseId }));
+    // Exactly what `main` left in production: the execution refused for good, nothing sent.
+    await f.db.update(savCaseEffectExecutions).set({ state: "refused", reason: OWNER_CHANGED }).where(eq(savCaseEffectExecutions.id, executionId));
+    const result = await wake();
+    expect(result.failures).toEqual([]);
+    expect(ticketPatches(made.ticketId).map(call => call.body)).toEqual([{ properties: { hs_pipeline_stage: "1", hubspot_owner_id: "" } }]);
+    expect((await stageRows(made.caseId)).map(row => [row.state, row.reason])).toEqual([["confirmed", null]]);
+    expect(await reopenedJournal(executionId)).toBe(1);
+    // Confirmed: never reopened nor written again.
+    await wake();
+    expect(ticketPatches(made.ticketId)).toHaveLength(1);
+    expect(Object.keys(p.sent)).toEqual([]);
+  });
+
+  it("COUNTER-TEST old stock: a refused stage with any OTHER reason stays refused, nothing written", async () => {
+    activate();
+    const made = await relayed("gm-232-other-reason", "cancellation", undefined, null);
+    const executionId = executionIdOf(await enqueueHandoffStage({ policy: policyRef(), env: () => environment, caseId: made.caseId }));
+    await f.db.update(savCaseEffectExecutions).set({ state: "refused", reason: "SAV_TICKET_STAGE_CANCELLED_CASE_MOVED" }).where(eq(savCaseEffectExecutions.id, executionId));
+    await wake();
+    expect(ticketPatches(made.ticketId)).toEqual([]);
+    expect((await stageRows(made.caseId)).map(row => row.state)).toEqual(["refused"]);
   });
 });

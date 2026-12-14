@@ -147,15 +147,39 @@ describe("SAV-92 (17/11): the hand-over stage, « Nouveau » and no owner", () =
 
   it("SAV-190 (Ugo's answer pending, `main` by default): ONE decision for a person read before the write, `caseTicketStageWrites`; each side of it", async () => {
     // Setup still on the ticket: « Nouveau » and no owner.
-    expect(caseTicketStageWrites("handoff", true)).toBe(true);
+    expect(caseTicketStageWrites("handoff", "v2")).toBe(true);
     const setup = hubspot({ pipeline: "0", stage: "2", owner: PILOT });
     await adapters(setup, HANDOFF_ENV).dispatch(handoffIntent(), signal());
     expect(setup.patches().map(call => call.body)).toEqual([{ properties: { hs_pipeline_stage: "1", hubspot_owner_id: "" } }]);
     // A person on the ticket: untouched, ZERO PATCH (neither the stage nor, upstream, the note), exactly as on `main`.
-    expect(caseTicketStageWrites("handoff", false)).toBe(false);
+    expect(caseTicketStageWrites("handoff", "human")).toBe(false);
     const person = hubspot({ pipeline: "0", stage: "2", owner: TEAM });
     expect(await refusal(adapters(person, HANDOFF_ENV).dispatch(handoffIntent(), signal()))).toBe(`${TICKET_STAGE_NOT_APPLIED_PREFIX}OWNER_CHANGED`);
     expect([person.patches(), person.state]).toEqual([[], expect.objectContaining({ stage: "2", owner: TEAM })]);
+  });
+
+  it("SAV-232: a ticket WITHOUT owner (created by the tri without Setup, a refusal at entry) gets its hand-over: « Nouveau », no owner, confirmed", async () => {
+    expect(caseTicketStageWrites("handoff", "none")).toBe(true);
+    for (const stage of ["1", "2", "3"]) {
+      const h = hubspot({ pipeline: "0", stage, owner: null });
+      const ack = await adapters(h, HANDOFF_ENV).dispatch(handoffIntent(), signal());
+      expect(h.patches().map(call => call.body)).toEqual([{ properties: { hs_pipeline_stage: "1", hubspot_owner_id: "" } }]);
+      expect(h.state).toMatchObject({ stage: "1", owner: null });
+      await expect(adapters(h, HANDOFF_ENV).verify(handoffIntent(), ack, new Date(), signal())).resolves.toMatchObject({ confirmed: true });
+    }
+    // Still never a closed ticket, even without owner.
+    const closed = hubspot({ pipeline: "0", stage: "4", owner: null });
+    expect(await refusal(adapters(closed, HANDOFF_ENV).dispatch(handoffIntent(), signal()))).toBe(`${TICKET_STAGE_NOT_APPLIED_PREFIX}TICKET_CLOSED`);
+    expect(closed.patches()).toHaveLength(0);
+  });
+
+  it("SAV-232 COUNTER-TEST: without owner, every target other than the hand-over still needs Setup (ZERO PATCH)", async () => {
+    for (const target of ["waiting_customer", "closed", "customer_reply"] as const) expect(caseTicketStageWrites(target, "none")).toBe(false);
+    for (const target of ["waiting_customer", "closed"] as const) {
+      const h = hubspot({ pipeline: "0", stage: "1", owner: null });
+      expect(await refusal(adapters(h).dispatch(intentOf(target), signal()))).toBe(`${TICKET_STAGE_NOT_APPLIED_PREFIX}OWNER_CHANGED`);
+      expect(h.patches()).toHaveLength(0);
+    }
   });
 
   it("SAV-190 r6 (review Astra r5, point 1): the hand-back of an assignment the agent did not take never writes the priority, even under SAV_V2_HANDOFF_PRIORITY=high", async () => {
