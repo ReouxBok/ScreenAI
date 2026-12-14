@@ -75,7 +75,13 @@ export async function authorizeCaseReplyDecision(authorizer: CaseReplyAuthorizer
       Promise.resolve().then(() => authorizer(request)),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error("SAV_CASE_REPLY_AUTHORIZER_TIMEOUT")), AUTHORIZER_TIMEOUT_MS); }),
     ]);
-  } catch { return { allowed: false, code: "authorizer_failed" }; } finally { if (timer) clearTimeout(timer); }
+  } catch (error: unknown) {
+    // 14/12 (prod, a valid question refused `authorizer_failed`, nothing sent, no trace of why): the refusal is unchanged; only its cause is logged
+    // (a timeout or the error's name, never its message, the request's text or an address).
+    const timeout = error instanceof Error && error.message === "SAV_CASE_REPLY_AUTHORIZER_TIMEOUT";
+    console.warn("sav_case_reply_authorizer_failed", { caseId: request.caseId, action: request.action, cause: timeout ? "timeout" : error instanceof Error ? error.name : typeof error });
+    return { allowed: false, code: "authorizer_failed" };
+  } finally { if (timer) clearTimeout(timer); }
   if (!answer || typeof answer !== "object") return { allowed: false, code: "decision_absent" };
   const decision = answer as { allowed?: unknown; basis?: unknown };
   if (decision.allowed === false) return { allowed: false, code: "not_authorized" };

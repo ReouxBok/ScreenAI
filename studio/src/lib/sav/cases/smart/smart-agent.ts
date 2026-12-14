@@ -608,6 +608,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
   const review = async (current: SmartDecision, kind: "verify" | "reverify"): Promise<{ codes: SmartCheckCode[]; factProblems: SmartCheckResult["factProblems"]; verdict: SmartVerdict | null; failed: string | null }> => {
     const checked = smartServerChecks({ decision: current, reading: reading!, customerText, sources, academy, memory: memoryBefore, ...(filesSent() ? { files: files!.files } : {}), ...(autonomy ? { autonomy: true } : {}),
       ...(investigate ? { investigateFirst: true } : {}),
+      ...(autonomy && (investigate?.customerReplied || memoryBefore.questions.length) ? { customerAnswered: true } : {}),
       ...(commercialIds.size ? { commercial: reading!.needs.filter(need => commercialIds.has(need.id)).map(need => ({ id: need.id, ask: need.ask })) } : {}) });
     const server = noRepeat ? smartWithRepeatCheck(checked, current, noRepeat.sentTexts) : checked;
     if (current.outcome === "handoff" && !current.reply?.trim()) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: null };

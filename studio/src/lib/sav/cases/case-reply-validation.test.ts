@@ -43,6 +43,22 @@ describe("the authorization port refuses unless it answers an explicit, well-for
     }
     expect(never).not.toHaveBeenCalled();
   });
+
+  it("14/12: an authorizer failure logs its cause (timeout or error name), never the error's message", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await authorizeCaseReplyDecision(() => { throw new TypeError("texte client fictif@exemple.invalid"); }, request);
+      expect(warn).toHaveBeenLastCalledWith("sav_case_reply_authorizer_failed", { caseId: request.caseId, action: "approve", cause: "TypeError" });
+      vi.useFakeTimers();
+      try {
+        const pending = authorizeCaseReplyDecision(() => new Promise(() => { }), request);
+        await vi.advanceTimersByTimeAsync(5_001);
+        expect(await pending).toEqual({ allowed: false, code: "authorizer_failed" });
+      } finally { vi.useRealTimers(); }
+      expect(warn).toHaveBeenLastCalledWith("sav_case_reply_authorizer_failed", { caseId: request.caseId, action: "approve", cause: "timeout" });
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("exemple.invalid");
+    } finally { warn.mockRestore(); }
+  });
 });
 
 describe("what the person saw must still be what is stored", () => {
