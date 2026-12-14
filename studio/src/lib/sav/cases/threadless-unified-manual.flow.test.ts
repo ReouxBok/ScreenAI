@@ -161,7 +161,7 @@ describe("setting on: contact rule on a manual assignment", () => {
     expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait", reason: "crm_missing_primary" });
     expect(calls.associations).toEqual([]);
   });
-  it.each([["c) none found", { found: [] }], ["d) several found", { found: [FOUND, OTHER] }], ["e) no address", { address: null }]] as const)(
+  it.each<[string, { found?: string[]; address?: null }]>([["c) none found", { found: [] }], ["d) several found", { found: [FOUND, OTHER] }], ["e) no address", { address: null }]])(
     "%s: the team, nothing associated, nothing sent", async (_label, options) => {
       const { input, calls } = assigned(options);
       expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait", reason: "crm_missing_primary" });

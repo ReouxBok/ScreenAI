@@ -24,8 +24,8 @@ const legacyHashes = [
   "5391bdbaf31459d4d9cb509d5a09f7a385706167e8a836ae31a8314942fcc244",
 ];
 
-it("accepts all 18 execution rights (SAV-95 close_acknowledged_ticket, SAV-96, SAV-97 and V1 routing route_intake_mail rights) without changing their order or granting additional rights", () => {
-  expect(savIntakeMutationSchema.options).toHaveLength(18);
+it("accepts all 19 execution rights (SAV-95 close_acknowledged_ticket, SAV-96, SAV-97, V1 routing route_intake_mail and SAV-233 associate_case_ticket_contact rights) without changing their order or granting additional rights", () => {
+  expect(savIntakeMutationSchema.options).toHaveLength(19);
   const policy = { ...legacyPolicy, mutations: [...savIntakeMutationSchema.options].reverse() };
   expect(executionPolicySchema.parse(policy)).toEqual(policy);
 });
