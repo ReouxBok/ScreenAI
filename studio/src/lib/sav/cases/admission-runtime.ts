@@ -1,9 +1,8 @@
 import { z } from "zod";
 import { SAV_INTAKE_CONTRACT_REVISION, type SavIntakeDecision } from "../intake/contract";
-import { v1IntentHash } from "./case-store";
 import {
-  caseAdmissionPolicySchema, caseAwaitsV2Attribution, caseOwnerAtCreationProofSchema,
-  type CaseAdmissionDecision, type CaseAdmissionQualification, type CaseOwnerAtCreationProof, type CaseSensitivity, type CaseSnapshot,
+  caseAdmissionPolicySchema,
+  type CaseAdmissionQualification, type CaseSnapshot,
 } from "./case-types";
 import type { CaseBoundaryDeps, CaseQualificationTarget } from "./intake-boundary";
 
@@ -147,74 +146,4 @@ export function ticketOwnerPort(deps: { readHubspotTicketOwner(ticketId: string)
     const v2 = v2OwnerConfiguration(deps.env);
     return v2.ok && owner === v2.ownerId ? "v2" : "human";
   };
-}
-
-/** What the store reads back from V1's ledger for a ticket created with the V2 owner (route 3A):
- * the `ticket_create` effect row, its decrypted intent and the owner seen when V1 verified it. Read
- * from the ledger, never declared by a caller. V1 does not plan this today, so none exists. */
-export type TicketCreateReceipt = {
-  executionId: string; effectId: string; kind: string; state: string; intentHash: string;
-  intent: { kind?: string; properties?: { hubspot_owner_id?: string } };
-  createdTicketId: string | null;
-  /** Owner seen on the ticket at V1's verification: undefined when not read. */
-  verifiedOwnerId: string | null | undefined;
-};
-
-// The proof now lives with the case types, which the store checks it against (pilot access, 3/11).
-export { caseOwnerAtCreationProofSchema, type CaseOwnerAtCreationProof };
-
-export const SAV_V2_SAFE_ATTRIBUTION_REFUSALS = [
-  "no_v2_owner_configured", "owner_unknown", "human_owner_present", "already_v2_owner", "sensitive", "case_not_pending", "case_with_team",
-  "not_admitted", "policy_stale", "existing_unowned_no_conditional_write",
-  "receipt_missing", "receipt_invalid", "receipt_not_ticket_create", "receipt_not_confirmed", "receipt_hash_mismatch", "receipt_owner_mismatch", "receipt_ticket_mismatch", "receipt_owner_not_observed", "current_owner_not_v2",
-] as const;
-export type V2SafeAttributionRefusal = typeof SAV_V2_SAFE_ATTRIBUTION_REFUSALS[number];
-export type V2SafeAttribution = { attribute: true; proof: CaseOwnerAtCreationProof } | { attribute: false; reason: V2SafeAttributionRefusal };
-
-/** Safe V2 ownership, decided without writing anything. `existing_ticket`: HubSpot has no conditional
- * owner write, so a read then a PATCH (or two reads) could overwrite a person: a human is refused before
- * any write and an unowned ticket stays with the team until a provider guarantee is proven (D-e).
- * `created_with_owner`: only V1's own receipt of a ticket created with the V2 owner in the creation
- * itself, seen with it at verification AND read as the V2 owner just now: a person who took the ticket
- * after V1's verification, or an owner that cannot be read now, refuses it. The ticket stage
- * (« Nouveau ») is never an input. A pure guard on reads: it is not a provider compare-and-set and not
- * the store's transactional proof, which must re-read V1's ledger under the ticket lock (lot 2, after C). */
-export function decideSafeV2Attribution(input: {
-  route: "existing_ticket" | "created_with_owner";
-  env?: Env;
-  ticketId: string;
-  /** The ticket's owner read just now, on both routes (undefined: not read). */
-  currentOwnerId?: string | null | undefined;
-  case: Pick<CaseSnapshot, "owner" | "phase" | "body" | "sensitivity"> | null;
-  messageSensitivity: CaseSensitivity;
-  /** Decided now from this input, as the relay will. */
-  admission: Pick<CaseAdmissionDecision, "target" | "policyRevision">;
-  currentPolicyRevision: string | null;
-  receipt?: TicketCreateReceipt | null;
-}): V2SafeAttribution {
-  const refuse = (reason: V2SafeAttributionRefusal) => ({ attribute: false as const, reason });
-  const v2 = v2OwnerConfiguration(input.env);
-  if (!v2.ok) return refuse("no_v2_owner_configured");
-  if (input.route === "created_with_owner" && !input.receipt) return refuse("receipt_missing");
-  // Every owner seen counts: now, and for a created ticket also at V1's verification.
-  const observed = input.route === "existing_ticket" ? [input.currentOwnerId] : [input.currentOwnerId, input.receipt!.verifiedOwnerId];
-  if (observed.some(owner => owner === undefined || (owner !== null && !OWNER_ID.test(owner)))) return refuse("owner_unknown");
-  if (observed.some(owner => owner !== null && owner !== v2.ownerId)) return refuse("human_owner_present");
-  if (input.route === "existing_ticket" && input.currentOwnerId === v2.ownerId) return refuse("already_v2_owner");
-  if (input.messageSensitivity !== "none" || (input.case && input.case.sensitivity !== "none")) return refuse("sensitive");
-  if (input.case?.owner === "agent") return refuse("case_not_pending");
-  if (input.case && !caseAwaitsV2Attribution(input.case)) return refuse("case_with_team");
-  if (input.admission.target !== "agent") return refuse("not_admitted");
-  if (input.currentPolicyRevision === null || input.admission.policyRevision !== input.currentPolicyRevision) return refuse("policy_stale");
-  if (input.route === "existing_ticket") return refuse("existing_unowned_no_conditional_write");
-  const receipt = input.receipt!;
-  if (receipt.kind !== "ticket_create" || receipt.intent.kind !== "ticket_create") return refuse("receipt_not_ticket_create");
-  if (receipt.state !== "confirmed") return refuse("receipt_not_confirmed");
-  if (v1IntentHash(receipt.intent) !== receipt.intentHash) return refuse("receipt_hash_mismatch");
-  if (receipt.intent.properties?.hubspot_owner_id !== v2.ownerId) return refuse("receipt_owner_mismatch");
-  if (receipt.createdTicketId !== input.ticketId) return refuse("receipt_ticket_mismatch");
-  if (receipt.verifiedOwnerId !== v2.ownerId) return refuse("receipt_owner_not_observed");
-  if (input.currentOwnerId !== v2.ownerId) return refuse("current_owner_not_v2");
-  const proof = caseOwnerAtCreationProofSchema.safeParse({ kind: "hubspot_owner_at_creation", executionId: receipt.executionId, effectId: receipt.effectId, ticketId: input.ticketId, ownerId: v2.ownerId, intentHash: receipt.intentHash });
-  return proof.success ? { attribute: true, proof: proof.data } : refuse("receipt_invalid");
 }
