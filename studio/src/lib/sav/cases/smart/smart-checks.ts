@@ -73,6 +73,12 @@ export type SmartCheckInput = Readonly<{
    * not name (« vous êtes sur Gmail, Outlook ou Yahoo ? ») is allowed: `third_party_named` is not emitted. `other_platform_recommended` is unchanged.
    */
   investigateFirst?: boolean;
+  /**
+   * 14/12 (prod, a phone number sent as asked, then « merci, je transmets » refused): the customer has already answered us on this case (a customer mail after
+   * one of our outbound mails, or a question recorded in the memory). A real bug handed over after that is not refused for a missing conversation link or
+   * file (`diagnostic_evidence_missing`): the agent asked, the customer answered, the team gets what was collected. Absent or false: the rule is unchanged.
+   */
+  customerAnswered?: boolean;
 }>;
 /**
  * `factProblems` (SAV-122, bench v8: `fact_source_invalid` again at the second pass on expiree-01 / autreoutil-06): the fact-level codes WITH
@@ -374,7 +380,7 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
         return url.protocol === "https:" && url.hostname === "new.limova.ai" && url.pathname !== "/";
       } catch { return false; }
     });
-    if (!conversation || !input.files?.length) codes.add("diagnostic_evidence_missing");
+    if ((!conversation || !input.files?.length) && !input.customerAnswered) codes.add("diagnostic_evidence_missing");
   }
 
   // Facts and their sources.
@@ -416,6 +422,10 @@ export function smartServerChecks(input: SmartCheckInput): SmartCheckResult {
       // Smart images: a fact read on a file the model really saw (its id as marker), checked against V1's stored reading of it when there is one.
       const file = fact.toolCallId ? input.files?.find(row => row.id === fact.toolCallId) : undefined;
       if (file && (!file.reading || smartExcerptInSource(file.reading, fact.excerpt))) { fileTexts.push(fact.excerpt); continue; }
+      // 14/12 (prod, « merci pour l'URL et les captures, je transmets » refused twice): on a hand-over, the brain's own summary of what the customer sent
+      // (« le client a fourni l'URL et trois captures ») is not a quote. It is refused only when the reply takes it up (an invented quote sent to the
+      // customer); otherwise it is ignored (client facts are never stored in the memory). Replies and questions: unchanged, always refused.
+      if (decision.outcome === "handoff" && !smartExcerptInSource(reply, fact.excerpt)) continue;
       flag("excerpt_not_found", factLabel(fact));
       continue;
     }
