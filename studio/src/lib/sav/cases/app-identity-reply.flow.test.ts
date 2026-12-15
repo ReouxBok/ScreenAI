@@ -79,6 +79,17 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => { state.db = null; await f?.client.close(); });
 
+/**
+ * The J2 tests' send time: the next Tuesday 09:00 UTC (10:00 or 11:00 Paris, inside the slot), whatever the machine's clock (16:30, 20:00, a Saturday).
+ * In the future, as the fixture's authority only covers what is observed after its creation.
+ */
+const J2_SENT_AT = (() => {
+  const at = new Date(Date.now() + 86_400_000);
+  at.setUTCHours(9, 0, 0, 0);
+  while (at.getUTCDay() !== 2) at.setUTCDate(at.getUTCDate() + 1);
+  return at;
+})();
+
 async function configure() {
   vi.stubEnv("SAV_ENCRYPTION_KEY_V1", "synthetic-app-identity-fixture-key-32c");
   vi.spyOn(console, "info").mockImplementation(() => {});
@@ -238,9 +249,15 @@ function world(options: Options = {}) {
     threadless: { transport, gmailPermissions }, pilotProvenance: pilotProvenanceGate(provenanceDeps),
   });
   const row = async () => (await f.db.select().from(savSyncState).where(eq(savSyncState.key, appTicketRowKey("live", ticketId))))[0];
+  /** The J2 tests' send time, fixed (never the machine's clock): the J2 slots are the same at 16:30, 20:00 or on a Saturday. */
+  const pinSentAt = async (sentAt: Date) => {
+    const key = appTicketRowKey("live", ticketId), cursor = JSON.parse((await row())!.cursor!);
+    await f.db.update(savSyncState).set({ cursor: JSON.stringify({ ...cursor, identity: { ...cursor.identity, sentAt: sentAt.toISOString() } }) }).where(eq(savSyncState.key, key));
+    return sentAt;
+  };
   const caseOf = async () => (await f.db.select().from(savCases).where(eq(savCases.ticketId, ticketId)))[0];
   const runOf = async (id: string) => (await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, id)))[0]!;
-  return { gmailClock, ticketId, props, associated, counts, controls, notes, sent, order, pass, reply, gate, effects, row, caseOf, runOf, continued };
+  return { pinSentAt, gmailClock, ticketId, props, associated, counts, controls, notes, sent, order, pass, reply, gate, effects, row, caseOf, runOf, continued };
 }
 
 /** The Agent SAV's investigation of the case, on the real stores and readers, the smart brain scripted. */
@@ -480,7 +497,7 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
   it("16/12 (Ugo) : pas de réponse → UNE relance dans le même fil (réponse à l'email d'identification), puis fermeture à la J2 suivante avec une note ; Setup reste propriétaire", async () => {
     const w = world();
     await reconcileSavAppTickets(w.pass);
-    const sentAt = new Date(JSON.parse((await w.row())!.cursor!).identity.sentAt), first = nextJ2Slot(sentAt);
+    const sentAt = await w.pinSentAt(J2_SENT_AT), first = nextJ2Slot(sentAt);
     const at = (instant: Date) => { w.gmailClock.now = () => instant; return reconcileSavAppTickets({ ...w.pass, now: () => instant, deadlineMs: Date.now() + 240_000 }); };
     await at(new Date(first.getTime() - 60_000));
     expect(w.sent).toHaveLength(1);
@@ -520,7 +537,7 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
   ] as const)("Astra 16/12 (P1-A) : %s ; reprise 30 min plus tard → une seule relance, jamais deux", async (_case, failure) => {
     const w = world();
     await reconcileSavAppTickets(w.pass);
-    const sentAt = new Date(JSON.parse((await w.row())!.cursor!).identity.sentAt), first = nextJ2Slot(sentAt);
+    const sentAt = await w.pinSentAt(J2_SENT_AT), first = nextJ2Slot(sentAt);
     const at = (instant: Date) => { w.gmailClock.now = () => instant; return reconcileSavAppTickets({ ...w.pass, now: () => instant, deadlineMs: Date.now() + 240_000 }); };
     w.controls[failure] = true;
     await at(first);
@@ -532,7 +549,7 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
   it("Astra 16/12 (P1-B) : réponse tardive après la fermeture J2, mais une personne a repris le ticket → une note pour elle, propriétaire et étape inchangés", async () => {
     const w = world();
     await reconcileSavAppTickets(w.pass);
-    const sentAt = new Date(JSON.parse((await w.row())!.cursor!).identity.sentAt), first = nextJ2Slot(sentAt);
+    const sentAt = await w.pinSentAt(J2_SENT_AT), first = nextJ2Slot(sentAt);
     const at = (instant: Date) => { w.gmailClock.now = () => instant; return reconcileSavAppTickets({ ...w.pass, now: () => instant, deadlineMs: Date.now() + 240_000 }); };
     await at(first); await at(nextJ2Slot(first));
     expect(await w.row()).toMatchObject({ status: "identity_closed" });

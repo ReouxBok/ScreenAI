@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createSavTestDb } from "../../../../test/sav-db";
 import { savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
-import { nextJ2Slot } from "./j2-calendar";
+import { firstJ2SlotAtOrAfter, nextJ2Slot } from "./j2-calendar";
 import type { AppTicketContact } from "./app-ticket-contact";
 import {
   APP_TICKETS_MAX_ATTEMPTS, APP_TICKETS_MIN_AGE_MS, appTicketRowKey, appTicketsCursorKey, readSavAppTicketsReport, reconcileSavAppTickets, type AppTicketRead, type AppTicketsDeps,
@@ -12,6 +12,15 @@ import type { ThreadlessEntryResult } from "./threadless-entry";
 import type { AppIdentityResult } from "./app-ticket-identity";
 
 const fixture = vi.hoisted(() => ({ db: null as unknown }));
+/** A fixed send time for the J2 tests: Tuesday 8 December 2026, 10:00 Paris (inside the slot). */
+const J2_SENT_AT = new Date("2026-12-08T09:00:00.000Z");
+async function pinSentAt(ticketId: string, sentAt: Date) {
+  const key = appTicketRowKey("live", ticketId);
+  const [stored] = await database.db.select().from(savSyncState).where(eq(savSyncState.key, key));
+  const cursor = JSON.parse(stored!.cursor!);
+  await database.db.update(savSyncState).set({ cursor: JSON.stringify({ ...cursor, identity: { ...cursor.identity, sentAt: sentAt.toISOString() } }) }).where(eq(savSyncState.key, key));
+  return sentAt;
+}
 /** The pass clock of the J2 follow-up tests (the reminder's send time is read from it). */
 const reminderClock = { now: () => new Date() };
 vi.mock("@/db", () => ({ requireDb: () => fixture.db }));
@@ -493,11 +502,14 @@ describe("relance J2 puis fermeture d'un email d'identification sans réponse (U
     const one = ticket({ contact: C, ...extra });
     const crm = hubspot([one]);
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { identity_sent: 1 } });
-    const sentAt = new Date(JSON.parse((await row("live", one.id))!.cursor!).identity.sentAt);
+    // The J2 slots depend on the send time: a fixed Tuesday 10:00 Paris, never the machine's clock (a run at 16:30 or on a Saturday gives the same slots).
+    const sentAt = await pinSentAt(one.id, J2_SENT_AT);
     const at = async (instant: Date) => { reminderClock.now = () => instant; try { return await reconcileSavAppTickets({ ...crm.deps, now: () => instant }); } finally { reminderClock.now = () => new Date(); } };
     return { one, crm, sentAt, at };
   }
   const before = (instant: Date) => new Date(instant.getTime() - 60_000);
+  /** A time inside the Monday-Friday 9 h-18 h Paris slot, at or after the machine's clock. */
+  const inSlotNow = () => firstJ2SlotAtOrAfter(new Date(Date.now() + 60_000));
 
   it("sans réponse : rien avant la J2, UNE relance à la J2 (jamais deux), puis fermeture à la J2 suivante avec une note ; Setup reste propriétaire", async () => {
     const { one, crm, sentAt, at } = await sent();
@@ -662,7 +674,7 @@ describe("relance J2 puis fermeture d'un email d'identification sans réponse (U
     const cursor = JSON.parse(stored!.cursor!);
     await database.db.update(savSyncState).set({ updatedAt: old, cursor: JSON.stringify({ ...cursor, identity: { ...cursor.identity, sentAt: old.toISOString() } }) })
       .where(eq(savSyncState.key, key));
-    await at(new Date());
+    await at(inSlotNow());
     expect(await row("live", one.id)).not.toBeNull();
     expect(crm.remind).toHaveBeenCalledOnce();
   });
