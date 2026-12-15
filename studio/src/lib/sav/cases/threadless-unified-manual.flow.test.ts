@@ -73,12 +73,12 @@ beforeEach(async () => {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 /** A ticket without mail a person assigned to Setup, with its category, its associated contacts, the address the app put in it and the contacts HubSpot finds. */
-function assigned(options: { category?: string; contacts?: string[]; address?: string | null; found?: string[]; owner?: string; key?: (id: string) => string } = {}) {
+function assigned(options: { category?: string; contacts?: string[]; address?: string | null; found?: string[]; owner?: string; key?: (id: string) => string; content?: string } = {}) {
   const ticketId = String(++seq);
   const observedAt = new Date(Date.now() - 5_000).toISOString();
   const input = { ticketId, ownerTransitionKey: options.key?.(ticketId) ?? `fixture-owner-${ticketId}`, observedAt };
   const contacts = [...(options.contacts ?? [])];
-  const record = { id: ticketId, updatedAt: observedAt, properties: { ...SUPPORT, hubspot_owner_id: options.owner ?? OWNER, hs_pipeline: "0",
+  const record = { id: ticketId, updatedAt: observedAt, properties: { ...SUPPORT, ...(options.content ? { content: options.content } : {}), hubspot_owner_id: options.owner ?? OWNER, hs_pipeline: "0",
     hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hs_ticket_category: options.category ?? SAV_HUBSPOT_SUPPORT.categories.technical,
     app_user_email: options.address === undefined ? ADDRESS : options.address } };
   const calls = { searches: [] as unknown[], associations: [] as string[], gmail: 0, writes: [] as string[] };
@@ -175,6 +175,12 @@ describe("setting on: contact rule on a manual assignment", () => {
       expect(calls.associations).toEqual([]);
       expect(calls.gmail).toBe(0);
     });
+  it("an address only in the description (maybe a third party's): no lookup, no association, the team as before (Astra review 15/12)", async () => {
+    const { input, calls } = assigned({ address: null, found: [FOUND], content: `Merci d'écrire à ${ADDRESS} pour la suite.` });
+    expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait", reason: "crm_missing_primary" });
+    expect(calls.searches).toEqual([]); expect(calls.associations).toEqual([]);
+    expect(calls.gmail).toBe(0);
+  });
   it("d) several associated contacts: the team as today, no lookup", async () => {
     const { input, calls } = assigned({ contacts: [FOUND, OTHER] });
     expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait", reason: "multiple_contacts" });

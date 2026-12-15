@@ -5,7 +5,7 @@ import { savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import type { AppTicketContact } from "./app-ticket-contact";
 import {
-  APP_TICKETS_MAX_ATTEMPTS, appTicketRowKey, appTicketsCursorKey, readSavAppTicketsReport, reconcileSavAppTickets, type AppTicketRead, type AppTicketsDeps,
+  APP_TICKETS_MAX_ATTEMPTS, APP_TICKETS_MIN_AGE_MS, appTicketRowKey, appTicketsCursorKey, readSavAppTicketsReport, reconcileSavAppTickets, type AppTicketRead, type AppTicketsDeps,
 } from "./app-tickets";
 import type { ThreadlessEntryResult } from "./threadless-entry";
 
@@ -24,7 +24,8 @@ let database: Awaited<ReturnType<typeof createSavTestDb>>;
 let nextTicket = Date.now() * 100 + 50;
 
 type Ticket = Partial<Omit<AppTicketRead, "id">> & { id: string; createdAt: number; contact?: AppTicketContact };
-const ticket = (extra: Partial<Ticket> = {}): Ticket => ({ id: String(++nextTicket), createdAt: Date.now() - 60_000, ...extra });
+// Born 15 minutes before the pass: old enough to be decided (a ticket under 10 minutes waits, proven on its own below).
+const ticket = (extra: Partial<Ticket> = {}): Ticket => ({ id: String(++nextTicket), createdAt: Date.now() - 15 * 60_000, ...extra });
 const A: AppTicketContact = { outcome: "contact_associated", contactId: "801" };
 const B: AppTicketContact = { outcome: "contact_found_by_email", contactId: "802", property: "app_user_email" };
 const C: AppTicketContact = { outcome: "contact_not_found", property: "app_user_email" };
@@ -62,7 +63,7 @@ beforeAll(async () => { database = await createSavTestDb(); fixture.db = databas
 beforeEach(() => {
   for (const [key, value] of Object.entries({ VERCEL_ENV: "production", SAV_APP_TICKETS_MODE: "live", SAV_V2_HUBSPOT_OWNER_ID: OWNER, SAV_APP_TICKETS_SOURCE_TYPES: APP_SOURCE,
     HUBSPOT_ACCESS_TOKEN: "synthetic-token", SAV_V2_ENTRY_SMART: "on", SAV_V2_UNIFIED_ENTRY: "on", SAV_APP_TICKETS_UNIFIED: "on" })) vi.stubEnv(key, value);
-  // The fictional tickets are born a minute before the pass: the cursor starts a day back (the default, no catch-up, is proven on its own below).
+  // The fictional tickets are born 15 minutes before the pass: the cursor starts a day back (the default, no catch-up, is proven on its own below).
   vi.stubEnv("SAV_APP_TICKETS_CATCHUP_SINCE", new Date(Date.now() - 86_400_000).toISOString());
   vi.stubGlobal("fetch", vi.fn(async () => { throw Error("Unexpected external call"); }));
   vi.spyOn(console, "info").mockImplementation(() => {});
@@ -211,7 +212,8 @@ describe("catch-up and cursors", () => {
     const after = ticket({ createdAt: Date.now() + 1_000 });
     const later = hubspot([old, recent, after]);
     await new Promise(resolve => setTimeout(resolve, 1_100));
-    expect(await reconcileSavAppTickets(later.deps)).toMatchObject({ found: 1, decided: { taken: 1 } });
+    // Taken once it is 10 minutes old (the age rule below).
+    expect(await reconcileSavAppTickets({ ...later.deps, now: () => new Date(Date.now() + APP_TICKETS_MIN_AGE_MS) })).toMatchObject({ found: 1, decided: { taken: 1 } });
     expect(later.assign).toHaveBeenCalledExactlyOnceWith(after.id, OWNER);
     expect(crm.assign).not.toHaveBeenCalled();
   });
@@ -239,6 +241,57 @@ describe("catch-up and cursors", () => {
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ found: 0 });
     expect(appTicketsCursorKey("live", process.env)).toBe("sav-app-tickets.v2:live");
     expect((await database.db.select().from(savSyncState).where(eq(savSyncState.key, "sav-app-tickets.v2:live")))[0]?.status).toBe("idle");
+  });
+});
+
+describe("live: a ticket under 10 minutes old is left to the team's people first (Astra review 15/12)", () => {
+  const later = (deps: AppTicketsDeps) => ({ ...deps, now: () => new Date(Date.now() + APP_TICKETS_MIN_AGE_MS) });
+  it("created 30 s ago: not decided, nothing read or written; the same ticket 10 minutes later is taken (the cursor kept it)", async () => {
+    const older = ticket(), young = ticket({ createdAt: Date.now() - 30_000 });
+    const crm = hubspot([older, young]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ status: "partial", decided: { taken: 1, deferred: 1 } });
+    expect(crm.assign).toHaveBeenCalledExactlyOnceWith(older.id, OWNER);
+    expect(crm.readTicket.mock.calls.map(([id]) => id)).not.toContain(young.id);
+    expect(crm.findContact.mock.calls.map(([id]) => id)).not.toContain(young.id);
+    expect(await row("live", young.id)).toBeNull();
+    expect(JSON.parse((await database.db.select().from(savSyncState).where(eq(savSyncState.key, appTicketsCursorKey("live", process.env))))[0]!.cursor!).after)
+      .toBeLessThan(young.createdAt);
+    expect(await reconcileSavAppTickets(later(crm.deps))).toMatchObject({ decided: { taken: 1 } });
+    expect(crm.assign).toHaveBeenLastCalledWith(young.id, OWNER);
+    expect(crm.assign).toHaveBeenCalledTimes(2);
+  });
+  it("a person takes it within the 10 minutes: never touched (dropped by the search, or read again as owned)", async () => {
+    const young = ticket({ createdAt: Date.now() - 30_000 });
+    const crm = hubspot([young]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { deferred: 1 } });
+    young.ownerId = HUMAN;
+    expect(await reconcileSavAppTickets(later(crm.deps))).toMatchObject({ found: 0 });
+    // A search index late by a few seconds still returns it: the fresh read sees the person.
+    crm.search.mockImplementation(async () => ({ results: [{ id: young.id, properties: { hubspot_owner_id: null, hs_pipeline: "0", hs_pipeline_stage: "1",
+      createdate: new Date(young.createdAt).toISOString() } }] }));
+    expect(await reconcileSavAppTickets(later(crm.deps))).toMatchObject({ decided: { ignored_owned: 1 } });
+    expect(crm.assign).not.toHaveBeenCalled(); expect(crm.enter).not.toHaveBeenCalled(); expect(crm.findContact).not.toHaveBeenCalled();
+    expect(crm.associateContact).not.toHaveBeenCalled();
+  });
+  it("a person takes it between the first read and the owner write: the owner is read again just before, never overwritten", async () => {
+    const one = ticket();
+    const crm = hubspot([one]);
+    crm.findContact.mockImplementation(async () => { one.ownerId = HUMAN; return A; });
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { ignored_owned: 1 } });
+    expect(crm.assign).not.toHaveBeenCalled(); expect(crm.enter).not.toHaveBeenCalled();
+    expect(await row("live", one.id)).toMatchObject({ status: "ignored_owned" });
+    await reconcileSavAppTickets(crm.deps);
+    expect(crm.assign).not.toHaveBeenCalled();
+  });
+  it("the owner read again fails: no owner write in this pass, retried at the next one", async () => {
+    const one = ticket();
+    const crm = hubspot([one]);
+    const read = crm.readTicket.getMockImplementation()!;
+    crm.readTicket.mockImplementationOnce(read).mockRejectedValueOnce(Error("HUBSPOT_HTTP_503"));
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { assigning: 1 } });
+    expect(crm.assign).not.toHaveBeenCalled();
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { taken: 1 } });
+    expect(crm.assign).toHaveBeenCalledExactlyOnceWith(one.id, OWNER);
   });
 });
 

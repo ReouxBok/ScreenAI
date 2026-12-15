@@ -47,19 +47,27 @@ function addressesIn(text: string | null | undefined): string[] {
   return [...new Set(matches.map(value => normalized(value)).filter((value): value is string => Boolean(value)))];
 }
 
-export async function findAppTicketContact(ticketId: string, env: Readonly<Record<string, string | undefined>>, call: AppTicketHubspotCall): Promise<AppTicketContact> {
+/**
+ * `text: false` (Astra review 15/12, a ticket a PERSON assigned to Setup): only the configured properties are read, never the subject or the description,
+ * as before the 15/12 change (an address quoted in the text may be a third party's). App tickets keep reading the text (Ugo 15/12).
+ */
+export async function findAppTicketContact(ticketId: string, env: Readonly<Record<string, string | undefined>>, call: AppTicketHubspotCall,
+  options: Readonly<{ text?: boolean }> = {}): Promise<AppTicketContact> {
   const associated = associationsSchema.parse(await call(`/crm/v4/objects/tickets/${ticketId}/associations/contacts?limit=2`, "GET"));
   const ids = [...new Set(associated.results.map(row => row.toObjectId))];
   if (associated.paging?.next || ids.length > 1) return { outcome: "contact_ambiguous" };
   if (ids.length === 1) return { outcome: "contact_associated", contactId: ids[0]! };
 
   const properties = appTicketsEmailProperties(env);
-  const read = [...properties, ...APP_TICKET_TEXT_PROPERTIES.filter(name => !properties.includes(name))];
+  const text = options.text ?? true;
+  if (!text && !properties.length) return { outcome: "contact_missing" };
+  const read = text ? [...properties, ...APP_TICKET_TEXT_PROPERTIES.filter(name => !properties.includes(name))] : properties;
   const ticket = ticketSchema.parse(await call(`/crm/v3/objects/tickets/${ticketId}?properties=${read.join(",")}`, "GET"));
   if (ticket.id !== ticketId) throw Error("SAV_APP_TICKET_CONTACT_MISMATCH");
   const fromProperties = properties.map(property => ({ property, email: normalized(ticket.properties[property]) }));
-  const fromText = APP_TICKET_TEXT_PROPERTIES.flatMap(property => addressesIn(ticket.properties[property]).map(email => ({ property, email })));
-  const found = [...fromProperties, ...fromText].filter(row => row.email && !OWN_DOMAIN.test(row.email.slice(row.email.lastIndexOf("@") + 1)));
+  const fromText = !text ? [] : APP_TICKET_TEXT_PROPERTIES.flatMap(property => addressesIn(ticket.properties[property]).map(email => ({ property, email })));
+  const found = !text ? fromProperties.filter(row => row.email)
+    : [...fromProperties, ...fromText].filter(row => row.email && !OWN_DOMAIN.test(row.email.slice(row.email.lastIndexOf("@") + 1)));
   const addresses = [...new Set(found.map(row => row.email!))];
   if (!addresses.length) return { outcome: "contact_missing" };
   if (addresses.length > 1) return { outcome: "contact_ambiguous" };

@@ -46,6 +46,8 @@ const RETRY_BATCH = 5;
 /** Review 25/11: at most one entry (a model call) per pass, and only with 100 s left, like `sweepDueOwnerHandovers`. */
 export const APP_TICKETS_MAX_ENTRIES = 1;
 export const APP_TICKETS_ENTRY_MARGIN_MS = 100_000;
+/** Astra review 15/12 (`SAV_APP_TICKETS_UNIFIED=on`, live): a ticket is decided only once it is 10 minutes old (a person may be about to take it). */
+export const APP_TICKETS_MIN_AGE_MS = 10 * 60_000;
 const OVERLAP_MS = 120_000;
 const LEASE_MS = 240_000;
 const RETENTION_MS = 30 * 86_400_000;
@@ -267,6 +269,10 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
   if (row && !(PENDING as readonly string[]).includes(row.status)) return "seen";
   const previous = parse(detailSchema, row?.cursor) ?? { v: 1 as const, ...(createdAt === undefined ? {} : { createdAt }) };
   const born = previous.createdAt ?? createdAt ?? row?.startedAt?.getTime();
+  // Astra review 15/12: live, under the setting, a ticket under 10 minutes old is not decided and nothing is written (no row, no read); the pass stops
+  // before it and its cursor stays before it, so a later pass takes it once it is old enough (unless a person took it meanwhile: the search drops it).
+  if (mode === "live" && appTicketsUnifiedOn(context.env) && (!row || row.status === "waiting") && born !== undefined
+    && context.clock().getTime() - born < APP_TICKETS_MIN_AGE_MS) return "deferred";
   if (mode === "live" && born !== undefined && await beforeSavRecoveryCutoff(new Date(born), requireDb())) {
     await writeRow(key, row, "before_recovery_cutoff", previous, row?.processedCount ?? 0, context.clock(), SAV_RECOVERY_REASON);
     return "before_recovery_cutoff";
@@ -342,7 +348,17 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
     // The claim: only the pass that writes `assigning` from the state it read may assign.
     if (!await writeRow(key, row, "assigning", { ...detail, transition }, row?.processedCount ?? 0, context.clock())) return "seen";
     row = (await readRow(key))!;
-    try { await deps.assign(ticketId, context.owner); } catch {
+    // Astra review 15/12 (under the setting): HubSpot has no conditional write, so the owner is read again just before the PATCH; a person who took the
+    // ticket meanwhile keeps it, untouched. A read that fails is an assignment not made (retried below).
+    const takenMeanwhile = appTicketsUnifiedOn(context.env) ? await deps.readTicket(ticketId).then(fresh => Boolean(fresh.ownerId), () => null) : false;
+    if (takenMeanwhile) {
+      await writeRow(key, row, "ignored_owned", finalDetail, row.processedCount, context.clock());
+      return "ignored_owned";
+    }
+    try {
+      if (takenMeanwhile === null) throw Error("SAV_APP_TICKET_OWNER_REREAD_FAILED");
+      await deps.assign(ticketId, context.owner);
+    } catch {
       // Applied or not, the next pass reads the owner again: ours = the entry follows; still none = assigned again; someone else = left.
       const attempts = row.processedCount + 1, final = attempts >= APP_TICKETS_MAX_ATTEMPTS;
       await writeRow(key, row, final ? "failed" : "assigning", { ...detail, transition }, attempts, context.clock(), "assign_failed");

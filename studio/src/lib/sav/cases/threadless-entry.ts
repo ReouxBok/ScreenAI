@@ -162,7 +162,7 @@ export async function handBackOwnerHandoverTicket(input: Input, reason: string):
 
 /**
  * SAV-233 (Ugo 14/12, `SAV_APP_TICKETS_UNIFIED=on`): rule b at the entry. A ticket read with NO contact at all (`no_contact`, `crm_missing_primary`) whose
- * configured property carries one address of exactly one EXISTING contact is associated to it (never a contact created), under its own right, then read
+ * configured property (an app ticket: also its subject or description) carries one address of exactly one EXISTING contact is associated to it (never a contact created), under its own right, then read
  * again. Anything else (no right, no address, none or several contacts, a call that fails) keeps the read as it is: the ticket goes to the team, nothing sent.
  * Off: the read, unchanged, with no call.
  */
@@ -172,7 +172,8 @@ async function contactByTicketAddress(input: Input, env: NodeJS.ProcessEnv, read
   if (appTicketCategoryGated(read.source.categories)) return read;
   const call = appTicketHubspotCall(env);
   try {
-    const found = await findAppTicketContact(input.ticketId, env, call);
+    // Astra review 15/12: a ticket a person assigned reads the configured properties only (not its subject or description); an app ticket reads both.
+    const found = await findAppTicketContact(input.ticketId, env, call, { text: isAppTicketTransition(input.ownerTransitionKey) });
     const allowed = found.outcome === "contact_found_by_email" && Boolean(found.contactId)
       && Boolean(await readThreadlessAuthority(env, APP_TICKET_CONTACT_PERMISSION, input.observedAt, input.ownerTransitionKey));
     console.info("sav_v2_ticket_contact", { ticketId: input.ticketId, contact: found.outcome, ...(found.outcome === "contact_found_by_email" ? { allowed } : {}) });

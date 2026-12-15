@@ -82,6 +82,20 @@ describe("contact rule a–e", () => {
       expect(await findAppTicketContact(TICKET, {}, crm({ properties }))).toEqual({ outcome: "contact_missing" });
     }
   });
+  it("`text: false` (a ticket a person assigned): the configured properties only, never the subject or the description (as before 15/12)", async () => {
+    const third = { subject: "Pour tiers.fictif@example.invalid", content: "Écrire à tiers.fictif@example.invalid" };
+    const onlyText = crm({ properties: { ...third, app_user_email: null }, contacts: [{ id: "913", email: "tiers.fictif@example.invalid" }] });
+    expect(await findAppTicketContact(TICKET, ENV, onlyText, { text: false })).toEqual({ outcome: "contact_missing" });
+    expect(onlyText.mock.calls.some(([path]) => path.includes("/contacts/search"))).toBe(false);
+    expect(onlyText.mock.calls.find(([path]) => path.includes("?properties="))![0]).toBe(`/crm/v3/objects/tickets/${TICKET}?properties=app_user_email`);
+    // No property configured: no ticket read at all.
+    const none = crm({ properties: third });
+    expect(await findAppTicketContact(TICKET, {}, none, { text: false })).toEqual({ outcome: "contact_missing" });
+    expect(none).toHaveBeenCalledTimes(1);
+    // The property still counts, the text never adds a second address.
+    const property = crm({ properties: { ...third, app_user_email: "client.fictif@example.invalid" }, contacts: [{ id: "914", email: "client.fictif@example.invalid" }] });
+    expect(await findAppTicketContact(TICKET, ENV, property, { text: false })).toEqual({ outcome: "contact_found_by_email", contactId: "914", property: "app_user_email" });
+  });
   it("a long description (beyond the old 2 000 characters) is read, not refused", async () => {
     const call = crm({ properties: { content: `${"x ".repeat(5_000)} client.fictif@example.invalid` }, contacts: [{ id: "912", email: "client.fictif@example.invalid" }] });
     expect(await findAppTicketContact(TICKET, {}, call)).toMatchObject({ outcome: "contact_found_by_email", contactId: "912" });
