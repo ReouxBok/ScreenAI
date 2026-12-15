@@ -101,7 +101,7 @@ export function intakeDiagnosticPayload(ciphertext: string) {
     return { readable: true, reason: code(payload.reason), waitingCause, budgetLimit: publicIntakeBudgetLimit(payload.budgetLimit),
       // SAV-88: what V1 decided, allow-listed codes only, so "plan_without_code" is never read without its decision.
       decision: plan.decision ? { disposition: (disposition.kind === "sender_ticket" && unifiedCaseEntryOn() || ["ticket", "no_ticket", "request_identification", "collect_context"].includes(String(disposition.kind))) ? String(disposition.kind) : null,
-        reason: ["qualified_other", "acknowledgement_only", "outside_support", "sender_contact_absent", "declared_registration_address_absent"].includes(String(disposition.reason)) ? String(disposition.reason) : null,
+        reason: ["qualified_other", "acknowledgement_only", "outside_support", "sender_contact_absent", "declared_registration_address_absent", "forwarded_customer_contact_absent"].includes(String(disposition.reason)) ? String(disposition.reason) : null,
         operation: ["create", "link", "reopen"].includes(String(object(disposition.target).operation)) ? String(object(disposition.target).operation) : null,
         classification: ["support", "finance", "cancellation", "unknown", "mixed", "commercial", "investor", "partnership", "other", "acknowledgement"].includes(String(decision.classification)) ? String(decision.classification) : null,
         progress: ["processing", "retry_scheduled", "human_choice", "qualified_other", "supervised_action", "identity_wait", "learning_followup", "sensitive_followup", "completed"].includes(String(object(plan.progress).kind)) ? String(object(plan.progress).kind) : null } : null,

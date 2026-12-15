@@ -7,7 +7,7 @@ import { savAttachmentInventorySchema } from "../attachment-contract";
 import { readSavOtherConfiguration } from "../other-observation";
 import { readIntakeOtherRules, qualifyIntakeOther, type IntakeOtherQualification } from "./other-routing";
 import type { IntakeLease } from "./runtime-store";
-import { intakeQuotesMailbox, intakeQuotesTeamAddress } from "./message";
+import { intakeForwardedOrigin, intakeQuotesMailbox, intakeQuotesTeamAddress, type IntakeForwardedOrigin } from "./message";
 
 type OtherEvaluation =
   | { state: "catalogue_unavailable" | "not_applicable" | "evidence_unavailable" }
@@ -65,4 +65,12 @@ export async function intakeQuotedReplyEvidence(lease:Pick<IntakeLease,"run"|"pr
   const [mailbox]=await requireDb().select({email:savMailboxes.email}).from(savMailboxes).where(eq(savMailboxes.id,mailboxId));
   if(!mailbox)return {mailbox:false,team:false};
   return {mailbox:intakeQuotesMailbox(provenance,mailbox.email),team:intakeQuotesTeamAddress(provenance,mailbox.email)};
+}
+/** SAV-235: per-mail evidence of the customer a team member relayed, read from the stored quote headers of the current mail and its stored
+ * sender and recipients. Read only; a read failure is « not internal » (main's path), never a contact. */
+export async function intakeForwardedOriginEvidence(lease:Pick<IntakeLease,"run"|"provenance"|"input">,mailboxId:string):Promise<IntakeForwardedOrigin> {
+  const provenance=lease.provenance.get(lease.run.messageId);if(!provenance||lease.input.message.id!==lease.run.messageId)return {state:"not_internal"};
+  const [mailbox]=await requireDb().select({email:savMailboxes.email}).from(savMailboxes).where(eq(savMailboxes.id,mailboxId));
+  if(!mailbox)return {state:"not_internal"};
+  return intakeForwardedOrigin(provenance,lease.input.message.fromEmail,mailbox.email,lease.input.message.toEmails);
 }

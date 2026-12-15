@@ -26,6 +26,17 @@ export function savIntakeNoiseArchiveZero(env: Env = process.env): SavIntakeNois
   const value = env.SAV_INTAKE_NOISE_ARCHIVE_ZERO;
   return value === "observe" || value === "on" ? value : "off";
 }
+/** SAV-235 (Ugo 15/12): `SAV_INTAKE_INTERNAL_FORWARD_ORIGIN`, temporary setting, to remove by 2027-01-31 at the latest (Ugo decides).
+ * « off » (absent, anything else): origin/main exactly, nothing computed. « observe »: the relayed customer is read from the quote headers and
+ * traced (outcome only, no address); the decision is main's. « on »: a team member's relay is searched on the one customer it quotes, any doubt
+ * goes to the team as a ticket without contact, never an identification email nor the colleague's contact. */
+export type SavIntakeInternalForwardOrigin = "off" | "observe" | "on";
+export function savIntakeInternalForwardOrigin(env: Env = process.env): SavIntakeInternalForwardOrigin {
+  const value = env.SAV_INTAKE_INTERNAL_FORWARD_ORIGIN;
+  return value === "observe" || value === "on" ? value : "off";
+}
+/** Bumped on every change of the relayed-customer rule: with the setting « on » it enters the launch configuration (off and observe keep main's). */
+export const SAV_INTAKE_INTERNAL_FORWARD_REVISION = "sav-intake-internal-forward-2026-12-15.v1";
 /** 30/11 (Ugo): with `SAV_INTAKE_ZERO_TO_VALIDATE=on`, an unknown sender gets the identification email again, and a mail whose support is only V1's
  * default goes to the routing (Sacha/Nathan) when the model's routing class says so with high confidence. Off: SAV-164 exactly. */
 export const savIntakeIdentifyAndRouteEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_IDENTIFY_AND_ROUTE");

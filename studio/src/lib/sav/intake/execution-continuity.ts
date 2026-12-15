@@ -53,7 +53,10 @@ export function continuitySourceRuntime(runtime: IntakeRuntimeConfig, codeRevisi
   // SAV-222: a change of the safe-archive guideline wording (`SAV_INTAKE_NOISE_ARCHIVE_ZERO` switched on or off) keeps in-flight work, exactly like the
   // prompt revisions above; every other pin stays identical.
   const safeArchive = [savIntakeSafeArchiveRevision(env), ...SAV_INTAKE_SAFE_ARCHIVE_REVISIONS.filter(revision => revision !== savIntakeSafeArchiveRevision(env))];
-  const matches = (maxCalls: number) => prompts.some(revision => safeArchive.some(archive => intakeRuntimeConfigurationHash({ ...pins, maxCalls }, env, revision, archive) === oldHash));
+  // SAV-235: switching `SAV_INTAKE_INTERNAL_FORWARD_ORIGIN` on or off keeps in-flight work too (an execution carries its stored plan).
+  const forwardEnvs = [env, { ...env, SAV_INTAKE_INTERNAL_FORWARD_ORIGIN: env.SAV_INTAKE_INTERNAL_FORWARD_ORIGIN === "on" ? "off" : "on" }];
+  const matches = (maxCalls: number) => prompts.some(revision => safeArchive.some(archive => forwardEnvs.some(variant =>
+    intakeRuntimeConfigurationHash({ ...pins, maxCalls }, variant, revision, archive) === oldHash)));
   // Ugo 30/11: a daily call ceiling changed between deployments (500 -> 1500) keeps in-flight work. Only maxCalls may differ,
   // within the profile's current bound; every other pin must be identical. Tried only when the exact hash does not match.
   const bound = pins.budgetProfile === SAV_INTAKE_OPERATIONAL_PROFILE ? SAV_INTAKE_BUDGET_BOUNDS.operational.maxCalls : SAV_INTAKE_BUDGET_BOUNDS.qualification.maxCalls;

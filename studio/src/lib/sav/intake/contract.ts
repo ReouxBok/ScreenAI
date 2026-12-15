@@ -31,7 +31,7 @@ const evidenceOrigin = {
 };
 export const savIntakeEvidenceSchema = z.discriminatedUnion("source", [
   z.object({ ...evidenceOrigin,
-    source: z.enum(["current_message", "automation_headers", "current_attachment", "customer_history", "crm_contact", "contact_association", "crm_ticket", "crm_event", "private_rule", "human_override"]),
+    source: z.enum(["current_message", "automation_headers", "forwarded_header", "current_attachment", "customer_history", "crm_contact", "contact_association", "crm_ticket", "crm_event", "private_rule", "human_override"]),
   }).strict(),
   z.object({ ...evidenceOrigin, source: z.literal("ticket_contact_association"),
     ticketId: crmId, contactId: crmId, direction: z.literal("ticket_to_contact"),
@@ -48,7 +48,7 @@ export const savIntakePrivateResourceSchema = z.object({
 export const savIntakeContactScopeSchema = z.object({
   primaryContactId: crmId,
   contacts: z.array(z.discriminatedUnion("origin", [
-    z.object({ origin: z.literal("email_lookup"), addressOrigin: z.enum(["sender", "customer_declared_registration"]), contactId: crmId, evidenceIds: refs }).strict(),
+    z.object({ origin: z.literal("email_lookup"), addressOrigin: z.enum(["sender", "customer_declared_registration", "forwarded_original"]), contactId: crmId, evidenceIds: refs }).strict(),
     z.object({
       origin: z.literal("direct_association"), contactId: crmId, fromContactId: crmId,
       associationTypeId: z.number().int().nonnegative(),
@@ -117,7 +117,7 @@ const needsContext = z.object({
 const identification = z.object({
   kind: z.literal("request_identification"),
   lookup: z.literal("complete_without_contact"),
-  reason: z.enum(["sender_contact_absent", "declared_registration_address_absent"]),
+  reason: z.enum(["sender_contact_absent", "declared_registration_address_absent", "forwarded_customer_contact_absent"]),
   identificationAttemptId: ref,
   declaredAddressEvidenceIds: z.array(ref).max(10),
   template: savIntakePrivateResourceSchema.extend({
@@ -171,7 +171,7 @@ const ticket = z.object({
   identity: z.object({
     kind: z.enum(["unique_crm_match_for_intake", "human_equivalent_contacts"]),
     choiceEvidenceId: ref.optional(),
-    addressOrigin: z.enum(["sender", "customer_declared_registration"]),
+    addressOrigin: z.enum(["sender", "customer_declared_registration", "forwarded_original"]),
     scope: z.literal("intake_only"), evidenceIds: refs,
   }).strict(),
   sameIssueEvidenceIds: refs,
@@ -281,6 +281,10 @@ export const savIntakeDecisionSchema = z.object({
     if (disposition.identity.addressOrigin === "customer_declared_registration"
       && !decision.evidence.some(evidence => ["current_message", "customer_history"].includes(evidence.source)
         && disposition.identity.evidenceIds.includes(evidence.id))) reject("SAV_INTAKE_CUSTOMER_DECLARATION_REQUIRED");
+    // SAV-235: a relayed customer's address is proven by the quote headers of the current mail itself.
+    if (disposition.identity.addressOrigin === "forwarded_original"
+      && !decision.evidence.some(evidence => evidence.source === "forwarded_header" && evidence.sourceId === decision.messageId
+        && disposition.identity.evidenceIds.includes(evidence.id))) reject("SAV_INTAKE_FORWARDED_HEADER_REQUIRED");
     if (decision.classification !== "support" && disposition.learning !== "excluded") reject("SAV_INTAKE_SENSITIVE_LEARNING_FORBIDDEN");
     const permissions = disposition.requiredPermissions;
     const target = disposition.target;
@@ -358,6 +362,10 @@ export const savIntakeDecisionSchema = z.object({
       : disposition.template.variant !== "initial_registration_request" || disposition.declaredAddressEvidenceIds.length > 0) reject("SAV_INTAKE_TEMPLATE_VARIANT_INVALID");
     if (disposition.declaredAddressEvidenceIds.some(id => !decision.evidence.some(evidence => evidence.id === id
       && ["current_message", "customer_history"].includes(evidence.source)))) reject("SAV_INTAKE_CUSTOMER_DECLARATION_REQUIRED");
+    // SAV-235: the relayed customer is written to only for a support request, on the address the current mail's quote headers prove.
+    if (disposition.reason === "forwarded_customer_contact_absent" && (decision.classification !== "support"
+      || !decision.evidence.some(evidence => evidence.source === "forwarded_header" && evidence.sourceId === decision.messageId
+        && disposition.evidenceIds.includes(evidence.id)))) reject("SAV_INTAKE_FORWARDED_HEADER_REQUIRED");
   }
   if (disposition.kind === "no_ticket") {
     const permitted = {

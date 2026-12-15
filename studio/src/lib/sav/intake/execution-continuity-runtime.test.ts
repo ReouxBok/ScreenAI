@@ -47,6 +47,15 @@ describe("continuitySourceRuntime", () => {
     const unknown = oldHashOf(environment, "sav-intake-safe-archive-fictive.v0").oldHash;
     expect(() => continuitySourceRuntime(runtime, OLD, unknown, environment)).toThrow("SAV_INTAKE_EXECUTION_CONTINUITY_REFUSED");
   });
+  it.each([["on", {}], ["off", { SAV_INTAKE_INTERNAL_FORWARD_ORIGIN: "on" }]] as const)(
+    "SAV-235: an execution committed before SAV_INTAKE_INTERNAL_FORWARD_ORIGIN was switched %s is resumed", (_label, before) => {
+    const base: Record<string, string> = env();
+    const now = { ...base, ...(_label === "on" ? { SAV_INTAKE_INTERNAL_FORWARD_ORIGIN: "on" } : {}) };
+    const { oldHash } = oldHashOf({ ...base, ...before });
+    const { runtime } = oldHashOf(now);
+    expect(oldHash).not.toBe(oldHashOf(now).oldHash);
+    expect(continuitySourceRuntime(runtime, OLD, oldHash, now).configHash).toBe(oldHash);
+  });
   it("still refuses a runtime whose configuration changed", () => {
     const environment = env({ SAV_INTAKE_ROUTING_MODE: "live" });
     const { runtime } = oldHashOf(environment);

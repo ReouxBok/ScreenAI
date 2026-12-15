@@ -34,6 +34,9 @@ const unique = <T>(values: T[]) => [...new Set(values)];
 const observationTimeSchema = z.iso.datetime({ offset: true });
 const DAY = 86_400_000;
 /** 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE): the model's routing classes forwarded to a colleague, as V1's supervised outside kind (Sacha or Nathan, `routing-rules.ts`). */
+/** SAV-235: why a relayed mail goes to the team without a contact (`intakeForwardedOrigin`). */
+const FORWARD_DOUBT = { none: "aucune adresse de client dans les en-têtes cités", multiple: "plusieurs adresses de client dans les en-têtes cités",
+  direct_recipient: "un destinataire extérieur à l’équipe parmi les destinataires directs" } as const;
 const ROUTED_KINDS = { lead_commercial: "commercial", candidature: "commercial", investisseur: "investor", partenariat: "partnership" } as const;
 
 function ticketTitlePrefix(value: string | undefined, limit: number): string {
@@ -157,6 +160,8 @@ export async function planSavIntake(
   let candidateContactIds: string[] | undefined;
   let candidateTicketIds: string[] | undefined;
   let selectedEquivalent: string[] | undefined;
+  /** SAV-235: set once the contact is searched with the address a team member relayed (`policy.forwardedOrigin`). */
+  let forwardedOrigin: IntakePlan["forwardedOrigin"];
   const humanProof = input.humanResolution ? addEvidence("human-choice", "human_override", input.humanResolution.choiceId, input.humanResolution, input.humanResolution.at) : undefined;
   // SAV-128: set once an acknowledgement goes to the CRM path for the ticket of its thread; any refusal on that path keeps today's acknowledgement_only.
   let acknowledgementTicketId: string | null = null;
@@ -205,17 +210,21 @@ export async function planSavIntake(
     const ticketId = disposition.kind === "ticket" && disposition.target.operation !== "create" ? disposition.target.ticketId : null;
     const finalNote = disposition.kind === "ticket" || disposition.kind === "sender_ticket" ? noteText : null;
     const finalCreation = disposition.kind === "sender_ticket" || disposition.kind === "ticket" && disposition.target.operation === "create" ? newTicket : undefined;
+    // SAV-235: the identification email of a relayed customer goes to the address the quote headers prove; every other plan answers the sender.
+    const relayedIdentification = Boolean(forwardedOrigin) && disposition.kind === "request_identification" && disposition.reason === "forwarded_customer_contact_absent";
+    const recipients = relayedIdentification && forwardedOrigin ? [forwardedOrigin.address] : [message.fromEmail];
     const fingerprint = savIntakePlanFingerprint({ candidateTicketIds, decision, noteText: finalNote, newTicket: finalCreation, supervisedResource,
-      originalThreadId: message.threadId, originalRecipientEmails: [message.fromEmail], referenceMode: input.mode });
+      originalThreadId: message.threadId, originalRecipientEmails: recipients, referenceMode: input.mode });
     return {
       revision: "sav-intake-engine-2026-10-20.v1", fingerprint, decision,
       steps: mutations.map(mutation => ({ id: `${message.id}:${mutation}:${fingerprint}`, mutation, requiresPermission: mutation, ticketId, status: "not_dispatched" as const })),
       ...(candidateTicketIds ? { candidateTicketIds } : {}),
       progress: savIntakeProgressSchema.parse(progress), noteText: finalNote, ...(supervisedResource ? { supervisedResource } : {}),
       ...(finalCreation ? { newTicket: finalCreation } : {}), ...((candidateContactIds ?? selectedEquivalent) ? { candidateContactIds:candidateContactIds ?? selectedEquivalent } : {}),
-      originalThreadId: message.threadId, originalRecipientEmails: [message.fromEmail], referenceMode: input.mode,
+      originalThreadId: message.threadId, originalRecipientEmails: recipients, referenceMode: input.mode,
       readCalls: calls, ...(acknowledgementOutcome ? { acknowledgementTicket: acknowledgementOutcome } : {}),
-      ...(acknowledgementV2 ? { acknowledgementV2 } : {}), ...(senderContact ? { senderContact } : {}), effects: "not_connected",
+      ...(acknowledgementV2 ? { acknowledgementV2 } : {}), ...(senderContact ? { senderContact } : {}),
+      ...(forwardedOrigin && (relayedIdentification || disposition.kind === "ticket" && disposition.identity.addressOrigin === "forwarded_original") ? { forwardedOrigin } : {}), effects: "not_connected",
     };
   };
   function senderTicket(reason: string): IntakePlan {
@@ -624,9 +633,20 @@ export async function planSavIntake(
         : { kind: "supervised_action", messageId: message.id, classification: outside, action: action as "supervised_partnership" | "supervised_commercial" | "supervised_investor", approval: "human_confirmation_required", evidenceIds: ids, view: "to_validate" };
       return finalize({ kind: "no_ticket", ...(!requests.length && outside === "other" ? {qualifiedInformation: "authenticated_newsletter" as const} : {}), reason: outside === "other" ? "qualified_other" : outside === "acknowledgement" ? "acknowledgement_only" : "outside_support", nextAction: action, learning: "excluded", evidenceIds: ids }, progress, resource);
     }
-    let addressOrigin: "sender" | "customer_declared_registration" = "sender";
+    let addressOrigin: "sender" | "customer_declared_registration" | "forwarded_original" = "sender";
     let address = normalizeEmail(message.fromEmail);
     const identityEvidenceIds = [current];
+    // SAV-235 (`SAV_INTAKE_INTERNAL_FORWARD_ORIGIN=on`): a team member relayed a customer's mail. The contact is the one customer the quote headers
+    // name, never the colleague; any doubt is a ticket without contact for the team, never an identification email. A person's choice, an
+    // identification continuation, an acknowledgement for its thread's ticket and a commercial request in its thread keep main's path.
+    const relayed = !input.humanResolution && !continuation && !acknowledgementTicketId && !threadCommercial ? policy.forwardedOrigin : undefined;
+    if (relayed && relayed.state !== "single") return senderTicket(`Mail relayé par ${normalizeEmail(relayed.relayedBy)} (équipe) : ${FORWARD_DOUBT[relayed.state]} ; fiche du client à rattacher.`);
+    if (relayed?.state === "single") {
+      forwardedOrigin = { address: normalizeEmail(relayed.address), relayedBy: normalizeEmail(message.fromEmail) };
+      address = forwardedOrigin.address; addressOrigin = "forwarded_original";
+      identityEvidenceIds.push(addEvidence("forwarded-origin", "forwarded_header", message.id, forwardedOrigin));
+      triageNote.push(`Mail relayé par ${forwardedOrigin.relayedBy} (équipe) ; ticket rattaché au client cité dans le transfert.`);
+    }
     // SAV-46 R7: a current message that admits two distinct accounts is a conflict, whatever the
     // reader declared (one of them, an earlier declaration, or none): no lookup, no sender fallback.
     // 30/11: an identification continuation reads the address the customer declared (as without zero), never the sender's again.
@@ -636,7 +656,7 @@ export async function planSavIntake(
     const accountConflict = savIntakeAccountConflict(message.currentText, { continuation: Boolean(continuation) });
     if (accountConflict && !senderOnly) return identityRefusal("contact_lookup_incomplete");
     if (accountConflict && zero) triageNote.push("Plusieurs comptes déclarés ; vérification sur l’adresse d’expédition.");
-    if (!senderOnly && analysis.registration) {
+    if (!senderOnly && !forwardedOrigin && analysis.registration) {
       const declaration = analysis.registration;
       const source = declaration.sourceMessageId === message.id ? message : conversation.find(m => m.id === declaration.sourceMessageId);
       if (!source || source.direction !== "inbound" || !source.contentComplete || normalizeEmail(source.fromEmail) !== address
@@ -651,7 +671,7 @@ export async function planSavIntake(
       ? senderTicket("Recherche HubSpot indisponible après trois échecs.") : context("contact_lookup_failed");
     let contacts = complete(lookup, z.array(intakeContactSchema).max(limits.contacts), "contact_lookup_incomplete", true);
     // An email search can return a different primary email. Require the full alias list.
-    if (senderOnly) contacts = contacts.filter(c => c.emails.some(e => normalizeEmail(e) === address));
+    if (senderOnly || forwardedOrigin) contacts = contacts.filter(c => c.emails.some(e => normalizeEmail(e) === address));
     else if (contacts.some(c => !c.emails.some(e => normalizeEmail(e) === address))) return context("contact_lookup_incomplete");
     const distinctContacts = new Map<string, IntakeContact>();
     for (const c of contacts) {
@@ -677,6 +697,33 @@ export async function planSavIntake(
       // 05/12 (Astra r2): a request the model typed commercial, investor or partnership never gets the identification email either,
       // even when its routing class stayed undecided: the team routes it (Sacha / Nathan).
       const outsideRequest = analysis.requests.some(request => ["commercial", "investor", "partnership"].includes(request.kind));
+      // SAV-235 (Ugo 15/12): a relayed customer without contact is treated as if they had written: the identification email goes to THEM (the
+      // address the quote headers prove, never the colleague), with its own approved opening. Sensitive, outside, a thank-you, a no-reply address,
+      // a repeat or no approved template: the team, as a ticket without contact, nothing sent.
+      if (forwardedOrigin) {
+        const team = () => senderTicket("Aucune fiche HubSpot avec l’adresse exacte du client cité.");
+        if (zero && !identifyAndRoute || classification === "finance" || classification === "cancellation" || outsideRouting || outsideRequest
+          || requests.some(request => request.kind === "finance" || request.kind === "cancellation")) return team();
+        if (simpleThanks) {
+          classification = "acknowledgement";
+          requests = analysis.requests.length ? requests.filter(request => request.kind === "acknowledgement")
+            : [{ id: "acknowledgement", kind: "acknowledgement", evidenceIds: [current] }];
+          return acknowledgementOnly();
+        }
+        const forwardedResource = policy.resources.forwardedIdentification;
+        if (!forwardedResource || savIntakeNoReplyAddress(address)
+          || input.previousIdentification?.messageId === message.id && normalizeEmail(input.previousIdentification.address) === address) return team();
+        savIntakePrivateResourceSchema.parse(forwardedResource);
+        if (zero) {
+          requests = requests.map(request => request.kind === "unknown" ? { ...request, kind: "support" as const } : request);
+          qualifySupport("Identification du client relayé nécessaire.", 16);
+        }
+        if (classification !== "support") return team();
+        return finalize({ kind: "request_identification", lookup: "complete_without_contact", reason: "forwarded_customer_contact_absent",
+          identificationAttemptId: input.identificationAttemptId, declaredAddressEvidenceIds: [],
+          template: { ...forwardedResource, variant: "initial_registration_request", language: "fr", additionalFooter: false },
+          permissionRequired: "send_identity_template", learning: "not_started", evidenceIds: identityEvidenceIds }, { kind: "processing", phase: "dispatch", view: null });
+      }
       if (zero && (!identifyAndRoute || classification === "finance" || classification === "cancellation" || outsideRouting || outsideRequest))
         return senderTicket("Aucun contact HubSpot avec l’adresse exacte de l’expéditeur.");
       if (threadCommercial) return context("contact_lookup_incomplete", "request_scope_uncertain");
