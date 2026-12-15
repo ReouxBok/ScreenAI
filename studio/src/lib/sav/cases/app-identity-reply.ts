@@ -70,11 +70,12 @@ export async function handleAppIdentityReply(run: Readonly<{ threadId: string; m
   if (!await (deps.actionAllowed ?? (() => threadlessActionAllowed(env, db)))().catch(() => false)) return { kind: "hold", reason: "paused" };
   const call = deps.call ?? appTicketHubspotCall(env);
   // Astra review 15/12: every answer the agent does not take leaves a HubSpot note on the ticket (where, never what: the mail stays in contact@). A note
-  // HubSpot refuses holds the mail; no right to write it: logged, the hand-back note stays the team's only trace.
+  // HubSpot refuses, or no right to write it, holds the mail.
   const noted = async (): Promise<boolean> => {
     const allowed = await (deps.noteAllowed ?? (async (at, key) => Boolean(await readThreadlessAuthority(env, SAV_CASE_EFFECT_PERMISSIONS.note, at, key))))(now, transition.ownerTransitionKey)
       .catch(() => false);
-    if (!allowed) { console.warn("sav_v2_app_identity_reply", { ticketId, outcome: "note_right_missing" }); return true; }
+    // 16/12 (Astra): no right to write it, the mail waits for one (never closed without the team's trace).
+    if (!allowed) { console.warn("sav_v2_app_identity_reply", { ticketId, outcome: "hold", reason: "note_right_missing" }); return false; }
     try { await call("/crm/v3/objects/notes", "POST", appIdentityNote(ticketId, thread.gmailThreadId, now)); return true; }
     catch { console.warn("sav_v2_app_identity_reply", { ticketId, outcome: "hold", reason: "note_failed" }); return false; }
   };

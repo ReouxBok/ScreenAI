@@ -7,7 +7,7 @@ import { cleanSavModelDraft, savReplyFooter } from "../reply-format";
 import { APP_TICKET_IDENTITY_PERMISSION } from "./app-tickets-config";
 import { savV2NewThreadEnabled } from "./threadless-config";
 import { readThreadlessAuthority, threadlessActionAllowed } from "./threadless-guard";
-import { buildNewThreadSendIntent, createThreadlessTransport, THREADLESS_MAILBOX, type NewThreadReceipt, type NewThreadSendIntent } from "./threadless-transport";
+import { buildNewThreadSendIntent, createThreadlessTransport, newThreadMessageId, THREADLESS_MAILBOX, type NewThreadReceipt, type NewThreadSendIntent } from "./threadless-transport";
 
 /*
  * SAV-233 point 3 (Ugo 15/12, `SAV_APP_TICKETS_IDENTIFY=on`): the identification email of an app ticket whose ONE address has no HubSpot contact (rule c).
@@ -17,6 +17,7 @@ import { buildNewThreadSendIntent, createThreadlessTransport, THREADLESS_MAILBOX
  */
 
 export const APP_IDENTITY_SUBJECT = "Votre demande Limova";
+const APP_IDENTITY_KEY = (ticketId: string) => `app-identity:${ticketId}`;
 type Env = Readonly<Record<string, string | undefined>>;
 
 /** The template text, ready to send (its own footer removed, the automated AI notice added), or null when the runtime has none. */
@@ -33,7 +34,7 @@ export async function appIdentityTemplateText(env: Env): Promise<string | null> 
 }
 
 export function appIdentityIntent(ticketId: string, recipient: string, text: string): NewThreadSendIntent {
-  return buildNewThreadSendIntent({ key: `app-identity:${ticketId}`, ticketId, recipient, subject: APP_IDENTITY_SUBJECT, text });
+  return buildNewThreadSendIntent({ key: APP_IDENTITY_KEY(ticketId), ticketId, recipient, subject: APP_IDENTITY_SUBJECT, text });
 }
 
 /**
@@ -85,6 +86,46 @@ export async function sendAppIdentity(input: { ticketId: string; recipient: stri
   const receipt = await sendOnceProven(transport, intent, input.claimedAt, deps);
   if (!receipt) throw Error("SAV_APP_IDENTITY_UNPROVEN");
   await (deps.persist ?? persistAppIdentityThread)(mailboxId, intent, receipt);
+  return { status: "sent", threadId: receipt.threadId, sentAt: receipt.sentAt };
+}
+
+/**
+ * SAV-233 (Ugo 15/12-16/12): the identification reminder, the same rule as the other cases (J2), and the same text as the mails: the mail path has no
+ * identification reminder (`policy.resources` in intake/runtime-contract.ts), so the reminder is the SAME approved private identification template, sent
+ * again ONCE in the identification thread, to the address the identification email went to, answering that email. No template: no reminder.
+ */
+
+export function appIdentityReminderIntent(ticketId: string, recipient: string, gmailThreadId: string, text: string): NewThreadSendIntent {
+  return buildNewThreadSendIntent({ key: `app-identity-reminder:${ticketId}`, ticketId, recipient, subject: APP_IDENTITY_SUBJECT, text,
+    thread: { gmailThreadId, inReplyTo: newThreadMessageId(ticketId, APP_IDENTITY_KEY(ticketId)) } });
+}
+
+/** Sends the reminder once (found by its Message-ID first), then stores it on the identification thread. Throws on a transport error. */
+export async function sendAppIdentityReminder(input: { ticketId: string; gmailThreadId: string; observedAt: string; claimedAt: Date }, deps: {
+  env: Env; transport?: AppIdentityTransport; template?: (env: Env) => Promise<string | null>; mailboxId?: (observedAt: string) => Promise<string | null>; actionAllowed?: () => Promise<boolean>;
+}): Promise<AppIdentityResult> {
+  const env = deps.env;
+  if (!savV2NewThreadEnabled(env)) return { status: "unavailable", reason: "new_thread_off" };
+  if (!await (deps.actionAllowed ?? (() => threadlessActionAllowed(env)))()) return { status: "unavailable", reason: "paused" };
+  const mailboxId = await (deps.mailboxId ?? (async (observedAt: string) => (await readThreadlessAuthority(env, APP_TICKET_IDENTITY_PERMISSION, observedAt))?.mailboxId ?? null))(input.observedAt);
+  if (!mailboxId) return { status: "unavailable", reason: "identity_right_missing" };
+  const text = await (deps.template ?? appIdentityTemplateText)(env);
+  if (!text) return { status: "unavailable", reason: "template_missing" };
+  const [thread] = await requireDb().select().from(savThreads).where(and(eq(savThreads.mailboxId, mailboxId), eq(savThreads.gmailThreadId, input.gmailThreadId)));
+  if (!thread || thread.hubspotTicketId !== input.ticketId || !thread.customerEmail) return { status: "unavailable", reason: "identity_thread_missing" };
+  const intent = appIdentityReminderIntent(input.ticketId, thread.customerEmail, input.gmailThreadId, text);
+  const transport = deps.transport ?? createThreadlessTransport({ env: () => ({ ...env }) });
+  const signal = () => AbortSignal.timeout(20_000);
+  let receipt = await transport.verifySent(intent, null, input.claimedAt, signal());
+  if (!receipt) {
+    const ack = await transport.send(intent, signal());
+    receipt = await transport.verifySent(intent, ack, input.claimedAt, signal());
+  }
+  if (!receipt) throw Error("SAV_APP_IDENTITY_REMINDER_UNPROVEN");
+  const at = new Date(receipt.sentAt);
+  await requireDb().insert(savMessages).values({ mailboxId, gmailMessageId: receipt.id, threadId: thread.id, direction: "outbound", fromEmail: THREADLESS_MAILBOX,
+    toEmails: [intent.recipient], subject: `Re: ${intent.subject}`, receivedAt: at, processedAt: at,
+    bodyCiphertext: encryptSavPayload({ text: intent.text, headers: { "message-id": intent.rfcMessageId, "in-reply-to": intent.thread!.inReplyTo } }) }).onConflictDoNothing();
   return { status: "sent", threadId: receipt.threadId, sentAt: receipt.sentAt };
 }
 

@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createSavTestDb } from "../../../../test/sav-db";
 import { savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
+import { nextJ2Slot } from "./j2-calendar";
 import type { AppTicketContact } from "./app-ticket-contact";
 import {
   APP_TICKETS_MAX_ATTEMPTS, APP_TICKETS_MIN_AGE_MS, appTicketRowKey, appTicketsCursorKey, readSavAppTicketsReport, reconcileSavAppTickets, type AppTicketRead, type AppTicketsDeps,
@@ -11,6 +12,8 @@ import type { ThreadlessEntryResult } from "./threadless-entry";
 import type { AppIdentityResult } from "./app-ticket-identity";
 
 const fixture = vi.hoisted(() => ({ db: null as unknown }));
+/** The pass clock of the J2 follow-up tests (the reminder's send time is read from it). */
+const reminderClock = { now: () => new Date() };
 vi.mock("@/db", () => ({ requireDb: () => fixture.db }));
 
 /*
@@ -55,13 +58,20 @@ function hubspot(tickets: Ticket[]) {
   const associateContact = vi.fn(async (id: string, contactId: string) => { order.push(`associate:${id}:${contactId}`); });
   const identityReady = vi.fn(async () => true);
   const actionAllowed = vi.fn(async () => true);
-  const setWaiting = vi.fn(async (id: string) => { order.push(`waiting:${id}`); });
+  const setWaiting = vi.fn(async (id: string) => { order.push(`waiting:${id}`); tickets.find(item => item.id === id)!.stage = SAV_HUBSPOT_SUPPORT.stages.awaitingContact; });
   const identify = vi.fn(async (input: { ticketId: string; recipient: string }): Promise<AppIdentityResult> => {
     order.push(`identify:${input.ticketId}:${input.recipient}`); return { status: "sent", threadId: `gmail-${input.ticketId}`, sentAt: new Date().toISOString() };
   });
-  const deps: AppTicketsDeps = { search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, identityReady, actionAllowed, setWaiting, identify,
+  const answered = vi.fn(async (_ticketId: string, _thread: string, _since: string) => false);
+  const remind = vi.fn(async (input: { ticketId: string; claimedAt: Date }): Promise<AppIdentityResult> => {
+    order.push(`remind:${input.ticketId}`); return { status: "sent", threadId: `gmail-${input.ticketId}`, sentAt: reminderClock.now().toISOString() };
+  });
+  const closeAllowed = vi.fn(async () => true);
+  const noteTicket = vi.fn(async (id: string, _text: string) => { order.push(`note:${id}`); });
+  const closeTicket = vi.fn(async (id: string) => { order.push(`close:${id}`); tickets.find(item => item.id === id)!.stage = SAV_HUBSPOT_SUPPORT.stages.closed; });
+  const deps: AppTicketsDeps = { answered, remind, closeAllowed, noteTicket, closeTicket, search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, identityReady, actionAllowed, setWaiting, identify,
     deadlineMs: Date.now() + 240_000 };
-  return { deps, search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, identityReady, actionAllowed, setWaiting, identify, order };
+  return { deps, search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, identityReady, actionAllowed, setWaiting, identify, order, answered, remind, closeAllowed, noteTicket, closeTicket };
 }
 
 const row = async (mode: "shadow" | "live", id: string) =>
@@ -471,5 +481,141 @@ describe("identification email for rule c (SAV-233 point 3, SAV_APP_TICKETS_IDEN
     const crm = hubspot([left, waiting]);
     await passes(crm.deps, 2);
     expect(crm.identify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId: waiting.id }));
+  });
+});
+
+describe("relance J2 puis fermeture d'un email d'identification sans réponse (Ugo 15/12, même règle que les autres dossiers)", () => {
+  const MAIL = "collaborateur.fictif@example.invalid";
+  const identifyOn = () => { for (const key of ["SAV_APP_TICKETS_IDENTIFY", "SAV_V2_ENTRY", "SAV_CASE_RECORDING"]) vi.stubEnv(key, "on"); };
+  /** One ticket whose identification email went out now; then passes at chosen instants (the J2 slots of `j2-calendar.ts`). */
+  async function sent(extra: Partial<Ticket> = {}) {
+    identifyOn();
+    const one = ticket({ contact: C, ...extra });
+    const crm = hubspot([one]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { identity_sent: 1 } });
+    const sentAt = new Date(JSON.parse((await row("live", one.id))!.cursor!).identity.sentAt);
+    const at = async (instant: Date) => { reminderClock.now = () => instant; try { return await reconcileSavAppTickets({ ...crm.deps, now: () => instant }); } finally { reminderClock.now = () => new Date(); } };
+    return { one, crm, sentAt, at };
+  }
+  const before = (instant: Date) => new Date(instant.getTime() - 60_000);
+
+  it("sans réponse : rien avant la J2, UNE relance à la J2 (jamais deux), puis fermeture à la J2 suivante avec une note ; Setup reste propriétaire", async () => {
+    const { one, crm, sentAt, at } = await sent();
+    const first = nextJ2Slot(sentAt);
+    await at(before(first));
+    expect(crm.remind).not.toHaveBeenCalled();
+    expect(await at(first)).toMatchObject({ decided: { identity_reminded: 1 } });
+    await at(new Date(first.getTime() + 60_000)); await at(new Date(first.getTime() + 3_600_000));
+    expect(crm.remind).toHaveBeenCalledOnce();
+    const second = nextJ2Slot(first);
+    await at(before(second));
+    expect(crm.closeTicket).not.toHaveBeenCalled();
+    expect(await at(second)).toMatchObject({ decided: { identity_closed_no_answer: 1 } });
+    expect(crm.order.filter(step => /^(remind|close|note):/.test(step))).toEqual([`remind:${one.id}`, `close:${one.id}`, `note:${one.id}`]);
+    expect(crm.noteTicket.mock.calls[0]![1]).toContain(`gmail-${one.id}`);
+    expect(crm.noteTicket.mock.calls[0]![1]).not.toContain(MAIL);
+    expect(one.ownerId).toBe(OWNER);
+    expect(crm.assign).toHaveBeenCalledOnce();
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_closed" });
+    await at(new Date(second.getTime() + 86_400_000 * 7));
+    expect(crm.remind).toHaveBeenCalledOnce(); expect(crm.closeTicket).toHaveBeenCalledOnce();
+  });
+  it("envoyé un vendredi à 17 h (Paris) : la relance attend le lundi 9 h, pas le samedi", async () => {
+    const { crm, at } = await sent();
+    // The row's send time is set to a Friday 17:00 Paris (16:00 UTC in December).
+    const friday = new Date("2026-12-18T16:00:00.000Z");
+    const key = appTicketRowKey("live", crm.order[0]!.split(":")[1]!);
+    const [stored] = await database.db.select().from(savSyncState).where(eq(savSyncState.key, key));
+    const cursor = JSON.parse(stored!.cursor!);
+    await database.db.update(savSyncState).set({ cursor: JSON.stringify({ ...cursor, identity: { ...cursor.identity, sentAt: friday.toISOString() } }) }).where(eq(savSyncState.key, key));
+    expect(nextJ2Slot(friday).toISOString()).toBe("2026-12-21T08:00:00.000Z");
+    await at(new Date("2026-12-19T16:00:00.000Z"));
+    await at(new Date("2026-12-21T07:59:00.000Z"));
+    expect(crm.remind).not.toHaveBeenCalled();
+    await at(new Date("2026-12-21T08:00:00.000Z"));
+    expect(crm.remind).toHaveBeenCalledOnce();
+  });
+  it("une réponse est arrivée sur le fil (même pas encore traitée) : ni relance ni fermeture", async () => {
+    const { crm, sentAt, at } = await sent();
+    crm.answered.mockResolvedValue(true);
+    await at(nextJ2Slot(sentAt)); await at(nextJ2Slot(nextJ2Slot(sentAt)));
+    expect(crm.remind).not.toHaveBeenCalled(); expect(crm.closeTicket).not.toHaveBeenCalled(); expect(crm.noteTicket).not.toHaveBeenCalled();
+  });
+  it("une réponse arrive entre la relance et la fermeture : pas de fermeture", async () => {
+    const { crm, sentAt, at } = await sent();
+    const first = nextJ2Slot(sentAt);
+    await at(first);
+    expect(crm.remind).toHaveBeenCalledOnce();
+    crm.answered.mockResolvedValue(true);
+    await at(nextJ2Slot(first));
+    expect(crm.closeTicket).not.toHaveBeenCalled(); expect(crm.noteTicket).not.toHaveBeenCalled();
+  });
+  it("une personne prend le ticket, ou l'équipe change l'étape : rien n'est envoyé ni fermé, le fil est clos pour l'agent", async () => {
+    const taken = await sent();
+    taken.one.ownerId = HUMAN;
+    await taken.at(nextJ2Slot(taken.sentAt));
+    expect(taken.crm.remind).not.toHaveBeenCalled();
+    expect(await row("live", taken.one.id)).toMatchObject({ status: "identity_owned" });
+    const moved = await sent();
+    moved.one.stage = SAV_HUBSPOT_SUPPORT.stages.new;
+    await moved.at(nextJ2Slot(moved.sentAt));
+    expect(moved.crm.remind).not.toHaveBeenCalled(); expect(moved.crm.closeTicket).not.toHaveBeenCalled();
+    expect(await row("live", moved.one.id)).toMatchObject({ status: "identity_left" });
+  });
+  it("pause : ni relance ni fermeture pendant la pause, reprise après", async () => {
+    const { crm, sentAt, at } = await sent();
+    crm.actionAllowed.mockResolvedValue(false);
+    const first = nextJ2Slot(sentAt);
+    await at(first); await at(new Date(first.getTime() + 3_600_000));
+    expect(crm.remind).not.toHaveBeenCalled();
+    crm.actionAllowed.mockResolvedValue(true);
+    await at(new Date(first.getTime() + 7_200_000));
+    expect(crm.remind).toHaveBeenCalledOnce();
+  });
+  it("panne après l'envoi de la relance (preuve perdue) : la passe suivante reprend le MÊME envoi (même heure de réclamation), jamais une 2e relance", async () => {
+    const { crm, sentAt, at } = await sent();
+    const first = nextJ2Slot(sentAt);
+    crm.remind.mockImplementationOnce(async () => { throw Error("synthetic lost answer"); });
+    expect(await at(first)).toMatchObject({ decided: { identity_reminder_retry: 1 } });
+    await at(new Date(first.getTime() + 60_000));
+    expect(crm.remind).toHaveBeenCalledTimes(2);
+    expect(crm.remind.mock.calls[1]![0].claimedAt).toEqual(crm.remind.mock.calls[0]![0].claimedAt);
+    await at(new Date(first.getTime() + 120_000));
+    expect(crm.remind).toHaveBeenCalledTimes(2);
+  });
+  it("modèle d'identification absent ou droit d'envoi manquant : pas de relance ni de fermeture, le ticket à l'équipe", async () => {
+    const { one, crm, sentAt, at } = await sent();
+    crm.remind.mockResolvedValueOnce({ status: "unavailable", reason: "template_missing" });
+    await at(nextJ2Slot(sentAt));
+    expect(crm.handBack).toHaveBeenCalledWith(expect.anything(), "app_identity_template_missing");
+    expect(crm.closeTicket).not.toHaveBeenCalled();
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_team" });
+  });
+  it("droit de fermeture ou de note manquant : rien fermé, le ticket à l'équipe", async () => {
+    const { one, crm, sentAt, at } = await sent();
+    crm.closeAllowed.mockResolvedValue(false);
+    const first = nextJ2Slot(sentAt);
+    await at(first); await at(nextJ2Slot(first));
+    expect(crm.closeTicket).not.toHaveBeenCalled(); expect(crm.noteTicket).not.toHaveBeenCalled();
+    expect(crm.handBack).toHaveBeenCalledWith(expect.anything(), "app_identity_close_right_missing");
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_team" });
+  });
+  it("ancien stock : une ligne identity_sent de la version de ce soir (sans relance), vieille de plus de 30 jours, est gardée et relancée", async () => {
+    const { one, crm, at } = await sent();
+    const key = appTicketRowKey("live", one.id), old = new Date(Date.now() - 40 * 86_400_000);
+    const [stored] = await database.db.select().from(savSyncState).where(eq(savSyncState.key, key));
+    const cursor = JSON.parse(stored!.cursor!);
+    await database.db.update(savSyncState).set({ updatedAt: old, cursor: JSON.stringify({ ...cursor, identity: { ...cursor.identity, sentAt: old.toISOString() } }) })
+      .where(eq(savSyncState.key, key));
+    await at(new Date());
+    expect(await row("live", one.id)).not.toBeNull();
+    expect(crm.remind).toHaveBeenCalledOnce();
+  });
+  it("les lignes d'identification closes ne sont plus effacées après 30 jours (une réponse tardive trouve encore son fil)", async () => {
+    const { one, crm } = await sent();
+    const key = appTicketRowKey("live", one.id);
+    await database.db.update(savSyncState).set({ status: "identity_team", updatedAt: new Date(Date.now() - 40 * 86_400_000) }).where(eq(savSyncState.key, key));
+    await reconcileSavAppTickets(crm.deps);
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_team" });
   });
 });

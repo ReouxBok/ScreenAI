@@ -1,9 +1,12 @@
 import "server-only";
 import { beforeSavRecoveryCutoff, SAV_RECOVERY_REASON } from "../recovery-cutoff";
-import { and, asc, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, lt, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireDb } from "@/db";
-import { savSyncState } from "@/db/schema";
+import { savMessages, savSyncState, savThreads } from "@/db/schema";
+import { HUBSPOT_NOTE_TO_TICKET } from "../intake/execution-adapters";
+import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { nextJ2Slot } from "./j2-calendar";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { requestSavHubspot } from "../hubspot-transport";
 import { APP_TICKET_CONTACT_PERMISSION, APP_TICKET_IDENTITY_PERMISSION, APP_TICKET_TRANSITION_PREFIX, appTicketCategoryGated, appTicketsCatchupSince, appTicketsIdentifyOn, appTicketSourceLabel, appTicketsUnifiedOn, savAppTicketsMode, savAppTicketsSourceTypes } from "./app-tickets-config";
@@ -39,6 +42,12 @@ type Mode = "shadow" | "live";
 /** SAV-233: under `SAV_APP_TICKETS_UNIFIED=on` the live pass has a new cursor, so an old live cursor is never resumed (no replay of old tickets). */
 export const appTicketsCursorKey = (mode: Mode, env: Env = {}) => mode === "live" && appTicketsUnifiedOn(env) ? "sav-app-tickets.v2:live" : `sav-app-tickets.v1:${mode}`;
 export const APP_TICKET_ROW_PREFIX = "sav-app-ticket.v1:";
+/** SAV-233: an identification thread closed by the team, a person, a stage change or the J2 closing: a later mail goes to the team, never the Agent de tri. */
+const APP_IDENTITY_CLOSED = ["identity_team", "identity_owned", "identity_left", "identity_closed"] as const;
+/** SAV-233 (16/12): identification rows are kept past the 30 days (ids only): a late answer still finds its thread, never the Agent de tri. */
+const APP_IDENTITY_KEPT = ["identity_sent", "identified", ...APP_IDENTITY_CLOSED] as const;
+const APP_IDENTITY_FOLLOW_UP_SCAN = 200;
+const APP_IDENTITY_REMINDER_PREFIX = "sav-app-identity-reminder.v1:";
 export const appTicketRowKey = (mode: Mode, ticketId: string) => `${APP_TICKET_ROW_PREFIX}${mode}:${ticketId}`;
 export const APP_TICKETS_PAGE_SIZE = 100;
 export const APP_TICKETS_MAX_PAGES = 2;
@@ -104,6 +113,12 @@ export type AppTicketsDeps = {
   actionAllowed?: () => Promise<boolean>;
   setWaiting?: (ticketId: string) => Promise<void>;
   identify?: (input: { ticketId: string; recipient: string; observedAt: string }) => Promise<AppIdentityResult>;
+  /** SAV-233 (Ugo 15/12, J2 of the identification email): an answer stored on the thread since the email, the reminder, the closing rights, note and stage. */
+  answered?: (ticketId: string, gmailThreadId: string, since: string) => Promise<boolean>;
+  remind?: (input: { ticketId: string; gmailThreadId: string; observedAt: string; claimedAt: Date }) => Promise<AppIdentityResult>;
+  closeAllowed?: (observedAt: string, ownerTransitionKey: string) => Promise<boolean>;
+  noteTicket?: (ticketId: string, text: string) => Promise<void>;
+  closeTicket?: (ticketId: string) => Promise<void>;
 };
 export type AppTicketsResult =
   | { skipped: "off" | "owner_unconfigured" | "token_missing" | "source_types_unconfigured" | "leased" | "deadline"; released?: number }
@@ -168,7 +183,7 @@ const ticketSchema = z.object({ id: z.string(), archived: z.boolean().optional()
 }) });
 const associationsSchema = z.object({ results: z.array(z.unknown()), paging: z.object({ next: z.unknown().optional() }).optional() });
 
-function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTicket" | "entryAvailable" | "assign" | "enter" | "handBack" | "findContact" | "contactAllowed" | "associateContact" | "identityReady" | "actionAllowed" | "setWaiting" | "identify">> {
+function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTicket" | "entryAvailable" | "assign" | "enter" | "handBack" | "findContact" | "contactAllowed" | "associateContact" | "identityReady" | "actionAllowed" | "setWaiting" | "identify" | "answered" | "remind" | "closeAllowed" | "noteTicket" | "closeTicket">> {
   const call = <T,>(path: string, method: "GET" | "POST" | "PATCH", body?: unknown) => requestSavHubspot<T>(path, {
     method, cache: "no-store", headers: hubspotHeaders(env), signal: AbortSignal.timeout(20_000), ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }, status => `HUBSPOT_HTTP_${status}`);
@@ -198,6 +213,22 @@ function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTi
     actionAllowed: async () => threadlessActionAllowed(env, requireDb()),
     async setWaiting(ticketId) { await call<unknown>(`/crm/v3/objects/tickets/${ticketId}`, "PATCH", { properties: { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.awaitingContact } }); },
     identify: async input => (await import("./app-ticket-identity")).sendAppIdentity({ ...input, claimedAt: new Date(input.observedAt) }, { env }),
+    answered: async (ticketId, gmailThreadId, since) => {
+      const db = requireDb();
+      const threads = await db.select({ id: savThreads.id }).from(savThreads).where(and(eq(savThreads.gmailThreadId, gmailThreadId), eq(savThreads.hubspotTicketId, ticketId)));
+      if (!threads.length) return false;
+      const [inbound] = await db.select({ id: savMessages.id }).from(savMessages).where(and(inArray(savMessages.threadId, threads.map(row => row.id)),
+        eq(savMessages.direction, "inbound"), gte(savMessages.receivedAt, new Date(since)))).limit(1);
+      return Boolean(inbound);
+    },
+    remind: async input => (await import("./app-ticket-identity")).sendAppIdentityReminder(input, { env }),
+    closeAllowed: async (observedAt, key) => Boolean(await readThreadlessAuthority(env, SAV_CASE_EFFECT_PERMISSIONS.stage, observedAt, key))
+      && Boolean(await readThreadlessAuthority(env, SAV_CASE_EFFECT_PERMISSIONS.note, observedAt, key)),
+    async noteTicket(ticketId, text) {
+      await call<unknown>("/crm/v3/objects/notes", "POST", { properties: { hs_note_body: text, hs_timestamp: new Date().toISOString() },
+        associations: [{ to: { id: ticketId }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: HUBSPOT_NOTE_TO_TICKET }] }] });
+    },
+    async closeTicket(ticketId) { await call<unknown>(`/crm/v3/objects/tickets/${ticketId}`, "PATCH", { properties: { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.closed } }); },
   };
 }
 
@@ -236,7 +267,7 @@ export async function readAppIdentityRow(ticketId: string): Promise<{ gmailThrea
   if (!CRM_ID.test(ticketId)) return null;
   const key = appTicketRowKey("live", ticketId), row = await readRow(key), detail = parse(detailSchema, row?.cursor);
   // Astra review 15/12: an identification thread answered and closed (team or a person) stays recognised, so a later mail never reaches the Agent de tri.
-  const closed = row?.status === "identity_team" || row?.status === "identity_owned";
+  const closed = (APP_IDENTITY_CLOSED as readonly string[]).includes(row?.status ?? "");
   if (!(row?.status === "identity_sent" || closed) || !detail?.identity || !detail.transition) return null;
   return { gmailThreadId: detail.identity.threadId, transition: transitionInput(key, detail.transition), closed };
 }
@@ -493,6 +524,88 @@ async function releaseLiveRows(mode: "shadow", env: Env, clock: () => Date, hand
   return released;
 }
 
+const reminderSchema = z.object({ state: z.enum(["sending", "sent"]), at: z.string().max(40), attempts: z.number().int().nonnegative() }).strict();
+type Reminder = z.infer<typeof reminderSchema>;
+const reminderKey = (ticketId: string) => `${APP_IDENTITY_REMINDER_PREFIX}live:${ticketId}`;
+async function readReminder(ticketId: string): Promise<Reminder | null> {
+  const [row] = await requireDb().select({ cursor: savSyncState.cursor }).from(savSyncState).where(eq(savSyncState.key, reminderKey(ticketId)));
+  return parse(reminderSchema, row?.cursor);
+}
+async function writeReminder(ticketId: string, reminder: Reminder, now: Date) {
+  await requireDb().insert(savSyncState).values({ key: reminderKey(ticketId), status: reminder.state, cursor: JSON.stringify(reminder), updatedAt: now, startedAt: now })
+    .onConflictDoUpdate({ target: savSyncState.key, set: { status: reminder.state, cursor: JSON.stringify(reminder), updatedAt: now } });
+}
+export const appIdentityClosingNote = (gmailThreadId: string) =>
+  `Agent SAV : pas de réponse au mail d'identification ni à sa relance (boîte contact@limova.ai, fil Gmail ${gmailThreadId}). Ticket fermé, Setup reste propriétaire.`;
+
+/**
+ * SAV-233 (Ugo 15/12): an identification email left without an answer follows the rule of the other cases. At `nextJ2Slot(sent)` (24 real hours, then the
+ * Monday-Friday 9 h-18 h Paris slot) ONE reminder in the same thread; at `nextJ2Slot(reminder)` the ticket is closed (Setup stays its owner) with a note.
+ * Before each write, read now: the pauses, an answer on the thread (even one not yet handled), the owner still Setup, the stage still « En attente de
+ * contact ». One write per pass, like the entries. No reminder text or right: nothing sent, nothing closed, the ticket goes to the team.
+ */
+async function followUpIdentities(context: Context, count: (status: string) => void) {
+  const rows = await requireDb().select().from(savSyncState).where(and(sql`${savSyncState.key} like ${APP_TICKET_ROW_PREFIX + "live:%"}`, eq(savSyncState.status, "identity_sent")))
+    .orderBy(asc(savSyncState.updatedAt), asc(savSyncState.key)).limit(APP_IDENTITY_FOLLOW_UP_SCAN);
+  for (const row of rows) {
+    if (!context.canEnter()) return;
+    const outcome = await followUpIdentity(context, row);
+    if (outcome !== "not_due") count(`identity_${outcome}`);
+    if (outcome === "deferred") return;
+  }
+}
+
+async function followUpIdentity(context: Context, row: Row): Promise<string> {
+  const detail = parse(detailSchema, row.cursor), deps = context.deps, now = context.clock();
+  if (!detail?.identity || !detail.transition) return "not_due";
+  const ticketId = row.key.slice(row.key.lastIndexOf(":") + 1), thread = detail.identity.threadId;
+  const reminder = await readReminder(ticketId);
+  const due = !reminder ? nextJ2Slot(new Date(detail.identity.sentAt)) : reminder.state === "sending" ? now : nextJ2Slot(new Date(reminder.at));
+  if (now.getTime() < due.getTime()) return "not_due";
+  if (!await deps.actionAllowed().catch(() => false)) return "deferred";
+  // An answer stored on the thread (handled or held by the Agent SAV's gate): never a reminder or a closing over it.
+  if (await deps.answered(ticketId, thread, detail.identity.sentAt).catch(() => true)) return "not_due";
+  const ticket = await deps.readTicket(ticketId).catch(() => null);
+  if (!ticket || ticket.id !== ticketId) return "read_failed";
+  if (ticket.ownerId !== context.owner) { await writeRow(row.key, row, "identity_owned", detail, row.processedCount, now); return "owned"; }
+  if (ticket.archived || ticket.stage === SAV_HUBSPOT_SUPPORT.stages.closed) { await writeRow(row.key, row, "identity_closed", detail, row.processedCount, now); return "closed"; }
+  if (ticket.stage !== SAV_HUBSPOT_SUPPORT.stages.awaitingContact) { await writeRow(row.key, row, "identity_left", detail, row.processedCount, now); return "left"; }
+  context.entered();
+  const observedAt = now.toISOString(), transition = transitionInput(row.key, detail.transition);
+  const toTeam = async (reason: string) => {
+    const back = await deps.handBack(transition, reason).catch((): ThreadlessEntryResult => ({ status: "unavailable" }));
+    if (back.status !== "human_wait" && back.status !== "existing_case") {
+      console.warn("sav_v2_app_tickets", { status: "identity_follow_up_hand_back_failed", ticketId, reason, handBack: back.status });
+      return "team_failed";
+    }
+    await writeRow(row.key, row, "identity_team", { ...detail, entry: `identity>${reason}`.slice(0, 80) }, row.processedCount, now);
+    return "team";
+  };
+  if (!reminder || reminder.state === "sending") {
+    const claim: Reminder = reminder ?? { state: "sending", at: observedAt, attempts: 0 };
+    if (!reminder) await writeReminder(ticketId, claim, now);
+    try {
+      const sent = await deps.remind({ ticketId, gmailThreadId: thread, observedAt, claimedAt: new Date(claim.at) });
+      if (sent.status === "sent") { await writeReminder(ticketId, { state: "sent", at: sent.sentAt, attempts: claim.attempts }, now); return "reminded"; }
+      if (sent.reason === "paused") return "deferred";
+      return await toTeam(`app_identity_${sent.reason}`);
+    } catch {
+      const attempts = claim.attempts + 1;
+      if (attempts >= APP_TICKETS_MAX_ATTEMPTS) return await toTeam("app_identity_reminder_failed");
+      await writeReminder(ticketId, { ...claim, attempts }, now);
+      return "reminder_retry";
+    }
+  }
+  // The reminder went out a J2 ago and nobody answered: closed, Setup stays the owner (Ugo 15/12: Setup handles it up to the closing).
+  if (!await deps.closeAllowed(observedAt, transition.ownerTransitionKey).catch(() => false)) return await toTeam("app_identity_close_right_missing");
+  try {
+    await deps.closeTicket(ticketId);
+    await deps.noteTicket(ticketId, appIdentityClosingNote(thread));
+  } catch { return "close_retry"; }
+  await writeRow(row.key, row, "identity_closed", { ...detail, entry: "identity>closed_no_answer" }, row.processedCount, now);
+  return "closed_no_answer";
+}
+
 export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Promise<AppTicketsResult> {
   const env = options.env ?? process.env, clock = options.now ?? (() => new Date());
   const mode = savAppTicketsMode(env);
@@ -516,7 +629,9 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
     entryAvailable: options.entryAvailable ?? defaults.entryAvailable, assign: options.assign ?? defaults.assign,
     enter: options.enter ?? defaults.enter, handBack: options.handBack ?? defaults.handBack, findContact: options.findContact ?? defaults.findContact,
     contactAllowed: options.contactAllowed ?? defaults.contactAllowed, associateContact: options.associateContact ?? defaults.associateContact,
-    identityReady: options.identityReady ?? defaults.identityReady, actionAllowed: options.actionAllowed ?? defaults.actionAllowed, setWaiting: options.setWaiting ?? defaults.setWaiting, identify: options.identify ?? defaults.identify };
+    identityReady: options.identityReady ?? defaults.identityReady, actionAllowed: options.actionAllowed ?? defaults.actionAllowed, setWaiting: options.setWaiting ?? defaults.setWaiting, identify: options.identify ?? defaults.identify,
+    answered: options.answered ?? defaults.answered, remind: options.remind ?? defaults.remind, closeAllowed: options.closeAllowed ?? defaults.closeAllowed,
+    noteTicket: options.noteTicket ?? defaults.noteTicket, closeTicket: options.closeTicket ?? defaults.closeTicket };
   let entries = 0;
   const context: Context = { mode, env, owner, sources, allSources, clock, deps, entered: () => { entries++; },
     canEnter: () => entries < APP_TICKETS_MAX_ENTRIES && Date.now() + APP_TICKETS_ENTRY_MARGIN_MS <= deadlineMs };
@@ -574,8 +689,9 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
     if (outcome === "deferred") { stopped = true; break; }
     processedThrough = ticket.createdAt;
   }
+  if (mode === "live" && appTicketsIdentifyOn(env) && timeLeft()) await followUpIdentities(context, count);
   await requireDb().delete(savSyncState).where(and(sql`${savSyncState.key} like ${APP_TICKET_ROW_PREFIX + "%"}`,
-    notInArray(savSyncState.status, [...PENDING]), lt(savSyncState.updatedAt, new Date(clock().getTime() - RETENTION_MS))))
+    notInArray(savSyncState.status, [...PENDING, ...APP_IDENTITY_KEPT]), lt(savSyncState.updatedAt, new Date(clock().getTime() - RETENTION_MS))))
     .catch(() => console.warn("sav_v2_app_tickets", { mode, status: "retention_failed" }));
   const complete = exhausted && !stopped;
   // A bounded pass resumes exactly where it stopped; a complete one from its last ticket (minus the overlap at the next read).

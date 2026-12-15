@@ -15,10 +15,11 @@ import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/ex
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { APP_TICKET_CONTACT_PERMISSION, APP_TICKET_IDENTITY_PERMISSION } from "./app-tickets-config";
 import { appTicketRowKey, reconcileSavAppTickets, type AppTicketRead, type AppTicketsDeps } from "./app-tickets";
-import { sendAppIdentity } from "./app-ticket-identity";
+import { sendAppIdentityReminder, sendAppIdentity } from "./app-ticket-identity";
 import { savReplyFooter } from "../reply-format";
 import type { CaseReplyProposal } from "./case-effects";
 import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { nextJ2Slot } from "./j2-calendar";
 import { runCaseEffectsPass } from "./case-runtime-effects";
 import { listCaseEvents, readCase } from "./case-store";
 import { SAV_APP_IDENTITY_PURPOSE, type KnowledgeRef } from "./case-types";
@@ -130,6 +131,9 @@ function world(options: Options = {}) {
     const base = `/crm/v4/objects/tickets/${ticketId}/associations`;
     if (path === `/crm/v3/objects/tickets/${ticketId}` && method === "GET") return Response.json({ id: ticketId, updatedAt, properties: { ...props } });
     if (path === `/crm/v3/objects/tickets` && method === "POST") { counts.ticketCreates++; return Response.json({ id: "1" }); }
+    if (path === `/crm/v3/objects/tickets/${ticketId}` && method === "PATCH") {
+      Object.assign(props, (JSON.parse(String(init!.body)) as { properties: Record<string, string> }).properties); return Response.json({ id: ticketId });
+    }
     if (path === `${base}/contacts`) return Response.json({ results: associated.map(toObjectId => ({ toObjectId })) });
     if (path === `${base}/notes` || path === `${base}/emails`) return Response.json({ results: [] });
     if (path.startsWith(`/crm/v4/objects/tickets/${ticketId}/associations/default/contacts/`) && method === "PUT") {
@@ -169,7 +173,11 @@ function world(options: Options = {}) {
       sent.push(mail);
       return { id: mail.id, threadId: mail.threadId } as T;
     }
-    if (path.startsWith("messages?")) return { messages: sent.map(mail => ({ id: mail.id, threadId: mail.threadId })) } as T;
+    if (path.startsWith("messages?")) {
+      // Like Gmail: `rfc822msgid:` finds the one message with that Message-ID.
+      const wanted = /rfc822msgid:(\S+)/.exec(new URLSearchParams(path.slice("messages?".length)).get("q") ?? "")?.[1];
+      return { messages: sent.filter(mail => !wanted || mail.rfcId === wanted).map(mail => ({ id: mail.id, threadId: mail.threadId })) } as T;
+    }
     const read = /^messages\/([^?]+)\?format=(full|metadata)/.exec(path);
     const mail = read && sent.find(row => row.id === read[1]);
     if (mail) return { id: mail.id, threadId: mail.threadId, internalDate: mail.at, labelIds: ["SENT"], payload: { mimeType: "text/plain",
@@ -199,6 +207,8 @@ function world(options: Options = {}) {
     setWaiting: async () => { order.push("waiting"); props.hs_pipeline_stage = SAV_HUBSPOT_SUPPORT.stages.awaitingContact; },
     identify: async input => { order.push("identify"); return sendAppIdentity({ ...input, claimedAt: new Date(Date.now() - 1_000) }, { env: process.env, transport,
       template: async () => `${TEMPLATE}\n\n${savReplyFooter("fr", "automated")}`, mailboxId: async () => mailboxId }); },
+    remind: async input => sendAppIdentityReminder({ ...input, claimedAt: new Date(Date.now() - 1_000) }, { env: process.env, transport,
+      template: async () => `${TEMPLATE}\n\n${savReplyFooter("fr", "automated")}`, mailboxId: async () => mailboxId }),
   };
 
   async function reply(from: string, text: string) {
@@ -458,6 +468,50 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
     expect(await w.runOf(answer.run.id)).toMatchObject({ isCurrent: true });
     expect(await w.row()).toMatchObject({ status: "identity_sent" });
     w.controls.failNote = false;
+    expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(w.notes).toHaveLength(1);
+    expect(await w.row()).toMatchObject({ status: "identity_team" });
+  });
+  it("16/12 (Ugo) : pas de réponse → UNE relance dans le même fil (réponse à l'email d'identification), puis fermeture à la J2 suivante avec une note ; Setup reste propriétaire", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    const sentAt = new Date(JSON.parse((await w.row())!.cursor!).identity.sentAt), first = nextJ2Slot(sentAt);
+    const at = (instant: Date) => reconcileSavAppTickets({ ...w.pass, now: () => instant, deadlineMs: Date.now() + 240_000 });
+    await at(new Date(first.getTime() - 60_000));
+    expect(w.sent).toHaveLength(1);
+    await at(first);
+    expect(w.sent).toHaveLength(2);
+    const [identity, reminder] = w.sent;
+    expect(reminder).toMatchObject({ threadId: identity!.threadId, to: COLLAB, subject: `Re: ${identity!.subject}`, inReplyTo: identity!.rfcId });
+    // Ugo 16/12: the same approved identification template as the mails, sent again as is.
+    expect(reminder!.body).toBe(identity!.body);
+    await at(new Date(first.getTime() + 3_600_000));
+    expect(w.sent).toHaveLength(2);
+    await at(nextJ2Slot(first));
+    expect(w.props).toMatchObject({ hubspot_owner_id: SETUP, hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.closed });
+    expect(w.notes).toHaveLength(1);
+    expect(w.notes[0]!.body).toContain(identity!.threadId);
+    expect(w.notes[0]!.body).not.toContain(COLLAB);
+    expect(await w.row()).toMatchObject({ status: "identity_closed" });
+    expect(w.sent).toHaveLength(2);
+    // A late answer on the closed thread: the team gets a note, never the Agent de tri, nothing sent.
+    const late = await w.reply(COLLAB, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`);
+    expect(await w.gate(late.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(w.notes).toHaveLength(2);
+    expect(w.counts.associations).toBe(0);
+    expect(w.sent).toHaveLength(2);
+  });
+  it("16/12 : le droit d'écrire la note (append_case_note) manque → le mail attend (jamais fermé sans trace pour l'équipe), puis passe quand le droit revient", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    const withoutNote = await approveIntakeExecutionPolicy({ ...executionPolicy, mutations: executionPolicy.mutations.filter(right => right !== SAV_CASE_EFFECT_PERMISSIONS.note) });
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", withoutNote.id); vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", withoutNote.policyHash);
+    const answer = await w.reply(COLLAB, "Bonjour,\nJe ne sais pas.");
+    expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return_hold" });
+    expect(await w.runOf(answer.run.id)).toMatchObject({ isCurrent: true });
+    expect(w.notes).toHaveLength(0);
+    expect(await w.row()).toMatchObject({ status: "identity_sent" });
+    vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_ID", grant.id); vi.stubEnv("SAV_INTAKE_EXECUTION_POLICY_SHA256", grant.policyHash);
     expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return" });
     expect(w.notes).toHaveLength(1);
     expect(await w.row()).toMatchObject({ status: "identity_team" });
