@@ -61,7 +61,7 @@ export async function enqueueConfiguredSavIntake(messageId: string) {
   return !runId && launch ? launch : {runId};
 }
 async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: IntakeRuntimeConfig,
-  deps: { env?: () => Record<string, string | undefined>; network?: typeof fetch; downloadAttachments?: Parameters<typeof prepareIntakeAttachments>[3]; authenticateOther?: Parameters<typeof qualifyRuntimeOther>[3]; startReadRecovery?: (runId:string)=>Promise<unknown>; deadlineMs?: number;
+  deps: { env?: () => Record<string, string | undefined>; network?: typeof fetch; downloadAttachments?: Parameters<typeof prepareIntakeAttachments>[3]; authenticateOther?: Parameters<typeof qualifyRuntimeOther>[3]; authenticateRelay?: Parameters<typeof intakeForwardedOriginEvidence>[2]; startReadRecovery?: (runId:string)=>Promise<unknown>; deadlineMs?: number;
     /** V2 (11/11): when the caller (a wake step) must be done; a V2 reply queued on this mail may then be sent at once. Absent in the shared worker. */
     v2ImmediateDeadlineMs?: number;
     /** SAV-128: the acknowledgement-into-ticket fact (`ack-ticket-store.ts`); injectable for tests. */
@@ -179,11 +179,12 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     // customer a team member relayed, only when Gmail authenticated the team sender (dkim=pass and dmarc=pass), else main's path.
     const forwardMode = savIntakeInternalForwardOrigin(env());
     const relayed = forwardMode === "off" ? undefined
-      : await intakeForwardedOriginEvidence(lease, config.mailboxId, deps.authenticateOther).catch(() => ({ state: "not_internal" as const, authenticated: false }));
+      : await intakeForwardedOriginEvidence(lease, config.mailboxId, deps.authenticateRelay).catch(() => ({ state: "not_internal" as const, authenticated: false }));
     if (forwardMode !== "off" && relayed && relayed.state !== "not_internal") {
       const outcome = savIntakeInternalForwardOutcome(relayed);
-      payload.internalForward = { mode: forwardMode, outcome, headerOutcome: relayed.state, authenticated: relayed.authenticated };
-      traces.push({ phase: "internal_forward_origin", mode: forwardMode, outcome, headerOutcome: relayed.state, authenticated: relayed.authenticated });
+      const authCause = relayed.authenticated ? undefined : relayed.authCause ?? "unreadable";
+      payload.internalForward = { mode: forwardMode, outcome, headerOutcome: relayed.state, authenticated: relayed.authenticated, ...(authCause ? { authCause } : {}) };
+      traces.push({ phase: "internal_forward_origin", mode: forwardMode, outcome, headerOutcome: relayed.state, authenticated: relayed.authenticated, ...(authCause ? { authCause } : {}) });
       console.info(savIntakeInternalForwardLogLine(forwardMode, lease.run.messageId, relayed));
     }
     const forwardedOrigin = forwardMode === "on" && relayed && relayed.state !== "not_internal" && relayed.authenticated

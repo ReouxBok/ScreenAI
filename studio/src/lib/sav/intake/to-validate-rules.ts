@@ -42,9 +42,10 @@ export type SavIntakeInternalForwardOutcome = typeof SAV_INTAKE_INTERNAL_FORWARD
 export const savIntakeInternalForwardOutcome = (relayed: { state: "single" | "none" | "multiple" | "direct_recipient"; authenticated: boolean }): SavIntakeInternalForwardOutcome =>
   relayed.authenticated ? relayed.state : "auth_failed";
 export function savIntakeInternalForwardLogLine(mode: Exclude<SavIntakeInternalForwardOrigin, "off">, messageId: string,
-  relayed: { state: "single" | "none" | "multiple" | "direct_recipient"; authenticated: boolean }) {
+  relayed: { state: "single" | "none" | "multiple" | "direct_recipient"; authenticated: boolean; authCause?: string }) {
   return JSON.stringify({ event: "sav_intake_internal_forward", revision: SAV_INTAKE_INTERNAL_FORWARD_REVISION, mode, messageId,
-    outcome: savIntakeInternalForwardOutcome(relayed), headerOutcome: relayed.state, authenticated: relayed.authenticated });
+    outcome: savIntakeInternalForwardOutcome(relayed), headerOutcome: relayed.state, authenticated: relayed.authenticated,
+    ...(relayed.authenticated ? {} : { authCause: relayed.authCause ?? "unreadable" }) });
 }
 /** Offline count per outcome (and per header outcome with or without authentication) of stored or logged records. */
 export function summarizeSavIntakeInternalForward(records: readonly { outcome: SavIntakeInternalForwardOutcome; headerOutcome: string }[]) {

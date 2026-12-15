@@ -3,6 +3,7 @@ import "server-only";
 import { SAV_INTAKE_NOISE_GUARDS, SAV_INTAKE_NOISE_REASONS } from "./noise-filter";
 import { publicIntakeRoutingDecision } from "./routing-rules";
 import { SAV_INTAKE_INTERNAL_FORWARD_OUTCOMES } from "./to-validate-rules";
+import { SAV_RELAY_AUTHENTICATION_CAUSES } from "../other-auth";
 import { intakeAttemptExhaustion, intakeCountedAttemptsSql, intakeRunAnalysed, SAV_INTAKE_ATTEMPT_POLICY, SAV_INTAKE_BLOCKING_JOURNAL_KINDS } from "./attempt-policy";
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -76,7 +77,8 @@ function publicIntakeInternalForward(raw: unknown) {
   const v = raw as Record<string, unknown>, headers = ["single", "none", "multiple", "direct_recipient"];
   return { mode: v.mode === "observe" || v.mode === "on" ? v.mode : null,
     outcome: (SAV_INTAKE_INTERNAL_FORWARD_OUTCOMES as readonly unknown[]).includes(v.outcome) ? v.outcome as string : null,
-    headerOutcome: headers.includes(String(v.headerOutcome)) ? String(v.headerOutcome) : null, authenticated: v.authenticated === true };
+    headerOutcome: headers.includes(String(v.headerOutcome)) ? String(v.headerOutcome) : null, authenticated: v.authenticated === true,
+    authCause: (SAV_RELAY_AUTHENTICATION_CAUSES as readonly unknown[]).includes(v.authCause) ? v.authCause as string : null };
 }
 export function intakeDiagnosticPayload(ciphertext: string) {
   try {
