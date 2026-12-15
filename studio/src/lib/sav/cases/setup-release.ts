@@ -180,7 +180,7 @@ async function writeLedger(ticketId: string, status: string, data: z.infer<typeo
  * write that matters, so a note that could not be confirmed never blocks it. A refusal before applying (4xx) counts a failure; three of them park the ticket.
  */
 async function releaseTicket(input: { ticketId: string; owner: string; motive: SetupReleaseMotive; request: SetupReleaseRequest; now: () => Date;
-  onRateLimit: (retryAt: number | null) => void; onWrite: () => void }): Promise<TicketOutcome> {
+  onRateLimit: (retryAt: number | null) => void; onWrite: () => void; onReadFailed: () => void }): Promise<TicketOutcome> {
   const { ticketId, request, now } = input;
   const ledger = await readLedger(ticketId);
   if (!ledger || !SETUP_RELEASE_OPEN.includes(ledger.status)) return "not_applied";
@@ -209,6 +209,8 @@ async function releaseTicket(input: { ticketId: string; owner: string; motive: S
     if (limited) { input.onRateLimit(limited.retryAt); return "rate_limited"; }
     if (accessDenied(error)) return denied(error);
     // A ticket HubSpot does not have (404, 410) is parked at once; any other failure (other 4xx, 5xx, unreadable answer) counts one, three park it.
+    // SAV-234: a read that failed (slow or down HubSpot) also stops the pass: the reconcile pass keeps its time, the rest waits for the next pass.
+    if (!gone(error)) input.onReadFailed();
     return await failed(error instanceof SavCrmReadError ? error.diagnostic.code : "ticket_unreadable", gone(error));
   }
   const properties = current.properties;
@@ -324,7 +326,7 @@ export async function drainSetupReleaseRequests(deps: SetupReleaseDeps = {}): Pr
   const writesHeld = await writesHeldBy(mode);
   for (const row of pending) {
     // One ticket can take up to ~64 s (GET with its retry, note, stage): never started without that margin.
-    if (retryAt !== undefined || writes >= SETUP_RELEASE_MAX_WRITES || Date.now() + TICKET_MARGIN_MS > deadlineMs) { stopped = true; break; }
+    if (stopped || retryAt !== undefined || writes >= SETUP_RELEASE_MAX_WRITES || Date.now() + TICKET_MARGIN_MS > deadlineMs) { stopped = true; break; }
     const ticketId = row.key.slice(SETUP_RELEASE_TICKET_PREFIX.length);
     const ledger = await readLedger(ticketId);
     if (!ledger || !CRM_ID.test(ticketId)) continue;
@@ -358,7 +360,8 @@ export async function drainSetupReleaseRequests(deps: SetupReleaseDeps = {}): Pr
     }
     // SAV-234: a slot is taken only when a HubSpot write (note or stage) is sent; a ticket only read (a person's, already released, gone) takes none.
     let wrote = false;
-    const outcome = await releaseTicket({ ticketId, owner, motive, request, now: clock, onRateLimit: holdUntil, onWrite: () => { wrote = true; } });
+    const outcome = await releaseTicket({ ticketId, owner, motive, request, now: clock, onRateLimit: holdUntil, onWrite: () => { wrote = true; },
+      onReadFailed: () => { stopped = true; } });
     if (wrote) writes++;
     if (outcome === "released") counts.released++;
     else if (outcome === "not_applied") counts.notApplied++;

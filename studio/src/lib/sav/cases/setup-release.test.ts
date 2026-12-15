@@ -688,6 +688,38 @@ describe("SAV-234 the whole queue is read, a person's ticket is not asked again 
     expect((await ledger(target.id))?.status).toBe("requested");
   });
 
+  it.each([["a 5xx", { status: 503 }], ["a network failure or timeout", "network"]] as const)(
+    "a slow or failing HubSpot (%s on the read) stops the pass at the first failed read: 1 ticket tried, the 19 others wait for the next pass", async (_label, fault) => {
+      const targets = Array.from({ length: 20 }, () => ticket());
+      await requestInOrder(targets);
+      const fake = hubspot(targets);
+      fake.failNext("GET /crm/v3/objects/tickets/:id", ...Array.from({ length: 40 }, () => fault));
+      await expect(drain(fake.request)).resolves.toMatchObject({ status: "partial", requests: 20, failed: 1, released: 0 });
+      expect(new Set(fake.calls)).toEqual(new Set([`GET /crm/v3/objects/tickets/${targets[0]!.id}`]));
+      expect((await ledger(targets[0]!.id))?.status).toBe("failing");
+      for (const target of targets.slice(1)) expect((await ledger(target.id))?.status).toBe("requested");
+      expect([fake.notes, fake.patches]).toEqual([[], []]);
+    });
+
+  it("a ticket HubSpot no longer has (404) does not stop the pass: the next requests are still carried out", async () => {
+    const gone = [ticket({ missing: true }), ticket({ missing: true }), ticket({ missing: true })], alive = ticket();
+    await requestInOrder([...gone, alive]);
+    const fake = hubspot([...gone, alive]);
+    await expect(drain(fake.request)).resolves.toMatchObject({ status: "ok", failed: 3, released: 1 });
+    expect(fake.patches.map(patch => patch.ticketId)).toEqual([alive.id]);
+  });
+
+  it("a note HubSpot refused (4xx) was a write sent: it takes a slot, 5 refused notes end the pass, the sixth request waits", async () => {
+    const targets = Array.from({ length: 6 }, () => ticket());
+    await requestInOrder(targets);
+    const fake = hubspot(targets);
+    fake.failNext("POST /crm/v3/objects/notes", ...Array.from({ length: 6 }, () => ({ status: 400 })));
+    await expect(drain(fake.request)).resolves.toMatchObject({ status: "partial", failed: 5, released: 0 });
+    expect(fake.calls.filter(call => call === "POST /crm/v3/objects/notes")).toHaveLength(5);
+    expect(fake.patches).toEqual([]);
+    expect((await ledger(targets[5]!.id))?.status).toBe("requested");
+  });
+
   it("the released hold is unchanged: not requested again within 24 h, requested again after", async () => {
     const target = ticket();
     await requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test" });
