@@ -6,7 +6,8 @@ import { appTicketsEmailProperties } from "./app-tickets-config";
  * SAV-233 (Ugo 14/12), behind `SAV_APP_TICKETS_UNIFIED=on`: the contact of a HubSpot ticket that has no mail (an app ticket, or a ticket a person assigned to
  * Setup). App tickets are always customers: no Sacha / Nathan / noise sorting here.
  *   a) `contact_associated`: the ticket has exactly one associated contact.
- *   b) `contact_found_by_email`: no associated contact, ONE address in the configured ticket properties, exactly ONE existing contact with that exact email.
+ *   b) `contact_found_by_email`: no associated contact, ONE distinct address in the configured ticket properties, then the ticket's subject and description
+ *      (Ugo 15/12: the app writes it there; format regex only, limova.ai addresses ignored), exactly ONE existing contact with that exact email.
  *      The caller may associate them (`associateAppTicketContact`); a contact is never created.
  *   c) `contact_not_found`: one address, no existing contact.
  *   d) `contact_ambiguous`: several associated contacts, several addresses, or several contacts for the address.
@@ -23,7 +24,13 @@ export type AppTicketHubspotCall = (path: string, method: "GET" | "POST" | "PUT"
 
 const CRM_ID = z.union([z.string().regex(/^\d{1,30}$/), z.number().int().nonnegative().transform(String)]);
 const associationsSchema = z.object({ results: z.array(z.object({ toObjectId: CRM_ID })), paging: z.object({ next: z.unknown().optional() }).optional() });
-const ticketSchema = z.object({ id: z.string(), properties: z.record(z.string(), z.string().max(2_000).nullish()) });
+const ticketSchema = z.object({ id: z.string(), properties: z.record(z.string(), z.string().nullish()) });
+/** The ticket's own text fields read after the configured properties, in this order (Ugo 15/12: subject, then description). */
+export const APP_TICKET_TEXT_PROPERTIES = ["subject", "content"] as const;
+const TEXT_SCAN_LIMIT = 20_000;
+// An address FORMAT only (never an intent): local part, @, a dotted domain. Each match is validated again below.
+const ADDRESS_IN_TEXT = /[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,8}\.[a-z]{2,24}/gi;
+const OWN_DOMAIN = /(^|\.)limova\.ai$/;
 const searchSchema = z.object({ total: z.number().int().nonnegative().optional(), results: z.array(z.object({
   id: z.string().regex(/^\d{1,30}$/), archived: z.boolean().optional(), properties: z.object({ email: z.string().max(254).nullish() }),
 })) });
@@ -34,6 +41,12 @@ const normalized = (value: string | null | undefined) => {
   return parsed.success ? parsed.data : null;
 };
 
+/** The distinct addresses written in a text field (HTML or plain), in order, each validated as an address. */
+function addressesIn(text: string | null | undefined): string[] {
+  const matches = (text ?? "").slice(0, TEXT_SCAN_LIMIT).match(ADDRESS_IN_TEXT) ?? [];
+  return [...new Set(matches.map(value => normalized(value)).filter((value): value is string => Boolean(value)))];
+}
+
 export async function findAppTicketContact(ticketId: string, env: Readonly<Record<string, string | undefined>>, call: AppTicketHubspotCall): Promise<AppTicketContact> {
   const associated = associationsSchema.parse(await call(`/crm/v4/objects/tickets/${ticketId}/associations/contacts?limit=2`, "GET"));
   const ids = [...new Set(associated.results.map(row => row.toObjectId))];
@@ -41,10 +54,12 @@ export async function findAppTicketContact(ticketId: string, env: Readonly<Recor
   if (ids.length === 1) return { outcome: "contact_associated", contactId: ids[0]! };
 
   const properties = appTicketsEmailProperties(env);
-  if (!properties.length) return { outcome: "contact_missing" };
-  const ticket = ticketSchema.parse(await call(`/crm/v3/objects/tickets/${ticketId}?properties=${properties.join(",")}`, "GET"));
+  const read = [...properties, ...APP_TICKET_TEXT_PROPERTIES.filter(name => !properties.includes(name))];
+  const ticket = ticketSchema.parse(await call(`/crm/v3/objects/tickets/${ticketId}?properties=${read.join(",")}`, "GET"));
   if (ticket.id !== ticketId) throw Error("SAV_APP_TICKET_CONTACT_MISMATCH");
-  const found = properties.map(property => ({ property, email: normalized(ticket.properties[property]) })).filter(row => row.email);
+  const fromProperties = properties.map(property => ({ property, email: normalized(ticket.properties[property]) }));
+  const fromText = APP_TICKET_TEXT_PROPERTIES.flatMap(property => addressesIn(ticket.properties[property]).map(email => ({ property, email })));
+  const found = [...fromProperties, ...fromText].filter(row => row.email && !OWN_DOMAIN.test(row.email.slice(row.email.lastIndexOf("@") + 1)));
   const addresses = [...new Set(found.map(row => row.email!))];
   if (!addresses.length) return { outcome: "contact_missing" };
   if (addresses.length > 1) return { outcome: "contact_ambiguous" };

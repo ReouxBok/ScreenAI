@@ -41,7 +41,7 @@ function hubspot(tickets: Ticket[]) {
   const readTicket = vi.fn(async (id: string): Promise<AppTicketRead> => {
     const row = tickets.find(item => item.id === id)!;
     return { id, archived: false, ownerId: row.ownerId ?? null, pipeline: "0", stage: row.stage ?? "1", categories: row.categories ?? technical,
-      sourceType: APP_SOURCE, hasEmail: row.hasEmail ?? false };
+      sourceType: row.sourceType === undefined ? APP_SOURCE : row.sourceType, hasEmail: row.hasEmail ?? false };
   });
   const order: string[] = [];
   const assign = vi.fn(async (id: string, owner: string) => { order.push(`assign:${id}`); tickets.find(item => item.id === id)!.ownerId = owner; });
@@ -178,6 +178,27 @@ describe("live under the unified entry", () => {
     const pending = await row("live", one.id);
     expect(pending?.status).toBe("waiting");
     expect(JSON.parse(pending!.cursor!)).not.toHaveProperty("contact");
+  });
+});
+
+describe("source types (Ugo 15/12: every app ticket)", () => {
+  it("no list under the setting: every source type without mail is taken; EMAIL, a mail, a human owner and billing keep their guards", async () => {
+    vi.stubEnv("SAV_APP_TICKETS_SOURCE_TYPES", "");
+    const none = ticket({ sourceType: null }), phone = ticket({ sourceType: "PHONE" }), email = ticket({ sourceType: SAV_HUBSPOT_SUPPORT.source });
+    const mailed = ticket({ sourceType: "CHAT", hasEmail: true }), bill = ticket({ sourceType: "FORM", categories: billing });
+    const crm = hubspot([none, phone, email, mailed, bill]);
+    await passes(crm.deps, 3);
+    expect(crm.assign.mock.calls.map(([id]) => id).sort()).toEqual([none.id, phone.id].sort());
+    expect((await row("live", email.id))?.status).toBe("ignored_email_source");
+    expect((await row("live", mailed.id))?.status).toBe("ignored_has_email");
+    expect((await row("live", bill.id))?.status).toBe("team_category");
+  });
+  it("a list still restricts the source types; without the setting an empty list still means no live pass (main)", async () => {
+    const phone = ticket({ sourceType: "PHONE" });
+    const listed = hubspot([phone]);
+    expect(await reconcileSavAppTickets(listed.deps)).toMatchObject({ decided: { ignored_source: 1 } });
+    vi.stubEnv("SAV_APP_TICKETS_SOURCE_TYPES", ""); vi.stubEnv("SAV_APP_TICKETS_UNIFIED", ""); vi.stubEnv("SAV_V2_UNIFIED_ENTRY", "off");
+    expect(await reconcileSavAppTickets(hubspot([ticket({ sourceType: "PHONE" })]).deps)).toEqual({ skipped: "source_types_unconfigured" });
   });
 });
 

@@ -39,7 +39,8 @@ export function savAppTicketsMode(env: Env = process.env): SavAppTicketsMode {
  * SAV-233 (Ugo 14/12): `SAV_APP_TICKETS_UNIFIED=on` (exactly) plugs app tickets into the unified entry. Absent or any other value: today's behaviour, byte
  * for byte (`live` read as `shadow` under `SAV_V2_UNIFIED_ENTRY=on`, no contact lookup, no category gate on a manual assignment). On:
  *   - `live` stays `live` under the unified entry, and the threadless entry takes app tickets again;
- *   - contact rule (a–e): the associated contact; else ONE address read from the ticket properties `SAV_APP_TICKETS_EMAIL_PROPERTIES` lists, searched as an
+ *   - every source type without mail when `SAV_APP_TICKETS_SOURCE_TYPES` is empty (Ugo 15/12); a list still restricts it;
+ *   - contact rule (a–e): the associated contact; else ONE address read from `SAV_APP_TICKETS_EMAIL_PROPERTIES`, the subject, the description, searched as an
  *     EXISTING HubSpot contact by exact email; exactly one: the ticket is associated to it (never a contact created), under `associate_case_ticket_contact`;
  *     several: team; none found or no address: the ticket stays with the team, untouched. Shadow records each outcome (`app_tickets_report`);
  *   - a ticket a person assigns to Setup with no mail: billing or cancellation category → team, nothing sent; same contact lookup;
@@ -53,7 +54,8 @@ export const APP_TICKET_CONTACT_PERMISSION = "associate_case_ticket_contact" as 
 
 const PROPERTY_NAME = /^[a-z][a-z0-9_]{0,99}$/;
 export const APP_TICKETS_MAX_EMAIL_PROPERTIES = 5;
-/** The ticket properties that may carry the customer's address (comma-separated HubSpot internal names, 5 at most). Empty: no lookup (rule e). */
+/** Extra ticket properties that may carry the customer's address (comma-separated HubSpot internal names, 5 at most), read before the subject and the
+ * description (`app-ticket-contact.ts`). Empty: the subject and the description only. */
 export function appTicketsEmailProperties(env: Env = process.env): string[] {
   return [...new Set((env.SAV_APP_TICKETS_EMAIL_PROPERTIES ?? "").split(",").map(value => value.trim().toLowerCase()))]
     .filter(value => PROPERTY_NAME.test(value)).slice(0, APP_TICKETS_MAX_EMAIL_PROPERTIES);

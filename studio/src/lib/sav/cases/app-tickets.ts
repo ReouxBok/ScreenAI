@@ -205,7 +205,7 @@ async function writeRow(key: string, expected: Row | null, status: string, detai
 /** SAV-233: the contact cases a live pass leaves with the team (c, d, e). */
 const APP_TICKET_TEAM_CONTACTS: readonly AppTicketContactOutcome[] = ["contact_not_found", "contact_ambiguous", "contact_missing"];
 
-type Context = { mode: Mode; env: Env; owner: string; sources: string[]; clock: () => Date; deps: ReturnType<typeof defaultDeps>;
+type Context = { mode: Mode; env: Env; owner: string; sources: string[]; allSources: boolean; clock: () => Date; deps: ReturnType<typeof defaultDeps>;
   /** Whether this pass may still start an entry (a model call): under the per-pass bound, with the margin left. */
   canEnter: () => boolean; entered: () => void };
 
@@ -294,7 +294,7 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
               // Ugo 25/11: billing and cancellation stay with the team, before any model, owner change, Slack notice or mail.
               : detail.categoryGated ? "team_category"
                 : mode === "shadow" ? "would_take"
-                  : !ours && !context.sources.includes(ticket.sourceType ?? "") ? "ignored_source" : "take";
+                  : !ours && !context.allSources && !context.sources.includes(ticket.sourceType ?? "") ? "ignored_source" : "take";
   // SAV-233 (Ugo 14/12, `SAV_APP_TICKETS_UNIFIED=on`): the contact rule a–e, read before any owner change. Shadow records the case; live takes a and b only,
   // c / d / e stay with the team, untouched (no owner change, nothing sent).
   let contact: AppTicketContact | null = null;
@@ -392,7 +392,9 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
   const owner = v2HubspotOwnerId(env);
   if (!owner) return { skipped: "owner_unconfigured" };
   const sources = savAppTicketsSourceTypes(env);
-  if (mode === "live" && !sources.length) return { skipped: "source_types_unconfigured" };
+  // SAV-233 (Ugo 15/12): under `SAV_APP_TICKETS_UNIFIED=on`, no list means every source type without mail (EMAIL stays V1's: `ignored_email_source`).
+  const allSources = appTicketsUnifiedOn(env) && !sources.length;
+  if (mode === "live" && !sources.length && !allSources) return { skipped: "source_types_unconfigured" };
   if (!options.search && !env.HUBSPOT_ACCESS_TOKEN) return { skipped: "token_missing" };
   const deadlineMs = options.deadlineMs ?? Date.now() + 120_000;
   if (Date.now() + 30_000 > deadlineMs) return { skipped: "deadline" };
@@ -405,7 +407,7 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
     enter: options.enter ?? defaults.enter, handBack: options.handBack ?? defaults.handBack, findContact: options.findContact ?? defaults.findContact,
     contactAllowed: options.contactAllowed ?? defaults.contactAllowed, associateContact: options.associateContact ?? defaults.associateContact };
   let entries = 0;
-  const context: Context = { mode, env, owner, sources, clock, deps, entered: () => { entries++; },
+  const context: Context = { mode, env, owner, sources, allSources, clock, deps, entered: () => { entries++; },
     canEnter: () => entries < APP_TICKETS_MAX_ENTRIES && Date.now() + APP_TICKETS_ENTRY_MARGIN_MS <= deadlineMs };
   const decided: Record<string, number> = {};
   const count = (status: string) => { decided[status] = (decided[status] ?? 0) + 1; };
