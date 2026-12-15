@@ -77,7 +77,8 @@ describe("contact rule a–e", () => {
     const two = crm({ properties: { subject: "a@example.invalid", content: "b@example.invalid" } });
     expect(await findAppTicketContact(TICKET, {}, two)).toEqual({ outcome: "contact_ambiguous" });
     expect(two.mock.calls.some(([path]) => path.includes("/contacts/search"))).toBe(false);
-    for (const properties of [{ subject: "support@limova.ai", content: "contact@LIMOVA.AI" }, { subject: "Sans adresse", content: "pas@ une adresse" }, {}]) {
+    const cases: Record<string, string>[] = [{ subject: "support@limova.ai", content: "contact@LIMOVA.AI" }, { subject: "Sans adresse", content: "pas@ une adresse" }, {}];
+    for (const properties of cases) {
       expect(await findAppTicketContact(TICKET, {}, crm({ properties }))).toEqual({ outcome: "contact_missing" });
     }
   });
