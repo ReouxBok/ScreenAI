@@ -62,6 +62,8 @@ beforeAll(async () => { database = await createSavTestDb(); fixture.db = databas
 beforeEach(() => {
   for (const [key, value] of Object.entries({ VERCEL_ENV: "production", SAV_APP_TICKETS_MODE: "live", SAV_V2_HUBSPOT_OWNER_ID: OWNER, SAV_APP_TICKETS_SOURCE_TYPES: APP_SOURCE,
     HUBSPOT_ACCESS_TOKEN: "synthetic-token", SAV_V2_ENTRY_SMART: "on", SAV_V2_UNIFIED_ENTRY: "on", SAV_APP_TICKETS_UNIFIED: "on" })) vi.stubEnv(key, value);
+  // The fictional tickets are born a minute before the pass: the cursor starts a day back (the default, no catch-up, is proven on its own below).
+  vi.stubEnv("SAV_APP_TICKETS_CATCHUP_SINCE", new Date(Date.now() - 86_400_000).toISOString());
   vi.stubGlobal("fetch", vi.fn(async () => { throw Error("Unexpected external call"); }));
   vi.spyOn(console, "info").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -180,9 +182,21 @@ describe("live under the unified entry", () => {
 });
 
 describe("catch-up and cursors", () => {
-  it("default: only new tickets (the lookback); an old ticket since 11/12 is not read", async () => {
-    const old = ticket({ createdAt: Date.now() - 3 * 86_400_000 });
-    const crm = hubspot([old]);
+  it("default (no catch-up, Ugo 15/12): only tickets created after the first live pass; none from before it, not even within the old 60-minute lookback", async () => {
+    vi.stubEnv("SAV_APP_TICKETS_CATCHUP_SINCE", "");
+    const old = ticket({ createdAt: Date.now() - 3 * 86_400_000 }), recent = ticket({ createdAt: Date.now() - 30 * 60_000 });
+    const crm = hubspot([old, recent]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ found: 0 });
+    const after = ticket({ createdAt: Date.now() + 1_000 });
+    const later = hubspot([old, recent, after]);
+    await new Promise(resolve => setTimeout(resolve, 1_100));
+    expect(await reconcileSavAppTickets(later.deps)).toMatchObject({ found: 1, decided: { taken: 1 } });
+    expect(later.assign).toHaveBeenCalledExactlyOnceWith(after.id, OWNER);
+    expect(crm.assign).not.toHaveBeenCalled();
+  });
+  it("a catch-up date in the future is ignored: the first live pass starts at its own time", async () => {
+    vi.stubEnv("SAV_APP_TICKETS_CATCHUP_SINCE", new Date(Date.now() + 3_600_000).toISOString());
+    const crm = hubspot([ticket({ createdAt: Date.now() - 10 * 60_000 })]);
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ found: 0 });
   });
   it("explicit catch-up date: the still-« Nouveau » unowned tickets since that date, one entry per pass", async () => {

@@ -112,9 +112,10 @@ async function claimPass(mode: Mode, env: Env, now: Date) {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${key}))`);
     const [row] = await tx.select().from(savSyncState).where(eq(savSyncState.key, key)).for("update");
     if (row?.status === "running" && row.updatedAt.getTime() > now.getTime() - LEASE_MS) return null;
-    // SAV-233: a new unified live cursor may start at the explicit, bounded catch-up date (Ugo's choice); otherwise the lookback, as before.
-    const catchup = mode === "live" && appTicketsUnifiedOn(env) ? appTicketsCatchupSince(env, now.getTime()) : null;
-    const floor = catchup ?? now.getTime() - appTicketsLookbackMs(env);
+    // SAV-233 (Ugo 15/12: no catch-up of old app tickets): the new unified live cursor starts at the explicit, bounded catch-up date if one is set, else at
+    // its first pass, never earlier (no lookback). Any other cursor: the lookback, as before.
+    const floor = mode === "live" && appTicketsUnifiedOn(env) ? appTicketsCatchupSince(env, now.getTime()) ?? now.getTime()
+      : now.getTime() - appTicketsLookbackMs(env);
     // An unreadable cursor restarts from a fresh floor: never earlier than the lookback.
     const state = parse(cursorSchema, row?.cursor) ?? { v: 1 as const, after: floor, floor };
     const values = { status: "running", cursor: JSON.stringify(state), updatedAt: now, startedAt: row?.startedAt ?? now };

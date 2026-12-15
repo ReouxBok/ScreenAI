@@ -134,6 +134,13 @@ describe("setting on: category gate on a manual assignment", () => {
       expect(calls.gmail).toBe(0);
       expect(calls.associations).toEqual([]);
     });
+  it("billing category, no contact, one existing contact for the ticket's address: the team, never associated (no HubSpot write)", async () => {
+    const { input, calls } = assigned({ category: SAV_HUBSPOT_SUPPORT.categories.billing, found: [FOUND] });
+    expect(await startV2FromThreadlessTicket(input)).toMatchObject({ status: "human_wait" });
+    expect(calls.associations).toEqual([]);
+    expect(calls.searches).toEqual([]);
+    expect(calls.gmail).toBe(0);
+  });
 });
 
 describe("setting on: contact rule on a manual assignment", () => {

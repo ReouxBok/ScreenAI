@@ -43,7 +43,8 @@ export function savAppTicketsMode(env: Env = process.env): SavAppTicketsMode {
  *     EXISTING HubSpot contact by exact email; exactly one: the ticket is associated to it (never a contact created), under `associate_case_ticket_contact`;
  *     several: team; none found or no address: the ticket stays with the team, untouched. Shadow records each outcome (`app_tickets_report`);
  *   - a ticket a person assigns to Setup with no mail: billing or cancellation category → team, nothing sent; same contact lookup;
- *   - `SAV_APP_TICKETS_CATCHUP_SINCE` (ISO date, 14 days back at most): the first live pass starts there instead of the lookback. Absent: only new tickets.
+ *   - `SAV_APP_TICKETS_CATCHUP_SINCE` (ISO date, 14 days back at most): the first live pass starts there. Absent, invalid or in the future: the first live
+ *     pass starts at its own time, no lookback (Ugo 15/12: only tickets created after the release).
  */
 export const SAV_APP_TICKETS_UNIFIED_ENV = "SAV_APP_TICKETS_UNIFIED";
 export const appTicketsUnifiedOn = (env: Env = process.env) => env[SAV_APP_TICKETS_UNIFIED_ENV] === "on";

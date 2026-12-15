@@ -168,6 +168,8 @@ export async function handBackOwnerHandoverTicket(input: Input, reason: string):
  */
 async function contactByTicketAddress(input: Input, env: NodeJS.ProcessEnv, read: ThreadlessTicketRead): Promise<ThreadlessTicketRead> {
   if (!appTicketsUnifiedOn(env) || read.status !== "human_wait" || (read.reason !== "no_contact" && read.reason !== SAV_SMART_ENTRY_MISSING_PRIMARY)) return read;
+  // Billing or cancellation goes to the team untouched: no HubSpot write either, not even the association.
+  if (appTicketCategoryGated(read.source.categories)) return read;
   const call = appTicketHubspotCall(env);
   try {
     const found = await findAppTicketContact(input.ticketId, env, call);
