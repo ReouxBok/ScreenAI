@@ -511,7 +511,7 @@ describe("relance J2 puis fermeture d'un email d'identification sans réponse (U
     await at(before(second));
     expect(crm.closeTicket).not.toHaveBeenCalled();
     expect(await at(second)).toMatchObject({ decided: { identity_closed_no_answer: 1 } });
-    expect(crm.order.filter(step => /^(remind|close|note):/.test(step))).toEqual([`remind:${one.id}`, `close:${one.id}`, `note:${one.id}`]);
+    expect(crm.order.filter(step => /^(remind|close|note):/.test(step))).toEqual([`remind:${one.id}`, `note:${one.id}`, `close:${one.id}`]);
     expect(crm.noteTicket.mock.calls[0]![1]).toContain(`gmail-${one.id}`);
     expect(crm.noteTicket.mock.calls[0]![1]).not.toContain(MAIL);
     expect(one.ownerId).toBe(OWNER);
@@ -599,6 +599,44 @@ describe("relance J2 puis fermeture d'un email d'identification sans réponse (U
     expect(crm.closeTicket).not.toHaveBeenCalled(); expect(crm.noteTicket).not.toHaveBeenCalled();
     expect(crm.handBack).toHaveBeenCalledWith(expect.anything(), "app_identity_close_right_missing");
     expect(await row("live", one.id)).toMatchObject({ status: "identity_team" });
+  });
+  it("Astra 16/12 (P2) : une passe en retard (pause, panne) arrivée un samedi n'écrit pas au client ; la relance part le lundi 9 h", async () => {
+    const { crm, sentAt, at } = await sent();
+    // The first Saturday 10:00 UTC after the reminder was due.
+    const saturdayAt = new Date(nextJ2Slot(sentAt));
+    saturdayAt.setUTCHours(10, 0, 0, 0);
+    while (saturdayAt.getUTCDay() !== 6 || saturdayAt.getTime() < nextJ2Slot(sentAt).getTime()) saturdayAt.setUTCDate(saturdayAt.getUTCDate() + 1);
+    await at(saturdayAt);
+    expect(crm.remind).not.toHaveBeenCalled();
+    await at(new Date(saturdayAt.getTime() + 2 * 86_400_000 - 2 * 3_600_000));
+    expect(crm.remind).toHaveBeenCalledOnce();
+  });
+  it("Astra 16/12 (P1-B, course) : une réponse arrive pendant la fermeture (après la 1re lecture, avant la prise) → fermeture annulée, ligne rendue, rien écrit dans HubSpot", async () => {
+    const { one, crm, sentAt, at } = await sent();
+    const first = nextJ2Slot(sentAt);
+    await at(first);
+    crm.answered.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await at(nextJ2Slot(first));
+    expect(crm.closeTicket).not.toHaveBeenCalled(); expect(crm.noteTicket).not.toHaveBeenCalled();
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_sent" });
+  });
+  it("Astra 16/12 (P2) : la note avant la fermeture ; fermeture coupée après l'écriture HubSpot → la passe suivante finit, une seule note", async () => {
+    const { one, crm, sentAt, at } = await sent();
+    const first = nextJ2Slot(sentAt);
+    await at(first);
+    crm.closeTicket.mockImplementationOnce(async (id: string) => { one.stage = SAV_HUBSPOT_SUPPORT.stages.closed; throw Error(`synthetic cut after closing ${id}`); });
+    expect(await at(nextJ2Slot(first))).toMatchObject({ decided: { identity_close_retry: 1 } });
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_closing" });
+    await at(new Date(nextJ2Slot(first).getTime() + 60_000));
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_closed" });
+    expect(crm.noteTicket).toHaveBeenCalledOnce();
+  });
+  it("le ticket fermé par l'équipe avant la J2 : identity_left (jamais rouvert par l'agent), rien envoyé", async () => {
+    const { one, crm, sentAt, at } = await sent();
+    one.stage = SAV_HUBSPOT_SUPPORT.stages.closed;
+    await at(nextJ2Slot(sentAt));
+    expect(crm.remind).not.toHaveBeenCalled();
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_left" });
   });
   it("ancien stock : une ligne identity_sent de la version de ce soir (sans relance), vieille de plus de 30 jours, est gardée et relancée", async () => {
     const { one, crm, at } = await sent();

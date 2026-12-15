@@ -123,7 +123,9 @@ function world(options: Options = {}) {
   const directory: Record<string, string[]> = options.contacts ?? { [OWNER_MAIL]: [OWNER_CONTACT] };
   const associated: string[] = [];
   const counts = { associations: 0, contactCreates: 0, ticketCreates: 0, searches: 0, calls: 0 };
-  const controls = { failSearch: options.failSearch ?? false, failNote: false };
+  const controls = { failSearch: options.failSearch ?? false, failNote: false, failGmailSend: false, failGmailRead: false };
+  /** Gmail's clock (the real send time it reports), moved by the J2 tests with the pass. */
+  const gmailClock = { now: () => new Date() };
   const notes: { body: string; ticket: string }[] = [];
   const hubspot: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname, method = init?.method ?? "GET";
@@ -163,13 +165,14 @@ function world(options: Options = {}) {
   const gmailRequest: GmailRequest = async <T>(mailbox: string, path: string, init?: RequestInit) => {
     expect(mailbox).toBe(THREADLESS_MAILBOX);
     if (path === "messages/send" && init?.method === "POST") {
+      if (controls.failGmailSend) { controls.failGmailSend = false; throw Error("synthetic Gmail outage before the send"); }
       const payload = JSON.parse(String(init.body)) as { raw: string; threadId?: string };
       const [head, ...rest] = Buffer.from(payload.raw, "base64url").toString("utf8").split("\r\n\r\n");
       const headers = head!.replace(/\r\n /g, " ").split("\r\n"), header = (name: string) => headers.find(line => line.toLowerCase().startsWith(`${name.toLowerCase()}: `))?.slice(name.length + 2);
       const raw = rest.join("\r\n\r\n");
       const body = /^[A-Za-z0-9+/=\r\n]+$/.test(raw.trim()) ? Buffer.from(raw, "base64").toString("utf8") : raw;
       const mail = { id: `sent-${ticketId}-${sent.length + 1}`, threadId: payload.threadId ?? gmailThread, to: header("To")!, subject: header("Subject")!,
-        rfcId: header("Message-ID")!, ...(header("In-Reply-To") ? { inReplyTo: header("In-Reply-To") } : {}), body, at: String(Date.now()) };
+        rfcId: header("Message-ID")!, ...(header("In-Reply-To") ? { inReplyTo: header("In-Reply-To") } : {}), body, at: String(gmailClock.now().getTime()) };
       sent.push(mail);
       return { id: mail.id, threadId: mail.threadId } as T;
     }
@@ -180,6 +183,7 @@ function world(options: Options = {}) {
     }
     const read = /^messages\/([^?]+)\?format=(full|metadata)/.exec(path);
     const mail = read && sent.find(row => row.id === read[1]);
+    if (mail && controls.failGmailRead) { controls.failGmailRead = false; throw Error("synthetic crash before the send is recorded"); }
     if (mail) return { id: mail.id, threadId: mail.threadId, internalDate: mail.at, labelIds: ["SENT"], payload: { mimeType: "text/plain",
       body: { data: Buffer.from(mail.body).toString("base64url") }, headers: [{ name: "From", value: THREADLESS_MAILBOX }, { name: "To", value: mail.to },
         { name: "Subject", value: mail.subject }, { name: "Message-ID", value: mail.rfcId }, ...(mail.inReplyTo ? [{ name: "In-Reply-To", value: mail.inReplyTo }] : [])] } } as T;
@@ -207,7 +211,8 @@ function world(options: Options = {}) {
     setWaiting: async () => { order.push("waiting"); props.hs_pipeline_stage = SAV_HUBSPOT_SUPPORT.stages.awaitingContact; },
     identify: async input => { order.push("identify"); return sendAppIdentity({ ...input, claimedAt: new Date(Date.now() - 1_000) }, { env: process.env, transport,
       template: async () => `${TEMPLATE}\n\n${savReplyFooter("fr", "automated")}`, mailboxId: async () => mailboxId }); },
-    remind: async input => sendAppIdentityReminder({ ...input, claimedAt: new Date(Date.now() - 1_000) }, { env: process.env, transport,
+    // The real claim time (the pass's), the real send times (Gmail's clock): the 10-minute proof window applies as in production.
+    remind: async input => sendAppIdentityReminder(input, { env: process.env, transport, now: () => gmailClock.now(),
       template: async () => `${TEMPLATE}\n\n${savReplyFooter("fr", "automated")}`, mailboxId: async () => mailboxId }),
   };
 
@@ -235,7 +240,7 @@ function world(options: Options = {}) {
   const row = async () => (await f.db.select().from(savSyncState).where(eq(savSyncState.key, appTicketRowKey("live", ticketId))))[0];
   const caseOf = async () => (await f.db.select().from(savCases).where(eq(savCases.ticketId, ticketId)))[0];
   const runOf = async (id: string) => (await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, id)))[0]!;
-  return { ticketId, props, associated, counts, controls, notes, sent, order, pass, reply, gate, effects, row, caseOf, runOf, continued };
+  return { gmailClock, ticketId, props, associated, counts, controls, notes, sent, order, pass, reply, gate, effects, row, caseOf, runOf, continued };
 }
 
 /** The Agent SAV's investigation of the case, on the real stores and readers, the smart brain scripted. */
@@ -476,7 +481,7 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
     const w = world();
     await reconcileSavAppTickets(w.pass);
     const sentAt = new Date(JSON.parse((await w.row())!.cursor!).identity.sentAt), first = nextJ2Slot(sentAt);
-    const at = (instant: Date) => reconcileSavAppTickets({ ...w.pass, now: () => instant, deadlineMs: Date.now() + 240_000 });
+    const at = (instant: Date) => { w.gmailClock.now = () => instant; return reconcileSavAppTickets({ ...w.pass, now: () => instant, deadlineMs: Date.now() + 240_000 }); };
     await at(new Date(first.getTime() - 60_000));
     expect(w.sent).toHaveLength(1);
     await at(first);
@@ -494,12 +499,63 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
     expect(w.notes[0]!.body).not.toContain(COLLAB);
     expect(await w.row()).toMatchObject({ status: "identity_closed" });
     expect(w.sent).toHaveLength(2);
-    // A late answer on the closed thread: the team gets a note, never the Agent de tri, nothing sent.
+    // Astra 16/12 (P1-B): a late answer on the closed thread reopens the ticket for the team (« Nouveau », no owner) with a note; nothing sent, never the
+    // Agent de tri; a further mail is a note only.
     const late = await w.reply(COLLAB, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`);
     expect(await w.gate(late.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(w.props).toMatchObject({ hubspot_owner_id: "", hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new });
     expect(w.notes).toHaveLength(2);
     expect(w.counts.associations).toBe(0);
     expect(w.sent).toHaveLength(2);
+    expect(await w.row()).toMatchObject({ status: "identity_team" });
+    const again = await w.reply(COLLAB, "Vous avez bien reçu ?");
+    expect(await w.gate(again.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(w.notes).toHaveLength(3);
+    expect(w.props).toMatchObject({ hubspot_owner_id: "", hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new });
+    expect(w.sent).toHaveLength(2);
+  });
+  it.each([
+    ["la relance PART puis le processus tombe avant de l'enregistrer", "failGmailRead"],
+    ["Gmail échoue AVANT l'envoi de la relance", "failGmailSend"],
+  ] as const)("Astra 16/12 (P1-A) : %s ; reprise 30 min plus tard → une seule relance, jamais deux", async (_case, failure) => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    const sentAt = new Date(JSON.parse((await w.row())!.cursor!).identity.sentAt), first = nextJ2Slot(sentAt);
+    const at = (instant: Date) => { w.gmailClock.now = () => instant; return reconcileSavAppTickets({ ...w.pass, now: () => instant, deadlineMs: Date.now() + 240_000 }); };
+    w.controls[failure] = true;
+    await at(first);
+    await at(new Date(first.getTime() + 30 * 60_000));
+    await at(new Date(first.getTime() + 60 * 60_000));
+    expect(w.sent).toHaveLength(2);
+    expect(w.sent[1]).toMatchObject({ inReplyTo: w.sent[0]!.rfcId });
+  });
+  it("Astra 16/12 (P1-B) : réponse tardive après la fermeture J2, mais une personne a repris le ticket → une note pour elle, propriétaire et étape inchangés", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    const sentAt = new Date(JSON.parse((await w.row())!.cursor!).identity.sentAt), first = nextJ2Slot(sentAt);
+    const at = (instant: Date) => { w.gmailClock.now = () => instant; return reconcileSavAppTickets({ ...w.pass, now: () => instant, deadlineMs: Date.now() + 240_000 }); };
+    await at(first); await at(nextJ2Slot(first));
+    expect(await w.row()).toMatchObject({ status: "identity_closed" });
+    w.props.hubspot_owner_id = "799999";
+    const late = await w.reply(COLLAB, "Bonjour,\nJe reviens vers vous.");
+    expect(await w.gate(late.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(w.props).toMatchObject({ hubspot_owner_id: "799999", hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.closed });
+    expect(w.notes).toHaveLength(2);
+    expect(w.sent).toHaveLength(2);
+  });
+  it("Astra 16/12 (P1-B, course) : une réponse pendant la fermeture J2 (ligne identity_closing) attend la fin, puis rouvre le ticket", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    const key = appTicketRowKey("live", w.ticketId);
+    await f.db.update(savSyncState).set({ status: "identity_closing" }).where(eq(savSyncState.key, key));
+    const answer = await w.reply(COLLAB, "Bonjour,\nJe ne sais pas.");
+    expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return_hold" });
+    expect(w.notes).toHaveLength(0);
+    w.props.hs_pipeline_stage = SAV_HUBSPOT_SUPPORT.stages.closed;
+    await f.db.update(savSyncState).set({ status: "identity_closed" }).where(eq(savSyncState.key, key));
+    expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(w.props).toMatchObject({ hubspot_owner_id: "", hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new });
+    expect(w.notes).toHaveLength(1);
   });
   it("16/12 : le droit d'écrire la note (append_case_note) manque → le mail attend (jamais fermé sans trace pour l'équipe), puis passe quand le droit revient", async () => {
     const w = world();

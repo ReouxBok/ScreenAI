@@ -103,7 +103,7 @@ export function appIdentityReminderIntent(ticketId: string, recipient: string, g
 /** Sends the reminder once (found by its Message-ID first), then stores it on the identification thread. Throws on a transport error. */
 export async function sendAppIdentityReminder(input: { ticketId: string; gmailThreadId: string; observedAt: string; claimedAt: Date }, deps: {
   env: Env; transport?: AppIdentityTransport; template?: (env: Env) => Promise<string | null>; mailboxId?: (observedAt: string) => Promise<string | null>; actionAllowed?: () => Promise<boolean>;
-}): Promise<AppIdentityResult> {
+} & DispatchDeps): Promise<AppIdentityResult> {
   const env = deps.env;
   if (!savV2NewThreadEnabled(env)) return { status: "unavailable", reason: "new_thread_off" };
   if (!await (deps.actionAllowed ?? (() => threadlessActionAllowed(env)))()) return { status: "unavailable", reason: "paused" };
@@ -115,12 +115,7 @@ export async function sendAppIdentityReminder(input: { ticketId: string; gmailTh
   if (!thread || thread.hubspotTicketId !== input.ticketId || !thread.customerEmail) return { status: "unavailable", reason: "identity_thread_missing" };
   const intent = appIdentityReminderIntent(input.ticketId, thread.customerEmail, input.gmailThreadId, text);
   const transport = deps.transport ?? createThreadlessTransport({ env: () => ({ ...env }) });
-  const signal = () => AbortSignal.timeout(20_000);
-  let receipt = await transport.verifySent(intent, null, input.claimedAt, signal());
-  if (!receipt) {
-    const ack = await transport.send(intent, signal());
-    receipt = await transport.verifySent(intent, ack, input.claimedAt, signal());
-  }
+  const receipt = await sendOnceProven(transport, intent, input.claimedAt, deps);
   if (!receipt) throw Error("SAV_APP_IDENTITY_REMINDER_UNPROVEN");
   const at = new Date(receipt.sentAt);
   await requireDb().insert(savMessages).values({ mailboxId, gmailMessageId: receipt.id, threadId: thread.id, direction: "outbound", fromEmail: THREADLESS_MAILBOX,

@@ -21,7 +21,7 @@ export const APP_TICKET_CONTACT_CASE: Readonly<Record<AppTicketContactOutcome, "
 };
 /** `email`: the address read (rules b and c), for the caller only; never written to a row or a report. */
 export type AppTicketContact = Readonly<{ outcome: AppTicketContactOutcome; contactId?: string; property?: string; email?: string }>;
-export type AppTicketHubspotCall = (path: string, method: "GET" | "POST" | "PUT", body?: unknown) => Promise<unknown>;
+export type AppTicketHubspotCall = (path: string, method: "GET" | "POST" | "PUT" | "PATCH", body?: unknown) => Promise<unknown>;
 
 const CRM_ID = z.union([z.string().regex(/^\d{1,30}$/), z.number().int().nonnegative().transform(String)]);
 const associationsSchema = z.object({ results: z.array(z.object({ toObjectId: CRM_ID })), paging: z.object({ next: z.unknown().optional() }).optional() });

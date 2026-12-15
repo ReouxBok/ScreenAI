@@ -6,7 +6,7 @@ import { decryptSavPayload } from "../crypto";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { splitSavMessageText } from "../message-context";
 import { appTicketAddressesIn, appTicketHubspotCall, associateAppTicketContact, findAppContactByEmail, type AppTicketHubspotCall } from "./app-ticket-contact";
-import { readAppIdentityRow, settleAppIdentityRow } from "./app-tickets";
+import { readAppIdentityRow, reopenedAppIdentityRow, settleAppIdentityRow } from "./app-tickets";
 import { APP_TICKET_CONTACT_PERMISSION, appTicketCategoryGated, appTicketsIdentifyOn } from "./app-tickets-config";
 import { v2HubspotOwnerId } from "./intake-boundary";
 import { handBackOwnerHandoverTicket, startV2FromAppIdentityReply, type AppIdentityEntryResult, type ThreadlessEntryResult } from "./threadless-entry";
@@ -40,6 +40,7 @@ export type AppIdentityReplyDeps = Readonly<{
   handBack?: (input: { ticketId: string; ownerTransitionKey: string; observedAt: string }, reason: string) => Promise<ThreadlessEntryResult>;
   actionAllowed?: () => Promise<boolean>;
   noteAllowed?: (observedAt: string, ownerTransitionKey: string) => Promise<boolean>;
+  stageAllowed?: (observedAt: string, ownerTransitionKey: string) => Promise<boolean>;
   now?: () => Date;
 }>;
 type Env = Readonly<Record<string, string | undefined>>;
@@ -90,6 +91,31 @@ export async function handleAppIdentityReply(run: Readonly<{ threadId: string; m
     console.info("sav_v2_app_identity_reply", { ticketId, outcome: "owned", reason });
     return await noted() ? { kind: "consumed", reason, settle: "identity_owned" } : { kind: "hold", reason: "note_failed" };
   };
+  // Astra review 16/12 (P1-B): the J2 closing is running now: the mail waits for its end (then the ticket is reopened below), never lost.
+  if (row.closing) return { kind: "hold", reason: "identity_closing" };
+  // Astra review 16/12 (P1-B): the collaborator answers after the J2 closing: the ticket goes back to the team (« Nouveau », no owner) with a note, nothing
+  // sent. A ticket a person took or reopened keeps its owner and stage: a note only.
+  if (row.closedNoAnswer) {
+    try {
+      const ticket = await call(ticketRead(ticketId), "GET") as TicketNow;
+      const owner = ticket.properties?.hubspot_owner_id ?? null, stage = ticket.properties?.hs_pipeline_stage;
+      if (String(ticket.id) !== ticketId) return { kind: "hold", reason: "ticket_unreadable" };
+      const reopen = (!owner || owner === v2HubspotOwnerId({ ...env })) && stage === SAV_HUBSPOT_SUPPORT.stages.closed;
+      if (reopen && !await (deps.stageAllowed ?? (async (at, key) => Boolean(await readThreadlessAuthority(env, SAV_CASE_EFFECT_PERMISSIONS.stage, at, key))))(now, transition.ownerTransitionKey)
+        .catch(() => false)) {
+        console.warn("sav_v2_app_identity_reply", { ticketId, outcome: "hold", reason: "stage_right_missing" });
+        return { kind: "hold", reason: "stage_right_missing" };
+      }
+      if (!await noted()) return { kind: "hold", reason: "note_failed" };
+      if (reopen) await call(`/crm/v3/objects/tickets/${ticketId}`, "PATCH", { properties: { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, hubspot_owner_id: "" } });
+    } catch {
+      console.warn("sav_v2_app_identity_reply", { ticketId, outcome: "hold", reason: "hubspot" });
+      return { kind: "hold", reason: "hubspot" };
+    }
+    await reopenedAppIdentityRow(ticketId);
+    console.info("sav_v2_app_identity_reply", { ticketId, outcome: "reopened" });
+    return { kind: "consumed", reason: "app_identity_reopened", settle: null };
+  }
   // Astra review 15/12: a later mail on an identification thread already closed (team or a person): the team's, a note, nothing sent, never the Agent de tri.
   if (row.closed) return await noted() ? { kind: "consumed", reason: "app_identity_closed_thread", settle: null } : { kind: "hold", reason: "note_failed" };
 

@@ -6,7 +6,7 @@ import { requireDb } from "@/db";
 import { savMessages, savSyncState, savThreads } from "@/db/schema";
 import { HUBSPOT_NOTE_TO_TICKET } from "../intake/execution-adapters";
 import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
-import { nextJ2Slot } from "./j2-calendar";
+import { isWithinJ2Slot, nextJ2Slot } from "./j2-calendar";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { requestSavHubspot } from "../hubspot-transport";
 import { APP_TICKET_CONTACT_PERMISSION, APP_TICKET_IDENTITY_PERMISSION, APP_TICKET_TRANSITION_PREFIX, appTicketCategoryGated, appTicketsCatchupSince, appTicketsIdentifyOn, appTicketSourceLabel, appTicketsUnifiedOn, savAppTicketsMode, savAppTicketsSourceTypes } from "./app-tickets-config";
@@ -45,7 +45,7 @@ export const APP_TICKET_ROW_PREFIX = "sav-app-ticket.v1:";
 /** SAV-233: an identification thread closed by the team, a person, a stage change or the J2 closing: a later mail goes to the team, never the Agent de tri. */
 const APP_IDENTITY_CLOSED = ["identity_team", "identity_owned", "identity_left", "identity_closed"] as const;
 /** SAV-233 (16/12): identification rows are kept past the 30 days (ids only): a late answer still finds its thread, never the Agent de tri. */
-const APP_IDENTITY_KEPT = ["identity_sent", "identified", ...APP_IDENTITY_CLOSED] as const;
+const APP_IDENTITY_KEPT = ["identity_sent", "identity_closing", "identified", ...APP_IDENTITY_CLOSED] as const;
 const APP_IDENTITY_FOLLOW_UP_SCAN = 200;
 const APP_IDENTITY_REMINDER_PREFIX = "sav-app-identity-reminder.v1:";
 export const appTicketRowKey = (mode: Mode, ticketId: string) => `${APP_TICKET_ROW_PREFIX}${mode}:${ticketId}`;
@@ -263,13 +263,15 @@ const transitionInput = (key: string, transition: NonNullable<AppTicketDetail["t
 
 /** SAV-233 point 3: the identification email of this live ticket, while its answer is awaited (`identity_sent`): its Gmail thread and the transition of the
  * assignment. Null otherwise (no row, another state, unreadable). Read by the Agent SAV's customer-return gate (`app-identity-reply.ts`). */
-export async function readAppIdentityRow(ticketId: string): Promise<{ gmailThreadId: string; transition: Transition; closed: boolean } | null> {
+export async function readAppIdentityRow(ticketId: string): Promise<{ gmailThreadId: string; transition: Transition; closed: boolean; closing: boolean; closedNoAnswer: boolean } | null> {
   if (!CRM_ID.test(ticketId)) return null;
   const key = appTicketRowKey("live", ticketId), row = await readRow(key), detail = parse(detailSchema, row?.cursor);
   // Astra review 15/12: an identification thread answered and closed (team or a person) stays recognised, so a later mail never reaches the Agent de tri.
   const closed = (APP_IDENTITY_CLOSED as readonly string[]).includes(row?.status ?? "");
-  if (!(row?.status === "identity_sent" || closed) || !detail?.identity || !detail.transition) return null;
-  return { gmailThreadId: detail.identity.threadId, transition: transitionInput(key, detail.transition), closed };
+  // Astra review 16/12 (P1-B): the J2 closing in progress (the mail waits for its end), and the ticket closed by the J2 for want of an answer (reopened).
+  const closing = row?.status === "identity_closing";
+  if (!(row?.status === "identity_sent" || closed || closing) || !detail?.identity || !detail.transition) return null;
+  return { gmailThreadId: detail.identity.threadId, transition: transitionInput(key, detail.transition), closed, closing, closedNoAnswer: row?.status === "identity_closed" };
 }
 
 /** SAV-233 point 3: the answer read, the row's final state (`identified`: the case was born with the agent; `identity_team` / `identity_owned`). Once. */
@@ -277,6 +279,13 @@ export async function settleAppIdentityRow(ticketId: string, status: "identified
   const key = appTicketRowKey("live", ticketId), row = await readRow(key), detail = parse(detailSchema, row?.cursor);
   if (row?.status !== "identity_sent" || !detail) return false;
   return writeRow(key, row, status, { ...detail, entry: entry.slice(0, 80) }, row.processedCount, new Date());
+}
+
+/** Astra review 16/12 (P1-B): a ticket closed by the J2 and reopened for the team on a late answer: later mails on the thread are the team's (a note). */
+export async function reopenedAppIdentityRow(ticketId: string) {
+  const key = appTicketRowKey("live", ticketId), row = await readRow(key), detail = parse(detailSchema, row?.cursor);
+  if (row?.status !== "identity_closed" || !detail) return false;
+  return writeRow(key, row, "identity_team", { ...detail, entry: "identity>reopened_late_answer" }, row.processedCount, new Date());
 }
 
 /** A ticket in the agent's name that will not enter: back to the team, once, with no mail (`handBackOwnerHandoverTicket`). Returns the row's final state. */
@@ -545,7 +554,7 @@ export const appIdentityClosingNote = (gmailThreadId: string) =>
  * contact ». One write per pass, like the entries. No reminder text or right: nothing sent, nothing closed, the ticket goes to the team.
  */
 async function followUpIdentities(context: Context, count: (status: string) => void) {
-  const rows = await requireDb().select().from(savSyncState).where(and(sql`${savSyncState.key} like ${APP_TICKET_ROW_PREFIX + "live:%"}`, eq(savSyncState.status, "identity_sent")))
+  const rows = await requireDb().select().from(savSyncState).where(and(sql`${savSyncState.key} like ${APP_TICKET_ROW_PREFIX + "live:%"}`, inArray(savSyncState.status, ["identity_sent", "identity_closing"])))
     .orderBy(asc(savSyncState.updatedAt), asc(savSyncState.key)).limit(APP_IDENTITY_FOLLOW_UP_SCAN);
   for (const row of rows) {
     if (!context.canEnter()) return;
@@ -560,15 +569,26 @@ async function followUpIdentity(context: Context, row: Row): Promise<string> {
   if (!detail?.identity || !detail.transition) return "not_due";
   const ticketId = row.key.slice(row.key.lastIndexOf(":") + 1), thread = detail.identity.threadId;
   const reminder = await readReminder(ticketId);
-  const due = !reminder ? nextJ2Slot(new Date(detail.identity.sentAt)) : reminder.state === "sending" ? now : nextJ2Slot(new Date(reminder.at));
+  const closing = row.status === "identity_closing";
+  const due = closing ? now : !reminder ? nextJ2Slot(new Date(detail.identity.sentAt)) : reminder.state === "sending" ? now : nextJ2Slot(new Date(reminder.at));
   if (now.getTime() < due.getTime()) return "not_due";
+  // Astra review 16/12 (P2): a pass that runs late (pause, outage) never writes to the customer outside Monday-Friday 9 h-18 h Paris.
+  if (!closing && !isWithinJ2Slot(now)) return "not_due";
   if (!await deps.actionAllowed().catch(() => false)) return "deferred";
   // An answer stored on the thread (handled or held by the Agent SAV's gate): never a reminder or a closing over it.
-  if (await deps.answered(ticketId, thread, detail.identity.sentAt).catch(() => true)) return "not_due";
+  if (await deps.answered(ticketId, thread, detail.identity.sentAt).catch(() => true)) {
+    if (closing) await writeRow(row.key, row, "identity_sent", detail, row.processedCount, now);
+    return "not_due";
+  }
   const ticket = await deps.readTicket(ticketId).catch(() => null);
   if (!ticket || ticket.id !== ticketId) return "read_failed";
   if (ticket.ownerId !== context.owner) { await writeRow(row.key, row, "identity_owned", detail, row.processedCount, now); return "owned"; }
-  if (ticket.archived || ticket.stage === SAV_HUBSPOT_SUPPORT.stages.closed) { await writeRow(row.key, row, "identity_closed", detail, row.processedCount, now); return "closed"; }
+  // Closed by the team (not by the J2): `identity_left`, so a late answer is never reopened over the team's choice (a note only).
+  if (!closing && (ticket.archived || ticket.stage === SAV_HUBSPOT_SUPPORT.stages.closed)) { await writeRow(row.key, row, "identity_left", detail, row.processedCount, now); return "closed"; }
+  // Our own closing that was cut after its HubSpot write: finished now.
+  if (closing && (ticket.archived || ticket.stage === SAV_HUBSPOT_SUPPORT.stages.closed)) {
+    await writeRow(row.key, row, "identity_closed", { ...detail, entry: "identity>closed_no_answer" }, row.processedCount, now); return "closed_no_answer";
+  }
   if (ticket.stage !== SAV_HUBSPOT_SUPPORT.stages.awaitingContact) { await writeRow(row.key, row, "identity_left", detail, row.processedCount, now); return "left"; }
   context.entered();
   const observedAt = now.toISOString(), transition = transitionInput(row.key, detail.transition);
@@ -581,7 +601,7 @@ async function followUpIdentity(context: Context, row: Row): Promise<string> {
     await writeRow(row.key, row, "identity_team", { ...detail, entry: `identity>${reason}`.slice(0, 80) }, row.processedCount, now);
     return "team";
   };
-  if (!reminder || reminder.state === "sending") {
+  if (!closing && (!reminder || reminder.state === "sending")) {
     const claim: Reminder = reminder ?? { state: "sending", at: observedAt, attempts: 0 };
     if (!reminder) await writeReminder(ticketId, claim, now);
     try {
@@ -598,11 +618,23 @@ async function followUpIdentity(context: Context, row: Row): Promise<string> {
   }
   // The reminder went out a J2 ago and nobody answered: closed, Setup stays the owner (Ugo 15/12: Setup handles it up to the closing).
   if (!await deps.closeAllowed(observedAt, transition.ownerTransitionKey).catch(() => false)) return await toTeam("app_identity_close_right_missing");
+  // Astra review 16/12 (P1-B race): the row is claimed `identity_closing` first (an answer arriving now waits for the end), then the thread is read again:
+  // an answer stored before the claim cancels the closing.
+  let claimed = row;
+  if (!closing) {
+    if (!await writeRow(row.key, row, "identity_closing", detail, row.processedCount, now)) return "seen";
+    claimed = (await readRow(row.key))!;
+    if (await deps.answered(ticketId, thread, detail.identity.sentAt).catch(() => true)) {
+      await writeRow(row.key, claimed, "identity_sent", detail, row.processedCount, now);
+      return "not_due";
+    }
+  }
+  // Astra review 16/12 (P2): the note first, then the closing (a closed ticket always carries why).
   try {
-    await deps.closeTicket(ticketId);
     await deps.noteTicket(ticketId, appIdentityClosingNote(thread));
+    await deps.closeTicket(ticketId);
   } catch { return "close_retry"; }
-  await writeRow(row.key, row, "identity_closed", { ...detail, entry: "identity>closed_no_answer" }, row.processedCount, now);
+  await writeRow(row.key, claimed, "identity_closed", { ...detail, entry: "identity>closed_no_answer" }, row.processedCount, now);
   return "closed_no_answer";
 }
 
