@@ -1,7 +1,7 @@
 import "server-only";
 import { and, eq } from "drizzle-orm";
 import { requireDb } from "@/db";
-import { savMessages, savThreads } from "@/db/schema";
+import { savMessages, savSyncState, savThreads } from "@/db/schema";
 import { encryptSavPayload } from "../crypto";
 import { cleanSavModelDraft, savReplyFooter } from "../reply-format";
 import { APP_TICKET_IDENTITY_PERMISSION } from "./app-tickets-config";
@@ -36,6 +36,34 @@ export function appIdentityIntent(ticketId: string, recipient: string, text: str
   return buildNewThreadSendIntent({ key: `app-identity:${ticketId}`, ticketId, recipient, subject: APP_IDENTITY_SUBJECT, text });
 }
 
+/**
+ * Astra review 15/12 (P1-A): Gmail's read-back proves a send only within 10 minutes of the time given (threadless-transport). The time of EACH send is
+ * stored just before it and the proof uses it: a send after a failed or paused first attempt is still recognised, never sent again. One row per key.
+ */
+const DISPATCH_PREFIX = "sav-app-identity-dispatch.v1:";
+export async function readAppIdentityDispatch(key: string): Promise<Date | null> {
+  const [row] = await requireDb().select({ cursor: savSyncState.cursor }).from(savSyncState).where(eq(savSyncState.key, DISPATCH_PREFIX + key));
+  const at = row?.cursor ? new Date(row.cursor) : null;
+  return at && Number.isFinite(at.getTime()) ? at : null;
+}
+export async function writeAppIdentityDispatch(key: string, at: Date) {
+  await requireDb().insert(savSyncState).values({ key: DISPATCH_PREFIX + key, status: "dispatched", cursor: at.toISOString(), updatedAt: at, startedAt: at })
+    .onConflictDoUpdate({ target: savSyncState.key, set: { cursor: at.toISOString(), updatedAt: at } });
+}
+type DispatchDeps = { now?: () => Date; readDispatch?: (key: string) => Promise<Date | null>; writeDispatch?: (key: string, at: Date) => Promise<void> };
+
+/** The message with this Message-ID, proven against the last recorded send time (or the claim); otherwise ONE send, its time recorded first. */
+export async function sendOnceProven(transport: AppIdentityTransport, intent: NewThreadSendIntent, claimedAt: Date, deps: DispatchDeps): Promise<NewThreadReceipt | null> {
+  const signal = () => AbortSignal.timeout(20_000);
+  const last = await (deps.readDispatch ?? readAppIdentityDispatch)(intent.key);
+  const found = await transport.verifySent(intent, null, last ?? claimedAt, signal());
+  if (found) return found;
+  const at = (deps.now ?? (() => new Date()))();
+  await (deps.writeDispatch ?? writeAppIdentityDispatch)(intent.key, at);
+  const ack = await transport.send(intent, signal());
+  return await transport.verifySent(intent, ack, at, signal());
+}
+
 export type AppIdentityResult = { status: "sent"; threadId: string; sentAt: string } | { status: "unavailable"; reason: string };
 export type AppIdentityTransport = Pick<ReturnType<typeof createThreadlessTransport>, "send" | "verifySent">;
 
@@ -43,7 +71,7 @@ export type AppIdentityTransport = Pick<ReturnType<typeof createThreadlessTransp
 export async function sendAppIdentity(input: { ticketId: string; recipient: string; observedAt: string; claimedAt: Date }, deps: {
   env: Env; transport?: AppIdentityTransport; template?: (env: Env) => Promise<string | null>; mailboxId?: (observedAt: string) => Promise<string | null>;
   persist?: (mailboxId: string, intent: NewThreadSendIntent, receipt: NewThreadReceipt) => Promise<void>; actionAllowed?: () => Promise<boolean>;
-}): Promise<AppIdentityResult> {
+} & DispatchDeps): Promise<AppIdentityResult> {
   const env = deps.env;
   if (!savV2NewThreadEnabled(env)) return { status: "unavailable", reason: "new_thread_off" };
   // Astra review 15/12: the pauses and `SAV_WRITES_DISABLED`, read again right before the send (the caller keeps its claim and tries after the pause).
@@ -54,12 +82,7 @@ export async function sendAppIdentity(input: { ticketId: string; recipient: stri
   if (!text) return { status: "unavailable", reason: "template_missing" };
   const intent = appIdentityIntent(input.ticketId, input.recipient, text);
   const transport = deps.transport ?? createThreadlessTransport({ env: () => ({ ...env }) });
-  const signal = () => AbortSignal.timeout(20_000);
-  let receipt = await transport.verifySent(intent, null, input.claimedAt, signal());
-  if (!receipt) {
-    const ack = await transport.send(intent, signal());
-    receipt = await transport.verifySent(intent, ack, input.claimedAt, signal());
-  }
+  const receipt = await sendOnceProven(transport, intent, input.claimedAt, deps);
   if (!receipt) throw Error("SAV_APP_IDENTITY_UNPROVEN");
   await (deps.persist ?? persistAppIdentityThread)(mailboxId, intent, receipt);
   return { status: "sent", threadId: receipt.threadId, sentAt: receipt.sentAt };
