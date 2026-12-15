@@ -100,6 +100,8 @@ export type AppTicketsDeps = {
   associateContact?: (ticketId: string, contactId: string) => Promise<void>;
   /** SAV-233 point 3 (`SAV_APP_TICKETS_IDENTIFY=on`): whether the identification email can leave now, the « En attente de contact » stage, the send. */
   identityReady?: (observedAt: string) => Promise<boolean>;
+  /** Astra review 15/12: the Agent de tri / Agent SAV pause and `SAV_WRITES_DISABLED` (`threadlessActionAllowed`), read before any identification write. */
+  actionAllowed?: () => Promise<boolean>;
   setWaiting?: (ticketId: string) => Promise<void>;
   identify?: (input: { ticketId: string; recipient: string; observedAt: string }) => Promise<AppIdentityResult>;
 };
@@ -166,7 +168,7 @@ const ticketSchema = z.object({ id: z.string(), archived: z.boolean().optional()
 }) });
 const associationsSchema = z.object({ results: z.array(z.unknown()), paging: z.object({ next: z.unknown().optional() }).optional() });
 
-function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTicket" | "entryAvailable" | "assign" | "enter" | "handBack" | "findContact" | "contactAllowed" | "associateContact" | "identityReady" | "setWaiting" | "identify">> {
+function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTicket" | "entryAvailable" | "assign" | "enter" | "handBack" | "findContact" | "contactAllowed" | "associateContact" | "identityReady" | "actionAllowed" | "setWaiting" | "identify">> {
   const call = <T,>(path: string, method: "GET" | "POST" | "PATCH", body?: unknown) => requestSavHubspot<T>(path, {
     method, cache: "no-store", headers: hubspotHeaders(env), signal: AbortSignal.timeout(20_000), ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }, status => `HUBSPOT_HTTP_${status}`);
@@ -193,6 +195,7 @@ function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTi
     associateContact: (ticketId, contactId) => associateAppTicketContact(ticketId, contactId, appTicketHubspotCall(env)),
     identityReady: async observedAt => savV2NewThreadEnabled(env) && Boolean(await readThreadlessAuthority(env, APP_TICKET_IDENTITY_PERMISSION, observedAt))
       && Boolean(await (await import("./app-ticket-identity")).appIdentityTemplateText(env)),
+    actionAllowed: async () => threadlessActionAllowed(env, requireDb()),
     async setWaiting(ticketId) { await call<unknown>(`/crm/v3/objects/tickets/${ticketId}`, "PATCH", { properties: { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.awaitingContact } }); },
     identify: async input => (await import("./app-ticket-identity")).sendAppIdentity({ ...input, claimedAt: new Date(input.observedAt) }, { env }),
   };
@@ -229,11 +232,13 @@ const transitionInput = (key: string, transition: NonNullable<AppTicketDetail["t
 
 /** SAV-233 point 3: the identification email of this live ticket, while its answer is awaited (`identity_sent`): its Gmail thread and the transition of the
  * assignment. Null otherwise (no row, another state, unreadable). Read by the Agent SAV's customer-return gate (`app-identity-reply.ts`). */
-export async function readAppIdentityRow(ticketId: string): Promise<{ gmailThreadId: string; transition: Transition } | null> {
+export async function readAppIdentityRow(ticketId: string): Promise<{ gmailThreadId: string; transition: Transition; closed: boolean } | null> {
   if (!CRM_ID.test(ticketId)) return null;
   const key = appTicketRowKey("live", ticketId), row = await readRow(key), detail = parse(detailSchema, row?.cursor);
-  if (row?.status !== "identity_sent" || !detail?.identity || !detail.transition) return null;
-  return { gmailThreadId: detail.identity.threadId, transition: transitionInput(key, detail.transition) };
+  // Astra review 15/12: an identification thread answered and closed (team or a person) stays recognised, so a later mail never reaches the Agent de tri.
+  const closed = row?.status === "identity_team" || row?.status === "identity_owned";
+  if (!(row?.status === "identity_sent" || closed) || !detail?.identity || !detail.transition) return null;
+  return { gmailThreadId: detail.identity.threadId, transition: transitionInput(key, detail.transition), closed };
 }
 
 /** SAV-233 point 3: the answer read, the row's final state (`identified`: the case was born with the agent; `identity_team` / `identity_owned`). Once. */
@@ -343,9 +348,12 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
       return final ? "unreadable" : "waiting";
     }
     // SAV-233 point 3: rule c (one address, no contact) gets the identification email instead of the team, when it can leave now.
-    if (decision === "take" && contact.outcome === "contact_not_found" && contact.email && appTicketsIdentifyOn(context.env)
-      && await deps.identityReady(context.clock().toISOString()).catch(() => false)) return startIdentity(context, key, row, { ...detail, contact: contact.outcome,
-      ...(contact.property ? { contactProperty: contact.property } : {}) }, contact.email);
+    if (decision === "take" && contact.outcome === "contact_not_found" && contact.email && appTicketsIdentifyOn(context.env)) {
+      // Astra review 15/12: paused (or writes off), nothing is written and the ticket is decided again after the pause, never sent to the team for it.
+      if (!await deps.actionAllowed().catch(() => false)) return "deferred";
+      if (await deps.identityReady(context.clock().toISOString()).catch(() => false)) return startIdentity(context, key, row, { ...detail, contact: contact.outcome,
+        ...(contact.property ? { contactProperty: contact.property } : {}) }, contact.email);
+    }
     if (decision === "take" && APP_TICKET_TEAM_CONTACTS.includes(contact.outcome)) decision = `team_${contact.outcome}`;
   }
   const finalDetail: AppTicketDetail = contact ? { ...detail, contact: contact.outcome, ...(contact.property ? { contactProperty: contact.property } : {}) } : detail;
@@ -432,6 +440,8 @@ async function resumeIdentity(context: Context, key: string, row: Row, detail: A
 
 async function runIdentity(context: Context, key: string, row: Row, detail: AppTicketDetail, email: string): Promise<string> {
   const ticketId = key.slice(key.lastIndexOf(":") + 1), observedAt = detail.transition!.observedAt;
+  // Astra review 15/12: paused or writes off, nothing written, nothing sent, no attempt counted; the claimed row is taken again after the pause.
+  if (!await context.deps.actionAllowed().catch(() => false)) return "deferred";
   // Astra review 15/12, as before any Setup write: the owner is read again just before the PATCH; a person who took the ticket keeps it, nothing sent.
   const fresh = await context.deps.readTicket(ticketId).catch(() => null);
   if (!fresh || fresh.id !== ticketId) return retryIdentity(context, key, row, detail, "identity_owner_reread_failed");
@@ -441,6 +451,7 @@ async function runIdentity(context: Context, key: string, row: Row, detail: AppT
     await context.deps.assign(ticketId, context.owner);
     await context.deps.setWaiting(ticketId);
     const sent = await context.deps.identify({ ticketId, recipient: email, observedAt });
+    if (sent.status !== "sent" && sent.reason === "paused") return "deferred";
     if (sent.status !== "sent") return handBackRow(context.deps, key, row, detail, `app_ticket_identity_${sent.reason}`, `identity_${sent.reason}`, row.processedCount, context.clock());
     await writeRow(key, row, "identity_sent", { ...detail, identity: { threadId: sent.threadId, sentAt: sent.sentAt } }, row.processedCount, context.clock());
     return "identity_sent";
@@ -505,7 +516,7 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
     entryAvailable: options.entryAvailable ?? defaults.entryAvailable, assign: options.assign ?? defaults.assign,
     enter: options.enter ?? defaults.enter, handBack: options.handBack ?? defaults.handBack, findContact: options.findContact ?? defaults.findContact,
     contactAllowed: options.contactAllowed ?? defaults.contactAllowed, associateContact: options.associateContact ?? defaults.associateContact,
-    identityReady: options.identityReady ?? defaults.identityReady, setWaiting: options.setWaiting ?? defaults.setWaiting, identify: options.identify ?? defaults.identify };
+    identityReady: options.identityReady ?? defaults.identityReady, actionAllowed: options.actionAllowed ?? defaults.actionAllowed, setWaiting: options.setWaiting ?? defaults.setWaiting, identify: options.identify ?? defaults.identify };
   let entries = 0;
   const context: Context = { mode, env, owner, sources, allSources, clock, deps, entered: () => { entries++; },
     canEnter: () => entries < APP_TICKETS_MAX_ENTRIES && Date.now() + APP_TICKETS_ENTRY_MARGIN_MS <= deadlineMs };

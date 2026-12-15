@@ -561,7 +561,7 @@ export async function customerReturnGate(runId: string, input: EntryDeps): Promi
       return { skipped: "v2_customer_return_hold" };
     }
     const [settled] = await db.select({ ticketId: savThreads.hubspotTicketId }).from(savThreads).where(eq(savThreads.id, run.threadId));
-    if (settled?.ticketId) await (await import("./app-tickets")).settleAppIdentityRow(settled.ticketId, identity.settle, `identity>${identity.reason}`).catch(() => false);
+    if (settled?.ticketId && identity.settle) await (await import("./app-tickets")).settleAppIdentityRow(settled.ticketId, identity.settle, `identity>${identity.reason}`).catch(() => false);
     await projectThread(run.threadId);
     return { skipped: "v2_customer_return" };
   }

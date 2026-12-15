@@ -6,7 +6,7 @@ import { encryptSavPayload } from "../crypto";
 import { cleanSavModelDraft, savReplyFooter } from "../reply-format";
 import { APP_TICKET_IDENTITY_PERMISSION } from "./app-tickets-config";
 import { savV2NewThreadEnabled } from "./threadless-config";
-import { readThreadlessAuthority } from "./threadless-guard";
+import { readThreadlessAuthority, threadlessActionAllowed } from "./threadless-guard";
 import { buildNewThreadSendIntent, createThreadlessTransport, THREADLESS_MAILBOX, type NewThreadReceipt, type NewThreadSendIntent } from "./threadless-transport";
 
 /*
@@ -42,10 +42,12 @@ export type AppIdentityTransport = Pick<ReturnType<typeof createThreadlessTransp
 /** Sends the template once: a message already sent with this Message-ID is found and kept; otherwise one send, then its proof. Throws on a transport error. */
 export async function sendAppIdentity(input: { ticketId: string; recipient: string; observedAt: string; claimedAt: Date }, deps: {
   env: Env; transport?: AppIdentityTransport; template?: (env: Env) => Promise<string | null>; mailboxId?: (observedAt: string) => Promise<string | null>;
-  persist?: (mailboxId: string, intent: NewThreadSendIntent, receipt: NewThreadReceipt) => Promise<void>;
+  persist?: (mailboxId: string, intent: NewThreadSendIntent, receipt: NewThreadReceipt) => Promise<void>; actionAllowed?: () => Promise<boolean>;
 }): Promise<AppIdentityResult> {
   const env = deps.env;
   if (!savV2NewThreadEnabled(env)) return { status: "unavailable", reason: "new_thread_off" };
+  // Astra review 15/12: the pauses and `SAV_WRITES_DISABLED`, read again right before the send (the caller keeps its claim and tries after the pause).
+  if (!await (deps.actionAllowed ?? (() => threadlessActionAllowed(env)))()) return { status: "unavailable", reason: "paused" };
   const mailboxId = await (deps.mailboxId ?? (async (observedAt: string) => (await readThreadlessAuthority(env, APP_TICKET_IDENTITY_PERMISSION, observedAt))?.mailboxId ?? null))(input.observedAt);
   if (!mailboxId) return { status: "unavailable", reason: "identity_right_missing" };
   const text = await (deps.template ?? appIdentityTemplateText)(env);

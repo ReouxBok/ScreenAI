@@ -10,7 +10,9 @@ import { readAppIdentityRow, settleAppIdentityRow } from "./app-tickets";
 import { APP_TICKET_CONTACT_PERMISSION, appTicketCategoryGated, appTicketsIdentifyOn } from "./app-tickets-config";
 import { v2HubspotOwnerId } from "./intake-boundary";
 import { handBackOwnerHandoverTicket, startV2FromAppIdentityReply, type AppIdentityEntryResult, type ThreadlessEntryResult } from "./threadless-entry";
-import { readThreadlessAuthority } from "./threadless-guard";
+import { readThreadlessAuthority, threadlessActionAllowed } from "./threadless-guard";
+import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { HUBSPOT_NOTE_TO_TICKET } from "../intake/execution-adapters";
 import { THREADLESS_MAILBOX } from "./threadless-transport";
 
 /*
@@ -29,13 +31,15 @@ export type AppIdentityReplyOutcome =
   | Readonly<{ kind: "not_identity" }>
   | Readonly<{ kind: "entered"; caseId: string }>
   /** The caller ends the Agent de tri's run, THEN settles the row (`settleAppIdentityRow`): a crash between them finds the same answer again. */
-  | Readonly<{ kind: "consumed"; reason: string; settle: "identity_team" | "identity_owned" }>
+  | Readonly<{ kind: "consumed"; reason: string; settle: "identity_team" | "identity_owned" | null }>
   | Readonly<{ kind: "hold"; reason: string }>;
 export type AppIdentityReplyDeps = Readonly<{
   call?: AppTicketHubspotCall;
   contactAllowed?: (observedAt: string, ownerTransitionKey: string) => Promise<boolean>;
   enter?: typeof startV2FromAppIdentityReply;
   handBack?: (input: { ticketId: string; ownerTransitionKey: string; observedAt: string }, reason: string) => Promise<ThreadlessEntryResult>;
+  actionAllowed?: () => Promise<boolean>;
+  noteAllowed?: (observedAt: string, ownerTransitionKey: string) => Promise<boolean>;
   now?: () => Date;
 }>;
 type Env = Readonly<Record<string, string | undefined>>;
@@ -62,34 +66,48 @@ export async function handleAppIdentityReply(run: Readonly<{ threadId: string; m
 
   const now = (deps.now ?? (() => new Date()))().toISOString();
   const transition = row.transition;
+  // Astra review 15/12: the pauses and `SAV_WRITES_DISABLED`: nothing read or written now, the mail waits (never the Agent de tri's).
+  if (!await (deps.actionAllowed ?? (() => threadlessActionAllowed(env, db)))().catch(() => false)) return { kind: "hold", reason: "paused" };
+  const call = deps.call ?? appTicketHubspotCall(env);
+  // Astra review 15/12: every answer the agent does not take leaves a HubSpot note on the ticket (where, never what: the mail stays in contact@). A note
+  // HubSpot refuses holds the mail; no right to write it: logged, the hand-back note stays the team's only trace.
+  const noted = async (): Promise<boolean> => {
+    const allowed = await (deps.noteAllowed ?? (async (at, key) => Boolean(await readThreadlessAuthority(env, SAV_CASE_EFFECT_PERMISSIONS.note, at, key))))(now, transition.ownerTransitionKey)
+      .catch(() => false);
+    if (!allowed) { console.warn("sav_v2_app_identity_reply", { ticketId, outcome: "note_right_missing" }); return true; }
+    try { await call("/crm/v3/objects/notes", "POST", appIdentityNote(ticketId, thread.gmailThreadId, now)); return true; }
+    catch { console.warn("sav_v2_app_identity_reply", { ticketId, outcome: "hold", reason: "note_failed" }); return false; }
+  };
   const team = async (reason: string): Promise<AppIdentityReplyOutcome> => {
     const back = await (deps.handBack ?? handBackOwnerHandoverTicket)(transition, reason).catch((): ThreadlessEntryResult => ({ status: "unavailable" }));
     console.info("sav_v2_app_identity_reply", { ticketId, outcome: "team", reason, handBack: back.status });
-    if (back.status === "human_wait" || back.status === "existing_case") return { kind: "consumed", reason, settle: "identity_team" };
+    if (back.status === "human_wait" || back.status === "existing_case") return await noted() ? { kind: "consumed", reason, settle: "identity_team" } : { kind: "hold", reason: "note_failed" };
     if (back.status === "owner_changed" || back.status === "closed") return owned(`app_identity_${back.status}`);
     return { kind: "hold", reason: `hand_back_${back.status}` };
   };
-  const owned = (reason: string): AppIdentityReplyOutcome => {
+  const owned = async (reason: string): Promise<AppIdentityReplyOutcome> => {
     console.info("sav_v2_app_identity_reply", { ticketId, outcome: "owned", reason });
-    return { kind: "consumed", reason, settle: "identity_owned" };
+    return await noted() ? { kind: "consumed", reason, settle: "identity_owned" } : { kind: "hold", reason: "note_failed" };
   };
+  // Astra review 15/12: a later mail on an identification thread already closed (team or a person): the team's, a note, nothing sent, never the Agent de tri.
+  if (row.closed) return await noted() ? { kind: "consumed", reason: "app_identity_closed_thread", settle: null } : { kind: "hold", reason: "note_failed" };
 
   // The answer must come from the address we wrote to: anyone else on this thread goes to the team.
   const sender = lower(mail.fromEmail);
   if (!sender || sender !== lower(thread.customerEmail)) return team("app_identity_other_sender");
   const body = decryptSavPayload<{ text?: unknown }>(mail.bodyCiphertext);
   const parts = splitSavMessageText(typeof body.text === "string" ? body.text : "");
-  const addresses = appTicketAddressesIn(`${parts.currentText}\n${parts.signatureText}`).filter(address => address !== sender);
+  // Astra review 15/12: only what the collaborator wrote, never the signature (a signature address is the sender's or a third party's).
+  const addresses = appTicketAddressesIn(parts.currentText).filter(address => address !== sender);
   if (addresses.length !== 1) return team(addresses.length ? "app_identity_several_addresses" : "app_identity_no_address");
 
-  const call = deps.call ?? appTicketHubspotCall(env);
   let contactId: string;
   try {
     const ticket = await call(ticketRead(ticketId), "GET") as TicketNow;
     const owner = ticket.properties?.hubspot_owner_id ?? null, stage = ticket.properties?.hs_pipeline_stage;
     if (String(ticket.id) !== ticketId || typeof stage !== "string") return { kind: "hold", reason: "ticket_unreadable" };
-    if (stage === SAV_HUBSPOT_SUPPORT.stages.closed) return owned("app_identity_closed");
-    if (owner !== v2HubspotOwnerId({ ...env })) return owned("app_identity_owner_changed");
+    if (stage === SAV_HUBSPOT_SUPPORT.stages.closed) return await owned("app_identity_closed");
+    if (owner !== v2HubspotOwnerId({ ...env })) return await owned("app_identity_owner_changed");
     if (appTicketCategoryGated(typeof ticket.properties?.hs_ticket_category === "string" ? ticket.properties.hs_ticket_category : "")) return team("sensitive_request");
     const found = await findAppContactByEmail(addresses[0]!, call);
     if (found.outcome !== "found") return team(found.outcome === "none" ? "app_identity_contact_not_found" : "app_identity_contact_ambiguous");
@@ -107,7 +125,14 @@ export async function handleAppIdentityReply(run: Readonly<{ threadId: string; m
     .catch((): AppIdentityEntryResult => ({ status: "retry", reason: "entry_threw" }));
   console.info("sav_v2_app_identity_reply", { ticketId, outcome: entered.status, ...("reason" in entered ? { reason: entered.reason } : {}) });
   if (entered.status === "entered") { await settleAppIdentityRow(ticketId, "identified", "identity>entered"); return { kind: "entered", caseId: entered.caseId }; }
-  if (entered.status === "owned") return owned("app_identity_owner_changed");
+  if (entered.status === "owned") return await owned("app_identity_owner_changed");
   if (entered.status === "team") return team(entered.reason);
   return { kind: "hold", reason: entered.reason };
+}
+
+/** The team's trace of an answer the agent did not take: where it is (contact@, its Gmail thread), never its words (Astra review 15/12). */
+export function appIdentityNote(ticketId: string, gmailThreadId: string, at: string) {
+  return { properties: { hs_timestamp: at, hs_note_body: `Agent SAV : réponse reçue sur ${THREADLESS_MAILBOX} au mail d'identification de ce ticket, non traitée automatiquement. `
+    + `À lire dans la boîte ${THREADLESS_MAILBOX}, fil Gmail ${gmailThreadId}.` },
+    associations: [{ to: { id: ticketId }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: HUBSPOT_NOTE_TO_TICKET }] }] };
 }

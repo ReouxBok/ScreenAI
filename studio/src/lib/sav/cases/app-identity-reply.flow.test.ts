@@ -8,6 +8,7 @@ vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }))
 
 import { savCaseEffectExecutions, savCaseReplyValidations, savCases, savIntakeRuns, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
 import { decryptSavPayload, encryptSavPayload } from "../crypto";
+import { SAV_AGENT_PAUSE_REVISION, savAgentPauseKey } from "../intake/agent-pause";
 import { ingestInboundMessage } from "../service";
 import { createIntakeExecutorAdapters, type GmailRequest } from "../intake/execution-adapters";
 import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/execution-policy";
@@ -121,7 +122,8 @@ function world(options: Options = {}) {
   const directory: Record<string, string[]> = options.contacts ?? { [OWNER_MAIL]: [OWNER_CONTACT] };
   const associated: string[] = [];
   const counts = { associations: 0, contactCreates: 0, ticketCreates: 0, searches: 0, calls: 0 };
-  const controls = { failSearch: options.failSearch ?? false };
+  const controls = { failSearch: options.failSearch ?? false, failNote: false };
+  const notes: { body: string; ticket: string }[] = [];
   const hubspot: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname, method = init?.method ?? "GET";
     counts.calls++;
@@ -141,6 +143,12 @@ function world(options: Options = {}) {
       return Response.json({ total: ids.length, results: ids.map(id => ({ id, properties: { email } })) });
     }
     if (path === "/crm/v3/objects/contacts" && method === "POST") { counts.contactCreates++; return Response.json({ id: "1" }); }
+    if (path === "/crm/v3/objects/notes" && method === "POST") {
+      if (controls.failNote) return Response.json({}, { status: 503 });
+      const note = JSON.parse(String(init!.body)) as { properties: { hs_note_body: string }; associations: { to: { id: string } }[] };
+      notes.push({ body: note.properties.hs_note_body, ticket: note.associations[0]!.to.id });
+      return Response.json({ id: String(700_000 + notes.length) });
+    }
     if (/^\/crm\/v3\/objects\/contacts\/\d+$/.test(path)) return Response.json({ id: path.split("/").at(-1), properties: { email: OWNER_MAIL } });
     throw Error(`UNEXPECTED_SYNTHETIC_HUBSPOT_PATH ${method} ${path}`);
   };
@@ -217,7 +225,7 @@ function world(options: Options = {}) {
   const row = async () => (await f.db.select().from(savSyncState).where(eq(savSyncState.key, appTicketRowKey("live", ticketId))))[0];
   const caseOf = async () => (await f.db.select().from(savCases).where(eq(savCases.ticketId, ticketId)))[0];
   const runOf = async (id: string) => (await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, id)))[0]!;
-  return { ticketId, props, associated, counts, controls, sent, order, pass, reply, gate, effects, row, caseOf, runOf, continued };
+  return { ticketId, props, associated, counts, controls, notes, sent, order, pass, reply, gate, effects, row, caseOf, runOf, continued };
 }
 
 /** The Agent SAV's investigation of the case, on the real stores and readers, the smart brain scripted. */
@@ -272,6 +280,7 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
     expect(opened).toMatchObject({ owner: "agent" });
     expect(w.continued).toEqual([opened!.id]);
     expect(await w.row()).toMatchObject({ status: "identified" });
+    expect(w.notes).toEqual([]);
     const snapshot = (await readCase(opened!.id))!;
     const [thread] = await f.db.select().from(savThreads).where(eq(savThreads.id, answer.message.threadId));
     expect(snapshot).toMatchObject({ threadIds: [thread!.id], admission: { admission: "smart_support", qualification: { identity: { status: "confirmed" } } } });
@@ -315,6 +324,9 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
     expect(await made.w.row()).toMatchObject({ status: "identity_team" });
     expect(await made.w.caseOf()).toMatchObject({ owner: "human" });
     expect(made.w.continued).toEqual([]);
+    // Astra 15/12: the team sees where the answer is (contact@, its Gmail thread), never its words.
+    expect(made.w.notes).toEqual([{ ticket: made.w.ticketId, body: expect.stringContaining(`fil Gmail ${made.w.sent[0]!.threadId}`) }]);
+    expect(made.w.notes[0]!.body).not.toContain(OWNER_MAIL);
   }
 
   it("aucune adresse dans la réponse → équipe, rien envoyé, rien rattaché", async () => {
@@ -360,6 +372,8 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
     expect(w.counts).toMatchObject({ associations: 0, searches: 0 });
     expect(w.props.hubspot_owner_id).toBe("799999");
     expect(w.sent).toHaveLength(1);
+    // Astra 15/12: the person who took it is told where the answer is.
+    expect(w.notes).toEqual([{ ticket: w.ticketId, body: expect.stringContaining(`fil Gmail ${w.sent[0]!.threadId}`) }]);
   });
 
   it("réponse mixte « voici l'adresse du propriétaire + je veux résilier » → le contrôle sensible EXISTANT de l'Agent SAV l'envoie à l'équipe, rien envoyé", async () => {
@@ -409,5 +423,79 @@ describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la ré
     expect(w.counts.calls).toBe(0);
     expect(await w.row()).toMatchObject({ status: "handed_back" });
     expect(await w.caseOf()).toBeUndefined();
+  });
+
+  it("Astra 15/12 : après un passage à l'équipe, un 2e mail du collaborateur sur ce fil → équipe (une note), aucun email, aucun ticket, jamais l'Agent de tri", async () => {
+    const made = await answered(COLLAB, "Bonjour,\nJe ne connais pas l'adresse du propriétaire.");
+    await expectTeam(made);
+    const second = await made.w.reply(COLLAB, `Re-bonjour,\nFinalement c'est ${OWNER_MAIL}.`);
+    expect(await made.w.gate(second.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(await made.w.runOf(second.run.id)).toMatchObject({ isCurrent: false, state: "superseded" });
+    expect(made.w.sent).toHaveLength(1);
+    expect(made.w.counts).toMatchObject({ associations: 0, contactCreates: 0, ticketCreates: 0 });
+    expect(made.w.notes).toHaveLength(2);
+    expect(await made.w.row()).toMatchObject({ status: "identity_team" });
+    expect(await f.db.select().from(savCases).where(eq(savCases.ticketId, made.w.ticketId))).toHaveLength(1);
+  });
+  it("Astra 15/12 : après qu'une personne a pris le ticket, un 2e mail sur le fil → une note pour elle, rien d'autre", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    w.props.hubspot_owner_id = "799999";
+    await w.gate((await w.reply(COLLAB, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`)).run.id);
+    const second = await w.reply(COLLAB, "Vous avez bien reçu ?");
+    expect(await w.gate(second.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(w.notes).toHaveLength(2);
+    expect(w.sent).toHaveLength(1);
+    expect(w.counts.associations).toBe(0);
+    expect(await w.caseOf()).toBeUndefined();
+  });
+  it("Astra 15/12 : la note HubSpot est refusée → le mail attend (pas consommé), puis la note est écrite et le mail fermé", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    w.controls.failNote = true;
+    const answer = await w.reply(COLLAB, "Bonjour,\nJe ne sais pas.");
+    expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return_hold" });
+    expect(await w.runOf(answer.run.id)).toMatchObject({ isCurrent: true });
+    expect(await w.row()).toMatchObject({ status: "identity_sent" });
+    w.controls.failNote = false;
+    expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(w.notes).toHaveLength(1);
+    expect(await w.row()).toMatchObject({ status: "identity_team" });
+  });
+  it("Astra 15/12 : agent en pause → la réponse attend (rien lu ni écrit dans HubSpot, rien envoyé, pas l'Agent de tri), puis aboutit après la pause", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    const calls = w.counts.calls;
+    const pause = { revision: SAV_AGENT_PAUSE_REVISION, agent: "v2", level: "actions_paused", setBy: "staff@example.invalid", setAt: new Date().toISOString(), reason: "Pause synthétique" };
+    await f.db.insert(savSyncState).values({ key: savAgentPauseKey("v2"), cursor: encryptSavPayload(pause), status: "active", updatedAt: new Date() });
+    try {
+      const answer = await w.reply(COLLAB, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`);
+      expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return_hold" });
+      expect(w.counts.calls).toBe(calls);
+      expect(await w.runOf(answer.run.id)).toMatchObject({ isCurrent: true });
+      await f.db.delete(savSyncState).where(eq(savSyncState.key, savAgentPauseKey("v2")));
+      expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return" });
+      expect(w.associated).toEqual([OWNER_CONTACT]);
+      expect(await w.caseOf()).toMatchObject({ owner: "agent" });
+    } finally { await f.db.delete(savSyncState).where(eq(savSyncState.key, savAgentPauseKey("v2"))); }
+  });
+  it("Astra 15/12 : agent en pause → l'email d'identification ne part pas (ni Setup ni étape écrits), il part après la pause", async () => {
+    const w = world();
+    const pause = { revision: SAV_AGENT_PAUSE_REVISION, agent: "intake", level: "actions_paused", setBy: "staff@example.invalid", setAt: new Date().toISOString(), reason: "Pause synthétique" };
+    await f.db.insert(savSyncState).values({ key: savAgentPauseKey("intake"), cursor: encryptSavPayload(pause), status: "active", updatedAt: new Date() });
+    try {
+      // The pass's real pause check (deps.actionAllowed not overridden) and the send's own check.
+      expect(await reconcileSavAppTickets(w.pass)).toMatchObject({ decided: { deferred: 1 } });
+      expect(w.order).toEqual([]); expect(w.sent).toEqual([]);
+      expect(await sendAppIdentity({ ticketId: w.ticketId, recipient: COLLAB, observedAt: new Date().toISOString(), claimedAt: new Date() }, { env: process.env,
+        template: async () => TEMPLATE, mailboxId: async () => mailboxId })).toEqual({ status: "unavailable", reason: "paused" });
+      expect(w.sent).toEqual([]);
+    } finally { await f.db.delete(savSyncState).where(eq(savSyncState.key, savAgentPauseKey("intake"))); }
+    expect(await reconcileSavAppTickets(w.pass)).toMatchObject({ decided: { identity_sent: 1 } });
+    expect(w.order).toEqual(["assign", "waiting", "identify"]);
+  });
+  it("Astra 15/12 (P2) : une adresse seulement dans la signature n'est pas lue → équipe", async () => {
+    const made = await answered(COLLAB, `Bonjour,\nJe vous transmets ça.\n\n--\nJean Fictif\n${OWNER_MAIL}`);
+    await expectTeam(made);
   });
 });

@@ -54,13 +54,14 @@ function hubspot(tickets: Ticket[]) {
   const contactAllowed = vi.fn(async () => true);
   const associateContact = vi.fn(async (id: string, contactId: string) => { order.push(`associate:${id}:${contactId}`); });
   const identityReady = vi.fn(async () => true);
+  const actionAllowed = vi.fn(async () => true);
   const setWaiting = vi.fn(async (id: string) => { order.push(`waiting:${id}`); });
   const identify = vi.fn(async (input: { ticketId: string; recipient: string }): Promise<AppIdentityResult> => {
     order.push(`identify:${input.ticketId}:${input.recipient}`); return { status: "sent", threadId: `gmail-${input.ticketId}`, sentAt: new Date().toISOString() };
   });
-  const deps: AppTicketsDeps = { search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, identityReady, setWaiting, identify,
+  const deps: AppTicketsDeps = { search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, identityReady, actionAllowed, setWaiting, identify,
     deadlineMs: Date.now() + 240_000 };
-  return { deps, search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, identityReady, setWaiting, identify, order };
+  return { deps, search, readTicket, assign, enter, handBack, entryAvailable, findContact, contactAllowed, associateContact, identityReady, actionAllowed, setWaiting, identify, order };
 }
 
 const row = async (mode: "shadow" | "live", id: string) =>
@@ -367,6 +368,37 @@ describe("identification email for rule c (SAV-233 point 3, SAV_APP_TICKETS_IDEN
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: {} });
     expect(crm.findContact).not.toHaveBeenCalled(); expect(crm.identify).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled();
     expect(await row("live", manual.id)).toBeNull();
+  });
+  it("Astra 15/12 : agent en pause (ou écritures coupées) → aucune écriture HubSpot, aucun email, ni envoi à l'équipe ; reprise après la pause, un seul email", async () => {
+    identifyOn();
+    const one = ticket({ contact: C });
+    const crm = hubspot([one]);
+    crm.actionAllowed.mockResolvedValue(false);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { deferred: 1 } });
+    await passes(crm.deps, 2);
+    expect(crm.assign).not.toHaveBeenCalled(); expect(crm.setWaiting).not.toHaveBeenCalled(); expect(crm.identify).not.toHaveBeenCalled();
+    expect(crm.handBack).not.toHaveBeenCalled(); expect(crm.associateContact).not.toHaveBeenCalled();
+    expect(await row("live", one.id)).toBeNull();
+    crm.actionAllowed.mockResolvedValue(true);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { identity_sent: 1 } });
+    expect(crm.order).toEqual([`assign:${one.id}`, `waiting:${one.id}`, `identify:${one.id}:${MAIL}`]);
+  });
+  it("Astra 15/12 : pause pendant un envoi déjà réclamé (reprise d'une ligne en cours) → rien écrit ni envoyé, aucun essai compté ; reprise après la pause", async () => {
+    identifyOn();
+    const one = ticket({ contact: C });
+    const crm = hubspot([one]);
+    crm.identify.mockImplementationOnce(async () => { throw Error("synthetic send failure"); });
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { identity_sending: 1 } });
+    const pending = await row("live", one.id);
+    crm.assign.mockClear(); crm.setWaiting.mockClear(); crm.identify.mockClear();
+    crm.actionAllowed.mockResolvedValue(false);
+    await passes(crm.deps, 3);
+    expect(crm.assign).not.toHaveBeenCalled(); expect(crm.setWaiting).not.toHaveBeenCalled(); expect(crm.identify).not.toHaveBeenCalled();
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_sending", processedCount: pending!.processedCount });
+    crm.actionAllowed.mockResolvedValue(true);
+    await passes(crm.deps, 1);
+    expect(crm.identify).toHaveBeenCalledOnce();
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_sent" });
   });
   it("setting off: rule c stays with the team, untouched (the morning of 15/12)", async () => {
     const crm = hubspot([ticket({ contact: C })]);
