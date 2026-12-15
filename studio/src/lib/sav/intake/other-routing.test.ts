@@ -1,6 +1,6 @@
 import {createHash} from "node:crypto";
 import {expect,it,vi} from "vitest";
-import {readSavOtherAuthentication} from "../other-auth";
+import {readSavOtherAuthentication,readSavRelayAuthentication} from "../other-auth";
 import {savOtherFamilies,type SavOtherRegistry} from "../other-observation";
 import {qualifyIntakeOther,readIntakeOtherRules,intakeOtherQualificationFresh} from "./other-routing";
 const hash=(text:string)=>createHash("sha256").update(text).digest("hex");
@@ -72,4 +72,25 @@ it("qualifies only a complete exact approved newsletter with independent bulk/au
  expect(qualifyIntakeOther(news,null,readIntakeOtherRules(configuration(rules)),await proof())).toBeNull();
  for(const patch of [{subject:"ça ne fonctionne pas"},{subject:"Re: "+newsSubject},{body:{...news.body,text:newsBody+" Pouvez-vous m’aider ?"}},{body:{...news.body,attachments:[{}]}}])
   expect(qualifyIntakeOther({...news,...patch},null,readIntakeOtherRules(configuration(rules)),auth)).toBeNull();
+});
+
+it("SAV-235 relay: a team member's reply or forward gets the same DKIM+DMARC proof, never registered as an Other proof; the Other reader still refuses it",async()=>{
+ const threaded=response([...response().payload.headers,{name:"In-Reply-To",value:"<a@synthetic.invalid>"},{name:"References",value:"<a@synthetic.invalid>"}]);
+ expect(await readSavOtherAuthentication(proofInput,async()=>Response.json(threaded))).toBeNull();
+ const relay=await readSavRelayAuthentication(proofInput,async()=>Response.json(threaded));
+ expect(relay).toMatchObject({cause:null,proof:{sender,messageId:"m1",threadId:"t1"}});
+ expect(qualifyIntakeOther(input,registry,readIntakeOtherRules(configuration()),relay.proof)).toBeNull();
+});
+it.each([
+ ["no_auth_results",[{name:"From",value:sender}]],
+ ["no_auth_results",[{name:"From",value:sender},{name:"Authentication-Results",value:"mx.google.com; dkim=pass header.i=@trustpilot.com"},{name:"Authentication-Results",value:"mx.google.com; dmarc=pass header.from=trustpilot.com"}]],
+ ["not_mx_google",[{name:"From",value:sender},{name:"Authentication-Results",value:"untrusted.invalid; dkim=pass header.i=@trustpilot.com; dmarc=pass header.from=trustpilot.com"}]],
+ ["dkim_missing_or_other_domain",[{name:"From",value:sender},{name:"Authentication-Results",value:"mx.google.com; spf=pass smtp.mailfrom=trustpilot.com; dmarc=pass header.from=trustpilot.com"}]],
+ ["dkim_missing_or_other_domain",[{name:"From",value:sender},{name:"Authentication-Results",value:"mx.google.com; dkim=pass header.i=@evil.invalid; dmarc=pass header.from=trustpilot.com"}]],
+ ["dmarc_missing",[{name:"From",value:sender},{name:"Authentication-Results",value:"mx.google.com; dkim=pass header.i=@trustpilot.com; dmarc=fail header.from=trustpilot.com"}]],
+ ["arc_failed",[{name:"From",value:sender},{name:"Authentication-Results",value:"mx.google.com; dkim=pass header.i=@trustpilot.com; dmarc=pass header.from=trustpilot.com"},{name:"ARC-Authentication-Results",value:"i=1; mx.google.com; dkim=fail"}]],
+ ["unreadable",[{name:"From",value:"autre@synthetic.invalid"},{name:"Authentication-Results",value:"mx.google.com; dkim=pass header.i=@trustpilot.com; dmarc=pass header.from=trustpilot.com"}]],
+])("SAV-235 relay: closed cause %s, and the Other reader refuses the same headers",async(cause,headers)=>{
+ expect(await readSavRelayAuthentication(proofInput,async()=>Response.json(response(headers)))).toEqual({proof:null,cause});
+ expect(await readSavOtherAuthentication(proofInput,async()=>Response.json(response(headers)))).toBeNull();
 });

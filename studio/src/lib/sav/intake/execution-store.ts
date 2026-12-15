@@ -4,6 +4,7 @@ import "server-only";
 import { SAV_INTAKE_OPERATIONAL_PROFILE, intakeAdmissionUsage } from "./budget-profile";
 import { intakeConsoleInstalled } from "./console-capability";
 import { intakeRunConfigurationBound, intakeHumanRefused } from "./human-binding";
+import { intakeIdentificationRecipient } from "./execution-context";
 import { createHash, randomUUID } from "node:crypto";
 import {canAccessSav} from "../access";
 import {executionPolicySchema, intakeExecutionConfig, readIntakeExecutionAuthority} from "./execution-policy";
@@ -610,7 +611,7 @@ export async function finishVerifiedIdentityRecovery(executionId: string) {
         const [mailbox] = await tx.select().from(savMailboxes).where(eq(savMailboxes.id,thread.mailboxId));
         if (intakeRuntimeHash(plan)!==intakeRuntimeHash(payload.plan) || intent.kind!=="identity_send" || intent.permission!=="send_identity_template"
             || effect.intentHash!==intakeRuntimeHash(intent) || intent.sourceMessageId!==message.id || intent.mailbox!==mailbox?.email || intent.threadId!==thread.gmailThreadId
-            || intent.recipient!==message.fromEmail || payload.plan.originalRecipientEmails.length!==1 || payload.plan.originalRecipientEmails[0]!==intent.recipient
+            || intent.recipient!==intakeIdentificationRecipient(payload.plan,message.fromEmail,mailbox?.email??"") || payload.plan.originalRecipientEmails.length!==1 || payload.plan.originalRecipientEmails[0]!==intent.recipient
             || !ack.id || proof.confirmed!==true || proof.attributed!==true || proof.ack?.id!==ack.id || !intent.text || !intent.resource
             || createHash("sha256").update(intent.text).digest("hex")!==intent.resource.sha256
             || intakeRuntimeHash(intent.resource)!==intakeRuntimeHash({resourceId:d.template.resourceId,revisionId:d.template.revisionId,sha256:d.template.sha256})) return false;
