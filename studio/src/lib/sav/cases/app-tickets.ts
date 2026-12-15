@@ -432,6 +432,10 @@ async function resumeIdentity(context: Context, key: string, row: Row, detail: A
 
 async function runIdentity(context: Context, key: string, row: Row, detail: AppTicketDetail, email: string): Promise<string> {
   const ticketId = key.slice(key.lastIndexOf(":") + 1), observedAt = detail.transition!.observedAt;
+  // Astra review 15/12, as before any Setup write: the owner is read again just before the PATCH; a person who took the ticket keeps it, nothing sent.
+  const fresh = await context.deps.readTicket(ticketId).catch(() => null);
+  if (!fresh || fresh.id !== ticketId) return retryIdentity(context, key, row, detail, "identity_owner_reread_failed");
+  if (fresh.ownerId && fresh.ownerId !== context.owner) { await writeRow(key, row, "ignored_owned", detail, row.processedCount, context.clock()); return "ignored_owned"; }
   try {
     // Ugo 15/12: while the answer is awaited, the ticket is Setup's, « En attente de contact ».
     await context.deps.assign(ticketId, context.owner);

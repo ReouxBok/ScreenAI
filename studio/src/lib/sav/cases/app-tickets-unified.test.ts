@@ -326,6 +326,48 @@ describe("identification email for rule c (SAV-233 point 3, SAV_APP_TICKETS_IDEN
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { team_contact_not_found: 1 } });
     expect(crm.identify).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled(); expect(crm.identityReady).not.toHaveBeenCalled();
   });
+  it("Astra 15/12 : un ticket de moins de 10 minutes ne reçoit pas d'email d'identification (rien lu, rien écrit) ; 10 minutes plus tard, un seul", async () => {
+    identifyOn();
+    const young = ticket({ contact: C, createdAt: Date.now() - 30_000 });
+    const crm = hubspot([young]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { deferred: 1 } });
+    expect(crm.identify).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled(); expect(crm.setWaiting).not.toHaveBeenCalled();
+    expect(crm.findContact).not.toHaveBeenCalled(); expect(crm.readTicket).not.toHaveBeenCalled();
+    expect(await row("live", young.id)).toBeNull();
+    expect(await reconcileSavAppTickets({ ...crm.deps, now: () => new Date(Date.now() + APP_TICKETS_MIN_AGE_MS) })).toMatchObject({ decided: { identity_sent: 1 } });
+    expect(crm.identify).toHaveBeenCalledOnce();
+  });
+  it("Astra 15/12 : une personne prend le ticket juste avant l'écriture de Setup → le propriétaire est relu, rien écrit, aucun email", async () => {
+    identifyOn();
+    const one = ticket({ contact: C });
+    const crm = hubspot([one]);
+    crm.identityReady.mockImplementation(async () => { one.ownerId = HUMAN; return true; });
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { ignored_owned: 1 } });
+    expect(crm.assign).not.toHaveBeenCalled(); expect(crm.setWaiting).not.toHaveBeenCalled(); expect(crm.identify).not.toHaveBeenCalled();
+    expect(await row("live", one.id)).toMatchObject({ status: "ignored_owned" });
+    await passes(crm.deps, 2);
+    expect(crm.identify).not.toHaveBeenCalled(); expect(one.ownerId).toBe(HUMAN);
+  });
+  it("Astra 15/12 : la relecture du propriétaire échoue → pas d'écriture ni d'email maintenant, la passe suivante réessaie", async () => {
+    identifyOn();
+    const one = ticket({ contact: C });
+    const crm = hubspot([one]);
+    const read = crm.readTicket.getMockImplementation()!;
+    crm.readTicket.mockImplementationOnce(read).mockImplementationOnce(async () => { throw Error("synthetic HubSpot failure"); });
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { identity_sending: 1 } });
+    expect(crm.assign).not.toHaveBeenCalled(); expect(crm.identify).not.toHaveBeenCalled();
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { identity_sent: 1 } });
+    expect(crm.identify).toHaveBeenCalledOnce();
+  });
+  it("Astra 15/12 : un ticket attribué à la main n'entre jamais dans l'identification (aucune lecture de contact, aucun email), quel que soit son texte", async () => {
+    identifyOn();
+    const manual = ticket({ contact: C, ownerId: OWNER });
+    const crm = hubspot([manual]);
+    // An owned ticket is not this pass's: it enters by the owner hand-over (configured properties only, `text: false`), which never sends this email.
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: {} });
+    expect(crm.findContact).not.toHaveBeenCalled(); expect(crm.identify).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled();
+    expect(await row("live", manual.id)).toBeNull();
+  });
   it("setting off: rule c stays with the team, untouched (the morning of 15/12)", async () => {
     const crm = hubspot([ticket({ contact: C })]);
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { team_contact_not_found: 1 } });
