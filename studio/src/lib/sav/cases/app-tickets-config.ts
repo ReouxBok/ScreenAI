@@ -48,6 +48,13 @@ export function savAppTicketsMode(env: Env = process.env): SavAppTicketsMode {
  *     pass starts at its own time, no lookback (Ugo 15/12: only tickets created after the release).
  */
 export const SAV_APP_TICKETS_UNIFIED_ENV = "SAV_APP_TICKETS_UNIFIED";
+/*
+ * SAV-233 point 3 (Ugo 15/12): `SAV_APP_TICKETS_IDENTIFY=on` (exactly, and only with `SAV_APP_TICKETS_UNIFIED=on`): a live app ticket whose ONE address has no
+ * HubSpot contact (rule c) is assigned to Setup, set « En attente de contact », and receives the identification template ONCE, on a new thread from contact@,
+ * under `send_identity_template`. Absent or any other value: rule c stays with the team, untouched (the behaviour of the morning of 15/12).
+ */
+export const appTicketsIdentifyOn = (env: Env = process.env) => appTicketsUnifiedOn(env) && env.SAV_APP_TICKETS_IDENTIFY === "on";
+export const APP_TICKET_IDENTITY_PERMISSION = "send_identity_template" as const;
 export const appTicketsUnifiedOn = (env: Env = process.env) => env[SAV_APP_TICKETS_UNIFIED_ENV] === "on";
 /** The right of the association ticket ↔ existing contact (rule b). Granted by no existing policy: a renewal must add it. */
 export const APP_TICKET_CONTACT_PERMISSION = "associate_case_ticket_contact" as const;

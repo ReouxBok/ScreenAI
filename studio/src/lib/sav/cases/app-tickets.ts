@@ -6,9 +6,11 @@ import { requireDb } from "@/db";
 import { savSyncState } from "@/db/schema";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
 import { requestSavHubspot } from "../hubspot-transport";
-import { APP_TICKET_CONTACT_PERMISSION, APP_TICKET_TRANSITION_PREFIX, appTicketCategoryGated, appTicketsCatchupSince, appTicketSourceLabel, appTicketsUnifiedOn, savAppTicketsMode, savAppTicketsSourceTypes } from "./app-tickets-config";
+import { APP_TICKET_CONTACT_PERMISSION, APP_TICKET_IDENTITY_PERMISSION, APP_TICKET_TRANSITION_PREFIX, appTicketCategoryGated, appTicketsCatchupSince, appTicketsIdentifyOn, appTicketSourceLabel, appTicketsUnifiedOn, savAppTicketsMode, savAppTicketsSourceTypes } from "./app-tickets-config";
 import { APP_TICKET_CONTACT_CASE, appTicketHubspotCall, associateAppTicketContact, findAppTicketContact, type AppTicketContact, type AppTicketContactOutcome } from "./app-ticket-contact";
 import { hasLocalThreadForTicket, savCaseRecordingEnabled } from "./case-store";
+import type { AppIdentityResult } from "./app-ticket-identity";
+import { savV2NewThreadEnabled } from "./threadless-config";
 import { savV2EntrySmartOn } from "./smart-entry-switch";
 import { v2HubspotOwnerId } from "./intake-boundary";
 import { THREADLESS_ADMIT_PERMISSION } from "./threadless-config";
@@ -53,7 +55,8 @@ const LEASE_MS = 240_000;
 const RETENTION_MS = 30 * 86_400_000;
 const CRM_ID = /^\d{1,30}$/;
 /** Non-final row states: retried from the database. Every other state is the ticket's final decision. */
-const PENDING = ["waiting", "assigning", "assigned"] as const;
+/** SAV-233 point 3: `identity_sending` (claimed, the identification email may be on its way) is retried like the others. */
+const PENDING = ["waiting", "assigning", "assigned", "identity_sending"] as const;
 
 const cursorSchema = z.object({ v: z.literal(1), after: z.number().int().nonnegative(), floor: z.number().int().nonnegative() }).strict();
 type CursorState = z.infer<typeof cursorSchema>;
@@ -64,6 +67,8 @@ const detailSchema = z.object({
   // always one it can parse: its schema is strict).
   contact: z.enum(["contact_associated", "contact_found_by_email", "contact_not_found", "contact_ambiguous", "contact_missing"]).optional(),
   contactProperty: z.string().max(100).optional(),
+  // SAV-233 point 3: the identification email's Gmail thread and send time (never the address). Final rows only.
+  identity: z.object({ threadId: z.string().max(200), sentAt: z.string().max(40) }).strict().optional(),
 }).strict();
 export type AppTicketDetail = z.infer<typeof detailSchema>;
 
@@ -93,6 +98,10 @@ export type AppTicketsDeps = {
   findContact?: (ticketId: string) => Promise<AppTicketContact>;
   contactAllowed?: (observedAt: string) => Promise<boolean>;
   associateContact?: (ticketId: string, contactId: string) => Promise<void>;
+  /** SAV-233 point 3 (`SAV_APP_TICKETS_IDENTIFY=on`): whether the identification email can leave now, the « En attente de contact » stage, the send. */
+  identityReady?: (observedAt: string) => Promise<boolean>;
+  setWaiting?: (ticketId: string) => Promise<void>;
+  identify?: (input: { ticketId: string; recipient: string; observedAt: string }) => Promise<AppIdentityResult>;
 };
 export type AppTicketsResult =
   | { skipped: "off" | "owner_unconfigured" | "token_missing" | "source_types_unconfigured" | "leased" | "deadline"; released?: number }
@@ -157,7 +166,7 @@ const ticketSchema = z.object({ id: z.string(), archived: z.boolean().optional()
 }) });
 const associationsSchema = z.object({ results: z.array(z.unknown()), paging: z.object({ next: z.unknown().optional() }).optional() });
 
-function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTicket" | "entryAvailable" | "assign" | "enter" | "handBack" | "findContact" | "contactAllowed" | "associateContact">> {
+function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTicket" | "entryAvailable" | "assign" | "enter" | "handBack" | "findContact" | "contactAllowed" | "associateContact" | "identityReady" | "setWaiting" | "identify">> {
   const call = <T,>(path: string, method: "GET" | "POST" | "PATCH", body?: unknown) => requestSavHubspot<T>(path, {
     method, cache: "no-store", headers: hubspotHeaders(env), signal: AbortSignal.timeout(20_000), ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }, status => `HUBSPOT_HTTP_${status}`);
@@ -182,6 +191,10 @@ function defaultDeps(env: Env): Required<Pick<AppTicketsDeps, "search" | "readTi
     findContact: ticketId => findAppTicketContact(ticketId, env, appTicketHubspotCall(env)),
     contactAllowed: async observedAt => Boolean(await readThreadlessAuthority(env, APP_TICKET_CONTACT_PERMISSION, observedAt)),
     associateContact: (ticketId, contactId) => associateAppTicketContact(ticketId, contactId, appTicketHubspotCall(env)),
+    identityReady: async observedAt => savV2NewThreadEnabled(env) && Boolean(await readThreadlessAuthority(env, APP_TICKET_IDENTITY_PERMISSION, observedAt))
+      && Boolean(await (await import("./app-ticket-identity")).appIdentityTemplateText(env)),
+    async setWaiting(ticketId) { await call<unknown>(`/crm/v3/objects/tickets/${ticketId}`, "PATCH", { properties: { hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.awaitingContact } }); },
+    identify: async input => (await import("./app-ticket-identity")).sendAppIdentity({ ...input, claimedAt: new Date(input.observedAt) }, { env }),
   };
 }
 
@@ -278,6 +291,7 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
     return "before_recovery_cutoff";
   }
   if (row?.status === "assigned" && previous.transition) return enterAssigned(context, key, row, previous);
+  if (row?.status === "identity_sending" && previous.transition) return resumeIdentity(context, key, row, previous);
 
   let ticket: AppTicketRead;
   try {
@@ -312,6 +326,10 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
       await writeRow(key, row, final ? "unreadable" : "waiting", previous, attempts, context.clock(), "contact_read_failed");
       return final ? "unreadable" : "waiting";
     }
+    // SAV-233 point 3: rule c (one address, no contact) gets the identification email instead of the team, when it can leave now.
+    if (decision === "take" && contact.outcome === "contact_not_found" && contact.email && appTicketsIdentifyOn(context.env)
+      && await deps.identityReady(context.clock().toISOString()).catch(() => false)) return startIdentity(context, key, row, { ...detail, contact: contact.outcome,
+      ...(contact.property ? { contactProperty: contact.property } : {}) }, contact.email);
     if (decision === "take" && APP_TICKET_TEAM_CONTACTS.includes(contact.outcome)) decision = `team_${contact.outcome}`;
   }
   const finalDetail: AppTicketDetail = contact ? { ...detail, contact: contact.outcome, ...(contact.property ? { contactProperty: contact.property } : {}) } : detail;
@@ -372,6 +390,51 @@ async function decide(context: Context, ticketId: string, createdAt: number | un
   return enterAssigned(context, key, (await readRow(key))!, detail);
 }
 
+/** SAV-233 point 3: the claim of the identification email (the claim time is the send's proof window), then the send. */
+async function startIdentity(context: Context, key: string, row: Row | null, detail: AppTicketDetail, email: string): Promise<string> {
+  const observedAt = context.clock().toISOString(), ticketId = key.slice(key.lastIndexOf(":") + 1);
+  const transition = { key: `${APP_TICKET_TRANSITION_PREFIX}${ticketId}:${Date.parse(observedAt)}:${context.owner}`, observedAt };
+  if (!await writeRow(key, row, "identity_sending", { ...detail, transition }, row?.processedCount ?? 0, context.clock())) return "seen";
+  context.entered();
+  return runIdentity(context, key, (await readRow(key))!, { ...detail, transition }, email);
+}
+
+/** A claimed identification email not proven yet: the ticket is read again (a person took it, closed, billing: never sent), then the same send. */
+async function resumeIdentity(context: Context, key: string, row: Row, detail: AppTicketDetail): Promise<string> {
+  if (!context.canEnter()) return "deferred";
+  const ticketId = key.slice(key.lastIndexOf(":") + 1), now = context.clock();
+  const ticket = await context.deps.readTicket(ticketId).catch(() => null);
+  const contact = ticket ? await context.deps.findContact(ticketId).catch(() => null) : null;
+  if (!ticket || ticket.id !== ticketId || !contact) return retryIdentity(context, key, row, detail, "identity_read_failed");
+  if (ticket.ownerId && ticket.ownerId !== context.owner) { await writeRow(key, row, "ignored_owned", detail, row.processedCount, now); return "ignored_owned"; }
+  if (ticket.archived || ticket.stage === SAV_HUBSPOT_SUPPORT.stages.closed) { await writeRow(key, row, "ignored_closed", detail, row.processedCount, now); return "ignored_closed"; }
+  if (appTicketCategoryGated(ticket.categories)) return handBackRow(context.deps, key, row, detail, "app_ticket_team_category", "identity_team_category", row.processedCount, now);
+  if (contact.outcome !== "contact_not_found" || !contact.email) return handBackRow(context.deps, key, row, detail, "app_ticket_identity_contact_changed", "identity_contact_changed", row.processedCount, now);
+  context.entered();
+  return runIdentity(context, key, row, detail, contact.email);
+}
+
+async function runIdentity(context: Context, key: string, row: Row, detail: AppTicketDetail, email: string): Promise<string> {
+  const ticketId = key.slice(key.lastIndexOf(":") + 1), observedAt = detail.transition!.observedAt;
+  try {
+    // Ugo 15/12: while the answer is awaited, the ticket is Setup's, « En attente de contact ».
+    await context.deps.assign(ticketId, context.owner);
+    await context.deps.setWaiting(ticketId);
+    const sent = await context.deps.identify({ ticketId, recipient: email, observedAt });
+    if (sent.status !== "sent") return handBackRow(context.deps, key, row, detail, `app_ticket_identity_${sent.reason}`, `identity_${sent.reason}`, row.processedCount, context.clock());
+    await writeRow(key, row, "identity_sent", { ...detail, identity: { threadId: sent.threadId, sentAt: sent.sentAt } }, row.processedCount, context.clock());
+    return "identity_sent";
+  } catch { return retryIdentity(context, key, row, detail, "identity_send_failed"); }
+}
+
+/** A failed step: retried at the next pass (the send is found by its Message-ID, never repeated); after the last attempt, the team, once. */
+async function retryIdentity(context: Context, key: string, row: Row, detail: AppTicketDetail, error: string): Promise<string> {
+  const attempts = row.processedCount + 1, now = context.clock();
+  if (attempts >= APP_TICKETS_MAX_ATTEMPTS) return handBackRow(context.deps, key, row, detail, "app_ticket_identity_failed", "identity_failed", attempts, now);
+  await writeRow(key, row, "identity_sending", detail, attempts, now, error);
+  return "identity_sending";
+}
+
 /** A hand-back that could not run now (V2 paused, entry unavailable or switched off): nothing is written, the row is tried again at the next pass. */
 const TRANSIENT_HAND_BACK = ["paused", "unavailable", "off"];
 
@@ -421,7 +484,8 @@ export async function reconcileSavAppTickets(options: AppTicketsDeps = {}): Prom
   const deps = { search: options.search ?? defaults.search, readTicket: options.readTicket ?? defaults.readTicket,
     entryAvailable: options.entryAvailable ?? defaults.entryAvailable, assign: options.assign ?? defaults.assign,
     enter: options.enter ?? defaults.enter, handBack: options.handBack ?? defaults.handBack, findContact: options.findContact ?? defaults.findContact,
-    contactAllowed: options.contactAllowed ?? defaults.contactAllowed, associateContact: options.associateContact ?? defaults.associateContact };
+    contactAllowed: options.contactAllowed ?? defaults.contactAllowed, associateContact: options.associateContact ?? defaults.associateContact,
+    identityReady: options.identityReady ?? defaults.identityReady, setWaiting: options.setWaiting ?? defaults.setWaiting, identify: options.identify ?? defaults.identify };
   let entries = 0;
   const context: Context = { mode, env, owner, sources, allSources, clock, deps, entered: () => { entries++; },
     canEnter: () => entries < APP_TICKETS_MAX_ENTRIES && Date.now() + APP_TICKETS_ENTRY_MARGIN_MS <= deadlineMs };

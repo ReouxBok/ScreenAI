@@ -90,7 +90,7 @@ async function readSenderFallback(lease: ExecutionLease): Promise<ExecutionPaylo
             return { ticketId, sourceMessageId: messageId };
     }
 }
-function privateTemplate(runtime: IntakeRuntimeConfig, reference: {
+export function privateTemplate(runtime: IntakeRuntimeConfig, reference: {
     resourceId: string;
     revisionId: string;
     sha256: string;

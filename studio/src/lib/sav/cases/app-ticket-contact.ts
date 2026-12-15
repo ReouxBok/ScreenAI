@@ -19,7 +19,8 @@ export type AppTicketContactOutcome = "contact_associated" | "contact_found_by_e
 export const APP_TICKET_CONTACT_CASE: Readonly<Record<AppTicketContactOutcome, "a" | "b" | "c" | "d" | "e">> = {
   contact_associated: "a", contact_found_by_email: "b", contact_not_found: "c", contact_ambiguous: "d", contact_missing: "e",
 };
-export type AppTicketContact = Readonly<{ outcome: AppTicketContactOutcome; contactId?: string; property?: string }>;
+/** `email`: the address read (rules b and c), for the caller only; never written to a row or a report. */
+export type AppTicketContact = Readonly<{ outcome: AppTicketContactOutcome; contactId?: string; property?: string; email?: string }>;
 export type AppTicketHubspotCall = (path: string, method: "GET" | "POST" | "PUT", body?: unknown) => Promise<unknown>;
 
 const CRM_ID = z.union([z.string().regex(/^\d{1,30}$/), z.number().int().nonnegative().transform(String)]);
@@ -79,7 +80,7 @@ export async function findAppTicketContact(ticketId: string, env: Readonly<Recor
   // The search is checked, never trusted: only a live contact whose own email is exactly this address counts.
   const exact = [...new Set(search.results.filter(row => !row.archived && normalized(row.properties.email) === email).map(row => row.id))];
   if (exact.length > 1 || (search.total ?? 0) > 1) return { outcome: "contact_ambiguous", property };
-  return exact.length === 1 ? { outcome: "contact_found_by_email", contactId: exact[0]!, property } : { outcome: "contact_not_found", property };
+  return exact.length === 1 ? { outcome: "contact_found_by_email", contactId: exact[0]!, property, email } : { outcome: "contact_not_found", property, email };
 }
 
 /** Rule b: the ticket ↔ the ONE existing contact found (HubSpot default association). Idempotent on HubSpot's side; never creates a contact. */
