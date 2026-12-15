@@ -16,14 +16,14 @@ export const SETUP_RELEASE_TICKET_PREFIX = "sav-v2-setup-release.ticket:";
 export const setupReleaseTicketKey = (ticketId: string) => SETUP_RELEASE_TICKET_PREFIX + ticketId;
 /** The statuses of a release in progress (requested, or between its note and its stage). */
 export const SETUP_RELEASE_OPEN: readonly string[] = ["requested", "note_pending", "note_written", "failing", "stage_uncertain"];
-/** A ticket released less than this long ago is not requested again (a replayed exit). Later, a new assignment to Setup is a new cycle. */
+/** A ticket released (or found a person's: `not_applied`) less than this long ago is not requested again. Later, a new assignment to Setup is a new cycle. */
 export const SETUP_RELEASE_HOLD_MS = 24 * 3_600_000;
 const CRM_ID = /^\d{1,30}$/;
 const MAX_TICKETS = 20;
 
 /**
- * Records one request per ticket. A release in progress or parked is left as is; a ticket released in the last 24 h is not requested again; a request that ended
- * (`not_applied`: a person took the ticket, `dropped`: the automation took the dossier back, `released` before) starts a new cycle. Off: writes nothing.
+ * Records one request per ticket. A release in progress or parked is left as is; a ticket released or found a person's (`not_applied`) in the last 24 h is not
+ * requested again; a request that ended (`dropped`: the automation took the dossier back; `not_applied` or `released` over 24 h ago) starts a new cycle. Off: writes nothing.
  */
 export async function requestSetupRelease(db: Db, input: Readonly<{ ticketIds: readonly (string | null)[]; motive: SetupReleaseMotive; source: string; env?: Env; now?: Date }>) {
   if (setupReleaseMode(input.env ?? process.env) === "off") return 0;
@@ -33,8 +33,9 @@ export async function requestSetupRelease(db: Db, input: Readonly<{ ticketIds: r
   for (const ticketId of ids) {
     const set = { status: "requested", cursor: JSON.stringify({ motive: input.motive }), processedCount: 0, lastError: null, updatedAt: now, startedAt: now, completedAt: null };
     const rows = await db.insert(savSyncState).values({ key: setupReleaseTicketKey(ticketId), ...set }).onConflictDoUpdate({ target: savSyncState.key, set,
-      setWhere: or(inArray(savSyncState.status, ["not_applied", "dropped"]),
-        and(eq(savSyncState.status, "released"), lt(savSyncState.updatedAt, new Date(now.getTime() - SETUP_RELEASE_HOLD_MS)))) }).returning({ key: savSyncState.key });
+      // SAV-234: `not_applied` (a person's ticket) has the same 24 h hold as `released`: the hand-over sweep asks again every turn, never in a loop.
+      setWhere: or(eq(savSyncState.status, "dropped"),
+        and(inArray(savSyncState.status, ["released", "not_applied"]), lt(savSyncState.updatedAt, new Date(now.getTime() - SETUP_RELEASE_HOLD_MS)))) }).returning({ key: savSyncState.key });
     if (rows.length) {
       recorded++;
       console.info("sav_v2_setup_release", { status: "requested", ticketId, motive: input.motive, source: input.source });

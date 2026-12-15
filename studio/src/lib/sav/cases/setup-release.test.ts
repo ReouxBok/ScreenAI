@@ -617,3 +617,82 @@ describe("SAV-223 rule (pure)", () => {
     expect(setupReleaseNoteText("intake_historical")).toContain("Historique — hors automatisation");
   });
 });
+
+describe("SAV-234 the whole queue is read, a person's ticket is not asked again in a loop", () => {
+  /** Requests recorded oldest first (the drain reads the queue by `updatedAt`). */
+  const requestInOrder = async (targets: Ticket[]) => {
+    for (const [index, target] of targets.entries()) {
+      await requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test", now: new Date(Date.now() - (60 - index) * 60_000) });
+    }
+  };
+
+  it("20 requests on tickets a person took: all 20 read and ended in one pass, nothing written", async () => {
+    const targets = Array.from({ length: 20 }, () => ticket({ owner: HUMAN }));
+    await requestInOrder(targets);
+    const fake = hubspot(targets);
+    await expect(drain(fake.request)).resolves.toMatchObject({ status: "ok", requests: 20, notApplied: 20, released: 0, failed: 0 });
+    expect(fake.calls).toHaveLength(20);
+    expect([fake.notes, fake.patches]).toEqual([[], []]);
+    for (const target of targets) expect((await ledger(target.id))?.status).toBe("not_applied");
+  });
+
+  it("6 real Setup tickets: 5 written in the first pass, the sixth left for the next pass", async () => {
+    const targets = Array.from({ length: 6 }, () => ticket());
+    await requestInOrder(targets);
+    const fake = hubspot(targets);
+    await expect(drain(fake.request)).resolves.toMatchObject({ status: "partial", released: 5 });
+    expect(fake.patches.map(patch => patch.ticketId)).toEqual(targets.slice(0, 5).map(target => target.id));
+    expect((await ledger(targets[5]!.id))?.status).toBe("requested");
+    await expect(drain(fake.request)).resolves.toMatchObject({ status: "ok", requests: 1, released: 1 });
+    expect(fake.notes).toHaveLength(6);
+    expect(fake.patches).toHaveLength(6);
+    for (const target of targets) expect(target).toMatchObject({ owner: "", stage: NEW });
+  });
+
+  it("a mix (person's, already unowned, gone, Setup) at the head of the queue: only real writes take a slot", async () => {
+    const human = Array.from({ length: 8 }, () => ticket({ owner: HUMAN })), unowned = [ticket({ owner: "" }), ticket({ owner: "" })];
+    const gone = [ticket({ missing: true })], setup = Array.from({ length: 6 }, () => ticket());
+    await requestInOrder([...human, ...unowned, ...gone, ...setup]);
+    const fake = hubspot([...human, ...unowned, ...gone, ...setup]);
+    await expect(drain(fake.request)).resolves.toMatchObject({ status: "partial", requests: 17, notApplied: 8, released: 7, failed: 1 });
+    expect(fake.patches.map(patch => patch.ticketId)).toEqual(setup.slice(0, 5).map(target => target.id));
+    for (const target of human) expect(target.owner).toBe(HUMAN);
+    expect((await ledger(setup[5]!.id))?.status).toBe("requested");
+  });
+
+  it("old stock: rows already `requested` by the previous code are carried out normally by this one", async () => {
+    const human = ticket({ owner: HUMAN }), setup = ticket(), at = new Date(Date.now() - HOUR);
+    for (const target of [human, setup]) {
+      await database.db.insert(savSyncState).values({ key: setupReleaseTicketKey(target.id), status: "requested", cursor: JSON.stringify({ motive: "handoff_not_written" }),
+        processedCount: 0, lastError: null, updatedAt: at, startedAt: at, completedAt: null });
+    }
+    const fake = hubspot([human, setup]);
+    await expect(drain(fake.request)).resolves.toMatchObject({ status: "ok", requests: 2, notApplied: 1, released: 1 });
+    expect(fake.patches.map(patch => patch.ticketId)).toEqual([setup.id]);
+    expect((await ledger(human.id))?.status).toBe("not_applied");
+    expect((await ledger(setup.id))?.status).toBe("released");
+  });
+
+  it("a person's ticket (not_applied) is not requested again by the next hand-over sweep turns; after 24 h it can be", async () => {
+    const target = ticket({ owner: HUMAN });
+    const caseId = await caseFor(target.id, { owner: "human", phase: "handoff_pending", handoff: "identity_unconfirmed" });
+    await expect(requestSetupReleaseForCase(caseId, { stageQueued: false, env: process.env })).resolves.toBe(1);
+    const fake = hubspot([target]);
+    await expect(drain(fake.request)).resolves.toMatchObject({ notApplied: 1 });
+    for (let turn = 0; turn < 3; turn++) await expect(requestSetupReleaseForCase(caseId, { stageQueued: false, env: process.env })).resolves.toBe(0);
+    expect((await ledger(target.id))?.status).toBe("not_applied");
+    await expect(drain(fake.request)).resolves.toMatchObject({ requests: 0 });
+    expect(fake.calls).toHaveLength(1);
+    const later = new Date(Date.now() + 25 * HOUR);
+    await expect(requestSetupReleaseForCase(caseId, { stageQueued: false, env: process.env, now: later })).resolves.toBe(1);
+    expect((await ledger(target.id))?.status).toBe("requested");
+  });
+
+  it("the released hold is unchanged: not requested again within 24 h, requested again after", async () => {
+    const target = ticket();
+    await requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test" });
+    await expect(drain(hubspot([target]).request)).resolves.toMatchObject({ released: 1 });
+    await expect(requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test", now: new Date(Date.now() + 23 * HOUR) })).resolves.toBe(0);
+    await expect(requestSetupRelease(database.db, { ticketIds: [target.id], motive: "intake_handled_externally", source: "test", now: new Date(Date.now() + 25 * HOUR) })).resolves.toBe(1);
+  });
+});
