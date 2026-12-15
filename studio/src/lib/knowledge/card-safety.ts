@@ -63,6 +63,22 @@ export function officialCardLink(link: string): SavCardOfficialLink | null {
   return entry;
 }
 
+/*
+ * SAV-238 (owner decision, 15/12): Charly's two PUBLIC Limova numbers, shown on the Limova 3 home page, may appear in a card. A closed list
+ * in code (never an environment variable), national digits after the leading 0 / +33. Every other phone number is still refused.
+ */
+export const SAV_CARD_OFFICIAL_PHONES: readonly Readonly<{ digits: string; label: string }>[] = Object.freeze([
+  Object.freeze({ digits: "756957509", label: "WhatsApp de Charly (Limova)" }),
+  Object.freeze({ digits: "939037167", label: "Appel de Charly (Limova)" }),
+]);
+/** Usual French forms only: +33, 0033 or 0, then the digits with at most one space, dot or dash between two of them. Glued to another digit
+ * (before or after, even across one separator) or to a "+", the number is not the official one and is left to the phone rule. */
+const OFFICIAL_PHONE_DIGITS = SAV_CARD_OFFICIAL_PHONES.map(row => [...row.digits].join("[ .-]?")).join("|");
+const OFFICIAL_PHONE = new RegExp(String.raw`(?<!\d[ .-]?)(?<![+\d])(?:\+33|0033|0)[ .-]?(?:${OFFICIAL_PHONE_DIGITS})(?![ .-]?\d)`, "g");
+/** What is left of an official number once the exact ones are masked (glued to a digit, odd prefix): refused as a phone, never let through. */
+const OFFICIAL_PHONE_LEFTOVER = new RegExp(OFFICIAL_PHONE_DIGITS);
+const OFFICIAL_PHONE_TOKEN = "numéro officiel";
+
 /** Replace each official link by a neutral token, so the identifiers of a public tutorial path are not read as customer data. */
 export function maskOfficialCardLinks(value: string) {
   const rejectedHosts: string[] = [];
@@ -79,10 +95,11 @@ export function maskOfficialCardLinks(value: string) {
 
 /**
  * Every problem of one text value, each once. The union is exactly the former refusal (`hasUnsafeKnowledgeText`), except that an official
- * link is accepted; each former rule is kept and named here so the author sees why.
+ * link and Charly's two public numbers (SAV-238) are accepted; each former rule is kept and named here so the author sees why.
  */
 export function savCardTextProblems(value: string): SavCardTextProblem[] {
-  const { text, rejectedHosts } = maskOfficialCardLinks(value);
+  const { text: linksMasked, rejectedHosts } = maskOfficialCardLinks(value);
+  const text = linksMasked.replace(OFFICIAL_PHONE, OFFICIAL_PHONE_TOKEN);
   const found = new Map<SavCardTextProblemCode, string | undefined>();
   const add = (code: SavCardTextProblemCode, detail?: string) => { if (!found.has(code)) found.set(code, detail); };
   if (/https?:\/\/[^\s<>]+|\bwww\.\S+/i.test(text)) add("link_not_allowed", [...new Set(rejectedHosts)].join(", ") || "adresse sans https://");
@@ -90,7 +107,7 @@ export function savCardTextProblems(value: string): SavCardTextProblem[] {
   if (/\b[0-9a-f]{8}-[0-9a-f-]{27,}\b/i.test(text) || /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i.test(text)) add("identifier");
   if (/\b(?:nom|client|customer|adresse|address)\s*:\s*[^\n,;]+/i.test(text) || /^(?:nom du client|client|contact|adresse|identifiant|email)\s*:/i.test(text)) add("customer_data");
   if (/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(text)) add("email");
-  if (/(?<!\d)(?:\+?33|0)[1-9](?:[ .-]?\d{2}){4}(?!\d)/.test(text) || /\+\d{1,3}(?:[ .-]?\d){7,14}\b/i.test(text)) add("phone");
+  if (/(?<!\d)(?:\+?33|0)[1-9](?:[ .-]?\d{2}){4}(?!\d)/.test(text) || /\+\d{1,3}(?:[ .-]?\d){7,14}\b/i.test(text) || OFFICIAL_PHONE_LEFTOVER.test(text)) add("phone");
   if (/\b(?:\d[ -]*?){13,19}\b/.test(text)) add("card_number");
   if (/\b(?:sk|pk|api|token)[-_][A-Za-z0-9_-]{12,}\b/i.test(text) || /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/i.test(text) || secretAssignmentPattern.test(text)) add("secret");
   if (/\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b/i.test(text)) add("bank_details");
