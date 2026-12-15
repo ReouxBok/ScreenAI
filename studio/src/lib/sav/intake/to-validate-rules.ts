@@ -27,16 +27,37 @@ export function savIntakeNoiseArchiveZero(env: Env = process.env): SavIntakeNois
   return value === "observe" || value === "on" ? value : "off";
 }
 /** SAV-235 (Ugo 15/12): `SAV_INTAKE_INTERNAL_FORWARD_ORIGIN`, temporary setting, to remove by 2027-01-31 at the latest (Ugo decides).
- * « off » (absent, anything else): origin/main exactly, nothing computed. « observe »: the relayed customer is read from the quote headers and
- * traced (outcome only, no address); the decision is main's. « on »: a team member's relay is searched on the one customer it quotes, any doubt
- * goes to the team as a ticket without contact, never an identification email nor the colleague's contact. */
+ * « off » (absent, anything else): origin/main exactly, nothing computed. « observe »: the relayed customer is read from the quote headers, the
+ * team sender's Gmail authentication (dkim=pass and dmarc=pass) is read, and the outcome is stored and logged (closed codes, no address); the
+ * decision is main's. « on »: an authenticated team member's relay is searched on the one customer it quotes, any doubt goes to the team as a
+ * ticket without contact; an unauthenticated team sender keeps main's path. */
 export type SavIntakeInternalForwardOrigin = "off" | "observe" | "on";
 export function savIntakeInternalForwardOrigin(env: Env = process.env): SavIntakeInternalForwardOrigin {
   const value = env.SAV_INTAKE_INTERNAL_FORWARD_ORIGIN;
   return value === "observe" || value === "on" ? value : "off";
 }
+/** SAV-235 measurement: one closed outcome per mail of a team sender (`auth_failed` when Gmail did not authenticate it), never an address. */
+export const SAV_INTAKE_INTERNAL_FORWARD_OUTCOMES = ["single", "none", "multiple", "direct_recipient", "auth_failed"] as const;
+export type SavIntakeInternalForwardOutcome = typeof SAV_INTAKE_INTERNAL_FORWARD_OUTCOMES[number];
+export const savIntakeInternalForwardOutcome = (relayed: { state: "single" | "none" | "multiple" | "direct_recipient"; authenticated: boolean }): SavIntakeInternalForwardOutcome =>
+  relayed.authenticated ? relayed.state : "auth_failed";
+export function savIntakeInternalForwardLogLine(mode: Exclude<SavIntakeInternalForwardOrigin, "off">, messageId: string,
+  relayed: { state: "single" | "none" | "multiple" | "direct_recipient"; authenticated: boolean }) {
+  return JSON.stringify({ event: "sav_intake_internal_forward", revision: SAV_INTAKE_INTERNAL_FORWARD_REVISION, mode, messageId,
+    outcome: savIntakeInternalForwardOutcome(relayed), headerOutcome: relayed.state, authenticated: relayed.authenticated });
+}
+/** Offline count per outcome (and per header outcome with or without authentication) of stored or logged records. */
+export function summarizeSavIntakeInternalForward(records: readonly { outcome: SavIntakeInternalForwardOutcome; headerOutcome: string }[]) {
+  const outcomes = Object.fromEntries(SAV_INTAKE_INTERNAL_FORWARD_OUTCOMES.map(outcome => [outcome, 0])) as Record<SavIntakeInternalForwardOutcome, number>;
+  const authFailedByHeader: Record<string, number> = {};
+  for (const record of records) {
+    outcomes[record.outcome] += 1;
+    if (record.outcome === "auth_failed") authFailedByHeader[record.headerOutcome] = (authFailedByHeader[record.headerOutcome] ?? 0) + 1;
+  }
+  return { total: records.length, outcomes, authFailedByHeader };
+}
 /** Bumped on every change of the relayed-customer rule: with the setting « on » it enters the launch configuration (off and observe keep main's). */
-export const SAV_INTAKE_INTERNAL_FORWARD_REVISION = "sav-intake-internal-forward-2026-12-15.v1";
+export const SAV_INTAKE_INTERNAL_FORWARD_REVISION = "sav-intake-internal-forward-2026-12-15.v2";
 /** 30/11 (Ugo): with `SAV_INTAKE_ZERO_TO_VALIDATE=on`, an unknown sender gets the identification email again, and a mail whose support is only V1's
  * default goes to the routing (Sacha/Nathan) when the model's routing class says so with high confidence. Off: SAV-164 exactly. */
 export const savIntakeIdentifyAndRouteEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_IDENTIFY_AND_ROUTE");

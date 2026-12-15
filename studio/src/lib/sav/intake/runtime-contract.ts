@@ -161,6 +161,8 @@ export type IntakeRuntimePayload = {
   other?: import("./other-routing").IntakeOtherQualification;
   /** SAV-92: the noise filter's verdict (codes and message id only), in observe and on. */
   noise?: import("./noise-filter").SavIntakeNoiseVerdict & { mode: "observe" | "on"; messageId: string; routed: boolean };
+  /** SAV-235: the relayed-customer outcome of a team sender's mail, closed codes only. */
+  internalForward?: { mode: "observe" | "on"; outcome: import("./to-validate-rules").SavIntakeInternalForwardOutcome; headerOutcome: "single" | "none" | "multiple" | "direct_recipient"; authenticated: boolean };
   /** V1 routing (23/11): the routing decision of this mail, in shadow and live (codes, class and team recipient only). `performed` stays false here:
    * the live effect's receipts are audit rows (`routing-store.ts`). */
   routing?: import("./routing-rules").SavIntakeRoutingDecision & { mode: "shadow" | "live"; performed: false };

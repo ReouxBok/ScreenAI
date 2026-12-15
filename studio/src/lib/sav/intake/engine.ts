@@ -34,10 +34,10 @@ const unique = <T>(values: T[]) => [...new Set(values)];
 const observationTimeSchema = z.iso.datetime({ offset: true });
 const DAY = 86_400_000;
 /** 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE): the model's routing classes forwarded to a colleague, as V1's supervised outside kind (Sacha or Nathan, `routing-rules.ts`). */
+const ROUTED_KINDS = { lead_commercial: "commercial", candidature: "commercial", investisseur: "investor", partenariat: "partnership" } as const;
 /** SAV-235: why a relayed mail goes to the team without a contact (`intakeForwardedOrigin`). */
 const FORWARD_DOUBT = { none: "aucune adresse de client dans les en-têtes cités", multiple: "plusieurs adresses de client dans les en-têtes cités",
   direct_recipient: "un destinataire extérieur à l’équipe parmi les destinataires directs" } as const;
-const ROUTED_KINDS = { lead_commercial: "commercial", candidature: "commercial", investisseur: "investor", partenariat: "partnership" } as const;
 
 function ticketTitlePrefix(value: string | undefined, limit: number): string {
   const text = value?.trim() ?? "";

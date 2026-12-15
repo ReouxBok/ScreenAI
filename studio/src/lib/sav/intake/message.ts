@@ -75,7 +75,12 @@ function teamDomain(mailboxEmail: string) {
   const domain = /^[^\s@<>]+@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/i.exec(mailboxEmail.trim())?.[1]?.toLowerCase();
   return domain && !PUBLIC_MAIL_DOMAINS.test(domain) ? domain : null;
 }
-const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1).toLowerCase();
+const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1).trim().toLowerCase();
+/** The mailbox's own domain or any of its sub-domains (a team bot on mail.<domain> is the team, never a customer). */
+export const intakeTeamDomainAddress = (address: string, domain: string) => {
+  const own = domainOf(address), team = domain.trim().toLowerCase();
+  return own === team || own.endsWith(`.${team}`);
+};
 /** SAV-235: what the quote headers of a mail say about the customer a team member relayed. `not_internal`: the sender is not an address of the
  * mailbox's own (non-public) domain, nothing changes. `single`: exactly one address outside that domain is named by the quote headers
  * (Gmail/Apple « Le … a écrit : » / « On … wrote: », possibly wrapped, Outlook « De : », Gmail « Forwarded message » « From: »), and no outside
@@ -89,7 +94,7 @@ export function intakeForwardedOrigin(provenance: { currentText: string; quotedT
   toEmails: readonly string[] = []): IntakeForwardedOrigin {
   const domain = teamDomain(mailboxEmail), sender = fromEmail.trim().toLowerCase();
   if (!domain || !/^[^\s@<>]+@[^\s@<>]+$/.test(sender) || domainOf(sender) !== domain) return { state: "not_internal" };
-  const outside = (address: string) => domainOf(address) !== domain;
+  const outside = (address: string) => !intakeTeamDomainAddress(address, domain);
   if (toEmails.some(address => outside(address.trim().toLowerCase()))) return { state: "direct_recipient", relayedBy: sender };
   const named = [...new Set(quoteHeaders(provenance).flatMap(header => header.match(QUOTED_ADDRESS) ?? []).map(address => address.toLowerCase()))]
     .filter(outside);

@@ -19,7 +19,7 @@ import { intakeAutomationAdapters } from "./automated-message";
 import { SAV_INTAKE_NOISE_RESOURCE, savIntakeNoiseLogLine } from "./noise-filter";
 import { evaluateIntakeNoise } from "./noise-filter-runtime";
 import { decideIntakeRouting, intakeRoutingModelFromSemantics, intakeRoutingNatureFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingLogLine } from "./routing-rules";
-import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeInternalForwardOrigin, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeInternalForwardLogLine, savIntakeInternalForwardOrigin, savIntakeInternalForwardOutcome, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import type { IntakeLease } from "./runtime-store";
 import { intakeCrmEvidenceFingerprint, recordIntakeCrmReads } from "./crm-evidence-fingerprint";
 import { intakeResumeHoldReason, intakeResumeProof, newIntakeResumeObservation, observeIntakeReads } from "./resume-progress";
@@ -175,11 +175,20 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     const quotedMailboxReply = quoted.mailbox, quotedTeamReply = quoted.team;
     if (quotedMailboxReply) traces.push({ phase: "support_thread_reply", quotedMailbox: true });
     if (quotedTeamReply) traces.push({ phase: "team_thread_reply", quotedTeam: true });
-    // SAV-235: off computes nothing; observe traces the outcome only; on gives the engine the customer a team member relayed.
+    // SAV-235: off computes nothing; observe stores and logs the outcome only (closed codes, never an address); on gives the engine the
+    // customer a team member relayed, only when Gmail authenticated the team sender (dkim=pass and dmarc=pass), else main's path.
     const forwardMode = savIntakeInternalForwardOrigin(env());
-    const relayed = forwardMode === "off" ? undefined : await intakeForwardedOriginEvidence(lease, config.mailboxId).catch(() => ({ state: "not_internal" as const }));
-    if (relayed && relayed.state !== "not_internal") traces.push({ phase: "internal_forward_origin", mode: forwardMode, outcome: relayed.state });
-    const forwardedOrigin = forwardMode === "on" && relayed && relayed.state !== "not_internal" ? relayed : undefined;
+    const relayed = forwardMode === "off" ? undefined
+      : await intakeForwardedOriginEvidence(lease, config.mailboxId, deps.authenticateOther).catch(() => ({ state: "not_internal" as const, authenticated: false }));
+    if (forwardMode !== "off" && relayed && relayed.state !== "not_internal") {
+      const outcome = savIntakeInternalForwardOutcome(relayed);
+      payload.internalForward = { mode: forwardMode, outcome, headerOutcome: relayed.state, authenticated: relayed.authenticated };
+      traces.push({ phase: "internal_forward_origin", mode: forwardMode, outcome, headerOutcome: relayed.state, authenticated: relayed.authenticated });
+      console.info(savIntakeInternalForwardLogLine(forwardMode, lease.run.messageId, relayed));
+    }
+    const forwardedOrigin = forwardMode === "on" && relayed && relayed.state !== "not_internal" && relayed.authenticated
+      ? (relayed.state === "single" ? { state: relayed.state, address: relayed.address, relayedBy: relayed.relayedBy } : { state: relayed.state, relayedBy: relayed.relayedBy })
+      : undefined;
     await writeCheckpoint();
     const retryOrdinal = await intakeTransientRetries(lease.run.messageId);
     // SAV-92: the single-call reader (simple pipeline, never at_receipt) runs exactly as the comparison's simple side.

@@ -67,10 +67,26 @@ export async function intakeQuotedReplyEvidence(lease:Pick<IntakeLease,"run"|"pr
   return {mailbox:intakeQuotesMailbox(provenance,mailbox.email),team:intakeQuotesTeamAddress(provenance,mailbox.email)};
 }
 /** SAV-235: per-mail evidence of the customer a team member relayed, read from the stored quote headers of the current mail and its stored
- * sender and recipients. Read only; a read failure is « not internal » (main's path), never a contact. */
-export async function intakeForwardedOriginEvidence(lease:Pick<IntakeLease,"run"|"provenance"|"input">,mailboxId:string):Promise<IntakeForwardedOrigin> {
-  const provenance=lease.provenance.get(lease.run.messageId);if(!provenance||lease.input.message.id!==lease.run.messageId)return {state:"not_internal"};
-  const [mailbox]=await requireDb().select({email:savMailboxes.email}).from(savMailboxes).where(eq(savMailboxes.id,mailboxId));
-  if(!mailbox)return {state:"not_internal"};
-  return intakeForwardedOrigin(provenance,lease.input.message.fromEmail,mailbox.email,lease.input.message.toEmails);
+ * sender and recipients. A team sender is believed only with Gmail's own dkim=pass and dmarc=pass for its domain (`readSavOtherAuthentication`,
+ * threaded); without that proof the outcome is `auth_failed` and the mail keeps main's path. Read only; a read failure is « not internal »
+ * (main's path), an authentication read failure is `auth_failed`, never a contact. */
+export type IntakeForwardedEvidence = IntakeForwardedOrigin & { authenticated: boolean };
+export async function intakeForwardedOriginEvidence(lease:Pick<IntakeLease,"run"|"provenance"|"input">,mailboxId:string,
+  authenticate?:typeof import("../gmail").readSavGmailOtherAuthentication):Promise<IntakeForwardedEvidence> {
+  const provenance=lease.provenance.get(lease.run.messageId);if(!provenance||lease.input.message.id!==lease.run.messageId)return {state:"not_internal",authenticated:false};
+  const db=requireDb();
+  const [mailbox]=await db.select({email:savMailboxes.email}).from(savMailboxes).where(eq(savMailboxes.id,mailboxId));
+  if(!mailbox)return {state:"not_internal",authenticated:false};
+  const origin=intakeForwardedOrigin(provenance,lease.input.message.fromEmail,mailbox.email,lease.input.message.toEmails);
+  if(origin.state==="not_internal")return {...origin,authenticated:false};
+  const authenticated=await (async()=>{
+    const [message]=await db.select({gmailMessageId:savMessages.gmailMessageId,threadId:savMessages.threadId}).from(savMessages).where(eq(savMessages.id,lease.run.messageId));
+    const [thread]=message?await db.select({gmailThreadId:savThreads.gmailThreadId}).from(savThreads).where(eq(savThreads.id,message.threadId)):[];
+    if(!message?.gmailMessageId||!thread?.gmailThreadId)return false;
+    const reader=authenticate??(await import("../gmail")).readSavGmailOtherAuthentication;
+    const proof=await reader({mailboxEmail:mailbox.email,messageId:message.gmailMessageId,threadId:thread.gmailThreadId,sender:lease.input.message.fromEmail,
+      signal:AbortSignal.timeout(10000),threaded:true});
+    return Boolean(proof&&proof.sender===lease.input.message.fromEmail.trim().toLowerCase());
+  })().catch(()=>false);
+  return {...origin,authenticated};
 }

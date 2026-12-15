@@ -7,7 +7,7 @@ import { savIntakeDecisionSchema } from "./contract";
 import { intakeForwardedOrigin, prepareSavIntakeMessage } from "./message";
 import { collectExecutionCrm, intakeIdentificationRecipient } from "./execution-context";
 import { qualifyTicketIdentity } from "../cases/admission-runtime";
-import { savIntakeInternalForwardOrigin, savIntakeToValidatePolicy } from "./to-validate-rules";
+import { savIntakeInternalForwardLogLine, savIntakeInternalForwardOrigin, savIntakeInternalForwardOutcome, savIntakeToValidatePolicy, summarizeSavIntakeInternalForward } from "./to-validate-rules";
 import { intakeRuntimeConfigurationHash, intakeRuntimeRoutingKey, savIntakeRuntimePins } from "./runtime-contract";
 import type { EngineInput, EnginePolicy, IntakeAdapters, IntakeContact, IntakePlan, MessageAnalysis, ReadResult } from "./engine-types";
 import type { IntakeRuntimeConfig } from "./runtime-contract";
@@ -46,6 +46,14 @@ describe("intakeForwardedOrigin: what the quote headers say about the relayed cu
     expect(origin("Re.\n\nDe : Fournisseur <vente@autre.invalid>\nEnvoyé : lundi\n\nDe : Client Fictif <client@exemple.invalid>\nEnvoyé : dimanche")).toEqual({ state: "multiple", relayedBy: COLLEAGUE });
     expect(origin("Pour toi.\n\nDe : Client Fictif\nEnvoyé : lundi 14 décembre 2026\nObjet : Souci\n\nBonjour")).toEqual({ state: "none", relayedBy: COLLEAGUE });
     expect(origin(GMAIL_FORWARD, COLLEAGUE, [MAILBOX, CUSTOMER])).toEqual({ state: "direct_recipient", relayedBy: COLLEAGUE });
+  });
+  it("a sub-domain of the team (a bot on mail.<domain>) is the team, never the customer; a sub-domain sender keeps main's path", () => {
+    const BOT = "From: Robot <bot@mail.equipe.invalid>\nDate: lun.\nSubject: Alerte\n\nNotification";
+    expect(origin(`Pour info.\n\n---------- Forwarded message ---------\n${BOT}`)).toEqual({ state: "none", relayedBy: COLLEAGUE });
+    expect(origin(`Pour info.\n\n---------- Forwarded message ---------\n${BOT}\n\n---------- Forwarded message ---------\nFrom: Client Fictif <client@exemple.invalid>\nDate: lun.\nSubject: Souci\n\nBonjour`))
+      .toMatchObject({ state: "single", address: CUSTOMER });
+    expect(origin(GMAIL_FORWARD, COLLEAGUE, [MAILBOX, "bot@mail.equipe.invalid"])).toMatchObject({ state: "single", address: CUSTOMER });
+    expect(origin(GMAIL_FORWARD, "bot@mail.equipe.invalid")).toEqual({ state: "not_internal" });
   });
   it("an outside sender, a look-alike domain or a public webmail mailbox is never a team relay", () => {
     expect(origin(GMAIL_FORWARD, CUSTOMER)).toEqual({ state: "not_internal" });
@@ -125,6 +133,14 @@ describe("engine, setting on: the ticket goes on the relayed customer's contact"
     if (stripped.disposition.kind !== "request_identification") throw Error("fixture");
     stripped.disposition.evidenceIds = stripped.disposition.evidenceIds.filter(id => id !== "forwarded-origin");
     expect(savIntakeDecisionSchema.safeParse(stripped).error?.issues.map(i => i.message)).toContain("SAV_INTAKE_FORWARDED_HEADER_REQUIRED");
+  });
+  it("a plan whose proven address is a sub-domain of the team (bot@mail.<domain>) sends nothing (executor guard)", async () => {
+    const f = fixture(); delete f.contacts["101"]; f.policy.resources.forwardedIdentification = FORWARDED_TEMPLATE;
+    f.policy.forwardedOrigin = { state: "single", address: "bot@mail.equipe.invalid", relayedBy: COLLEAGUE };
+    const plan = await f.run();
+    expect(plan.originalRecipientEmails).toEqual(["bot@mail.equipe.invalid"]);
+    expect(intakeIdentificationRecipient(plan, COLLEAGUE, MAILBOX)).toBeNull();
+    expect(intakeIdentificationRecipient(plan, COLLEAGUE, "contact@autre.invalid")).toBeNull();
   });
   it("customer without contact and no approved forwarded template: a ticket without contact for the team, nothing sent", async () => {
     const f = fixture(); delete f.contacts["101"];
@@ -218,6 +234,17 @@ describe("contract, execution and setting", () => {
     const snapshot = await collectExecutionCrm(stored, f.input, config, readers, signal, true);
     expect(snapshot.address).toBe(COLLEAGUE);
     expect(Object.keys(snapshot.contacts)).toEqual(["201"]);
+  });
+  it("measurement: one closed outcome per team sender's mail, auth_failed without Gmail's proof, counted without any address", () => {
+    expect(savIntakeInternalForwardOutcome({ state: "single", authenticated: true })).toBe("single");
+    expect(savIntakeInternalForwardOutcome({ state: "single", authenticated: false })).toBe("auth_failed");
+    expect(savIntakeInternalForwardOutcome({ state: "none", authenticated: false })).toBe("auth_failed");
+    const line = JSON.parse(savIntakeInternalForwardLogLine("observe", mid, { state: "multiple", authenticated: true }));
+    expect(line).toEqual({ event: "sav_intake_internal_forward", revision: "sav-intake-internal-forward-2026-12-15.v2", mode: "observe", messageId: mid,
+      outcome: "multiple", headerOutcome: "multiple", authenticated: true });
+    expect(summarizeSavIntakeInternalForward([{ outcome: "single", headerOutcome: "single" }, { outcome: "auth_failed", headerOutcome: "single" },
+      { outcome: "auth_failed", headerOutcome: "none" }, { outcome: "direct_recipient", headerOutcome: "direct_recipient" }])).toEqual({
+      total: 4, outcomes: { single: 1, none: 0, multiple: 0, direct_recipient: 1, auth_failed: 2 }, authFailedByHeader: { single: 1, none: 1 } });
   });
   it("setting: only « observe » and « on »; off and observe keep main's launch hash and routing key, on is a new configuration", () => {
     expect(savIntakeInternalForwardOrigin({})).toBe("off");

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { savIntakeCanonicalEvidence, savIntakeEvidenceContentHash } from "./engine";
 import type { CrmSnapshot, Effect, EffectIntent } from "./execution-types";
 import type { IntakePlan, IntakeAdapters, ReadResult } from "./engine-types";
+import { intakeTeamDomainAddress } from "./message";
 import type { IntakeRuntimeConfig } from "./runtime-contract";
 import { crmProjectionFields, executionEvidenceValue, projectCrmEvidence, type CrmEvidenceCategory, type CrmEvidenceFingerprint } from "./crm-evidence-fingerprint";
 // An incomplete read or an unproven address is not a CRM mutation: distinct codes.
@@ -64,7 +65,7 @@ export function intakeIdentificationRecipient(plan: IntakePlan, storedSender: st
     if (d.reason !== "forwarded_customer_contact_absent") return storedSender;
     const address = provenForwardedAddress(plan, storedSender);
     const domain = (email: string) => email.slice(email.lastIndexOf("@") + 1).trim().toLowerCase();
-    return address && domain(address) !== domain(mailboxEmail) && domain(address) !== domain(storedSender) ? address : null;
+    return address && !intakeTeamDomainAddress(address, domain(mailboxEmail)) && !intakeTeamDomainAddress(address, domain(storedSender)) ? address : null;
 }
 export async function collectExecutionCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, readers: Pick<IntakeAdapters, "findContactsByEmail" | "directAssociations" | "getContact" | "ticketsForContact" | "ticketHistory">, signal: AbortSignal, senderOnly = false): Promise<CrmSnapshot> {
     const d = plan.decision.disposition;

@@ -8,6 +8,7 @@ import { encryptSavPayload } from "../crypto";
 import { intakeRuntimeHash, savIntakeRuntimeConfig } from "./runtime-contract";
 import { enqueueSavIntakeMessage, readSavIntakeCurrent } from "./runtime-store";
 import { analyseSavIntakeRuntime } from "./runtime";
+import { readIntakeRunDiagnostics } from "./run-diagnostics";
 
 // SAV-235 on the real intake chain (local database, model and CRM mocked at the network boundary): SAV_INTAKE_INTERNAL_FORWARD_ORIGIN off computes
 // nothing, observe traces the outcome only (main's decision), on searches the relayed customer. Synthetic data only.
@@ -45,13 +46,19 @@ const network = (messageId: string, searched: string[]) => vi.fn(async (url: Par
   }
   return Response.json({ total: 0, results: [] });
 });
-async function run(mode: string | undefined) {
+// Gmail's DKIM+DMARC proof of the team sender (other-auth.ts, threaded), mocked at its reader: null is « not authenticated ».
+const authentication = (authenticated: boolean) => vi.fn(async (input: { mailboxEmail: string; messageId: string; threadId: string; sender: string; signal: AbortSignal; threaded?: boolean }) =>
+  authenticated ? { mailboxEmail: input.mailboxEmail, messageId: input.messageId, threadId: input.threadId, sender: input.sender.toLowerCase(),
+    observedAt: new Date().toISOString(), headerHash: "h", bulk: false } : null);
+async function run(mode: string | undefined, authenticated = true) {
   const m = await relay(), environment = env(mailboxId, mode), config = savIntakeRuntimeConfig(environment)!, searched: string[] = [];
-  const id = await enqueueSavIntakeMessage(m.id, config);
-  await analyseSavIntakeRuntime(id!, config, { env: () => environment, network: network(m.id, searched) });
+  const id = await enqueueSavIntakeMessage(m.id, config), authenticateOther = authentication(authenticated);
+  const info = vi.mocked(console.info); info.mockClear();
+  await analyseSavIntakeRuntime(id!, config, { env: () => environment, network: network(m.id, searched), authenticateOther });
   const current = await readSavIntakeCurrent(m.threadId, config);
   const traces = (current?.payload.traces ?? []).filter(t => (t as { phase?: string }).phase === "internal_forward_origin");
-  return { plan: current?.payload.plan, traces, searched };
+  const logs = info.mock.calls.map(c => String(c[0])).filter(line => line.includes("sav_intake_internal_forward"));
+  return { plan: current?.payload.plan, traces, searched, logs, stored: current?.payload.internalForward, authenticateOther, message: m };
 }
 beforeAll(async () => { f = await createSavTestDb(); state.db = f.db; }, 30_000);
 afterAll(async () => { await f?.client.close(); });
@@ -68,15 +75,39 @@ it("off computes nothing, observe traces the outcome only (no address) with main
   expect(off.traces).toEqual([]);
   // The reader's own CRM context reads the sender (as main); the engine's identity search is the last one.
   expect(new Set(off.searched)).toEqual(new Set([COLLEAGUE]));
-  expect(observe.traces).toEqual([{ phase: "internal_forward_origin", mode: "observe", outcome: "single" }]);
-  expect(JSON.stringify(observe.traces)).not.toContain(CUSTOMER);
+  expect(off.authenticateOther).not.toHaveBeenCalled();
+  expect(off.logs).toEqual([]);
+  expect(observe.traces).toEqual([{ phase: "internal_forward_origin", mode: "observe", outcome: "single", headerOutcome: "single", authenticated: true }]);
+  expect(observe.stored).toEqual({ mode: "observe", outcome: "single", headerOutcome: "single", authenticated: true });
+  expect(observe.logs.map(line => JSON.parse(line))).toEqual([expect.objectContaining({ event: "sav_intake_internal_forward", mode: "observe", outcome: "single", authenticated: true })]);
+  expect(JSON.stringify([observe.traces, observe.logs, observe.stored])).not.toContain(CUSTOMER);
+  expect(JSON.stringify([observe.traces, observe.logs, observe.stored])).not.toContain(COLLEAGUE);
+  expect(observe.authenticateOther).toHaveBeenCalledWith(expect.objectContaining({ mailboxEmail: "support@example.invalid", messageId: observe.message.gmailMessageId,
+    sender: COLLEAGUE, threaded: true }));
   expect(observe.searched).toEqual(off.searched);
   expect(observe.plan?.decision.disposition).toEqual(off.plan?.decision.disposition);
-  expect(on.traces).toEqual([{ phase: "internal_forward_origin", mode: "on", outcome: "single" }]);
+  expect(on.traces).toEqual([{ phase: "internal_forward_origin", mode: "on", outcome: "single", headerOutcome: "single", authenticated: true }]);
   expect(on.searched).toContain(CUSTOMER);
   expect(on.searched).not.toContain(COLLEAGUE);
   // The fake CRM has no ticket endpoint: both stop at the ticket search, after the contact was chosen.
   expect(off.plan?.decision.evidence.map(e => e.id)).toContain("contact-201");
   expect(on.plan?.decision.evidence.map(e => e.id)).toEqual(expect.arrayContaining(["contact-101", "forwarded-origin"]));
   expect(on.plan?.decision.evidence.map(e => e.id)).not.toContain("contact-201");
+});
+
+it("a team sender Gmail did not authenticate (no dkim=pass and dmarc=pass) keeps main's path in on, and observe counts it as auth_failed", async () => {
+  const off = await run(undefined), observe = await run("observe", false), on = await run("on", false);
+  expect(observe.traces).toEqual([{ phase: "internal_forward_origin", mode: "observe", outcome: "auth_failed", headerOutcome: "single", authenticated: false }]);
+  expect(on.traces).toEqual([{ phase: "internal_forward_origin", mode: "on", outcome: "auth_failed", headerOutcome: "single", authenticated: false }]);
+  expect(on.logs.map(line => JSON.parse(line).outcome)).toEqual(["auth_failed"]);
+  expect(on.searched).toEqual(off.searched);
+  expect(on.searched).not.toContain(CUSTOMER);
+  expect(on.plan?.decision.disposition).toEqual(off.plan?.decision.disposition);
+  expect(on.plan?.decision.evidence.map(e => e.id)).toContain("contact-201");
+  expect(on.plan?.decision.evidence.map(e => e.id)).not.toContain("forwarded-origin");
+  expect(on.plan?.forwardedOrigin).toBeUndefined();
+  // The read-only diagnostics expose the outcome, closed codes only.
+  const diagnostic = (await readIntakeRunDiagnostics(observe.message.threadId))?.runs[0].diagnostic;
+  expect(diagnostic).toMatchObject({ internalForward: { mode: "observe", outcome: "auth_failed", headerOutcome: "single", authenticated: false } });
+  expect(JSON.stringify(diagnostic?.internalForward)).not.toMatch(/@/);
 });

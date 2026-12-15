@@ -73,3 +73,13 @@ it("qualifies only a complete exact approved newsletter with independent bulk/au
  for(const patch of [{subject:"ça ne fonctionne pas"},{subject:"Re: "+newsSubject},{body:{...news.body,text:newsBody+" Pouvez-vous m’aider ?"}},{body:{...news.body,attachments:[{}]}}])
   expect(qualifyIntakeOther({...news,...patch},null,readIntakeOtherRules(configuration(rules)),auth)).toBeNull();
 });
+
+it("SAV-235 threaded: a team member's reply or forward gets the same DKIM+DMARC proof, never registered as an Other proof; unthreaded readers still refuse it",async()=>{
+ const threaded=response([...response().payload.headers,{name:"In-Reply-To",value:"<a@synthetic.invalid>"},{name:"References",value:"<a@synthetic.invalid>"}]);
+ expect(await readSavOtherAuthentication(proofInput,async()=>Response.json(threaded))).toBeNull();
+ const p=await readSavOtherAuthentication({...proofInput,threaded:true},async()=>Response.json(threaded));
+ expect(p).toMatchObject({sender,messageId:"m1",threadId:"t1"});
+ expect(qualifyIntakeOther(input,registry,readIntakeOtherRules(configuration()),p)).toBeNull();
+ const unsigned=response([{name:"From",value:sender},{name:"In-Reply-To",value:"<a@synthetic.invalid>"},{name:"Authentication-Results",value:"mx.google.com; spf=pass smtp.mailfrom=trustpilot.com"}]);
+ expect(await readSavOtherAuthentication({...proofInput,threaded:true},async()=>Response.json(unsigned))).toBeNull();
+});
