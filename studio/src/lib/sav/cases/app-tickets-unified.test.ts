@@ -631,6 +631,23 @@ describe("relance J2 puis fermeture d'un email d'identification sans réponse (U
     expect(await row("live", one.id)).toMatchObject({ status: "identity_closed" });
     expect(crm.noteTicket).toHaveBeenCalledOnce();
   });
+  it("Astra 16/12 (P2) : une fermeture qui échoue à chaque passe est plafonnée : 5 tentatives, une seule note de fermeture, puis le ticket à l'équipe avec une note", async () => {
+    const { one, crm, sentAt, at } = await sent();
+    const first = nextJ2Slot(sentAt), second = nextJ2Slot(first);
+    await at(first);
+    crm.closeTicket.mockImplementation(async (id: string) => { throw Error(`synthetic HubSpot refusal ${id}`); });
+    for (const minutes of [0, 5, 10, 15]) expect(await at(new Date(second.getTime() + minutes * 60_000))).toMatchObject({ decided: { identity_close_retry: 1 } });
+    expect(crm.handBack).not.toHaveBeenCalled();
+    await at(new Date(second.getTime() + 20 * 60_000));
+    expect(crm.closeTicket).toHaveBeenCalledTimes(5);
+    expect(crm.handBack).toHaveBeenCalledOnce();
+    expect(crm.handBack).toHaveBeenCalledWith(expect.anything(), "app_identity_close_failed");
+    expect(crm.noteTicket).toHaveBeenCalledTimes(2);
+    expect(crm.noteTicket.mock.calls[1]![1]).toContain("fermeture du ticket a échoué");
+    expect(await row("live", one.id)).toMatchObject({ status: "identity_team" });
+    await at(new Date(second.getTime() + 60 * 60_000));
+    expect(crm.closeTicket).toHaveBeenCalledTimes(5);
+  });
   it("le ticket fermé par l'équipe avant la J2 : identity_left (jamais rouvert par l'agent), rien envoyé", async () => {
     const { one, crm, sentAt, at } = await sent();
     one.stage = SAV_HUBSPOT_SUPPORT.stages.closed;

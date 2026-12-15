@@ -544,6 +544,9 @@ async function writeReminder(ticketId: string, reminder: Reminder, now: Date) {
   await requireDb().insert(savSyncState).values({ key: reminderKey(ticketId), status: reminder.state, cursor: JSON.stringify(reminder), updatedAt: now, startedAt: now })
     .onConflictDoUpdate({ target: savSyncState.key, set: { status: reminder.state, cursor: JSON.stringify(reminder), updatedAt: now } });
 }
+const CLOSING_NOTED = "identity>closing_noted";
+export const appIdentityCloseFailedNote = (gmailThreadId: string) =>
+  `Agent SAV : pas de réponse au mail d'identification ni à sa relance (boîte contact@limova.ai, fil Gmail ${gmailThreadId}), mais la fermeture du ticket a échoué à plusieurs reprises. Ticket rendu à l'équipe.`;
 export const appIdentityClosingNote = (gmailThreadId: string) =>
   `Agent SAV : pas de réponse au mail d'identification ni à sa relance (boîte contact@limova.ai, fil Gmail ${gmailThreadId}). Ticket fermé, Setup reste propriétaire.`;
 
@@ -592,13 +595,13 @@ async function followUpIdentity(context: Context, row: Row): Promise<string> {
   if (ticket.stage !== SAV_HUBSPOT_SUPPORT.stages.awaitingContact) { await writeRow(row.key, row, "identity_left", detail, row.processedCount, now); return "left"; }
   context.entered();
   const observedAt = now.toISOString(), transition = transitionInput(row.key, detail.transition);
-  const toTeam = async (reason: string) => {
+  const toTeam = async (reason: string, expected: Row = row) => {
     const back = await deps.handBack(transition, reason).catch((): ThreadlessEntryResult => ({ status: "unavailable" }));
     if (back.status !== "human_wait" && back.status !== "existing_case") {
       console.warn("sav_v2_app_tickets", { status: "identity_follow_up_hand_back_failed", ticketId, reason, handBack: back.status });
       return "team_failed";
     }
-    await writeRow(row.key, row, "identity_team", { ...detail, entry: `identity>${reason}`.slice(0, 80) }, row.processedCount, now);
+    await writeRow(row.key, expected, "identity_team", { ...detail, entry: `identity>${reason}`.slice(0, 80) }, expected.processedCount, now);
     return "team";
   };
   if (!closing && (!reminder || reminder.state === "sending")) {
@@ -622,18 +625,34 @@ async function followUpIdentity(context: Context, row: Row): Promise<string> {
   // an answer stored before the claim cancels the closing.
   let claimed = row;
   if (!closing) {
-    if (!await writeRow(row.key, row, "identity_closing", detail, row.processedCount, now)) return "seen";
+    // The closing counts its own attempts (from 0), apart from the identification email's.
+    if (!await writeRow(row.key, row, "identity_closing", detail, 0, now)) return "seen";
     claimed = (await readRow(row.key))!;
     if (await deps.answered(ticketId, thread, detail.identity.sentAt).catch(() => true)) {
       await writeRow(row.key, claimed, "identity_sent", detail, row.processedCount, now);
       return "not_due";
     }
   }
-  // Astra review 16/12 (P2): the note first, then the closing (a closed ticket always carries why).
+  // Astra review 16/12 (P2): the note first, then the closing (a closed ticket always carries why); a note already written is not written again.
+  let noted = parse(detailSchema, claimed.cursor)?.entry === CLOSING_NOTED;
   try {
-    await deps.noteTicket(ticketId, appIdentityClosingNote(thread));
+    if (!noted) {
+      await deps.noteTicket(ticketId, appIdentityClosingNote(thread));
+      noted = true;
+      if (await writeRow(row.key, claimed, "identity_closing", { ...detail, entry: CLOSING_NOTED }, claimed.processedCount, now)) claimed = (await readRow(row.key))!;
+    }
     await deps.closeTicket(ticketId);
-  } catch { return "close_retry"; }
+  } catch {
+    // Astra review 16/12 (P2): a closing that keeps failing is capped: after the last attempt, the team (« Nouveau », no owner) with a note saying so.
+    const attempts = claimed.processedCount + 1;
+    if (attempts >= APP_TICKETS_MAX_ATTEMPTS) {
+      await deps.noteTicket(ticketId, appIdentityCloseFailedNote(thread))
+        .catch(() => console.warn("sav_v2_app_tickets", { status: "identity_close_failed_note_failed", ticketId }));
+      return await toTeam("app_identity_close_failed", claimed);
+    }
+    await writeRow(row.key, claimed, "identity_closing", { ...detail, ...(noted ? { entry: CLOSING_NOTED } : {}) }, attempts, now, "identity_close_failed");
+    return "close_retry";
+  }
   await writeRow(row.key, claimed, "identity_closed", { ...detail, entry: "identity>closed_no_answer" }, row.processedCount, now);
   return "closed_no_answer";
 }
