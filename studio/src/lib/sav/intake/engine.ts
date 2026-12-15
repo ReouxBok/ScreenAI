@@ -697,9 +697,9 @@ export async function planSavIntake(
       // 05/12 (Astra r2): a request the model typed commercial, investor or partnership never gets the identification email either,
       // even when its routing class stayed undecided: the team routes it (Sacha / Nathan).
       const outsideRequest = analysis.requests.some(request => ["commercial", "investor", "partnership"].includes(request.kind));
-      // SAV-235 (Ugo 15/12): a relayed customer without contact is treated as if they had written: the identification email goes to THEM (the
-      // address the quote headers prove, never the colleague), with its own approved opening. Sensitive, outside, a thank-you, a no-reply address,
-      // a repeat or no approved template: the team, as a ticket without contact, nothing sent.
+      // SAV-235 (Ugo 15/12): a relayed customer without contact is treated as if they had written: the same approved identification email as an
+      // unknown sender (no special opening) goes to THEM (the address the quote headers prove, never the colleague). Sensitive, outside, a no-reply
+      // address or a repeat: the team, as a ticket without contact, nothing sent; a thank-you: acknowledgement only.
       if (forwardedOrigin) {
         const team = () => senderTicket("Aucune fiche HubSpot avec l’adresse exacte du client cité.");
         if (zero && !identifyAndRoute || classification === "finance" || classification === "cancellation" || outsideRouting || outsideRequest
@@ -710,7 +710,7 @@ export async function planSavIntake(
             : [{ id: "acknowledgement", kind: "acknowledgement", evidenceIds: [current] }];
           return acknowledgementOnly();
         }
-        const forwardedResource = policy.resources.forwardedIdentification;
+        const forwardedResource = policy.resources.identification;
         if (!forwardedResource || savIntakeNoReplyAddress(address)
           || input.previousIdentification?.messageId === message.id && normalizeEmail(input.previousIdentification.address) === address) return team();
         savIntakePrivateResourceSchema.parse(forwardedResource);

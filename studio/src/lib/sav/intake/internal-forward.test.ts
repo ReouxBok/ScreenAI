@@ -105,11 +105,11 @@ describe("engine, setting on: the ticket goes on the relayed customer's contact"
     expect(f.lookups).toEqual([CUSTOMER]);
     expect(savIntakeDecisionSchema.safeParse(plan.decision).success).toBe(true);
   });
-  it("customer without contact: the identification email goes to the relayed customer (approved template), never the colleague", async () => {
-    const f = fixture(); delete f.contacts["101"]; f.policy.resources.forwardedIdentification = FORWARDED_TEMPLATE;
+  it("customer without contact: the identification email (the unknown sender's approved template, no special opening) goes to the relayed customer, never the colleague", async () => {
+    const f = fixture(); delete f.contacts["101"];
     const plan = await f.run();
     expect(plan.decision.disposition).toMatchObject({ kind: "request_identification", reason: "forwarded_customer_contact_absent",
-      template: { ...FORWARDED_TEMPLATE, variant: "initial_registration_request" }, permissionRequired: "send_identity_template" });
+      template: { ...resource, variant: "initial_registration_request", language: "fr", additionalFooter: false }, permissionRequired: "send_identity_template" });
     expect(plan.originalRecipientEmails).toEqual([CUSTOMER]);
     expect(plan.forwardedOrigin).toEqual({ address: CUSTOMER, relayedBy: COLLEAGUE });
     expect(plan.steps.map(step => step.mutation)).toEqual(["send_identity_template"]);
@@ -122,7 +122,7 @@ describe("engine, setting on: the ticket goes on the relayed customer's contact"
     expect(intakeIdentificationRecipient(team, COLLEAGUE, MAILBOX)).toBeNull();
   });
   it("even a plan whose proven address is of the mailbox's domain never sends to it (executor guard, independent of the helper)", async () => {
-    const f = fixture(); delete f.contacts["101"]; f.policy.resources.forwardedIdentification = FORWARDED_TEMPLATE;
+    const f = fixture(); delete f.contacts["101"];
     f.policy.forwardedOrigin = { state: "single", address: "direction@equipe.invalid", relayedBy: COLLEAGUE };
     const plan = await f.run();
     expect(plan.originalRecipientEmails).toEqual(["direction@equipe.invalid"]);
@@ -135,15 +135,24 @@ describe("engine, setting on: the ticket goes on the relayed customer's contact"
     expect(savIntakeDecisionSchema.safeParse(stripped).error?.issues.map(i => i.message)).toContain("SAV_INTAKE_FORWARDED_HEADER_REQUIRED");
   });
   it("a plan whose proven address is a sub-domain of the team (bot@mail.<domain>) sends nothing (executor guard)", async () => {
-    const f = fixture(); delete f.contacts["101"]; f.policy.resources.forwardedIdentification = FORWARDED_TEMPLATE;
+    const f = fixture(); delete f.contacts["101"];
     f.policy.forwardedOrigin = { state: "single", address: "bot@mail.equipe.invalid", relayedBy: COLLEAGUE };
     const plan = await f.run();
     expect(plan.originalRecipientEmails).toEqual(["bot@mail.equipe.invalid"]);
     expect(intakeIdentificationRecipient(plan, COLLEAGUE, MAILBOX)).toBeNull();
     expect(intakeIdentificationRecipient(plan, COLLEAGUE, "contact@autre.invalid")).toBeNull();
   });
-  it("customer without contact and no approved forwarded template: a ticket without contact for the team, nothing sent", async () => {
-    const f = fixture(); delete f.contacts["101"];
+  it("same template as an unknown sender writing directly; only a missing identification resource (configuration fault) sends the relay to the team", async () => {
+    const IDENTIFICATION = { resourceId: "synthetic-unknown-sender-identification", revisionId: "fixture-v2", sha256: "2".repeat(64) };
+    const direct = fixture(); delete direct.contacts["101"]; delete direct.contacts["201"]; delete direct.policy.forwardedOrigin;
+    const relayed = fixture(); delete relayed.contacts["101"];
+    direct.policy.resources.identification = IDENTIFICATION; relayed.policy.resources.identification = IDENTIFICATION;
+    const directPlan = await direct.run(), relayedPlan = await relayed.run();
+    if (directPlan.decision.disposition.kind !== "request_identification" || relayedPlan.decision.disposition.kind !== "request_identification") throw Error("fixture");
+    expect(relayedPlan.decision.disposition.template).toEqual({ ...IDENTIFICATION, variant: "initial_registration_request", language: "fr", additionalFooter: false });
+    expect(relayedPlan.decision.disposition.template).toEqual(directPlan.decision.disposition.template);
+    expect(relayedPlan.originalRecipientEmails).toEqual([CUSTOMER]);
+    const f = fixture(); delete f.contacts["101"]; delete f.policy.resources.identification;
     const plan = await f.run();
     expect(plan.decision.disposition.kind).toBe("sender_ticket");
     expect(plan.newTicket).toMatchObject({ contactId: null });
@@ -164,7 +173,7 @@ describe("engine, setting on: the ticket goes on the relayed customer's contact"
     expect(found.decision.classification).toBe("finance");
     expect(ticketOf(found).target).toMatchObject({ contactId: "101" });
     expect(ticketOf(found).learning).toBe("excluded");
-    const absent = fixture(["finance"]); delete absent.contacts["101"]; absent.policy.resources.forwardedIdentification = FORWARDED_TEMPLATE;
+    const absent = fixture(["finance"]); delete absent.contacts["101"];
     const plan = await absent.run();
     expect(plan.decision).toMatchObject({ classification: "finance", disposition: { kind: "sender_ticket" } });
   });
@@ -266,4 +275,3 @@ describe("contract, execution and setting", () => {
 const PINS = { mailboxId: "30000000-0000-4000-8000-000000000235", createdAfter: at, receivedAfter: at, expiresAt: "2026-12-31T00:00:00.000Z",
   codeRevision: "c".repeat(40), resourcesHash: "a".repeat(64), policyHash: "b".repeat(64), maxNanoUsd: 1000, maxCalls: 10 };
 const MAIN_FINGERPRINT_OFF = "o31zt-cyZqQ3xlqbKwOcgpamcIXLWb67rps5X-ryxkQ";
-const FORWARDED_TEMPLATE = { resourceId: "synthetic-forwarded-identification", revisionId: "fixture-v1", sha256: "1".repeat(64) };

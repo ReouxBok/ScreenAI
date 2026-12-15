@@ -85,8 +85,6 @@ export type EnginePolicy = {
     identification?: PrivateResource; registrationNotFound?: PrivateResource;
     multiTicketWarning?: PrivateResource & { text: string };
     partnership?: PrivateResource; commercial?: PrivateResource; investor?: PrivateResource;
-    /** SAV-235: the approved identification email for a customer a team member relayed (its own opening). Absent: the team, nothing sent. */
-    forwardedIdentification?: PrivateResource;
   };
   // Server-qualified rules and operator overrides are inputs, never inferred from a brand keyword.
   otherRuleStatus?: "catalogue_unavailable" | "not_applicable" | "evidence_unavailable";

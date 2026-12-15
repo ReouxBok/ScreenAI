@@ -3053,7 +3053,7 @@ it("SAV-235: a relayed customer without contact gets the identification email (n
         receivedAt: new Date().toISOString(), subject: "Tr: Souci", body, bodyComplete: true, unresolvedAttachments: false }).provenance, colleague, "support@example.invalid", ["support@example.invalid"]);
     expect(relayed).toMatchObject({ state: "single", address: customer });
     if (relayed.state === "not_internal") throw Error("fixture");
-    const policy = { ...options.runtime.policy, resources: { ...options.runtime.policy.resources, forwardedIdentification: options.runtime.policy.resources.identification },
+    const policy = { ...options.runtime.policy, resources: options.runtime.policy.resources,
         toValidate: { zeroToValidate: true as const, identifyAndRoute: true as const }, forwardedOrigin: relayed };
     const id = await observed(messageId, false, policy);
     const row = (await admitIntakeExecution(id, options))!;
