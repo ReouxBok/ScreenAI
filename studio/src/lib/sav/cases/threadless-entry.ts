@@ -161,6 +161,45 @@ export async function handBackOwnerHandoverTicket(input: Input, reason: string):
 }
 
 /**
+ * SAV-233 point 3 (Ugo 15/12, `SAV_APP_TICKETS_IDENTIFY=on`): the collaborator answered the identification template with the ONE address of the account owner,
+ * whose EXISTING contact is now associated to the ticket. The ticket is read again (that contact, still Setup's, not closed), passes the same category gate and
+ * the same smart qualification as any app ticket, and its case is born admitted, with the agent, on the identification thread (`identityThread`). The reply
+ * itself then enters as a customer return (the caller), so the agent answers the collaborator in that thread. Anything else: the team (`team`), or later (`retry`).
+ */
+export type AppIdentityEntryResult = { status: "entered"; caseId: string } | { status: "team"; reason: string } | { status: "owned" } | { status: "retry"; reason: string };
+export async function startV2FromAppIdentityReply(input: Input & { contactId: string;
+  identityThread: Readonly<{ threadId: string; gmailThreadId: string; gmailMessageId: string; sentAt: string }> }): Promise<AppIdentityEntryResult> {
+  const env = process.env;
+  if (!savV2NewThreadEnabled(env)) return { status: "retry", reason: "new_thread_off" };
+  if (!inputSchema.safeParse({ ticketId: input.ticketId, ownerTransitionKey: input.ownerTransitionKey, observedAt: input.observedAt }).success) return { status: "team", reason: "app_identity_input_invalid" };
+  const db = requireDb();
+  if (!await threadlessActionAllowed(env, db)) return { status: "retry", reason: "paused" };
+  if (!await threadlessSchemaInstalled(db)) return { status: "retry", reason: "schema" };
+  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt, input.ownerTransitionKey);
+  if (!authority) return { status: "retry", reason: "admit_right_missing" };
+  const read = await readThreadlessTicket(input.ticketId, env, { appIdentity: true });
+  if (read.status === "owner_changed") return { status: "owned" };
+  if (read.status === "unavailable" || read.status === "off") return { status: "retry", reason: `ticket_${read.status}` };
+  if (read.status !== "ready") return { status: "team", reason: read.status === "human_wait" ? threadlessWaitReason(`app_identity_${read.reason}`) : `app_identity_${read.status}` };
+  if (read.source.contact?.id !== input.contactId) return { status: "team", reason: "app_identity_contact_changed" };
+  if (appTicketCategoryGated(read.source.categories)) return { status: "team", reason: "sensitive_request" };
+  if (!appTicketSmartFirstMail(env, input.ownerTransitionKey)) return { status: "team", reason: "app_ticket_not_smart" };
+  const qualification = await qualifyThreadlessTicket(read.source, env, new Date(), { accessSkillCompute: true });
+  if (qualification.status !== "admitted") return { status: "team", reason: threadlessWaitReason(qualification.reason) };
+  if (!qualification.admission.qualification.requests.some(request => isSmartSupportProvenance(request.provenance))) return { status: "team", reason: SAV_SMART_NO_THREAD_WAIT };
+  const opened = await openCaseFromHubspotTicket({
+    source: read.source, ownerTransitionKey: input.ownerTransitionKey, observedAt: input.observedAt, env, identityThread: input.identityThread,
+    assertFresh: tx => threadlessAuthorityStillGranted(tx, authority, THREADLESS_ADMIT_PERMISSION),
+    admission: qualification.admission, request: qualification.request,
+  });
+  if (!("case" in opened)) return opened.status === "paused" || opened.status === "unavailable" || opened.status === "off"
+    ? { status: "retry", reason: opened.status } : { status: "team", reason: `app_identity_${opened.status}` };
+  const snapshot = opened.case;
+  if (snapshot.owner !== "agent" || !snapshot.threadIds.includes(input.identityThread.threadId)) return { status: "team", reason: "app_identity_existing_case" };
+  return { status: "entered", caseId: snapshot.caseId };
+}
+
+/**
  * SAV-233 (Ugo 14/12, `SAV_APP_TICKETS_UNIFIED=on`): rule b at the entry. A ticket read with NO contact at all (`no_contact`, `crm_missing_primary`) whose
  * configured property (an app ticket: also its subject or description) carries one address of exactly one EXISTING contact is associated to it (never a contact created), under its own right, then read
  * again. Anything else (no right, no address, none or several contacts, a call that fails) keeps the read as it is: the ticket goes to the team, nothing sent.

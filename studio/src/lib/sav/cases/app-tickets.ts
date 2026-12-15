@@ -227,6 +227,22 @@ type Context = { mode: Mode; env: Env; owner: string; sources: string[]; allSour
 const transitionInput = (key: string, transition: NonNullable<AppTicketDetail["transition"]>): Transition =>
   ({ ticketId: key.slice(key.lastIndexOf(":") + 1), ownerTransitionKey: transition.key, observedAt: transition.observedAt });
 
+/** SAV-233 point 3: the identification email of this live ticket, while its answer is awaited (`identity_sent`): its Gmail thread and the transition of the
+ * assignment. Null otherwise (no row, another state, unreadable). Read by the Agent SAV's customer-return gate (`app-identity-reply.ts`). */
+export async function readAppIdentityRow(ticketId: string): Promise<{ gmailThreadId: string; transition: Transition } | null> {
+  if (!CRM_ID.test(ticketId)) return null;
+  const key = appTicketRowKey("live", ticketId), row = await readRow(key), detail = parse(detailSchema, row?.cursor);
+  if (row?.status !== "identity_sent" || !detail?.identity || !detail.transition) return null;
+  return { gmailThreadId: detail.identity.threadId, transition: transitionInput(key, detail.transition) };
+}
+
+/** SAV-233 point 3: the answer read, the row's final state (`identified`: the case was born with the agent; `identity_team` / `identity_owned`). Once. */
+export async function settleAppIdentityRow(ticketId: string, status: "identified" | "identity_team" | "identity_owned", entry: string) {
+  const key = appTicketRowKey("live", ticketId), row = await readRow(key), detail = parse(detailSchema, row?.cursor);
+  if (row?.status !== "identity_sent" || !detail) return false;
+  return writeRow(key, row, status, { ...detail, entry: entry.slice(0, 80) }, row.processedCount, new Date());
+}
+
 /** A ticket in the agent's name that will not enter: back to the team, once, with no mail (`handBackOwnerHandoverTicket`). Returns the row's final state. */
 async function handBackRow(deps: Pick<Context["deps"], "handBack">, key: string, row: Row, detail: AppTicketDetail, reason: string, label: string, attempts: number, now: Date,
   keepOn: readonly string[] = []) {

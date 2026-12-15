@@ -71,6 +71,9 @@ export type CaseCustomerContext = {
   attachments?: CaseCustomerAttachments;
   /** SAV-92 (15/11): what the screenshot-or-link rule reads; its presence turns on the attachment instruction. */
   evidence?: CaseCustomerEvidence;
+  /** SAV-233 point 3: the app ticket's own request (subject, then whole description) of a case born on its identification thread, while the agent has not
+   * answered it yet: the collaborator's reply only names the account owner. Absent for every other case. */
+  ticketRequest?: string;
 };
 
 /** Constant, written by us: repeated at the top of the data block so that the boundary is visible inside the payload too. */

@@ -1,0 +1,413 @@
+import { eq } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createSavTestDb } from "../../../../test/sav-db";
+
+const state = vi.hoisted(() => ({ db: null as unknown, user: null as unknown }));
+vi.mock("@/db", () => ({ requireDb: () => { if (!state.db) throw Error("NO_DB_ALLOWED"); return state.db; } }));
+vi.mock("@clerk/nextjs/server", () => ({ currentUser: async () => state.user }));
+
+import { savCaseEffectExecutions, savCaseReplyValidations, savCases, savIntakeRuns, savMailboxes, savMessages, savSyncState, savThreads, staffUsers } from "@/db/schema";
+import { decryptSavPayload, encryptSavPayload } from "../crypto";
+import { ingestInboundMessage } from "../service";
+import { createIntakeExecutorAdapters, type GmailRequest } from "../intake/execution-adapters";
+import { approveIntakeExecutionPolicy, type ExecutionPolicy } from "../intake/execution-policy";
+import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
+import { APP_TICKET_CONTACT_PERMISSION, APP_TICKET_IDENTITY_PERMISSION } from "./app-tickets-config";
+import { appTicketRowKey, reconcileSavAppTickets, type AppTicketRead, type AppTicketsDeps } from "./app-tickets";
+import { sendAppIdentity } from "./app-ticket-identity";
+import { savReplyFooter } from "../reply-format";
+import type { CaseReplyProposal } from "./case-effects";
+import { SAV_CASE_EFFECT_PERMISSIONS } from "./case-effects";
+import { runCaseEffectsPass } from "./case-runtime-effects";
+import { listCaseEvents, readCase } from "./case-store";
+import { SAV_APP_IDENTITY_PURPOSE, type KnowledgeRef } from "./case-types";
+import { caseCustomerContextReader } from "./investigation-customer-context-reader";
+import { caseInvestigationReturnAwareQualify } from "./investigation-return-qualify";
+import { caseCallLedgerOnStore, type CaseInvestigationRuntimeDeps } from "./investigation-runtime";
+import { runCaseInvestigationToReplyPlan } from "./investigation-reply-passage";
+import { caseCustomerTextsReader } from "./investigation-v2-providers";
+import type { CaseEmbeddingSpendPort, CaseEmbeddingTransport, CaseKnowledgeVectorSearch } from "./investigation-budgeted-retrieval";
+import { pilotProvenanceGate, type PilotProvenanceDeps } from "./pilot-passage-provenance";
+import { smartCaseDecisionProvider } from "./smart/smart-case-provider";
+import { SMART_CONFORME, smartGoodDecision, smartReading, smartScriptedModel } from "./smart/smart-test-doubles";
+import { THREADLESS_ADMIT_PERMISSION, THREADLESS_CRM_PERMISSION, THREADLESS_SEND_PERMISSION } from "./threadless-config";
+import { createThreadlessTransport, THREADLESS_MAILBOX } from "./threadless-transport";
+import { customerReturnGate } from "./v2-entry";
+import type { SavRetrievalCandidate } from "../request-retrieval";
+
+/*
+ * SAV-233 point 3 (Ugo 15/12), on the real stores (PGlite here, native Postgres in CI's sav-native job): an app ticket whose ONE address has no HubSpot contact →
+ * Setup, « En attente de contact », ONE identification email on a new thread → the collaborator answers with the account owner's address → that EXISTING contact
+ * is associated to the EXISTING ticket (no contact created, no new ticket) → the case is born admitted on the identification thread → the Agent SAV reads the
+ * ticket's request and answers THE COLLABORATOR in that thread. Counter-tests: no or several addresses, another sender, unknown owner, a HubSpot error, a mixed
+ * reply with a cancellation (the existing sensitive path: team, nothing sent), setting off. Doubles only for HubSpot, Gmail and the models. All data fictional.
+ */
+
+const COLLAB = "collaborateur.fictif@example.invalid";
+const OWNER_MAIL = "proprietaire.fictif@example.invalid";
+const OTHER = "autre.personne@example.invalid";
+const SETUP = "810233";
+const OWNER_CONTACT = "610233";
+const APPROVER = "30000000-0000-4000-8000-000000000233";
+const CODE_REVISION = "d".repeat(40);
+const SUBJECT = "Agent téléphonique muet";
+const QUESTION = "Bonjour, notre agent téléphonique ne répond plus aux appels depuis ce matin. Que faire ?";
+const TEMPLATE = "Bonjour,\n\nPour traiter votre demande, pouvez-vous nous indiquer l'adresse e-mail du propriétaire du compte Limova ?";
+const ANSWER = "Bonjour,\n\nQuel message entendez-vous quand vous appelez votre agent téléphonique ? Vérifiez aussi qu'il est activé dans l'onglet Téléphonie.";
+const card: SavRetrievalCandidate = { id: "fixture-knowledge-233", contentVersionId: "fixture-version-233", title: "Fiche téléphonie fictive", content: "Procédure fictive.",
+  source: "fixture", verifiedAt: new Date(Date.now() - 864_000_000).toISOString(), semanticScore: null, resolution: { steps: ["Activer l'agent dans l'onglet Téléphonie."] },
+  availability: { active: true, published: true, indexed: true, archived: false, aiEnabled: true, locale: "fr-FR", audience: "support" } };
+const ref: KnowledgeRef = { knowledgeId: card.id, contentVersionId: card.contentVersionId };
+
+let f: Awaited<ReturnType<typeof createSavTestDb>>;
+let mailboxId: string;
+let grant: Awaited<ReturnType<typeof approveIntakeExecutionPolicy>>;
+let executionPolicy: ExecutionPolicy;
+let seq = 980_000;
+
+beforeAll(async () => {
+  f = await createSavTestDb();
+  state.db = f.db;
+  // Native CI shares one database across files: the mailbox and staff rows may already be there (same fictional values), never duplicated.
+  await f.db.insert(staffUsers).values({ clerkId: "app-identity-fixture", name: "Relecteur fictif", role: "admin", email: THREADLESS_MAILBOX, active: true }).onConflictDoNothing();
+  const [staff] = await f.db.select().from(staffUsers).where(eq(staffUsers.email, THREADLESS_MAILBOX));
+  state.user = { id: staff!.clerkId, primaryEmailAddress: { emailAddress: staff!.email, verification: { status: "verified" } } };
+  const [mailbox] = await f.db.insert(savMailboxes).values({ email: THREADLESS_MAILBOX, active: true }).onConflictDoNothing().returning();
+  mailboxId = mailbox?.id ?? (await f.db.select().from(savMailboxes).where(eq(savMailboxes.email, THREADLESS_MAILBOX)))[0]!.id;
+}, 60_000);
+afterAll(async () => { state.db = null; await f?.client.close(); });
+
+async function configure() {
+  vi.stubEnv("SAV_ENCRYPTION_KEY_V1", "synthetic-app-identity-fixture-key-32c");
+  vi.spyOn(console, "info").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const before = new Date(Date.now() - 60 * 60_000).toISOString(), after = new Date(Date.now() + 60 * 60_000).toISOString();
+  executionPolicy = {
+    revision: "sav-intake-execution-2026-10-21.v1", mailboxId, codeRevision: CODE_REVISION, enginePolicyHash: "b".repeat(64), resourcesHash: "c".repeat(64),
+    receivedAfter: before, createdAfter: before, expiresAt: after, maxDossiers: 40,
+    mutations: [THREADLESS_ADMIT_PERMISSION, THREADLESS_SEND_PERMISSION, THREADLESS_CRM_PERMISSION, APP_TICKET_CONTACT_PERMISSION, APP_TICKET_IDENTITY_PERMISSION,
+      SAV_CASE_EFFECT_PERMISSIONS.reply, SAV_CASE_EFFECT_PERMISSIONS.stage, SAV_CASE_EFFECT_PERMISSIONS.note, SAV_CASE_EFFECT_PERMISSIONS.handoff],
+    admission: { kind: "automatic" },
+  };
+  grant = await approveIntakeExecutionPolicy(executionPolicy);
+  for (const [key, value] of Object.entries({
+    VERCEL_ENV: "production", SAV_APP_TICKETS_MODE: "live", SAV_APP_TICKETS_UNIFIED: "on", SAV_APP_TICKETS_IDENTIFY: "on", SAV_APP_TICKETS_SOURCE_TYPES: "FORM",
+    SAV_V2_ENTRY_SMART: "on", SAV_V2_SMART_SUPPORT_MODE: "auto", SAV_V2_SMART_AUTONOMY: "on",
+    SAV_V2_NEW_THREAD: "on", SAV_V2_NEW_THREAD_AUTO: "on", SAV_V2_ACCESS_SKILL: "off",
+    SAV_CASE_RECORDING: "on", SAV_V2_ENTRY: "on", SAV_CASE_EFFECTS: "supervised",
+    SAV_V2_AUTO_REPLY: "access", SAV_V2_AUTO_APPROVER_ID: APPROVER,
+    SAV_V2_HUBSPOT_OWNER_ID: SETUP, HUBSPOT_ACCESS_TOKEN: "synthetic",
+    SAV_V2_ADMISSION_RULES_JSON: "[]", SAV_V2_ADMISSION_POLICY_JSON: undefined, SAV_V2_ACCESS_SCOPE_JSON: undefined,
+    SAV_INTAKE_EXECUTION_MODE: "execute", SAV_INTAKE_EXECUTION_POLICY_ID: grant.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: grant.policyHash,
+    SAV_CODE_REVISION: CODE_REVISION, VERCEL_GIT_COMMIT_SHA: undefined, SAV_V2_SCOPE_MODE: undefined, SAV_V2_QUALIFICATION_SCOPE_JSON: undefined,
+    SAV_TEST_MODE: "false", SAV_WRITES_DISABLED: "false", SAV_INTAKE_EXECUTION_KILL_SWITCH: "0",
+  })) vi.stubEnv(key, value);
+}
+beforeEach(async () => { await configure(); });
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+const provenanceDeps: PilotProvenanceDeps = {
+  accessScope: async () => null, currentPolicyRevision: async () => "no-policy", now: () => new Date(), env: () => process.env,
+  readActiveSource: async () => ({ active: true, title: card.title, content: card.content, verifiedAt: card.verifiedAt! }),
+};
+
+type Options = Readonly<{ contacts?: Record<string, string[]>; categories?: string; failSearch?: boolean }>;
+/** One fictional app ticket: its HubSpot (ticket, contacts, search, association) and contact@'s Gmail (sends and their reads), all in memory. */
+function world(options: Options = {}) {
+  const ticketId = String(++seq);
+  const props = { subject: SUBJECT, content: QUESTION, hubspot_owner_id: null as string | null, hs_pipeline: SAV_HUBSPOT_SUPPORT.pipelineId,
+    hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new as string, hs_ticket_category: options.categories ?? null, source_type: "FORM" };
+  const updatedAt = new Date(Date.now() - 60_000).toISOString();
+  const directory: Record<string, string[]> = options.contacts ?? { [OWNER_MAIL]: [OWNER_CONTACT] };
+  const associated: string[] = [];
+  const counts = { associations: 0, contactCreates: 0, ticketCreates: 0, searches: 0, calls: 0 };
+  const controls = { failSearch: options.failSearch ?? false };
+  const hubspot: typeof fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname, method = init?.method ?? "GET";
+    counts.calls++;
+    const base = `/crm/v4/objects/tickets/${ticketId}/associations`;
+    if (path === `/crm/v3/objects/tickets/${ticketId}` && method === "GET") return Response.json({ id: ticketId, updatedAt, properties: { ...props } });
+    if (path === `/crm/v3/objects/tickets` && method === "POST") { counts.ticketCreates++; return Response.json({ id: "1" }); }
+    if (path === `${base}/contacts`) return Response.json({ results: associated.map(toObjectId => ({ toObjectId })) });
+    if (path === `${base}/notes` || path === `${base}/emails`) return Response.json({ results: [] });
+    if (path.startsWith(`/crm/v4/objects/tickets/${ticketId}/associations/default/contacts/`) && method === "PUT") {
+      counts.associations++; associated.splice(0, associated.length, path.split("/").at(-1)!); return Response.json({});
+    }
+    if (path === "/crm/v3/objects/contacts/search" && method === "POST") {
+      counts.searches++;
+      if (controls.failSearch) return Response.json({}, { status: 503 });
+      const email = (JSON.parse(String(init!.body)) as { filterGroups: { filters: { value: string }[] }[] }).filterGroups[0]!.filters[0]!.value;
+      const ids = directory[email] ?? [];
+      return Response.json({ total: ids.length, results: ids.map(id => ({ id, properties: { email } })) });
+    }
+    if (path === "/crm/v3/objects/contacts" && method === "POST") { counts.contactCreates++; return Response.json({ id: "1" }); }
+    if (/^\/crm\/v3\/objects\/contacts\/\d+$/.test(path)) return Response.json({ id: path.split("/").at(-1), properties: { email: OWNER_MAIL } });
+    throw Error(`UNEXPECTED_SYNTHETIC_HUBSPOT_PATH ${method} ${path}`);
+  };
+  vi.stubGlobal("fetch", hubspot);
+  type Sent = { id: string; threadId: string; to: string; subject: string; rfcId: string; inReplyTo?: string; body: string; at: string };
+  const sent: Sent[] = [];
+  const gmailThread = `gmail-thread-${ticketId}`;
+  const gmailRequest: GmailRequest = async <T>(mailbox: string, path: string, init?: RequestInit) => {
+    expect(mailbox).toBe(THREADLESS_MAILBOX);
+    if (path === "messages/send" && init?.method === "POST") {
+      const payload = JSON.parse(String(init.body)) as { raw: string; threadId?: string };
+      const [head, ...rest] = Buffer.from(payload.raw, "base64url").toString("utf8").split("\r\n\r\n");
+      const headers = head!.replace(/\r\n /g, " ").split("\r\n"), header = (name: string) => headers.find(line => line.toLowerCase().startsWith(`${name.toLowerCase()}: `))?.slice(name.length + 2);
+      const raw = rest.join("\r\n\r\n");
+      const body = /^[A-Za-z0-9+/=\r\n]+$/.test(raw.trim()) ? Buffer.from(raw, "base64").toString("utf8") : raw;
+      const mail = { id: `sent-${ticketId}-${sent.length + 1}`, threadId: payload.threadId ?? gmailThread, to: header("To")!, subject: header("Subject")!,
+        rfcId: header("Message-ID")!, ...(header("In-Reply-To") ? { inReplyTo: header("In-Reply-To") } : {}), body, at: String(Date.now()) };
+      sent.push(mail);
+      return { id: mail.id, threadId: mail.threadId } as T;
+    }
+    if (path.startsWith("messages?")) return { messages: sent.map(mail => ({ id: mail.id, threadId: mail.threadId })) } as T;
+    const read = /^messages\/([^?]+)\?format=(full|metadata)/.exec(path);
+    const mail = read && sent.find(row => row.id === read[1]);
+    if (mail) return { id: mail.id, threadId: mail.threadId, internalDate: mail.at, labelIds: ["SENT"], payload: { mimeType: "text/plain",
+      body: { data: Buffer.from(mail.body).toString("base64url") }, headers: [{ name: "From", value: THREADLESS_MAILBOX }, { name: "To", value: mail.to },
+        { name: "Subject", value: mail.subject }, { name: "Message-ID", value: mail.rfcId }, ...(mail.inReplyTo ? [{ name: "In-Reply-To", value: mail.inReplyTo }] : [])] } } as T;
+    throw Error(`UNEXPECTED_SYNTHETIC_GMAIL_PATH ${path}`);
+  };
+  const gmailPermissions = async () => undefined;
+  const transport = createThreadlessTransport({ env: () => process.env, gmailRequest, network: hubspot });
+
+  /** The app-tickets pass (real), its HubSpot ports in memory; the identification email by the real send, on this fictional Gmail. */
+  const order: string[] = [];
+  const read: AppTicketRead = { id: ticketId, archived: false, ownerId: null, pipeline: SAV_HUBSPOT_SUPPORT.pipelineId, stage: SAV_HUBSPOT_SUPPORT.stages.new,
+    categories: options.categories ?? SAV_HUBSPOT_SUPPORT.categories.technical, sourceType: "FORM", hasEmail: false };
+  const pass: AppTicketsDeps = {
+    deadlineMs: Date.now() + 240_000,
+    search: async () => ({ results: props.hubspot_owner_id ? [] : [{ id: ticketId, properties: { hubspot_owner_id: null, hs_pipeline: "0", hs_pipeline_stage: "1", createdate: new Date(Date.now() - 11 * 60_000).toISOString() } }] }),
+    readTicket: async () => ({ ...read, ownerId: props.hubspot_owner_id, stage: props.hs_pipeline_stage }),
+    entryAvailable: async () => true,
+    assign: async (_id, owner) => { order.push("assign"); props.hubspot_owner_id = owner; },
+    enter: async () => { throw Error("RULE_C_NEVER_ENTERS"); },
+    handBack: async () => { throw Error("NO_HAND_BACK_EXPECTED"); },
+    findContact: async () => ({ outcome: "contact_not_found", property: "content", email: COLLAB }),
+    contactAllowed: async () => true,
+    associateContact: async () => { throw Error("RULE_C_NEVER_ASSOCIATES"); },
+    identityReady: async () => true,
+    setWaiting: async () => { order.push("waiting"); props.hs_pipeline_stage = SAV_HUBSPOT_SUPPORT.stages.awaitingContact; },
+    identify: async input => { order.push("identify"); return sendAppIdentity({ ...input, claimedAt: new Date(Date.now() - 1_000) }, { env: process.env, transport,
+      template: async () => `${TEMPLATE}\n\n${savReplyFooter("fr", "automated")}`, mailboxId: async () => mailboxId }); },
+  };
+
+  async function reply(from: string, text: string) {
+    const identity = sent[0]!;
+    const inbound = await ingestInboundMessage({
+      mailboxEmail: THREADLESS_MAILBOX, gmailThreadId: identity.threadId, gmailMessageId: `inbound-${ticketId}-${Math.random().toString(36).slice(2)}`,
+      from, to: [THREADLESS_MAILBOX], subject: `Re: ${identity.subject}`, bodyText: text,
+      headers: { "message-id": `<inbound-${ticketId}-${Date.now()}@example.invalid>`, "in-reply-to": identity.rfcId }, receivedAt: new Date(),
+    }, "gmail_full");
+    const [run] = await f.db.insert(savIntakeRuns).values({ threadId: inbound.message.threadId, messageId: inbound.message.id, version: 1 + (await f.db.select().from(savIntakeRuns)
+      .where(eq(savIntakeRuns.threadId, inbound.message.threadId))).length, isCurrent: true, state: "pending", attempts: 0, configHash: "syn", policyHash: "syn",
+      payloadCiphertext: encryptSavPayload({ revision: "syn", effects: "not_connected" }) }).returning();
+    return { message: inbound.message, run: run! };
+  }
+  const continued: string[] = [];
+  const gate = (runId: string) => customerReturnGate(runId, { env: process.env, network: hubspot,
+    continuation: async ({ caseId }) => { continued.push(caseId); return { status: "skipped", reason: "fixture" } as never; } });
+  const effects = (executionId?: string) => runCaseEffectsPass({
+    env: () => process.env, readTicketOwner: async () => "v2" as const, currentPolicyRevision: async () => "no-policy",
+    executionId, deadlineMs: Date.now() + 30_000, context: { runtime: {} as never, policy: executionPolicy },
+    adapters: createIntakeExecutorAdapters({ env: () => process.env, gmailRequest, network: hubspot, gmailPermissions }),
+    threadless: { transport, gmailPermissions }, pilotProvenance: pilotProvenanceGate(provenanceDeps),
+  });
+  const row = async () => (await f.db.select().from(savSyncState).where(eq(savSyncState.key, appTicketRowKey("live", ticketId))))[0];
+  const caseOf = async () => (await f.db.select().from(savCases).where(eq(savCases.ticketId, ticketId)))[0];
+  const runOf = async (id: string) => (await f.db.select().from(savIntakeRuns).where(eq(savIntakeRuns.id, id)))[0]!;
+  return { ticketId, props, associated, counts, controls, sent, order, pass, reply, gate, effects, row, caseOf, runOf, continued };
+}
+
+/** The Agent SAV's investigation of the case, on the real stores and readers, the smart brain scripted. */
+function agent(script: Parameters<typeof smartScriptedModel>[0]) {
+  const model = smartScriptedModel(script);
+  const transport = smartCaseDecisionProvider({ model: model.model, env: () => process.env, now: () => new Date(), maxInputBytes: () => 200_000 });
+  const DIM = 8;
+  const vectors: CaseKnowledgeVectorSearch = { dimension: DIM, readRevision: async () => "kb-syn-r1", available: async () => true, search: async queries => queries.map(() => [card]) };
+  const embed: CaseEmbeddingTransport = async ({ texts }) => ({ vectors: texts.map((_, i) => Array.from({ length: DIM }, (__, j) => (i + 1) / (j + 3))), usage: null });
+  const spend: CaseEmbeddingSpendPort = { reserve: async () => ({ status: "allowed", reservationId: `res-${Date.now()}` }), settle: async () => undefined, release: async () => undefined };
+  const investigation: CaseInvestigationRuntimeDeps = {
+    mode: "observe", holder: "sav-v2-investigation", scope: { locale: "fr-FR", audience: "support" }, now: () => new Date(Date.now() + 6 * 60_000), leaseSeconds: 60,
+    pauseState: async () => "running", readTicketOwner: async () => "v2", smartSupport: () => true, smartAutonomy: () => true,
+    accessScope: (async () => null) as CaseInvestigationRuntimeDeps["accessScope"], admissionPolicyRevision: async () => "no-policy",
+    qualify: caseInvestigationReturnAwareQualify(async () => { throw Error("V1_FALLBACK_FORBIDDEN"); }, { readPolicyRecord: async () => null, now: () => new Date(), smartSupport: () => true }),
+    customerTexts: caseCustomerTextsReader(), customerContext: caseCustomerContextReader({ env: () => process.env }),
+    revisions: async () => ({ rules: "rules-r1", playbookId: "playbook-1", model: "model-fixture", prompt: "prompt-r1" }),
+    ledger: caseCallLedgerOnStore, knowledge: { vectors, embed, spend },
+    model: { money: async () => ({ status: "allowed" }), provider: async request => (await transport(request)).result },
+  };
+  const run = (caseId: string) => runCaseInvestigationToReplyPlan(caseId, { investigation, reply: {
+    store: { env: () => process.env, currentPolicyRevision: async () => "no-policy", readTicketOwner: async () => "v2", pilotProvenance: pilotProvenanceGate(provenanceDeps) },
+    provenance: provenanceDeps, policy: { id: grant.id, hash: grant.policyHash } } });
+  return { run, calls: model.calls };
+}
+const answering = () => agent({
+  understand: { output: smartReading({ needs: [{ id: "n1", ask: "Réparer l'agent téléphonique", alreadyDone: [], theme: null, search: null }] }) },
+  decide: { output: smartGoodDecision({ outcome: "ask", reply: ANSWER, facts: [], coverage: [{ needId: "n1", status: "asked" }] }) },
+  verify: { output: SMART_CONFORME },
+});
+
+describe("SAV-233 point 3 : un ticket de l'app sans fiche, identifié par la réponse du collaborateur", () => {
+  it("parcours complet : UN email d'identification → réponse avec l'adresse du propriétaire → fiche existante rattachée au ticket existant → dossier de l'Agent SAV qui lit la demande du ticket et répond AU COLLABORATEUR dans le fil", async () => {
+    const w = world();
+    // 1. The app-tickets pass: Setup, « En attente de contact », then ONE identification email, never again.
+    expect(await reconcileSavAppTickets(w.pass)).toMatchObject({ decided: { identity_sent: 1 } });
+    await reconcileSavAppTickets(w.pass);
+    expect(w.order).toEqual(["assign", "waiting", "identify"]);
+    expect(w.sent).toHaveLength(1);
+    expect(w.sent[0]).toMatchObject({ to: COLLAB, body: expect.stringContaining("propriétaire du compte") });
+    expect(w.props).toMatchObject({ hubspot_owner_id: SETUP, hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.awaitingContact });
+    expect(await w.row()).toMatchObject({ status: "identity_sent" });
+    expect(await w.caseOf()).toBeUndefined();
+
+    // 2. The collaborator answers on that thread with the owner's address: consumed by the Agent SAV, never by the Agent de tri.
+    const answer = await w.reply(COLLAB, `Bonjour,\nLe propriétaire du compte est ${OWNER_MAIL}.\nMerci`);
+    expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(await w.runOf(answer.run.id)).toMatchObject({ isCurrent: false, state: "superseded" });
+    expect(w.associated).toEqual([OWNER_CONTACT]);
+    expect(w.counts).toMatchObject({ associations: 1, contactCreates: 0, ticketCreates: 0 });
+    const opened = await w.caseOf();
+    expect(opened).toMatchObject({ owner: "agent" });
+    expect(w.continued).toEqual([opened!.id]);
+    expect(await w.row()).toMatchObject({ status: "identified" });
+    const snapshot = (await readCase(opened!.id))!;
+    const [thread] = await f.db.select().from(savThreads).where(eq(savThreads.id, answer.message.threadId));
+    expect(snapshot).toMatchObject({ threadIds: [thread!.id], admission: { admission: "smart_support", qualification: { identity: { status: "confirmed" } } } });
+    const events = await listCaseEvents(opened!.id);
+    expect(events.filter(event => event.kind === "outbound_observed")).toMatchObject([{ direction: "agent_outbound", detail: { purpose: SAV_APP_IDENTITY_PURPOSE } }]);
+    expect(events.filter(event => event.kind === "inbound_confirmed")).toMatchObject([{ direction: "customer_inbound", detail: { relay: { kind: "v2_customer_return", route: "continue" } } }]);
+
+    // 3. The Agent SAV takes it: the brain reads the ticket's own request (never only « here is the address »), and its reply goes to the collaborator.
+    const sav = answering();
+    const planned = await sav.run(opened!.id);
+    expect(planned.reply).toMatchObject({ status: "queued" });
+    const understand = sav.calls.find(call => call.kind === "understand")!;
+    expect(JSON.stringify(understand.payload)).toContain(QUESTION);
+    expect(JSON.stringify(understand.payload)).toContain(OWNER_MAIL.split("@")[0]!.slice(0, 5));
+    const [validation] = await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.caseId, opened!.id));
+    const proposal = decryptSavPayload<CaseReplyProposal>(validation!.proposalCiphertext);
+    expect(proposal).toMatchObject({ recipient: COLLAB, inboundMessageId: answer.message.id });
+    if (planned.reply?.status !== "queued") throw Error("NOT_QUEUED");
+    await w.effects(planned.reply.executionId);
+    expect(w.sent).toHaveLength(2);
+    expect(w.sent[1]).toMatchObject({ to: COLLAB, threadId: w.sent[0]!.threadId, body: expect.stringContaining("onglet Téléphonie") });
+    expect(w.sent.every(mail => mail.to !== OWNER_MAIL)).toBe(true);
+    expect(w.counts).toMatchObject({ contactCreates: 0, ticketCreates: 0 });
+  });
+
+  /** The identification email is out (the pass above), then one answer on its thread, entered by the Agent SAV's gate. */
+  async function answered(from: string, text: string, options: Options = {}) {
+    const w = world(options);
+    await reconcileSavAppTickets(w.pass);
+    expect(w.sent).toHaveLength(1);
+    const before = { ...w.counts };
+    const answer = await w.reply(from, text);
+    return { w, answer, before, result: await w.gate(answer.run.id) };
+  }
+  /** The team: the mail is consumed (the Agent de tri never sees it), nothing associated, nothing sent, the ticket handed back, the row final. */
+  async function expectTeam(made: Awaited<ReturnType<typeof answered>>) {
+    expect(made.result).toEqual({ skipped: "v2_customer_return" });
+    expect(await made.w.runOf(made.answer.run.id)).toMatchObject({ isCurrent: false, state: "superseded" });
+    expect(made.w.counts).toMatchObject({ associations: 0, contactCreates: 0, ticketCreates: 0 });
+    expect(made.w.sent).toHaveLength(1);
+    expect(await made.w.row()).toMatchObject({ status: "identity_team" });
+    expect(await made.w.caseOf()).toMatchObject({ owner: "human" });
+    expect(made.w.continued).toEqual([]);
+  }
+
+  it("aucune adresse dans la réponse → équipe, rien envoyé, rien rattaché", async () => {
+    const made = await answered(COLLAB, "Bonjour,\nJe ne connais pas l'adresse du propriétaire.\nMerci");
+    await expectTeam(made);
+    expect(made.w.counts.searches).toBe(made.before.searches);
+  });
+  it("deux adresses dans la réponse → équipe (jamais de choix au hasard)", async () => {
+    const made = await answered(COLLAB, `Bonjour,\nC'est ${OWNER_MAIL} ou ${OTHER}.\nMerci`, { contacts: { [OWNER_MAIL]: [OWNER_CONTACT], [OTHER]: ["610234"] } });
+    await expectTeam(made);
+    expect(made.w.counts.searches).toBe(made.before.searches);
+  });
+  it("la réponse vient d'une autre personne que le collaborateur → équipe", async () => {
+    await expectTeam(await answered(OTHER, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`));
+  });
+  it("l'adresse donnée n'a aucune fiche HubSpot → équipe, aucune fiche créée", async () => {
+    const made = await answered(COLLAB, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`, { contacts: {} });
+    await expectTeam(made);
+    expect(made.w.counts.searches).toBe(made.before.searches + 1);
+  });
+  it("erreur HubSpot à la recherche de la fiche → le mail attend la passe suivante (rien consommé, rien envoyé), puis aboutit", async () => {
+    const made = await answered(COLLAB, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`, { failSearch: true });
+    expect(made.result).toEqual({ skipped: "v2_customer_return_hold" });
+    expect(await made.w.runOf(made.answer.run.id)).toMatchObject({ isCurrent: true });
+    expect(await made.w.row()).toMatchObject({ status: "identity_sent" });
+    expect(await made.w.caseOf()).toBeUndefined();
+    expect(made.w.counts.associations).toBe(0);
+    expect(made.w.sent).toHaveLength(1);
+    made.w.controls.failSearch = false;
+    expect(await made.w.gate(made.answer.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(made.w.associated).toEqual([OWNER_CONTACT]);
+    expect(await made.w.caseOf()).toMatchObject({ owner: "agent" });
+    expect(await made.w.row()).toMatchObject({ status: "identified" });
+  });
+  it("une personne a pris le ticket entre-temps → on n'y touche pas (rien écrit, rien envoyé)", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    w.props.hubspot_owner_id = "799999";
+    const answer = await w.reply(COLLAB, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`);
+    expect(await w.gate(answer.run.id)).toEqual({ skipped: "v2_customer_return" });
+    expect(await w.row()).toMatchObject({ status: "identity_owned" });
+    expect(await w.caseOf()).toBeUndefined();
+    expect(w.counts).toMatchObject({ associations: 0, searches: 0 });
+    expect(w.props.hubspot_owner_id).toBe("799999");
+    expect(w.sent).toHaveLength(1);
+  });
+
+  it("réponse mixte « voici l'adresse du propriétaire + je veux résilier » → le contrôle sensible EXISTANT de l'Agent SAV l'envoie à l'équipe, rien envoyé", async () => {
+    const mixed = `Bonjour,\nLe propriétaire du compte est ${OWNER_MAIL}.\nEt je veux résilier notre abonnement à la fin du mois.\nMerci`;
+    const made = await answered(COLLAB, mixed);
+    // No word list at the gate: the reply enters like any customer mail of an admitted case.
+    expect(made.result).toEqual({ skipped: "v2_customer_return" });
+    const opened = (await made.w.caseOf())!;
+    expect(opened).toMatchObject({ owner: "agent" });
+    const sav = agent({ understand: { output: smartReading({ sensitive: "yes", sensitiveFamilies: ["cancellation"], sensible: { famille: "resiliation", preuve: "je veux résilier notre abonnement" } }) } });
+    const planned = await sav.run(opened.id);
+    // The brain read the whole reply (the cancellation included) and the ticket's request; it stopped at reading: no search, no decision, no text.
+    expect(sav.calls.map(call => call.kind)).toEqual(["understand"]);
+    expect(JSON.stringify(sav.calls[0]!.payload)).toContain("je veux résilier notre abonnement");
+    expect(planned.reply?.status).not.toBe("queued");
+    expect(await f.db.select().from(savCaseReplyValidations).where(eq(savCaseReplyValidations.caseId, opened.id))).toEqual([]);
+    expect((await readCase(opened.id))!.owner).not.toBe("agent");
+    expect(await f.db.select().from(savCaseEffectExecutions).where(eq(savCaseEffectExecutions.caseId, opened.id))).toEqual([]);
+    expect(made.w.sent).toHaveLength(1);
+  });
+
+  it("réglage coupé (SAV_APP_TICKETS_IDENTIFY ≠ on) au moment de la réponse → comportement d'avant : pas une lecture HubSpot, l'Agent de tri prend le mail", async () => {
+    const w = world();
+    await reconcileSavAppTickets(w.pass);
+    vi.stubEnv("SAV_APP_TICKETS_IDENTIFY", "off");
+    const calls = w.counts.calls;
+    const answer = await w.reply(COLLAB, `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`);
+    expect(await w.gate(answer.run.id)).toBeNull();
+    expect(w.counts.calls).toBe(calls);
+    expect(await w.caseOf()).toBeUndefined();
+    expect(await w.row()).toMatchObject({ status: "identity_sent" });
+    expect(await w.runOf(answer.run.id)).toMatchObject({ isCurrent: true });
+  });
+
+  it("ancien stock → nouveau code : un ticket de l'app laissé à l'équipe par la version d'avant (sans email d'identification) et un fil déjà lié à ce ticket : la réponse suit le chemin d'avant", async () => {
+    const w = world();
+    // What the previous release left: rule c handed to the team, a final row with no identification email, and a V1 thread already linked to the ticket.
+    await f.db.insert(savSyncState).values({ key: appTicketRowKey("live", w.ticketId), status: "handed_back", cursor: JSON.stringify({ contact: "contact_not_found" }), processedCount: 0,
+      startedAt: new Date(Date.now() - 86_400_000), completedAt: new Date(Date.now() - 86_400_000), updatedAt: new Date(Date.now() - 86_400_000) });
+    const [thread] = await f.db.insert(savThreads).values({ mailboxId, gmailThreadId: `old-thread-${w.ticketId}`, hubspotTicketId: w.ticketId, subject: SUBJECT, customerEmail: COLLAB,
+      status: "awaiting_customer", lastMessageAt: new Date(Date.now() - 86_400_000) }).returning();
+    const inbound = await ingestInboundMessage({ mailboxEmail: THREADLESS_MAILBOX, gmailThreadId: thread!.gmailThreadId, gmailMessageId: `old-inbound-${w.ticketId}`, from: COLLAB,
+      to: [THREADLESS_MAILBOX], subject: `Re: ${SUBJECT}`, bodyText: `Bonjour,\nLe propriétaire est ${OWNER_MAIL}.`, headers: {}, receivedAt: new Date() }, "gmail_full");
+    const [run] = await f.db.insert(savIntakeRuns).values({ threadId: inbound.message.threadId, messageId: inbound.message.id, version: 1, isCurrent: true, state: "pending", attempts: 0,
+      configHash: "syn", policyHash: "syn", payloadCiphertext: encryptSavPayload({ revision: "syn", effects: "not_connected" }) }).returning();
+    expect(await w.gate(run!.id)).toBeNull();
+    expect(w.counts.calls).toBe(0);
+    expect(await w.row()).toMatchObject({ status: "handed_back" });
+    expect(await w.caseOf()).toBeUndefined();
+  });
+});

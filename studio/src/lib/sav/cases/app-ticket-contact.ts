@@ -74,14 +74,25 @@ export async function findAppTicketContact(ticketId: string, env: Readonly<Recor
   if (addresses.length > 1) return { outcome: "contact_ambiguous" };
   const email = addresses[0]!, property = found[0]!.property;
 
+  const search = await findAppContactByEmail(email, call);
+  if (search.outcome === "ambiguous") return { outcome: "contact_ambiguous", property };
+  return search.outcome === "found" ? { outcome: "contact_found_by_email", contactId: search.contactId, property, email } : { outcome: "contact_not_found", property, email };
+}
+
+/** The EXISTING contact whose own email is exactly this address: one, none, or several. Never creates one. Throws when HubSpot cannot be read. */
+export async function findAppContactByEmail(email: string, call: AppTicketHubspotCall): Promise<{ outcome: "found"; contactId: string } | { outcome: "none" | "ambiguous" }> {
   const search = searchSchema.parse(await call("/crm/v3/objects/contacts/search", "POST", {
     filterGroups: [{ filters: [{ propertyName: "email", operator: "EQ", value: email }] }], properties: ["email"], limit: 2,
   }));
   // The search is checked, never trusted: only a live contact whose own email is exactly this address counts.
   const exact = [...new Set(search.results.filter(row => !row.archived && normalized(row.properties.email) === email).map(row => row.id))];
-  if (exact.length > 1 || (search.total ?? 0) > 1) return { outcome: "contact_ambiguous", property };
-  return exact.length === 1 ? { outcome: "contact_found_by_email", contactId: exact[0]!, property, email } : { outcome: "contact_not_found", property, email };
+  if (exact.length > 1 || (search.total ?? 0) > 1) return { outcome: "ambiguous" };
+  return exact.length === 1 ? { outcome: "found", contactId: exact[0]! } : { outcome: "none" };
 }
+
+/** SAV-233 point 3: the distinct addresses written in a text (address format only), limova.ai ones ignored. */
+export const appTicketAddressesIn = (text: string | null | undefined) =>
+  addressesIn(text).filter(email => !OWN_DOMAIN.test(email.slice(email.lastIndexOf("@") + 1)));
 
 /** Rule b: the ticket ↔ the ONE existing contact found (HubSpot default association). Idempotent on HubSpot's side; never creates a contact. */
 export async function associateAppTicketContact(ticketId: string, contactId: string, call: AppTicketHubspotCall) {

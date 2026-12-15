@@ -113,7 +113,9 @@ async function readContact(read: ReadHubspot, ticketUrl: string, env: Env): Prom
  * SAV-99 `handback` (Ugo 19/11): the read of a ticket the agent will NOT take, to give it back to the team (`handBackOwnerHandoverTicket`): a mail on the
  * ticket, a ticket V1 made or a stage other than « Nouveau » / « en attente équipe » does not stop it (nothing is sent); support pipeline, open, V2 owner do.
  */
-export async function readThreadlessTicket(ticketId: string, env: Env = process.env, options: Readonly<{ handback?: boolean }> = {}): Promise<ThreadlessTicketRead> {
+/** `appIdentity` (SAV-233 point 3): the read of an app ticket after its identification reply. The ticket is « En attente de contact » since our template, and
+ * its only mail is that template on our own thread (never logged on HubSpot): that stage is accepted and the HubSpot email check is not this read's. */
+export async function readThreadlessTicket(ticketId: string, env: Env = process.env, options: Readonly<{ handback?: boolean; appIdentity?: boolean }> = {}): Promise<ThreadlessTicketRead> {
   if (!savV2NewThreadEnabled(env)) return { status: "off" };
   const owner = v2OwnerConfiguration(env);
   if (!id.safeParse(ticketId).success || !owner.ok || !env.HUBSPOT_ACCESS_TOKEN) return { status: "unavailable" };
@@ -132,7 +134,10 @@ export async function readThreadlessTicket(ticketId: string, env: Env = process.
     if (properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId) return { status: "out_of_scope" };
     if (properties.hs_pipeline_stage === SAV_HUBSPOT_SUPPORT.stages.closed) return { status: "closed" };
     if (properties.hubspot_owner_id !== owner.ownerId) return { status: "owner_changed" };
-    if (!options.handback) {
+    if (options.appIdentity) {
+      if (![SAV_HUBSPOT_SUPPORT.stages.new, SAV_HUBSPOT_SUPPORT.stages.awaitingTeam, SAV_HUBSPOT_SUPPORT.stages.awaitingContact].some(stage => stage === properties.hs_pipeline_stage))
+        return { status: "out_of_scope" };
+    } else if (!options.handback) {
       const mailPage = associationsPage.parse(await read(`${ticketUrl}/associations/emails?limit=1`));
       if (mailPage.results.length || mailPage.paging?.next) return { status: "existing_thread" };
       if (properties.source_type === SAV_HUBSPOT_SUPPORT.source) return { status: "unavailable" };

@@ -575,3 +575,6 @@ export function caseTeamPartRequests<T extends Readonly<{ id: string; status: st
   const parts = new Set((snapshot.admission?.qualification.requests ?? []).filter(row => row.provenance.kind === "team_part").map(row => row.requestId));
   return snapshot.body.openRequests.filter(row => row.status === "handed_off" && parts.has(row.id));
 }
+
+/** SAV-233 point 3: the `outbound_observed` purpose of an app ticket's identification template, the marker of a case born on that thread. */
+export const SAV_APP_IDENTITY_PURPOSE = "app_identity";

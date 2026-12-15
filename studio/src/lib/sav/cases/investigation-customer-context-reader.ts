@@ -9,6 +9,8 @@ import { decryptSavPayload } from "../crypto";
 import { SAV_GMAIL_BODY_TEXT_SOURCE_HEADER, SAV_GMAIL_BODY_TEXT_TRUNCATED_HEADER, SAV_INBOUND_TEXT_MAX_CHARS } from "../policy";
 import type { SavMessageBody } from "../service";
 import type { CaseEvent, CaseSnapshot } from "./case-types";
+import { readCaseThreadlessSource } from "./case-store";
+import { SAV_APP_IDENTITY_PURPOSE } from "./case-types";
 import {
   buildCaseCustomerContext, caseCustomerContextUnavailable, SAV_CASE_CUSTOMER_CONTEXT_LIMITS,
   type CaseCustomerContext, type CaseCustomerContextMissing, type CaseCustomerRawCrm, type CaseCustomerRawMessage,
@@ -113,7 +115,31 @@ async function readV1CrmSnapshot(snapshot: CaseSnapshot, gmailIds: readonly stri
 }
 
 /** The `customerContext` port: never throws; a failed read is a context that says it could not be read. */
+/**
+ * SAV-233 point 3: the ticket's request of an app ticket case born on its identification thread (its one `app_identity` outbound), until the agent's first
+ * other outbound on the case. Read from the case's own stored ticket input; null for any other case or when it cannot be read.
+ */
+async function appIdentityTicketRequest(snapshot: CaseSnapshot, events: readonly CaseEvent[]): Promise<string | null> {
+  const agentOutbound = events.filter(event => event.kind === "outbound_observed" && event.direction === "agent_outbound");
+  if (agentOutbound.length !== 1 || agentOutbound[0]!.detail?.purpose !== SAV_APP_IDENTITY_PURPOSE) return null;
+  const stored = await readCaseThreadlessSource(requireDb(), snapshot.caseId);
+  if (!stored || stored.source.ticketId !== snapshot.ticketId) return null;
+  const { threadlessTicketPlainDescription } = await import("./threadless-source");
+  const text = [stored.source.subject.trim(), threadlessTicketPlainDescription(stored.source).trim()].filter(Boolean).join("\n\n");
+  return text || null;
+}
+
 export function caseCustomerContextReader(options: Readonly<{ env?: () => Readonly<Record<string, string | undefined>>; download?: CaseAttachmentDownload }> = {}) {
+  const read = caseCustomerContextReaderBase(options);
+  return async (snapshot: CaseSnapshot, events: readonly CaseEvent[]): Promise<CaseCustomerContext> => {
+    const context = await read(snapshot, events);
+    let ticketRequest: string | null = null;
+    try { ticketRequest = await appIdentityTicketRequest(snapshot, events); } catch { ticketRequest = null; }
+    return ticketRequest ? { ...context, ticketRequest } : context;
+  };
+}
+
+function caseCustomerContextReaderBase(options: Readonly<{ env?: () => Readonly<Record<string, string | undefined>>; download?: CaseAttachmentDownload }>) {
   return async (snapshot: CaseSnapshot, events: readonly CaseEvent[]): Promise<CaseCustomerContext> => {
     try {
       const env = options.env?.() ?? {};

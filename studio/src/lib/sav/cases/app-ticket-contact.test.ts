@@ -31,7 +31,7 @@ describe("contact rule a–e", () => {
   });
   it("b) no contact, one address, exactly one existing contact: found (the caller associates it), nothing written here", async () => {
     const call = crm({ properties: { app_user_email: " Client.Fictif@Example.invalid " }, contacts: [{ id: "902", email: "client.fictif@example.invalid" }] });
-    expect(await findAppTicketContact(TICKET, ENV, call)).toEqual({ outcome: "contact_found_by_email", contactId: "902", property: "app_user_email" });
+    expect(await findAppTicketContact(TICKET, ENV, call)).toEqual({ outcome: "contact_found_by_email", contactId: "902", property: "app_user_email", email: "client.fictif@example.invalid" });
     const search = call.mock.calls.find(([path]) => path === "/crm/v3/objects/contacts/search")![2] as { filterGroups: { filters: unknown[] }[] };
     expect(search.filterGroups[0]!.filters).toEqual([{ propertyName: "email", operator: "EQ", value: "client.fictif@example.invalid" }]);
     expect(writes(call)).toEqual([]);
@@ -39,7 +39,7 @@ describe("contact rule a–e", () => {
   it("c) one address, no existing contact (an archived one or another address does not count): not found, never created", async () => {
     for (const contacts of [[], [{ id: "903", email: "client.fictif@example.invalid", archived: true }], [{ id: "904", email: "autre@example.invalid" }]]) {
       const call = crm({ properties: { app_user_email: "client.fictif@example.invalid" }, contacts });
-      expect(await findAppTicketContact(TICKET, ENV, call)).toEqual({ outcome: "contact_not_found", property: "app_user_email" });
+      expect(await findAppTicketContact(TICKET, ENV, call)).toEqual({ outcome: "contact_not_found", property: "app_user_email", email: "client.fictif@example.invalid" });
       expect(writes(call)).toEqual([]);
     }
   });
@@ -66,14 +66,14 @@ describe("contact rule a–e", () => {
   it("b) from the subject, then the description (Ugo 15/12): one distinct address, limova.ai ignored, HTML tolerated", async () => {
     const subject = crm({ properties: { subject: "Accès bloqué pour Client.Fictif@Example.invalid", content: "<p>Écrire à <a href=\"mailto:client.fictif@example.invalid\">client.fictif@example.invalid</a> ou support@limova.ai</p>" },
       contacts: [{ id: "910", email: "client.fictif@example.invalid" }] });
-    expect(await findAppTicketContact(TICKET, {}, subject)).toEqual({ outcome: "contact_found_by_email", contactId: "910", property: "subject" });
+    expect(await findAppTicketContact(TICKET, {}, subject)).toEqual({ outcome: "contact_found_by_email", contactId: "910", property: "subject", email: "client.fictif@example.invalid" });
     const content = crm({ properties: { subject: "Problème d'accès", content: "Mon adresse : client.fictif@example.invalid. Merci (équipe : agent@app.limova.ai)" },
       contacts: [{ id: "911", email: "client.fictif@example.invalid" }] });
-    expect(await findAppTicketContact(TICKET, {}, content)).toEqual({ outcome: "contact_found_by_email", contactId: "911", property: "content" });
+    expect(await findAppTicketContact(TICKET, {}, content)).toEqual({ outcome: "contact_found_by_email", contactId: "911", property: "content", email: "client.fictif@example.invalid" });
     expect(writes(content)).toEqual([]);
   });
   it("c/d/e) from the text: no existing contact → not found; two distinct addresses → ambiguous, no search; only limova.ai or none → missing", async () => {
-    expect(await findAppTicketContact(TICKET, {}, crm({ properties: { content: "client.fictif@example.invalid" } }))).toEqual({ outcome: "contact_not_found", property: "content" });
+    expect(await findAppTicketContact(TICKET, {}, crm({ properties: { content: "client.fictif@example.invalid" } }))).toEqual({ outcome: "contact_not_found", property: "content", email: "client.fictif@example.invalid" });
     const two = crm({ properties: { subject: "a@example.invalid", content: "b@example.invalid" } });
     expect(await findAppTicketContact(TICKET, {}, two)).toEqual({ outcome: "contact_ambiguous" });
     expect(two.mock.calls.some(([path]) => path.includes("/contacts/search"))).toBe(false);
@@ -94,7 +94,7 @@ describe("contact rule a–e", () => {
     expect(none).toHaveBeenCalledTimes(1);
     // The property still counts, the text never adds a second address.
     const property = crm({ properties: { ...third, app_user_email: "client.fictif@example.invalid" }, contacts: [{ id: "914", email: "client.fictif@example.invalid" }] });
-    expect(await findAppTicketContact(TICKET, ENV, property, { text: false })).toEqual({ outcome: "contact_found_by_email", contactId: "914", property: "app_user_email" });
+    expect(await findAppTicketContact(TICKET, ENV, property, { text: false })).toEqual({ outcome: "contact_found_by_email", contactId: "914", property: "app_user_email", email: "client.fictif@example.invalid" });
   });
   it("a long description (beyond the old 2 000 characters) is read, not refused", async () => {
     const call = crm({ properties: { content: `${"x ".repeat(5_000)} client.fictif@example.invalid` }, contacts: [{ id: "912", email: "client.fictif@example.invalid" }] });

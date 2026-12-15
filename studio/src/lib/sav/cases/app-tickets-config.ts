@@ -53,7 +53,10 @@ export const SAV_APP_TICKETS_UNIFIED_ENV = "SAV_APP_TICKETS_UNIFIED";
  * HubSpot contact (rule c) is assigned to Setup, set « En attente de contact », and receives the identification template ONCE, on a new thread from contact@,
  * under `send_identity_template`. Absent or any other value: rule c stays with the team, untouched (the behaviour of the morning of 15/12).
  */
-export const appTicketsIdentifyOn = (env: Env = process.env) => appTicketsUnifiedOn(env) && env.SAV_APP_TICKETS_IDENTIFY === "on";
+/* The answer is read by the Agent SAV's customer-return gate, which runs only with `SAV_V2_ENTRY=on` and `SAV_CASE_RECORDING=on`: without them nobody would
+ * read the reply, so no template leaves (the setting reads as off). */
+export const appTicketsIdentifyOn = (env: Env = process.env) => appTicketsUnifiedOn(env) && env.SAV_APP_TICKETS_IDENTIFY === "on"
+  && env.SAV_V2_ENTRY === "on" && env.SAV_CASE_RECORDING === "on";
 export const APP_TICKET_IDENTITY_PERMISSION = "send_identity_template" as const;
 export const appTicketsUnifiedOn = (env: Env = process.env) => env[SAV_APP_TICKETS_UNIFIED_ENV] === "on";
 /** The right of the association ticket ↔ existing contact (rule b). Granted by no existing policy: a renewal must add it. */

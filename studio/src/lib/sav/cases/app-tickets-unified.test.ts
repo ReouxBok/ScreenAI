@@ -48,7 +48,7 @@ function hubspot(tickets: Ticket[]) {
   const order: string[] = [];
   const assign = vi.fn(async (id: string, owner: string) => { order.push(`assign:${id}`); tickets.find(item => item.id === id)!.ownerId = owner; });
   const enter = vi.fn(async (input: { ticketId: string }): Promise<ThreadlessEntryResult> => ({ status: "queued", caseId: crypto.randomUUID(), validationId: "v", executionId: `e-${input.ticketId}` }));
-  const handBack = vi.fn(async (): Promise<ThreadlessEntryResult> => ({ status: "human_wait", caseId: crypto.randomUUID(), reason: "x" }));
+  const handBack = vi.fn(async (_input: unknown, _reason: string): Promise<ThreadlessEntryResult> => ({ status: "human_wait", caseId: crypto.randomUUID(), reason: "x" }));
   const entryAvailable = vi.fn(async () => true);
   const findContact = vi.fn(async (id: string) => tickets.find(item => item.id === id)!.contact ?? A);
   const contactAllowed = vi.fn(async () => true);
@@ -318,13 +318,21 @@ describe("old stock → new code", () => {
 
 describe("identification email for rule c (SAV-233 point 3, SAV_APP_TICKETS_IDENTIFY)", () => {
   const MAIL = "collaborateur.fictif@example.invalid";
+  const identifyOn = () => { for (const key of ["SAV_APP_TICKETS_IDENTIFY", "SAV_V2_ENTRY", "SAV_CASE_RECORDING"]) vi.stubEnv(key, "on"); };
+  it.each(["SAV_V2_ENTRY", "SAV_CASE_RECORDING"])("on, but %s off (nobody would read the reply): the team as this morning, no email", async off => {
+    identifyOn();
+    vi.stubEnv(off, "off");
+    const crm = hubspot([ticket({ contact: C })]);
+    expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { team_contact_not_found: 1 } });
+    expect(crm.identify).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled(); expect(crm.identityReady).not.toHaveBeenCalled();
+  });
   it("setting off: rule c stays with the team, untouched (the morning of 15/12)", async () => {
     const crm = hubspot([ticket({ contact: C })]);
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { team_contact_not_found: 1 } });
     expect(crm.identify).not.toHaveBeenCalled(); expect(crm.assign).not.toHaveBeenCalled(); expect(crm.identityReady).not.toHaveBeenCalled();
   });
   it("on: Setup, then « En attente de contact », then ONE identification email to the ticket's address; never again on later passes", async () => {
-    vi.stubEnv("SAV_APP_TICKETS_IDENTIFY", "on");
+    identifyOn();
     const one = ticket({ contact: C });
     const crm = hubspot([one]);
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { identity_sent: 1 } });
@@ -337,20 +345,20 @@ describe("identification email for rule c (SAV-233 point 3, SAV_APP_TICKETS_IDEN
     expect(JSON.parse(stored!.cursor!)).toMatchObject({ contact: "contact_not_found", identity: { threadId: `gmail-${one.id}` } });
   });
   it("on, but the email cannot leave now (right, template or new thread missing): the team as this morning, nothing assigned", async () => {
-    vi.stubEnv("SAV_APP_TICKETS_IDENTIFY", "on");
+    identifyOn();
     const crm = hubspot([ticket({ contact: C })]);
     crm.identityReady.mockResolvedValue(false);
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { team_contact_not_found: 1 } });
     expect(crm.assign).not.toHaveBeenCalled(); expect(crm.identify).not.toHaveBeenCalled();
   });
   it("on: billing or cancellation, a human owner, rules a, b, d, e: never an identification email", async () => {
-    vi.stubEnv("SAV_APP_TICKETS_IDENTIFY", "on");
+    identifyOn();
     const crm = hubspot([ticket({ contact: C, categories: billing }), ticket({ contact: C, ownerId: HUMAN }), ticket({ contact: D }), ticket({ contact: E })]);
     await passes(crm.deps, 2);
     expect(crm.identify).not.toHaveBeenCalled();
   });
   it("on: a failed send is retried (the transport finds an email already sent by its Message-ID), then the team once after the last attempt", async () => {
-    vi.stubEnv("SAV_APP_TICKETS_IDENTIFY", "on");
+    identifyOn();
     const one = ticket({ contact: C });
     const crm = hubspot([one]);
     crm.identify.mockRejectedValueOnce(Error("GMAIL_503"));
@@ -363,7 +371,7 @@ describe("identification email for rule c (SAV-233 point 3, SAV_APP_TICKETS_IDEN
     expect(failing.handBack.mock.calls[0]![1]).toBe("app_ticket_identity_failed");
   });
   it("on: a person takes the ticket before the email is proven: nothing more is sent, the row is left", async () => {
-    vi.stubEnv("SAV_APP_TICKETS_IDENTIFY", "on");
+    identifyOn();
     const one = ticket({ contact: C });
     const crm = hubspot([one]);
     crm.identify.mockRejectedValueOnce(Error("GMAIL_503"));
@@ -373,7 +381,7 @@ describe("identification email for rule c (SAV-233 point 3, SAV_APP_TICKETS_IDEN
     expect(crm.identify).toHaveBeenCalledTimes(1);
   });
   it("on: an unavailable send after the claim goes to the team once (« Nouveau », no owner, a note: the hand-back)", async () => {
-    vi.stubEnv("SAV_APP_TICKETS_IDENTIFY", "on");
+    identifyOn();
     const crm = hubspot([ticket({ contact: C })]);
     crm.identify.mockResolvedValue({ status: "unavailable", reason: "template_missing" });
     expect(await reconcileSavAppTickets(crm.deps)).toMatchObject({ decided: { handed_back: 1 } });
@@ -385,7 +393,7 @@ describe("identification email for rule c (SAV-233 point 3, SAV_APP_TICKETS_IDEN
       { key: appTicketRowKey("live", left.id), status: "team_contact_not_found", processedCount: 0, updatedAt: new Date(), cursor: JSON.stringify({ v: 1, contact: "contact_not_found" }) },
       { key: appTicketRowKey("live", waiting.id), status: "waiting", processedCount: 1, updatedAt: new Date(), cursor: JSON.stringify({ v: 1, createdAt: waiting.createdAt }) },
     ]);
-    vi.stubEnv("SAV_APP_TICKETS_IDENTIFY", "on");
+    identifyOn();
     const crm = hubspot([left, waiting]);
     await passes(crm.deps, 2);
     expect(crm.identify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId: waiting.id }));
