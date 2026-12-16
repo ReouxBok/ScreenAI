@@ -9,6 +9,7 @@ import { SAV_ACK_TICKET_NOTE_VERSION, savAckTicketNote, type SavAckTicketOutcome
 import { savEvidenceContains } from "../evidence-text";
 import { savIntakeAccountConflict, savIntakeDeclaredAccount } from "./registration-declaration";
 import { intakeCrmTransientFailure } from "./read-recovery";
+import { savIntakeAlsoAboutNote, savIntakeMultiOpenNote, savIntakeThreadTicketsFromHistory } from "./one-open-ticket";
 import { SAV_INTAKE_ROUTING_ARCHIVED, SAV_INTAKE_ROUTING_RECIPIENTS } from "./routing-rules";
 import { savIntakeDecideTicketChoice, savIntakeSafeArchiveFacts, savIntakeSafeArchiveRefusal, savIntakeNoiseNature, savIntakeSameSenderThread, savIntakeSenderContact, savIntakeSupportDefaultApplies, type SavIntakeSenderContact } from "./to-validate-rules";
 import {
@@ -200,6 +201,9 @@ export async function planSavIntake(
   let senderContact: SavIntakeSenderContact | undefined;
   // SAV-139 review: a thanks admitted by SAV_INTAKE_THREAD_ACK for its thread's TICKET that cannot be attached to it goes to the team.
   let threadAckViaTicket = false;
+  // SAV-239 (`SAV_INTAKE_ONE_OPEN_TICKET=on`, zero only): one interlocutor per customer. Absent: main's ticket choice exactly.
+  const oneOpen = Boolean(zero && toValidate?.oneOpenTicket);
+  let multiOpenNoted = false;
   const finalize = (disposition: SavIntakeDecision["disposition"], progress: SavIntakeProgress = { kind: "processing", phase: "context", view: null }, supervisedResource?: PrivateResource): IntakePlan => {
     const decision = savIntakeDecisionSchema.parse({
       revision: SAV_INTAKE_CONTRACT_REVISION, messageId: message.id, latestInboundMessageId: input.latestInboundMessageId,
@@ -920,7 +924,7 @@ export async function planSavIntake(
       const multiple = openIds.length + (target.operation === "link" ? 0 : 1) > 1;
       const returns = target.operation === "reopen" || target.operation === "link" && !target.alreadyNew;
       const warning = multiple ? policy.resources.multiTicketWarning : undefined;
-      if (multiple && !warning && (zero || alwaysLink)) triageNote.push(`Autres tickets ouverts : ${openIds.filter(id => id !== selected?.id).map(id => "#" + id).join(", ")}.`);
+      if (multiple && !warning && (zero || alwaysLink)) { if (!multiOpenNoted) triageNote.push(`Autres tickets ouverts : ${openIds.filter(id => id !== selected?.id).map(id => "#" + id).join(", ")}.`); }
       else if (multiple && (!warning || createHash("sha256").update(warning.text).digest("hex") !== warning.sha256)) return context("private_resource_unavailable");
       const resource = warning ? savIntakePrivateResourceSchema.parse({ resourceId: warning.resourceId, revisionId: warning.revisionId, sha256: warning.sha256 }) : null;
       noteText = returns ? [warning?.text, savTicketReturnNote(target.operation === "reopen" ? "closed" : "open")].filter(Boolean).join("\n\n") : warning?.text ?? null;
@@ -939,13 +943,27 @@ export async function planSavIntake(
       { kind: "processing", phase: "dispatch", view: null });
     }
     const threadTicket = threadTicketId ? tickets.get(threadTicketId) : undefined;
-    const provenThread = threadTicket?.contactIds.includes(primary.id) && addressOrigin === "sender" ? threadTicket : undefined;
+    const studioThread = threadTicket?.contactIds.includes(primary.id) && addressOrigin === "sender" ? threadTicket : undefined;
+    const newestFirst = (a: IntakeTicket, b: IntakeTicket) => Date.parse(b.createdAt!) - Date.parse(a.createdAt!) || a.id.localeCompare(b.id);
+    // SAV-239: a thread whose ticket the Studio never stored (created by the team in HubSpot): the ticket whose already-read history holds a message
+    // of this Gmail thread, on the sender's contact. Several: the newest, the others named.
+    const historyThreads = oneOpen && !studioThread && addressOrigin === "sender"
+      ? savIntakeThreadTicketsFromHistory(message.fromEmail, conversation, collected.map(({ ticket, history }) => ({ ticketId: ticket.id, history })))
+        .flatMap(id => { const ticket = tickets.get(id); return ticket?.contactIds.includes(primary.id) ? [ticket] : []; }).sort(newestFirst) : [];
+    if (historyThreads.length) {
+      addEvidence("history-thread-ticket", "crm_ticket", historyThreads[0].id, { threadId: message.threadId, ticketIds: historyThreads.map(t => t.id) }, ticketObservedAt.get(historyThreads[0].id)!);
+      triageNote.push(`Ticket du fil retrouvé dans HubSpot : #${historyThreads[0].id}.`);
+      if (historyThreads.length > 1) triageNote.push(`Autres tickets du même fil : ${historyThreads.slice(1).map(t => "#" + t.id).join(", ")}.`);
+    }
+    const provenThread = studioThread ?? historyThreads[0];
     const ticketProofs = (ticket: IntakeTicket) => [`ticket-${ticket.id}`, `history-${ticket.id}`];
     function resolveTicket(ticket: IntakeTicket): IntakePlan {
-      if (ticket.id === provenThread?.id && requests.some(r => r.kind === "finance" || r.kind === "cancellation")) triageNote.push("Nouveau message sensible (facturation/résiliation) dans ce fil");
+      if ((ticket.id === provenThread?.id || oneOpen) && requests.some(r => r.kind === "finance" || r.kind === "cancellation")) triageNote.push("Nouveau message sensible (facturation/résiliation) dans ce fil");
       const closedAt = ticket.closedAt ? Date.parse(ticket.closedAt) : NaN;
       const closedBeforeMail = closedAt >= Date.parse(ticket.createdAt!) && closedAt <= Date.parse(message.receivedAt);
-      if (zero && ticket.ownerId === undefined && (ticket.id !== provenThread?.id || ticket.stage === "closed")) {
+      // SAV-239: a link writes no owner, so an unreadable owner on an open ticket no longer makes a second ticket.
+      const linkable = ticket.id === provenThread?.id || oneOpen && (ticket.stage === "open" || ticket.stage === "new");
+      if (zero && ticket.ownerId === undefined && (!linkable || ticket.stage === "closed")) {
         triageNote.push(`Propriétaire inconnu sur le ticket précédent #${ticket.id}.`);
         return buildTicket(undefined, ticket, ticketProofs(ticket));
       }
@@ -967,11 +985,28 @@ export async function planSavIntake(
       triageNote.push("Demande commerciale dans un échange existant.");
       classification = "support";
     }
-    if (provenThread && (alwaysLink || zero && triageNote.length)) return resolveTicket(provenThread);
-    const sensitiveComparison = classification === "finance" || classification === "cancellation";
-    const newestFirst = (a: IntakeTicket, b: IntakeTicket) => Date.parse(b.createdAt!) - Date.parse(a.createdAt!) || a.id.localeCompare(b.id);
     const openContactTickets = candidateTickets.filter(ticket =>
       (ticket.stage === "open" || ticket.stage === "new") && ticket.contactIds.includes(primary.id)).sort(newestFirst);
+    if (oneOpen) {
+      // SAV-239 order: the thread's ticket when open or reopenable (closed 15 days ago or less); else the customer's newest open ticket, whatever its
+      // subject or owner, with what the mail adds; else main's rules below. No subject comparison when an open ticket exists.
+      const threadOpen = provenThread && (provenThread.stage === "open" || provenThread.stage === "new");
+      const closedAt = provenThread?.closedAt ? Date.parse(provenThread.closedAt) : NaN;
+      const threadReopenable = provenThread?.stage === "closed" && provenThread.ownerId !== undefined && closedAt >= Date.parse(provenThread.createdAt!)
+        && closedAt <= Date.parse(message.receivedAt) && Date.parse(message.receivedAt) - closedAt <= 15 * DAY;
+      const target = provenThread && (threadOpen || threadReopenable) ? provenThread : openContactTickets[0];
+      if (target) {
+        const openIds = unique([target.id, ...openContactTickets.map(t => t.id)]);
+        if (openIds.length > 1) { triageNote.push(savIntakeMultiOpenNote(openIds)); multiOpenNoted = true; }
+        if (target.id !== provenThread?.id) {
+          if (provenThread) triageNote.push(`Réponse dans le fil du ticket #${provenThread.id}, fermé ; rattaché au ticket ouvert du client.`);
+          triageNote.push(savIntakeAlsoAboutNote(analysis.ticketSummary, originalDescription()));
+        }
+        return resolveTicket(target);
+      }
+    }
+    if (provenThread && (alwaysLink || zero && triageNote.length)) return resolveTicket(provenThread);
+    const sensitiveComparison = classification === "finance" || classification === "cancellation";
     function unresolvedComparison(reason: string, plausibleIds?: string[]) {
       if (provenThread && (sensitiveComparison || provenThread.stage === "closed")) return resolveTicket(provenThread);
       if (!sensitiveComparison) {
