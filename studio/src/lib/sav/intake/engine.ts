@@ -953,8 +953,8 @@ export async function planSavIntake(
     if (historyThreads.length) {
       addEvidence("history-thread-ticket", "crm_ticket", historyThreads[0].id, { threadId: message.threadId, ticketIds: historyThreads.map(t => t.id) }, ticketObservedAt.get(historyThreads[0].id)!);
       // Astra r1: only the customer's address and the time match (no message identifier in the history read): the note says « probablement ».
-      triageNote.push(`Ticket du fil probablement retrouvé dans HubSpot (même adresse, même heure) : #${historyThreads[0].id}.`);
-      if (historyThreads.length > 1) triageNote.push(`Autres tickets du même fil : ${historyThreads.slice(1).map(t => "#" + t.id).join(", ")}.`);
+      triageNote.push(`Ticket du fil probablement retrouvé dans HubSpot (même adresse, à 10 minutes près) : #${historyThreads[0].id}.`);
+      if (historyThreads.length > 1) triageNote.push(`Autres tickets probablement du même fil : ${historyThreads.slice(1).map(t => "#" + t.id).join(", ")}.`);
     }
     const provenThread = studioThread ?? historyThreads[0];
     const ticketProofs = (ticket: IntakeTicket) => [`ticket-${ticket.id}`, `history-${ticket.id}`];
@@ -1001,7 +1001,7 @@ export async function planSavIntake(
         const openIds = unique([target.id, ...openContactTickets.map(t => t.id)]);
         if (openIds.length > 1) { triageNote.push(savIntakeMultiOpenNote(openIds)); multiOpenNoted = true; }
         if (target.id !== provenThread?.id) triageNote.push(savIntakeAlsoAboutNote(analysis.ticketSummary, originalDescription(),
-          provenThread ? `Le client a répondu dans le fil du ticket #${provenThread.id}` : undefined));
+          provenThread ? `Le client a ${provenThread === studioThread ? "" : "probablement "}répondu dans le fil du ticket #${provenThread.id}` : undefined));
         return resolveTicket(target);
       }
     }

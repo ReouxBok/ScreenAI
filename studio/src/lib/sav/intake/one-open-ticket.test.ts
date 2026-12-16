@@ -115,7 +115,7 @@ describe("setting on: a reply in a Gmail thread whose ticket the team created ou
     const f = fixture({ on: true, prior: teamReply, histories: history, tickets: [ticket("460", "closed", 20, HUMAN, 14)] });
     const plan = await f.run();
     expect(ticketOf(plan).target).toMatchObject({ operation: "reopen", ticketId: "460", preserveOwnerId: HUMAN });
-    expect(plan.noteText).toContain("Ticket du fil probablement retrouvé dans HubSpot (même adresse, même heure) : #460.");
+    expect(plan.noteText).toContain("Ticket du fil probablement retrouvé dans HubSpot (même adresse, à 10 minutes près) : #460.");
     expect(plan.noteText).not.toContain("Le client parle aussi de");
     expect(plan.decision.evidence.find(e => e.id === "history-thread-ticket")).toMatchObject({ source: "crm_ticket", sourceId: "460" });
     expect(f.calls.assess).toBe(0);
@@ -125,7 +125,7 @@ describe("setting on: a reply in a Gmail thread whose ticket the team created ou
     const f = fixture({ on: true, prior: teamReply, histories: history, tickets: [ticket("460", "closed", 30, HUMAN, 20), ticket("502", "open", 2, SETUP)] });
     const plan = await f.run();
     expect(ticketOf(plan).target).toMatchObject({ operation: "link", ticketId: "502" });
-    expect(plan.noteText).toContain("Le client a répondu dans le fil du ticket #460 : Accès de l'associé — ");
+    expect(plan.noteText).toContain("Le client a probablement répondu dans le fil du ticket #460 : Accès de l'associé — ");
     expect(plan.noteText).not.toContain("Le client parle aussi de");
   });
   it("closed 20 days ago, nothing open: a new ticket with the old one as predecessor (main's 15-day rule)", async () => {
@@ -137,7 +137,7 @@ describe("setting on: a reply in a Gmail thread whose ticket the team created ou
     const plan = await f.run();
     expect(ticketOf(plan).target).toMatchObject({ operation: "link", ticketId: "502", alreadyNew: false });
     expect(plan.steps.map(step => step.mutation)).toContain("set_ticket_new");
-    expect(plan.noteText).toContain("Le client a répondu dans le fil du ticket #460 : Accès de l'associé");
+    expect(plan.noteText).toContain("Le client a probablement répondu dans le fil du ticket #460 : Accès de l'associé");
     expect(plan.noteText).not.toContain("plusieurs tickets ouverts");
   });
   it("Studio-known thread ticket closed 3 days ago and another ticket open: the open one too", async () => {
@@ -145,7 +145,9 @@ describe("setting on: a reply in a Gmail thread whose ticket the team created ou
     f.policy.toValidate = { ...f.policy.toValidate, threadTicketId: "460" };
     const plan = await f.run();
     expect(ticketOf(plan).target).toMatchObject({ operation: "link", ticketId: "502", alreadyNew: true });
+    // A thread ticket the Studio stored is certain: the note stays affirmative.
     expect(plan.noteText).toContain("Le client a répondu dans le fil du ticket #460 : ");
+    expect(plan.noteText).not.toContain("probablement");
   });
   it("thread ticket open and another open: the thread's ticket, both named", async () => {
     const f = fixture({ on: true, prior: teamReply, histories: history, tickets: [ticket("460", "open", 20, HUMAN), ticket("502", "open", 2, SETUP)] });
@@ -153,6 +155,14 @@ describe("setting on: a reply in a Gmail thread whose ticket the team created ou
     expect(ticketOf(plan).target).toMatchObject({ operation: "link", ticketId: "460" });
     expect(plan.noteText).toContain("Client avec plusieurs tickets ouverts : #460, #502.");
     expect(plan.noteText).not.toContain("Le client a répondu dans le fil");
+  });
+  it("two tickets match the thread by address and time: the newest, the other named as « probablement du même fil »", async () => {
+    const both = { ...history, "461": [loggedEmail("2", teamReply.receivedAt, MAILBOX, CUSTOMER)] };
+    const f = fixture({ on: true, prior: teamReply, histories: both, tickets: [ticket("460", "closed", 20, HUMAN, 14), ticket("461", "closed", 18, HUMAN, 14)] });
+    const plan = await f.run();
+    expect(ticketOf(plan).target).toMatchObject({ operation: "reopen", ticketId: "461" });
+    expect(plan.noteText).toContain("Ticket du fil probablement retrouvé dans HubSpot (même adresse, à 10 minutes près) : #461.");
+    expect(plan.noteText).toContain("Autres tickets probablement du même fil : #460.");
   });
 });
 
