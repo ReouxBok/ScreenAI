@@ -952,7 +952,8 @@ export async function planSavIntake(
         .flatMap(id => { const ticket = tickets.get(id); return ticket?.contactIds.includes(primary.id) ? [ticket] : []; }).sort(newestFirst) : [];
     if (historyThreads.length) {
       addEvidence("history-thread-ticket", "crm_ticket", historyThreads[0].id, { threadId: message.threadId, ticketIds: historyThreads.map(t => t.id) }, ticketObservedAt.get(historyThreads[0].id)!);
-      triageNote.push(`Ticket du fil retrouvé dans HubSpot : #${historyThreads[0].id}.`);
+      // Astra r1: only the customer's address and the time match (no message identifier in the history read): the note says « probablement ».
+      triageNote.push(`Ticket du fil probablement retrouvé dans HubSpot (même adresse, même heure) : #${historyThreads[0].id}.`);
       if (historyThreads.length > 1) triageNote.push(`Autres tickets du même fil : ${historyThreads.slice(1).map(t => "#" + t.id).join(", ")}.`);
     }
     const provenThread = studioThread ?? historyThreads[0];
@@ -988,20 +989,19 @@ export async function planSavIntake(
     const openContactTickets = candidateTickets.filter(ticket =>
       (ticket.stage === "open" || ticket.stage === "new") && ticket.contactIds.includes(primary.id)).sort(newestFirst);
     if (oneOpen) {
-      // SAV-239 order: the thread's ticket when open or reopenable (closed 15 days ago or less); else the customer's newest open ticket, whatever its
-      // subject or owner, with what the mail adds; else main's rules below. No subject comparison when an open ticket exists.
+      // SAV-239 order (Ugo 16/12 16 h 20): the thread's ticket when open; else the customer's newest open ticket, whatever its subject or owner, with
+      // what the mail adds (a closed thread ticket is never reopened next to an open one); else the thread's ticket closed 15 days ago or less, reopened;
+      // else main's rules below. No subject comparison when an open ticket exists.
       const threadOpen = provenThread && (provenThread.stage === "open" || provenThread.stage === "new");
       const closedAt = provenThread?.closedAt ? Date.parse(provenThread.closedAt) : NaN;
       const threadReopenable = provenThread?.stage === "closed" && provenThread.ownerId !== undefined && closedAt >= Date.parse(provenThread.createdAt!)
         && closedAt <= Date.parse(message.receivedAt) && Date.parse(message.receivedAt) - closedAt <= 15 * DAY;
-      const target = provenThread && (threadOpen || threadReopenable) ? provenThread : openContactTickets[0];
+      const target = threadOpen ? provenThread : openContactTickets[0] ?? (threadReopenable ? provenThread : undefined);
       if (target) {
         const openIds = unique([target.id, ...openContactTickets.map(t => t.id)]);
         if (openIds.length > 1) { triageNote.push(savIntakeMultiOpenNote(openIds)); multiOpenNoted = true; }
-        if (target.id !== provenThread?.id) {
-          if (provenThread) triageNote.push(`Réponse dans le fil du ticket #${provenThread.id}, fermé ; rattaché au ticket ouvert du client.`);
-          triageNote.push(savIntakeAlsoAboutNote(analysis.ticketSummary, originalDescription()));
-        }
+        if (target.id !== provenThread?.id) triageNote.push(savIntakeAlsoAboutNote(analysis.ticketSummary, originalDescription(),
+          provenThread ? `Le client a répondu dans le fil du ticket #${provenThread.id}` : undefined));
         return resolveTicket(target);
       }
     }

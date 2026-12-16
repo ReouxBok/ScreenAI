@@ -39,10 +39,10 @@ export function savIntakeThreadTicketsFromHistory(customer: string, thread: read
   })).map(({ ticketId }) => ticketId).sort();
 }
 
-/** « Le client parle aussi de : … »: the model's title and summary of the whole mail (every request), else the start of the mail. */
-export function savIntakeAlsoAboutNote(summary: { title?: string; description?: string } | undefined, fallback: string) {
+/** « Le client parle aussi de : … » (or the given lead): the model's title and summary of the whole mail (every request), else the start of the mail. */
+export function savIntakeAlsoAboutNote(summary: { title?: string; description?: string } | undefined, fallback: string, lead = "Le client parle aussi de") {
   const text = [summary?.title, summary?.description].map(part => part?.trim()).filter(Boolean).join(" — ") || fallback.trim() || "message sans texte";
-  return `Le client parle aussi de : ${text.length > NOTE_SUMMARY_MAX ? `${text.slice(0, NOTE_SUMMARY_MAX - 1)}…` : text}`;
+  return `${lead} : ${text.length > NOTE_SUMMARY_MAX ? `${text.slice(0, NOTE_SUMMARY_MAX - 1)}…` : text}`;
 }
 
 export const savIntakeMultiOpenNote = (ticketIds: readonly string[]) => `Client avec plusieurs tickets ouverts : ${ticketIds.map(id => `#${id}`).join(", ")}.`;

@@ -115,7 +115,7 @@ describe("setting on: a reply in a Gmail thread whose ticket the team created ou
     const f = fixture({ on: true, prior: teamReply, histories: history, tickets: [ticket("460", "closed", 20, HUMAN, 14)] });
     const plan = await f.run();
     expect(ticketOf(plan).target).toMatchObject({ operation: "reopen", ticketId: "460", preserveOwnerId: HUMAN });
-    expect(plan.noteText).toContain("Ticket du fil retrouvé dans HubSpot : #460.");
+    expect(plan.noteText).toContain("Ticket du fil probablement retrouvé dans HubSpot (même adresse, même heure) : #460.");
     expect(plan.noteText).not.toContain("Le client parle aussi de");
     expect(plan.decision.evidence.find(e => e.id === "history-thread-ticket")).toMatchObject({ source: "crm_ticket", sourceId: "460" });
     expect(f.calls.assess).toBe(0);
@@ -125,18 +125,34 @@ describe("setting on: a reply in a Gmail thread whose ticket the team created ou
     const f = fixture({ on: true, prior: teamReply, histories: history, tickets: [ticket("460", "closed", 30, HUMAN, 20), ticket("502", "open", 2, SETUP)] });
     const plan = await f.run();
     expect(ticketOf(plan).target).toMatchObject({ operation: "link", ticketId: "502" });
-    expect(plan.noteText).toContain("Réponse dans le fil du ticket #460, fermé ; rattaché au ticket ouvert du client.");
-    expect(plan.noteText).toContain("Le client parle aussi de : ");
+    expect(plan.noteText).toContain("Le client a répondu dans le fil du ticket #460 : Accès de l'associé — ");
+    expect(plan.noteText).not.toContain("Le client parle aussi de");
   });
   it("closed 20 days ago, nothing open: a new ticket with the old one as predecessor (main's 15-day rule)", async () => {
     const f = fixture({ on: true, prior: teamReply, histories: history, tickets: [ticket("460", "closed", 30, HUMAN, 20)] });
     expect(ticketOf(await f.run()).target).toMatchObject({ operation: "create", predecessor: { ticketId: "460" } });
   });
-  it("thread ticket closed 14 days ago and another ticket open: the thread's ticket is reopened, the open one named", async () => {
+  it("thread ticket closed 14 days ago and another ticket open (Ugo 16/12): the open one, back to « Nouveau », the closed one never reopened", async () => {
     const f = fixture({ on: true, prior: teamReply, histories: history, tickets: [ticket("460", "closed", 20, HUMAN, 14), ticket("502", "open", 2, SETUP)] });
     const plan = await f.run();
-    expect(ticketOf(plan).target).toMatchObject({ operation: "reopen", ticketId: "460" });
+    expect(ticketOf(plan).target).toMatchObject({ operation: "link", ticketId: "502", alreadyNew: false });
+    expect(plan.steps.map(step => step.mutation)).toContain("set_ticket_new");
+    expect(plan.noteText).toContain("Le client a répondu dans le fil du ticket #460 : Accès de l'associé");
+    expect(plan.noteText).not.toContain("plusieurs tickets ouverts");
+  });
+  it("Studio-known thread ticket closed 3 days ago and another ticket open: the open one too", async () => {
+    const f = fixture({ on: true, tickets: [ticket("460", "closed", 20, HUMAN, 3), ticket("502", "new", 2, SETUP)] });
+    f.policy.toValidate = { ...f.policy.toValidate, threadTicketId: "460" };
+    const plan = await f.run();
+    expect(ticketOf(plan).target).toMatchObject({ operation: "link", ticketId: "502", alreadyNew: true });
+    expect(plan.noteText).toContain("Le client a répondu dans le fil du ticket #460 : ");
+  });
+  it("thread ticket open and another open: the thread's ticket, both named", async () => {
+    const f = fixture({ on: true, prior: teamReply, histories: history, tickets: [ticket("460", "open", 20, HUMAN), ticket("502", "open", 2, SETUP)] });
+    const plan = await f.run();
+    expect(ticketOf(plan).target).toMatchObject({ operation: "link", ticketId: "460" });
     expect(plan.noteText).toContain("Client avec plusieurs tickets ouverts : #460, #502.");
+    expect(plan.noteText).not.toContain("Le client a répondu dans le fil");
   });
 });
 
