@@ -544,6 +544,27 @@ export async function customerReturnGate(runId: string, input: EntryDeps): Promi
   const [thread] = await db.select({ aiPaused: savThreads.aiPaused }).from(savThreads).where(eq(savThreads.id, run.threadId));
   const [message] = await db.select({ id: savMessages.id, threadId: savMessages.threadId, receivedAt: savMessages.receivedAt, gmailMessageId: savMessages.gmailMessageId }).from(savMessages).where(eq(savMessages.id, run.messageId));
   if (execution || !message || thread?.aiPaused || await intakeHasHumanDecision(run.messageId) || await readSavExternalCompletion(message)) return null;
+  // SAV-233 point 3 (`SAV_APP_TICKETS_IDENTIFY=on`): the answer to an app ticket's identification email. Never the Agent de tri's: its case is born here (then the
+  // ordinary return below), or it goes to the team and the run ends with it. Off, or any other mail: nothing read, as before.
+  const identity = await (await import("./app-identity-reply")).handleAppIdentityReply({ threadId: run.threadId, messageId: run.messageId }, input.env)
+    .catch(error => ({ kind: "hold" as const, reason: errorCode(error) }));
+  if (identity.kind === "hold") {
+    console.warn("sav_v2_entry_app_identity", { runId, reason: identity.reason });
+    await holdRun(run.id).catch(() => {});
+    return { skipped: "v2_customer_return_hold" };
+  }
+  if (identity.kind === "consumed") {
+    try { await requireDb().transaction(tx => endRunInTransaction(tx, run.id, run.threadId, run.messageId, "app_identity_team")); }
+    catch (error) {
+      if (errorCode(error) === "SAV_V2_ENTRY_V1_ENGAGED") return null;
+      await holdRun(run.id).catch(() => {});
+      return { skipped: "v2_customer_return_hold" };
+    }
+    const [settled] = await db.select({ ticketId: savThreads.hubspotTicketId }).from(savThreads).where(eq(savThreads.id, run.threadId));
+    if (settled?.ticketId && identity.settle) await (await import("./app-tickets")).settleAppIdentityRow(settled.ticketId, identity.settle, `identity>${identity.reason}`).catch(() => false);
+    await projectThread(run.threadId);
+    return { skipped: "v2_customer_return" };
+  }
   try {
     const outcome = await enterCase({ kind: "customer_return", messageId: run.messageId, deps: { ...returnSources(input),
       fence: tx => endRunInTransaction(tx, run.id, run.threadId, run.messageId, "continue") } });

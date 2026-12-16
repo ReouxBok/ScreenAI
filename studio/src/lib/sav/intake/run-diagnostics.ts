@@ -2,6 +2,8 @@ import { unifiedCaseEntryOn } from "../cases/smart-entry-switch";
 import "server-only";
 import { SAV_INTAKE_NOISE_GUARDS, SAV_INTAKE_NOISE_REASONS } from "./noise-filter";
 import { publicIntakeRoutingDecision } from "./routing-rules";
+import { SAV_INTAKE_INTERNAL_FORWARD_OUTCOMES } from "./to-validate-rules";
+import { SAV_RELAY_AUTHENTICATION_CAUSES } from "../other-auth";
 import { intakeAttemptExhaustion, intakeCountedAttemptsSql, intakeRunAnalysed, SAV_INTAKE_ATTEMPT_POLICY, SAV_INTAKE_BLOCKING_JOURNAL_KINDS } from "./attempt-policy";
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
@@ -69,6 +71,15 @@ function publicIntakeNoiseVerdict(raw: unknown) {
     signals: Array.isArray(v.signals) ? v.signals.filter((s): s is string => (SAV_INTAKE_NOISE_REASONS as readonly unknown[]).includes(s)).slice(0, 10) : [],
     routed: v.routed === true };
 }
+/** SAV-235: the relayed-customer outcome, closed codes only (never an address). */
+function publicIntakeInternalForward(raw: unknown) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const v = raw as Record<string, unknown>, headers = ["single", "none", "multiple", "direct_recipient"];
+  return { mode: v.mode === "observe" || v.mode === "on" ? v.mode : null,
+    outcome: (SAV_INTAKE_INTERNAL_FORWARD_OUTCOMES as readonly unknown[]).includes(v.outcome) ? v.outcome as string : null,
+    headerOutcome: headers.includes(String(v.headerOutcome)) ? String(v.headerOutcome) : null, authenticated: v.authenticated === true,
+    authCause: (SAV_RELAY_AUTHENTICATION_CAUSES as readonly unknown[]).includes(v.authCause) ? v.authCause as string : null };
+}
 export function intakeDiagnosticPayload(ciphertext: string) {
   try {
     if (Buffer.byteLength(ciphertext, "utf8") > 262_144) throw Error("DIAGNOSTIC_LIMIT");
@@ -101,7 +112,7 @@ export function intakeDiagnosticPayload(ciphertext: string) {
     return { readable: true, reason: code(payload.reason), waitingCause, budgetLimit: publicIntakeBudgetLimit(payload.budgetLimit),
       // SAV-88: what V1 decided, allow-listed codes only, so "plan_without_code" is never read without its decision.
       decision: plan.decision ? { disposition: (disposition.kind === "sender_ticket" && unifiedCaseEntryOn() || ["ticket", "no_ticket", "request_identification", "collect_context"].includes(String(disposition.kind))) ? String(disposition.kind) : null,
-        reason: ["qualified_other", "acknowledgement_only", "outside_support", "sender_contact_absent", "declared_registration_address_absent"].includes(String(disposition.reason)) ? String(disposition.reason) : null,
+        reason: ["qualified_other", "acknowledgement_only", "outside_support", "sender_contact_absent", "declared_registration_address_absent", "forwarded_customer_contact_absent"].includes(String(disposition.reason)) ? String(disposition.reason) : null,
         operation: ["create", "link", "reopen"].includes(String(object(disposition.target).operation)) ? String(object(disposition.target).operation) : null,
         classification: ["support", "finance", "cancellation", "unknown", "mixed", "commercial", "investor", "partnership", "other", "acknowledgement"].includes(String(decision.classification)) ? String(decision.classification) : null,
         progress: ["processing", "retry_scheduled", "human_choice", "qualified_other", "supervised_action", "identity_wait", "learning_followup", "sensitive_followup", "completed"].includes(String(object(plan.progress).kind)) ? String(object(plan.progress).kind) : null } : null,
@@ -116,7 +127,7 @@ export function intakeDiagnosticPayload(ciphertext: string) {
         observations: (Array.isArray(read.observations) ? read.observations : []).slice(0, 100).map(raw => {
           const o = object(raw); return { status: code(o.status), reason: code(o.reason) };
         }) }, traces, tracesTruncated: Array.isArray(payload.traces) && payload.traces.length > 40,
-      noiseFilter: publicIntakeNoiseVerdict(payload.noise), routing: publicIntakeRoutingDecision(payload.routing) };
+      noiseFilter: publicIntakeNoiseVerdict(payload.noise), internalForward: publicIntakeInternalForward(payload.internalForward), routing: publicIntakeRoutingDecision(payload.routing) };
   } catch {
     return { readable: false, reason: null, waitingCause: "unknown" as const, decision: null, budgetLimit: null, codeRevision: null, contextReasons: [], input: null, attachments: null, traces: [], tracesTruncated: false, noiseFilter: null, routing: null };
   }

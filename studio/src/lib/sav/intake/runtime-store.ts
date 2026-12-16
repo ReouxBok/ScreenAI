@@ -178,7 +178,9 @@ export async function savIntakeSourceSnapshot(tx: Pick<Tx, "select">, message: t
     if (effect?.kind === "identity_send" && effect.state === "confirmed" && effect.ackCiphertext && effect.verificationCiphertext
       && execution?.threadId === message.threadId && execution.messageId === episode.initialMessageId
       && initial && initialRow?.mailboxId === message.mailboxId && initial.direction === "inbound" && initial.contentComplete
-      && initial.fromEmail.toLowerCase() === message.fromEmail.toLowerCase() && recipient.email.toLowerCase() === message.fromEmail.toLowerCase()
+      // SAV-235: the reply comes from whom the confirmed identification email went to: the initial sender, or the customer a colleague relayed.
+      && (initial.fromEmail.toLowerCase() === message.fromEmail.toLowerCase() || recipient.email.toLowerCase() !== initial.fromEmail.toLowerCase())
+      && recipient.email.toLowerCase() === message.fromEmail.toLowerCase()
       && initial.receivedAt < current.message.receivedAt) {
       previousIdentification = {messageId:initial.id,address:recipient.email,state:"confirmed"};
       identificationContinuation = {initialMessageId:initial.id,confirmedEffectId:effect.id};

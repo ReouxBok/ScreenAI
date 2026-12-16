@@ -203,6 +203,11 @@ export async function readSavGmailOtherAuthentication(input: Parameters<typeof i
   const {readSavOtherAuthentication}=await import("./other-auth");
   return readSavOtherAuthentication(input,async(url,init)=>fetch(url,{...init,headers:{Authorization:`Bearer ${await gmailAccessToken()}`}}));
 }
+/** SAV-235: Gmail's DKIM+DMARC proof of a team member's reply or forward, with the closed cause of a refusal. Read only. */
+export async function readSavGmailRelayAuthentication(input: Parameters<typeof import("./other-auth").readSavRelayAuthentication>[0]) {
+  const {readSavRelayAuthentication}=await import("./other-auth");
+  return readSavRelayAuthentication(input,async(url,init)=>fetch(url,{...init,headers:{Authorization:`Bearer ${await gmailAccessToken()}`}}));
+}
 /** Read-only bytes for a server-owned, message-bound MIME reference. No modify or URL fetching. */
 export async function readSavGmailAttachment(reference: SavAttachmentReference, size: number, signal: AbortSignal, mimeType?: string) {
   return createSavGmailAttachmentDownloader()(reference, size, signal, mimeType);

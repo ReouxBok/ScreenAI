@@ -27,7 +27,7 @@ import {
   type CaseActor, type CaseAdmissionDecision, type CaseAdmissionQualification, type CaseAdmissionRecord, type CaseBody, type CaseClaim, type CaseClaimRefusal, type CaseEvent,
   type CaseCrmChange, type CaseEventDirection, type CaseEventKind, type CaseObservation, type CaseOwner, type CaseOwnerTransition, type CasePhase, type CaseSnapshot, type CaseTimer,
   type CaseAttributionProof, type CaseRequestFamily, type CaseRequestSubject, type CaseSensitivity, type CaseTimerCancelReason, type SourceRef,
-  SAV_CASE_QUALIFICATION_DIAGNOSTIC_REVISION, type CaseQualificationDiagnostic,
+  SAV_CASE_QUALIFICATION_DIAGNOSTIC_REVISION, type CaseQualificationDiagnostic, SAV_APP_IDENTITY_PURPOSE,
 } from "./case-types";
 import { trialsOnCustomerReturn } from "./case-trial-return";
 import { caseQualificationPrecheck } from "./qualification-diagnostic";
@@ -564,6 +564,9 @@ type ThreadlessCaseStart = {
   env?: Env; assertFresh?: (tx: CaseTx) => Promise<boolean>;
   /** SAV-99: a ticket handed back to the team (a wait reason only) may have local mail: its case is born with the team all the same, with no thread. */
   handback?: boolean;
+  /** SAV-233 point 3 (`SAV_APP_TICKETS_IDENTIFY=on`): the app ticket's identification thread (our one outbound template on it, no case yet). The ticket's only
+   * local thread may be this one; the admitted case is born with it, linked by the template's `outbound_observed` (purpose `app_identity`) in this transaction. */
+  identityThread?: Readonly<{ threadId: string; gmailThreadId: string; gmailMessageId: string; sentAt: string }>;
 };
 type ThreadlessCaseStartResult =
   | { status: "created" | "existing_case"; case: CaseSnapshot }
@@ -594,8 +597,13 @@ export async function openCaseFromHubspotTicket(input: ThreadlessCaseStart): Pro
     const pauses = await Promise.all([readSavAgentPause(tx, "intake"), readSavAgentPause(tx, "v2")]);
     if (pauses.some(pause => pause.invalid || pause.level !== "running")) return { status: "paused" };
     const [existing] = await tx.select().from(savCases).where(eq(savCases.ticketId, ticketId)).for("update");
-    if (existing?.threadIds.length || (!(input.handback && detail.waitReason) && await hasLocalThreadForTicket(ticketId, tx))) return { status: "existing_thread" };
+    const identity = input.identityThread;
+    // SAV-233 point 3: a retry finds the case already born with the identification thread.
+    if (identity && existing?.threadIds.length === 1 && existing.threadIds[0] === identity.threadId) return { status: "existing_case", case: toSnapshot(existing) };
+    if (existing?.threadIds.length || (!(input.handback && detail.waitReason) && await (identity ? otherLocalThreadForTicket(ticketId, identity.threadId, tx)
+      : hasLocalThreadForTicket(ticketId, tx)))) return { status: "existing_thread" };
     if (existing) return { status: "existing_case", case: toSnapshot(existing) };
+    if (identity && (owner !== "agent" || !admission || !input.request)) return { status: "out_of_scope" };
     if (input.assertFresh && !await input.assertFresh(tx)) return { status: "unavailable" };
     const body: CaseBody = { ...emptyCaseBody(), handoff: detail.waitReason ? { reason: detail.waitReason } : null,
       waiting: detail.waitReason ? { kind: "team", reasonCode: detail.waitReason, since: detail.observedAt } : null };
@@ -620,8 +628,21 @@ export async function openCaseFromHubspotTicket(input: ThreadlessCaseStart): Pro
     if (owner === "human" || !admission || !input.request) return { status: "created", case: toSnapshot(versioned) };
     const admitted = await applyAdmission(tx, versioned, admission, sourceRef);
     const opened = await openRequestsLocked(tx, admitted, [input.request], admission, event);
-    return { status: "created", case: toSnapshot(opened) };
+    if (!identity) return { status: "created", case: toSnapshot(opened) };
+    const linked = await appendLocked(tx, opened, validEvent({ kind: "outbound_observed", direction: "agent_outbound", dedupeKey: `outbound:${identity.gmailMessageId}`,
+      sourceRef: { type: "email", id: identity.gmailMessageId }, occurredAt: identity.sentAt,
+      detail: { purpose: SAV_APP_IDENTITY_PURPOSE, gmailThreadId: identity.gmailThreadId } }), identity.threadId);
+    if (!linked.appended) throw new CaseVersionStaleError(opened.version);
+    return { status: "created", case: toSnapshot(linked.row) };
   });
+}
+
+/** Whether the ticket has local mail other than its identification thread (another thread, or a V1 execution). */
+async function otherLocalThreadForTicket(ticketId: string, identityThreadId: string, db: Pick<CaseTx, "select">) {
+  const threads = await db.select({ id: savThreads.id }).from(savThreads).where(eq(savThreads.hubspotTicketId, ticketId)).limit(2);
+  if (threads.some(thread => thread.id !== identityThreadId)) return true;
+  const [execution] = await db.select({ id: savIntakeExecutions.id }).from(savIntakeExecutions).where(eq(savIntakeExecutions.ticketId, ticketId)).limit(1);
+  return Boolean(execution);
 }
 
 /** Read the case’s original ticket input. Other CRM observations and unrelated event ids never qualify as a source. */

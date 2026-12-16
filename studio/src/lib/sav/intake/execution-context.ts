@@ -3,6 +3,7 @@ import { z } from "zod";
 import { savIntakeCanonicalEvidence, savIntakeEvidenceContentHash } from "./engine";
 import type { CrmSnapshot, Effect, EffectIntent } from "./execution-types";
 import type { IntakePlan, IntakeAdapters, ReadResult } from "./engine-types";
+import { intakeTeamDomainAddress } from "./message";
 import type { IntakeRuntimeConfig } from "./runtime-contract";
 import { crmProjectionFields, executionEvidenceValue, projectCrmEvidence, type CrmEvidenceCategory, type CrmEvidenceFingerprint } from "./crm-evidence-fingerprint";
 // An incomplete read or an unproven address is not a CRM mutation: distinct codes.
@@ -28,6 +29,9 @@ function retainedAddress(plan: IntakePlan, input: unknown) {
     const current = i.message;
     if (!current?.fromEmail)
         throw Error("SAV_INTAKE_EXECUTION_ADDRESS_PROOF_UNRESOLVED");
+    const d = plan.decision.disposition;
+    if (d.kind === "ticket" && d.identity.addressOrigin === "forwarded_original" || d.kind === "request_identification" && d.reason === "forwarded_customer_contact_absent")
+        return forwardedAddress(plan, current.fromEmail);
     const texts = [current.currentText ?? "", ...(i.conversation?.data ?? []).filter(m => m.direction === "inbound" && m.fromEmail === current.fromEmail).map(m => m.currentText)];
     const candidates = [current.fromEmail, ...texts.flatMap(t => t.match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu) ?? [])].map(e => e.toLowerCase());
     const source = plan.decision.evidence.find(e => e.id === "email-lookup")?.sourceId;
@@ -35,6 +39,33 @@ function retainedAddress(plan: IntakePlan, input: unknown) {
     if (matches.length !== 1)
         throw Error("SAV_INTAKE_EXECUTION_ADDRESS_PROOF_UNRESOLVED");
     return matches[0];
+}
+/** SAV-235: the relayed customer's address, proven by the plan's own `forwarded-origin` evidence (quote headers of the current mail, hashed into
+ * the decision) and by its email lookup; the stored sender must still be the colleague who relayed it. Any mismatch: no address. */
+function forwardedAddress(plan: IntakePlan, fromEmail: string) {
+    const address = provenForwardedAddress(plan, fromEmail);
+    if (!address)
+        throw Error("SAV_INTAKE_EXECUTION_ADDRESS_PROOF_UNRESOLVED");
+    return address;
+}
+function provenForwardedAddress(plan: IntakePlan, fromEmail: string) {
+    const origin = plan.forwardedOrigin, proof = plan.decision.evidence.find(e => e.id === "forwarded-origin");
+    const lookup = plan.decision.evidence.find(e => e.id === "email-lookup")?.sourceId;
+    if (!origin || proof?.source !== "forwarded_header" || proof.sourceId !== plan.decision.messageId || savIntakeEvidenceContentHash(origin) !== proof.contentHash
+        || origin.relayedBy !== fromEmail.trim().toLowerCase() || !z.email().safeParse(origin.address).success
+        || lookup !== `lookup-${createHash("sha256").update(origin.address).digest("base64url")}`)
+        return null;
+    return origin.address;
+}
+/** Who an identification email may go to: the stored sender (main), or, for a relayed customer (SAV-235), the address the plan's quote-header
+ * evidence proves, sent by the colleague stored as sender and never an address of the mailbox's own domain. Null: nobody, the send stops. */
+export function intakeIdentificationRecipient(plan: IntakePlan, storedSender: string, mailboxEmail: string): string | null {
+    const d = plan.decision.disposition;
+    if (d.kind !== "request_identification") return null;
+    if (d.reason !== "forwarded_customer_contact_absent") return storedSender;
+    const address = provenForwardedAddress(plan, storedSender);
+    const domain = (email: string) => email.slice(email.lastIndexOf("@") + 1).trim().toLowerCase();
+    return address && !intakeTeamDomainAddress(address, domain(mailboxEmail)) && !intakeTeamDomainAddress(address, domain(storedSender)) ? address : null;
 }
 export async function collectExecutionCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, readers: Pick<IntakeAdapters, "findContactsByEmail" | "directAssociations" | "getContact" | "ticketsForContact" | "ticketHistory">, signal: AbortSignal, senderOnly = false): Promise<CrmSnapshot> {
     const d = plan.decision.disposition;

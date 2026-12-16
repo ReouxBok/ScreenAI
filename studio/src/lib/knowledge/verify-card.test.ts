@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CanonicalKnowledge } from "./contracts";
-import { hasUnsafeSavCardText, officialCardLink, savCardTextProblems, SAV_CARD_OFFICIAL_LINKS } from "./card-safety";
+import { hasUnsafeSavCardText, officialCardLink, savCardTextProblems, SAV_CARD_OFFICIAL_LINKS, SAV_CARD_OFFICIAL_PHONES } from "./card-safety";
 import { savCardCompletenessChecks, savCardCompletenessMessages, savCardVersionValidityChecks } from "./card-checks";
 import { assertSafeKnowledgeDraft, SavCardUnsafeContentError } from "./onboarding-extraction";
 import { preparePastedKnowledge } from "./paste-new";
@@ -66,6 +66,33 @@ describe("official link allowlist (card content)", () => {
     expect((thrown as SavCardUnsafeContentError).fields.map(field => [field.path, field.problems.map(problem => problem.code)])).toEqual([
       ["prerequisites.0", ["phone"]], ["steps.0.instruction", ["email"]], ["steps.1.instruction", ["link_not_allowed"]],
     ]);
+  });
+});
+
+describe("Charly's two public Limova numbers (SAV-238)", () => {
+  const whatsapp = ["+33 7 56 95 75 09", "+33756957509", "07 56 95 75 09", "0756957509", "07.56.95.75.09", "07-56-95-75-09", "0033 7 56 95 75 09", "+33 756 957 509"];
+  const call = ["+33 9 39 03 71 67", "+33939037167", "09 39 03 71 67", "0939037167", "09.39.03.71.67", "09-39-03-71-67", "0033939037167"];
+
+  it("accepts both numbers in their usual forms, alone, in a sentence or together", () => {
+    expect(SAV_CARD_OFFICIAL_PHONES.map(row => row.digits)).toEqual(["756957509", "939037167"]);
+    for (const number of [...whatsapp, ...call]) {
+      expect(savCardTextProblems(number), number).toEqual([]);
+      expect(savCardTextProblems(`Écrivez à Charly sur WhatsApp (${number}).`), number).toEqual([]);
+    }
+    expect(savCardTextProblems("Charly répond sur WhatsApp au +33 7 56 95 75 09 et au téléphone au 09 39 03 71 67.")).toEqual([]);
+    expect(() => assertSafeKnowledgeDraft(card({ escalation: "Si besoin, appelez Charly au +33 9 39 03 71 67 ou écrivez-lui sur WhatsApp au +33 7 56 95 75 09." }))).not.toThrow();
+  });
+
+  it("still refuses any other number, a glued digit, a third number next to them or an unusual form", () => {
+    const refused = [
+      "+33 6 00 00 00 00", "06 00 00 00 00", "+33 7 56 95 75 08", "09 39 03 71 68",
+      // An official number glued to another digit, before or after (with or without one separator).
+      "+33 7 56 95 75 091", "+33 7 56 95 75 09 1", "07 56 95 75 0912", "107 56 95 75 09", "1 07 56 95 75 09", "+33 9 39 03 71 670",
+      "+0756957509", "+44 7 56 95 75 09",
+    ];
+    for (const text of refused) expect(savCardTextProblems(`Appeler le ${text}`).map(problem => problem.code), text).toContain("phone");
+    expect(savCardTextProblems("WhatsApp +33 7 56 95 75 09, ou le +33 6 00 00 00 00").map(problem => problem.code)).toContain("phone");
+    expect(() => assertSafeKnowledgeDraft(card({ escalation: "Appelez Charly au 09 39 03 71 67 ou le 06 00 00 00 00." }))).toThrow(SavCardUnsafeContentError);
   });
 });
 

@@ -3038,3 +3038,37 @@ it("SAV-217: an expired pass ends PASS_EXPIRED, not DISABLED, with no write and 
     // Resumption unchanged: the next pass finishes the dossier.
     expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
 });
+
+it("SAV-235: a relayed customer without contact gets the identification email (never the colleague), and their reply continues the identification", async () => {
+    const { intakeForwardedOrigin, prepareSavIntakeMessage } = await import("./message");
+    const colleague = "collegue@example.invalid", customer = "client@other.invalid";
+    const body = "Peux-tu regarder ?\n\n---------- Forwarded message ---------\nFrom: Client Fictif <client@other.invalid>\nDate: lun.\nSubject: Souci\nTo: <collegue@example.invalid>\n\nBonjour, mon agent ne répond plus.";
+    await f.db.update(savMessages).set({ fromEmail: colleague, bodyCiphertext: encryptSavPayload({ text: body, headers: { "message-id": "<relay@example.invalid>" }, attachments: [] }) }).where(eq(savMessages.id, messageId));
+    await f.db.update(savThreads).set({ customerEmail: colleague }).where(eq(savThreads.id, threadId));
+    p.setContacts([]);
+    environment.SAV_INTAKE_ZERO_TO_VALIDATE = "on";
+    environment.SAV_INTAKE_IDENTIFY_AND_ROUTE = "on";
+    options.runtime = savIntakeRuntimeConfig(environment)!;
+    const relayed = intakeForwardedOrigin(prepareSavIntakeMessage({ id: messageId, threadId, fromEmail: colleague, toEmails: ["support@example.invalid"], direction: "inbound",
+        receivedAt: new Date().toISOString(), subject: "Tr: Souci", body, bodyComplete: true, unresolvedAttachments: false }).provenance, colleague, "support@example.invalid", ["support@example.invalid"]);
+    expect(relayed).toMatchObject({ state: "single", address: customer });
+    if (relayed.state === "not_internal") throw Error("fixture");
+    const policy = { ...options.runtime.policy, resources: options.runtime.policy.resources,
+        toValidate: { zeroToValidate: true as const, identifyAndRoute: true as const }, forwardedOrigin: relayed };
+    const id = await observed(messageId, false, policy);
+    const row = (await admitIntakeExecution(id, options))!;
+    expect(await executeIntakePass(row.id, options)).toMatchObject({ state: "confirmed" });
+    const sends = p.calls.filter(call => call.path === "gmail/messages/send");
+    expect(sends).toHaveLength(1);
+    const raw = Buffer.from((sends[0].body as { raw: string }).raw, "base64url").toString("utf8");
+    expect(raw).toContain(`To: ${customer}`);
+    expect(raw).not.toContain(`To: ${colleague}`);
+    expect(Object.values(p.objects.tickets)).toHaveLength(0);
+    // The customer answers on the same thread: the identification continues (no second template to them).
+    const reply = (await f.db.insert(savMessages).values({ threadId, mailboxId, direction: "inbound", gmailMessageId: randomUUID(), fromEmail: customer, toEmails: ["support@example.invalid"],
+        subject: "Re: Tr: Souci", bodyCiphertext: encryptSavPayload({ text: "Mon compte est registered@example.invalid", headers: { "message-id": "<reply@other.invalid>" }, attachments: [] }),
+        receivedAt: new Date(Date.now() + 60_000) }).returning())[0];
+    const next = (await claimSavIntakeRun((await enqueueSavIntakeMessage(reply.id, options.runtime))!, options.runtime))!;
+    expect(next.input.identificationContinuation).toMatchObject({ initialMessageId: messageId });
+    expect(next.input.previousIdentification).toMatchObject({ address: customer, state: "confirmed" });
+});

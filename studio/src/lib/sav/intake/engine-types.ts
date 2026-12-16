@@ -94,6 +94,9 @@ export type EnginePolicy = {
   /** Orientation (17/11): per-mail runtime evidence, never configuration. A quote header names another address of the
    * mailbox's own team domain (a colleague's offer or follow-up): continuity of an existing exchange, not a new lead. */
   quotedTeamReply?: true;
+  /** SAV-235 (`SAV_INTAKE_INTERNAL_FORWARD_ORIGIN=on` only): per-mail runtime evidence, never configuration nor model output. The sender is a
+   * team member (mailbox domain) and the stored quote headers say which customer they relayed (`intakeForwardedOrigin`). Absent: main's engine. */
+  forwardedOrigin?: Exclude<import("./message").IntakeForwardedOrigin, { state: "not_internal" }>;
   qualifiedOther?: { family?: "authenticated_newsletter"; resource: PrivateResource; evidenceSource: "private_rule" | "human_override" };
   manualSupportOverride?: PrivateResource;
   /** Set by the stored-message automation gate, never read from model output. */
@@ -166,6 +169,8 @@ export type IntakePlan = {
   acknowledgementV2?: import("./ack-ticket-store").IntakeAcknowledgementCase;
   /** SAV-139: HubSpot answer for the sender, read only when V1 saw no classifiable request and a switch needs it (outside the fingerprint). */
   senderContact?: import("./to-validate-rules").SavIntakeSenderContact;
+  /** SAV-235: the relayed customer's address the ticket's contact was searched with; bound by the `forwarded-origin` evidence hash. */
+  forwardedOrigin?: { address: string; relayedBy: string };
   effects: "not_connected";
 };
 export type EngineLimits = { readCalls: number; timeoutMs: number; contacts: number; tickets: number;

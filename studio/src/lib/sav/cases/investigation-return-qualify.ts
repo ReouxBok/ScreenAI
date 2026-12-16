@@ -8,6 +8,7 @@ import { splitSavMessageText } from "../message-context";
 import { savOutsidePersonalAccessScope, savPersonalAccessIntent } from "../request-retrieval";
 import { admissionPolicyPort, type AdmissionPolicyRecord } from "./admission-runtime";
 import { readCaseThreadlessSource } from "./case-store";
+import { SAV_APP_IDENTITY_PURPOSE } from "./case-types";
 import { SAV_CASE_SENSITIVE_FAMILIES, smartSupportProvenance, type CaseAdmissionQualification, type CaseEvent, type CaseRequestFamily, type CaseSnapshot } from "./case-types";
 import { relayQualification } from "./intake-boundary";
 import { SAV_CASE_LOGIN_INFINITIVE, SAV_CASE_SENSITIVE_WORDS } from "./sensitive-words";
@@ -73,6 +74,27 @@ async function readThreadlessReturnOrigin(snapshot: CaseSnapshot, events: readon
 }
 
 /**
+ * SAV-233 point 3: an app ticket case born on its identification thread (`outbound_observed` of purpose `app_identity`, written with the case). The sender is
+ * the one recipient of OUR template on this very thread (the collaborator, who may have no contact of their own); the identity is the ticket's, proven at
+ * admission (the account owner's contact the reply named). Never used for any other case.
+ */
+async function readAppIdentityReturnOrigin(snapshot: CaseSnapshot, events: readonly CaseEvent[], mail: Pick<typeof savMessages.$inferSelect, "threadId" | "mailboxId" | "receivedAt">) {
+  const marked = events.filter(event => event.kind === "outbound_observed" && event.direction === "agent_outbound" && event.sourceRef.type === "email"
+    && event.detail?.purpose === SAV_APP_IDENTITY_PURPOSE);
+  if (marked.length !== 1) return null;
+  const db = requireDb();
+  const origin = await readCaseThreadlessSource(db, snapshot.caseId);
+  if (!origin?.source.contact || origin.source.ticketId !== snapshot.ticketId) return null;
+  const previousProof = snapshot.admission?.qualification.identity.source;
+  if (previousProof?.type !== "hubspot_object" || previousProof.id !== origin.source.ticketId || previousProof.revision !== origin.source.version) return null;
+  const [message] = await db.select({ from: savMessages.fromEmail, recipients: savMessages.toEmails, subject: savMessages.subject, at: savMessages.receivedAt })
+    .from(savMessages).where(and(eq(savMessages.direction, "outbound"), eq(savMessages.gmailMessageId, marked[0]!.sourceRef.id),
+      eq(savMessages.threadId, mail.threadId), eq(savMessages.mailboxId, mail.mailboxId)));
+  if (!message || message.from !== "contact@limova.ai" || message.recipients.length !== 1 || message.at > mail.receivedAt) return null;
+  return { fromEmail: message.recipients[0]!, subject: message.subject };
+}
+
+/**
  * B's `qualify` with the dedicated return path: a customer return is qualified here, anything else goes to `v1Qualify` (A's canonical V1 path)
  * unchanged. Refusals are A6's typed ones (technical: retried later, nothing written; contract: never retried as is).
  */
@@ -117,7 +139,8 @@ export function caseInvestigationReturnAwareQualify(v1Qualify: CaseInvestigation
     if (typeof relayedId === "string") {
       [origin] = await db.select({ fromEmail: savMessages.fromEmail, subject: savMessages.subject }).from(savMessages).where(eq(savMessages.id, relayedId));
     } else {
-      try { origin = await readThreadlessReturnOrigin(snapshot, events, storedMail); } catch { throw refuse("rule_unavailable"); }
+      try { origin = await readThreadlessReturnOrigin(snapshot, events, storedMail) ?? await readAppIdentityReturnOrigin(snapshot, events, storedMail); }
+      catch { throw refuse("rule_unavailable"); }
     }
     const sameSender = Boolean(origin && sender && lower(origin.fromEmail) === sender);
     const identity: CaseAdmissionQualification["identity"] = sameSender && prior?.identity.status === "confirmed" ? prior.identity : { status: "unknown" };

@@ -9,10 +9,13 @@ import { hasLocalThreadForTicket, openCaseFromHubspotTicket, readCase, readCaseT
 import { isSmartSupportProvenance, SAV_SMART_NO_THREAD_WAIT, type CaseSnapshot } from "./case-types";
 import { composeThreadlessFirstMail, handThreadlessFirstMailToTeam, type ThreadlessFirstMailResult } from "./first-mail/threadless-first-mail";
 import { unifiedCaseEntryOn } from "./smart-entry-switch";
-import { appTicketCategoryGated, appTicketSmartFirstMail, isAppTicketTransition, threadlessSmartFirstMail } from "./app-tickets-config";
+import { appTicketCategoryGated, appTicketSmartFirstMail, appTicketsUnifiedOn, isAppTicketTransition, threadlessSmartFirstMail } from "./app-tickets-config";
 import { savV2NewThreadAutoEnabled, savV2NewThreadEnabled, THREADLESS_ACCESS_DRAFT, THREADLESS_ADMIT_PERMISSION, threadlessReplySubject } from "./threadless-config";
 import { readThreadlessAuthority, threadlessAccessRevision, threadlessActionAllowed, threadlessAuthorityStillGranted, threadlessSchemaInstalled } from "./threadless-guard";
-import { qualifyThreadlessTicket, readThreadlessTicket, type ThreadlessTicketQualification, type ThreadlessTicketSource } from "./threadless-source";
+import { qualifyThreadlessTicket, readThreadlessTicket, type ThreadlessTicketQualification, type ThreadlessTicketRead, type ThreadlessTicketSource } from "./threadless-source";
+import { APP_TICKET_CONTACT_PERMISSION } from "./app-tickets-config";
+import { appTicketHubspotCall, associateAppTicketContact, findAppTicketContact } from "./app-ticket-contact";
+import { SAV_SMART_ENTRY_MISSING_PRIMARY } from "./smart-entry-switch";
 
 type Input = { ticketId: string; ownerTransitionKey: string; observedAt: string };
 export type ThreadlessEntryResult =
@@ -32,7 +35,7 @@ export async function startV2FromThreadlessTicket(input: { ticketId: string; own
   const env = process.env;
   if (!savV2NewThreadEnabled(env)) return { status: "off" };
   if (!inputSchema.safeParse(input).success || Date.parse(input.observedAt) > Date.now()) return { status: "invalid" };
-  if (unifiedCaseEntryOn(env) && isAppTicketTransition(input.ownerTransitionKey)) return { status: "off" };
+  if (unifiedCaseEntryOn(env) && isAppTicketTransition(input.ownerTransitionKey) && !appTicketsUnifiedOn(env)) return { status: "off" };
   return start(input, env, options);
 }
 
@@ -49,13 +52,16 @@ async function start(input: Input, env: NodeJS.ProcessEnv, options: EntryOptions
   if (await hasLocalThreadForTicket(input.ticketId)) return { status: "existing_thread" };
   const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt, input.ownerTransitionKey);
   if (!authority) return { status: "unavailable" };
-  const read = await readThreadlessTicket(input.ticketId, env);
+  const read = await contactByTicketAddress(input, env, await readThreadlessTicket(input.ticketId, env));
   if (read.status !== "ready" && read.status !== "human_wait") return { status: read.status };
   // SAV-96 B: under SAV-97 `on`, the entry is the one place that may pay for the skill's reading of the ticket; every later check reads it.
   // SAV-138 (Ugo 25/11): an app ticket (its key's marker) is the smart brain's or the team's, never the Access path's: not live or smart entry off, or its
   // category turned billing or cancellation since the search (read again here), it goes to the team with no qualification paid and no model.
   const appTicket = isAppTicketTransition(input.ownerTransitionKey);
-  const appRefusal = !appTicket ? null : appTicketCategoryGated(read.source.categories) ? "sensitive_request"
+  // SAV-233 (Ugo 14/12, `SAV_APP_TICKETS_UNIFIED=on`): a ticket a person assigned to Setup follows the app tickets' category gate too: billing or
+  // cancellation goes to the team, no model, nothing sent (the hand-over stage gives it back: « Nouveau », no owner, one note). Off: never read here.
+  const manualCategoryGated = !appTicket && appTicketsUnifiedOn(env) && appTicketCategoryGated(read.source.categories);
+  const appRefusal = manualCategoryGated ? "sensitive_request" : !appTicket ? null : appTicketCategoryGated(read.source.categories) ? "sensitive_request"
     : !appTicketSmartFirstMail(env, input.ownerTransitionKey) ? "app_ticket_not_smart" : null;
   const qualification: ThreadlessTicketQualification = appRefusal ? { status: "human_wait", reason: appRefusal }
     : await qualifyThreadlessTicket(read.source, env, new Date(), { accessSkillCompute: true });
@@ -137,7 +143,7 @@ export async function handBackOwnerHandoverTicket(input: Input, reason: string):
   const env = process.env;
   if (!savV2NewThreadEnabled(env)) return { status: "off" };
   if (!inputSchema.safeParse(input).success || Date.parse(input.observedAt) > Date.now()) return { status: "invalid" };
-  if (unifiedCaseEntryOn(env) && isAppTicketTransition(input.ownerTransitionKey)) return { status: "off" };
+  if (unifiedCaseEntryOn(env) && isAppTicketTransition(input.ownerTransitionKey) && !appTicketsUnifiedOn(env)) return { status: "off" };
   const db = requireDb();
   if (!await threadlessActionAllowed(env, db)) return { status: "paused" };
   if (!await threadlessSchemaInstalled(db)) return { status: "unavailable" };
@@ -152,6 +158,72 @@ export async function handBackOwnerHandoverTicket(input: Input, reason: string):
   });
   if (!("case" in opened)) return { status: opened.status };
   return opened.status === "created" ? { status: "human_wait", caseId: opened.case.caseId, reason: waitReason } : { status: "existing_case" };
+}
+
+/**
+ * SAV-233 point 3 (Ugo 15/12, `SAV_APP_TICKETS_IDENTIFY=on`): the collaborator answered the identification template with the ONE address of the account owner,
+ * whose EXISTING contact is now associated to the ticket. The ticket is read again (that contact, still Setup's, not closed), passes the same category gate and
+ * the same smart qualification as any app ticket, and its case is born admitted, with the agent, on the identification thread (`identityThread`). The reply
+ * itself then enters as a customer return (the caller), so the agent answers the collaborator in that thread. Anything else: the team (`team`), or later (`retry`).
+ */
+export type AppIdentityEntryResult = { status: "entered"; caseId: string } | { status: "team"; reason: string } | { status: "owned" } | { status: "retry"; reason: string };
+export async function startV2FromAppIdentityReply(input: Input & { contactId: string;
+  identityThread: Readonly<{ threadId: string; gmailThreadId: string; gmailMessageId: string; sentAt: string }> }): Promise<AppIdentityEntryResult> {
+  const env = process.env;
+  if (!savV2NewThreadEnabled(env)) return { status: "retry", reason: "new_thread_off" };
+  if (!inputSchema.safeParse({ ticketId: input.ticketId, ownerTransitionKey: input.ownerTransitionKey, observedAt: input.observedAt }).success) return { status: "team", reason: "app_identity_input_invalid" };
+  const db = requireDb();
+  if (!await threadlessActionAllowed(env, db)) return { status: "retry", reason: "paused" };
+  if (!await threadlessSchemaInstalled(db)) return { status: "retry", reason: "schema" };
+  const authority = await readThreadlessAuthority(env, THREADLESS_ADMIT_PERMISSION, input.observedAt, input.ownerTransitionKey);
+  if (!authority) return { status: "retry", reason: "admit_right_missing" };
+  const read = await readThreadlessTicket(input.ticketId, env, { appIdentity: true });
+  if (read.status === "owner_changed") return { status: "owned" };
+  if (read.status === "unavailable" || read.status === "off") return { status: "retry", reason: `ticket_${read.status}` };
+  if (read.status !== "ready") return { status: "team", reason: read.status === "human_wait" ? threadlessWaitReason(`app_identity_${read.reason}`) : `app_identity_${read.status}` };
+  if (read.source.contact?.id !== input.contactId) return { status: "team", reason: "app_identity_contact_changed" };
+  if (appTicketCategoryGated(read.source.categories)) return { status: "team", reason: "sensitive_request" };
+  if (!appTicketSmartFirstMail(env, input.ownerTransitionKey)) return { status: "team", reason: "app_ticket_not_smart" };
+  const qualification = await qualifyThreadlessTicket(read.source, env, new Date(), { accessSkillCompute: true });
+  if (qualification.status !== "admitted") return { status: "team", reason: threadlessWaitReason(qualification.reason) };
+  if (!qualification.admission.qualification.requests.some(request => isSmartSupportProvenance(request.provenance))) return { status: "team", reason: SAV_SMART_NO_THREAD_WAIT };
+  const opened = await openCaseFromHubspotTicket({
+    source: read.source, ownerTransitionKey: input.ownerTransitionKey, observedAt: input.observedAt, env, identityThread: input.identityThread,
+    assertFresh: tx => threadlessAuthorityStillGranted(tx, authority, THREADLESS_ADMIT_PERMISSION),
+    admission: qualification.admission, request: qualification.request,
+  });
+  if (!("case" in opened)) return opened.status === "paused" || opened.status === "unavailable" || opened.status === "off"
+    ? { status: "retry", reason: opened.status } : { status: "team", reason: `app_identity_${opened.status}` };
+  const snapshot = opened.case;
+  if (snapshot.owner !== "agent" || !snapshot.threadIds.includes(input.identityThread.threadId)) return { status: "team", reason: "app_identity_existing_case" };
+  return { status: "entered", caseId: snapshot.caseId };
+}
+
+/**
+ * SAV-233 (Ugo 14/12, `SAV_APP_TICKETS_UNIFIED=on`): rule b at the entry. A ticket read with NO contact at all (`no_contact`, `crm_missing_primary`) whose
+ * configured property (an app ticket: also its subject or description) carries one address of exactly one EXISTING contact is associated to it (never a contact created), under its own right, then read
+ * again. Anything else (no right, no address, none or several contacts, a call that fails) keeps the read as it is: the ticket goes to the team, nothing sent.
+ * Off: the read, unchanged, with no call.
+ */
+async function contactByTicketAddress(input: Input, env: NodeJS.ProcessEnv, read: ThreadlessTicketRead): Promise<ThreadlessTicketRead> {
+  if (!appTicketsUnifiedOn(env) || read.status !== "human_wait" || (read.reason !== "no_contact" && read.reason !== SAV_SMART_ENTRY_MISSING_PRIMARY)) return read;
+  // Billing or cancellation goes to the team untouched: no HubSpot write either, not even the association.
+  if (appTicketCategoryGated(read.source.categories)) return read;
+  const call = appTicketHubspotCall(env);
+  try {
+    // Astra review 15/12: a ticket a person assigned reads the configured properties only (not its subject or description); an app ticket reads both.
+    const found = await findAppTicketContact(input.ticketId, env, call, { text: isAppTicketTransition(input.ownerTransitionKey) });
+    const allowed = found.outcome === "contact_found_by_email" && Boolean(found.contactId)
+      && Boolean(await readThreadlessAuthority(env, APP_TICKET_CONTACT_PERMISSION, input.observedAt, input.ownerTransitionKey));
+    console.info("sav_v2_ticket_contact", { ticketId: input.ticketId, contact: found.outcome, ...(found.outcome === "contact_found_by_email" ? { allowed } : {}) });
+    if (!allowed) return read;
+    await associateAppTicketContact(input.ticketId, found.contactId!, call);
+  } catch {
+    console.warn("sav_v2_ticket_contact", { ticketId: input.ticketId, status: "failed" });
+    return read;
+  }
+  const again = await readThreadlessTicket(input.ticketId, env);
+  return again.status === "ready" || again.status === "human_wait" ? again : read;
 }
 
 /** The case's stored wait reason (`threadlessTicketEventSchema`): a reason code as it is, anything else the generic « out of scope ». */

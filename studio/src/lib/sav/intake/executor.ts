@@ -19,7 +19,7 @@ import { intakeRunBound } from "./run-binding";
 import { createIntakeExecutorAdapters, renderIntakeNote, savIntakeEmailVerifyReceiptEnabled } from "./execution-adapters";
 import { intakeTicketDescription, intakeUnreadAttachmentNotice } from "./ticket-description";
 import { savEffectiveReceivedAt } from "../message-order";
-import { assertOriginalExecutionCrm, assertExecutionCrmUnchanged, IntakeCrmDeltaError, publicIntakeCrmDelta } from "./execution-context";
+import { assertOriginalExecutionCrm, assertExecutionCrmUnchanged, intakeIdentificationRecipient, IntakeCrmDeltaError, publicIntakeCrmDelta } from "./execution-context";
 import { publicCrmRecheck } from "./execution-diagnostic";
 import { crmRecheckDecision, SAV_INTAKE_CRM_RATE_LIMITED_REASON } from "./crm-recheck";
 import { SavCrmReadError } from "../hubspot-transport";
@@ -90,7 +90,7 @@ async function readSenderFallback(lease: ExecutionLease): Promise<ExecutionPaylo
             return { ticketId, sourceMessageId: messageId };
     }
 }
-function privateTemplate(runtime: IntakeRuntimeConfig, reference: {
+export function privateTemplate(runtime: IntakeRuntimeConfig, reference: {
     resourceId: string;
     revisionId: string;
     sha256: string;
@@ -125,7 +125,8 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
             return null;
         const s = await source(lease), recipient = plan.originalRecipientEmails[0];
         assertSavOutboundRecipientAllowed(recipient);
-        if (plan.originalRecipientEmails.length !== 1 || recipient !== s.message.fromEmail)
+        // SAV-235: a relayed customer's address only when proven by the plan, never the mailbox's domain; otherwise the stored sender, as before.
+        if (plan.originalRecipientEmails.length !== 1 || recipient !== intakeIdentificationRecipient(plan, s.message.fromEmail, s.mailbox.email))
             return fault("IDENTIFICATION_RECIPIENT_CHANGED");
         const reference = {
             resourceId: d.template.resourceId, revisionId: d.template.revisionId, sha256: d.template.sha256
@@ -352,7 +353,8 @@ async function preflight(lease: ExecutionLease, options: ExecutionOptions, inten
     const snapshot = await options.adapters.readCrm(lease.payload.plan, lease.payload.input, options.runtime, options.signal);
     const human = (lease.payload.input as { humanResolution?: unknown } | undefined)?.humanResolution;
     if (d.kind === "ticket" && !human && (options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on" || options.env().SAV_INTAKE_THREAD_ALWAYS_LINK === "on")) {
-        const sender = s.message.fromEmail.trim().toLowerCase();
+        // SAV-235: a relayed customer's ticket is checked against the customer's proven address (`retainedAddress`), never the colleague's.
+        const sender = d.identity.addressOrigin === "forwarded_original" ? snapshot.address : s.message.fromEmail.trim().toLowerCase();
         if (!snapshot.contacts[d.target.contactId]?.emails.some(email => email.trim().toLowerCase() === sender))
             return fault("ADDRESS_PROOF_UNRESOLVED");
     }

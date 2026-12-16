@@ -1,7 +1,7 @@
 import { currentCaseMail } from "../current-case-mail";
 import type { storeSmartRefusal } from "./smart-refusal-store";
 import { savCustomerProcedureSteps, savRetrievalCardSizeFixOn } from "../../request-retrieval";
-import { caseRequestSearchText, caseTeamPartRequests, type CaseEvent, type CaseSnapshot } from "../case-types";
+import { caseRequestSearchText, caseTeamPartRequests, SAV_APP_IDENTITY_PURPOSE, type CaseEvent, type CaseSnapshot } from "../case-types";
 import { isSensitiveCaseFamily, type CaseDecisionProposal } from "../decision-contract";
 import { smartCloseEnabled } from "./smart-close";
 import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarlierWholeMails, caseCustomerLatestOwnPart, caseCustomerQuotedHistory,
@@ -392,6 +392,12 @@ export function smartUnreadNote(cause: SmartUnreadCause): string {
   }
 }
 
+/** SAV-233 point 3: the case's only agent outbound is the app ticket's identification template (`outbound_observed`, purpose `app_identity`). */
+export function smartAppIdentityAwaitingAnswer(events: readonly CaseEvent[]) {
+  const sent = events.filter(event => event.kind === "outbound_observed" && event.direction === "agent_outbound");
+  return sent.length === 1 && sent[0]!.detail?.purpose === SAV_APP_IDENTITY_PURPOSE;
+}
+
 type EarlierRead = Readonly<{ ok: true; texts: string[] } | { ok: false; cause: SmartUnreadCause }>;
 /**
  * The customer mails received since our last confirmed reply, before the latest one. Autonomy: read whole from the reader's proven bodies (SAV-189,
@@ -473,6 +479,14 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
         if (!earlier.ok) return handoffUnreadInput(earlier.cause);
         unansweredEarlier = earlier.texts;
       }
+    }
+    // SAV-233 point 3: on a case born on an app ticket's identification thread, the ticket's own request comes first among the unanswered ones (the
+    // collaborator's reply only names the account owner), until the agent answers. Never read in part: unreadable or too long goes to the team.
+    if (!request.firstMail && smartAppIdentityAwaitingAnswer(request.events)) {
+      const ticketRequest = request.customerContext?.ticketRequest;
+      if (!ticketRequest || ticketRequest.length > SAV_SMART_UNANSWERED_MAX_CHARS) {
+        if (autonomy) return handoffUnreadInput({ code: "ticket_unreadable" });
+      } else unansweredEarlier = [smartMask(ticketRequest), ...unansweredEarlier];
     }
     // Second refusal of the validator for this input: the team, with the refusal codes; no brain, no model call.
     if (!autonomy && request.feedback.length && request.call >= SECOND_REFUSAL_CALL) {

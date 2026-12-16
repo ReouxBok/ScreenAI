@@ -125,6 +125,42 @@ describe("SAV-96 new-thread Gmail transport", () => {
   });
 });
 
+describe("SAV-233 follow-up in a thread this mailbox started (identification reminder)", () => {
+  const parent = "<sav-case-new-parent@studio.limova.ai>";
+  const followUp = buildNewThreadSendIntent({ ...draft, key: "app-identity-reminder:42", thread: { gmailThreadId: ack.threadId, inReplyTo: parent } });
+  const followHeaders = [
+    { name: "From", value: THREADLESS_MAILBOX }, { name: "To", value: draft.recipient }, { name: "Subject", value: `Re: ${draft.subject}` },
+    { name: "Message-ID", value: followUp.rfcMessageId }, { name: "In-Reply-To", value: parent }, { name: "References", value: parent },
+  ];
+  const followMail = { ...rawMail, payload: { ...rawMail.payload, headers: followHeaders } };
+
+  it("answers the parent in its Gmail thread (In-Reply-To, References, « Re: »), and is proven only there", async () => {
+    const head = followUp.raw.split("\r\n\r\n")[0]!;
+    expect(head).toContain(`In-Reply-To: ${parent}`); expect(head).toContain(`References: ${parent}`);
+    const subject = /\r\nSubject: ([^]*?)\r\n(?! )/.exec(head)![1]!.split("\r\n ").map(word => Buffer.from(word.slice(10, -2), "base64").toString("utf8")).join("");
+    expect(subject).toBe(`Re: ${draft.subject}`);
+    expect(followUp.rfcMessageId).not.toBe(intent.rfcMessageId);
+    const { calls, gmailRequest } = gmailFixture({ messages: [ack] }, followMail);
+    const transport = createThreadlessTransport({ gmailRequest, env: on });
+    await transport.send(followUp, signal);
+    expect(JSON.parse(String(calls[0]!.init!.body))).toMatchObject({ threadId: ack.threadId });
+    expect(await transport.verifySent(followUp, ack, dispatchedAt, signal)).toEqual(crmReceipt);
+  });
+  it.each([
+    ["no In-Reply-To", followHeaders.filter(header => header.name !== "In-Reply-To")],
+    ["another parent", [...followHeaders.filter(header => header.name !== "In-Reply-To"), { name: "In-Reply-To", value: "<other@example.invalid>" }]],
+    ["the subject without « Re: »", [...followHeaders.filter(header => header.name !== "Subject"), { name: "Subject", value: draft.subject }]],
+  ] as const)("refuses a read-back with %s", async (_case, wrong) => {
+    const { gmailRequest } = gmailFixture({ messages: [ack] }, { ...followMail, payload: { ...followMail.payload, headers: wrong } });
+    expect(await createThreadlessTransport({ gmailRequest, env: on }).verifySent(followUp, ack, dispatchedAt, signal)).toBeNull();
+  });
+  it("refuses a message found in another Gmail thread, and an invalid parent", async () => {
+    const { gmailRequest } = gmailFixture({ messages: [{ ...ack, threadId: "other-thread" }] }, { ...followMail, threadId: "other-thread" });
+    expect(await createThreadlessTransport({ gmailRequest, env: on }).verifySent(followUp, null, dispatchedAt, signal)).toBeNull();
+    expect(() => buildNewThreadSendIntent({ ...draft, thread: { gmailThreadId: ack.threadId, inReplyTo: "no-brackets" } })).toThrow("SAV_THREADLESS_INTENT_INVALID");
+  });
+});
+
 describe("SAV-96 threadless CRM transport", () => {
   const crmAck = { id: "17" };
   const label = (typeId: number) => Response.json({ results: [{ typeId, category: "HUBSPOT_DEFINED", label: null }] });

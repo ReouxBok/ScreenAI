@@ -12,7 +12,8 @@ import { savAckClosureEnabled } from "./ack-closure-rules";
 import { SAV_ACK_CLOSURE_REVISION } from "./ack-closure-guidelines";
 import { SAV_INTAKE_ROUTING_REVISION, savIntakeRoutingMode } from "./routing-rules";
 import { SAV_INTAKE_BOUNDED_CONVERSATION_REVISION, SAV_INTAKE_CITATION_REPAIR_REVISION, savIntakeSafeArchiveRevision, savIntakeBoundedConversationEnabled,
-  savIntakeCitationRepairEnabled, savIntakeSafeArchiveEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+  savIntakeCitationRepairEnabled, savIntakeSafeArchiveEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled,
+  savIntakeInternalForwardOrigin, SAV_INTAKE_INTERNAL_FORWARD_REVISION } from "./to-validate-rules";
 
 export const SAV_INTAKE_RUNTIME_REVISION = "sav-intake-runtime-2026-10-21.v1";
 export const intakeRuntimeHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -79,7 +80,9 @@ export const SAV_INTAKE_ROUTING_SETTINGS = ["SAV_INTAKE_SAFE_ARCHIVE", "SAV_INTA
   "SAV_INTAKE_ZERO_TO_VALIDATE", "SAV_INTAKE_EMAIL_VERIFY_RECEIPT", "SAV_INTAKE_IDENTIFY_AND_ROUTE", "SAV_INTAKE_AUTO_REPLY_STRICT"];
 /** SAV-222: `SAV_INTAKE_NOISE_ARCHIVE_ZERO` is listed here so that off and observe keep main's key exactly (a new name in the routing settings would
  * move every key, even unset); its « on » moves the key through the `routingSafeArchive` part (wording v2) when the routing and the safe archive are on. */
-export const SAV_INTAKE_NON_ROUTING_SETTINGS = ["SAV_INTAKE_RELEASE_BINDING", "SAV_INTAKE_EVENT_DISPATCH", "SAV_INTAKE_TICKET_SAFETY_NET", "SAV_INTAKE_NOISE_ARCHIVE_ZERO"];
+/** SAV-235: `SAV_INTAKE_INTERNAL_FORWARD_ORIGIN` likewise; its « on » moves the key through the `internalForwardOrigin` part. */
+export const SAV_INTAKE_NON_ROUTING_SETTINGS = ["SAV_INTAKE_RELEASE_BINDING", "SAV_INTAKE_EVENT_DISPATCH", "SAV_INTAKE_TICKET_SAFETY_NET", "SAV_INTAKE_NOISE_ARCHIVE_ZERO",
+  "SAV_INTAKE_INTERNAL_FORWARD_ORIGIN"];
 /** SAV-195 routing key: the configuration hash's own parts minus the non-routing ones (so the two can never drift), plus the
  * routing settings above. Equal keys mean the same mailbox, rules, approved resources, model and routing settings: only the
  * code, the authority or a key changed. */
@@ -105,6 +108,8 @@ function intakeRuntimeConfigurationParts(p: z.infer<typeof savIntakeRuntimePins>
     // V1 routing: shadow and live add the routing guideline to the understanding prompt (a new launch configuration); off keeps the previous hash.
     ...(savIntakeThreadAlwaysLinkEnabled(env) ? { threadAlwaysLink: true } : {}),
     ...(savIntakeZeroToValidateEnabled(env) ? { zeroToValidate: true } : {}),
+    // SAV-235: only « on » changes where a relayed mail goes (a new launch configuration); off and observe keep the previous hash.
+    ...(savIntakeInternalForwardOrigin(env) === "on" ? { internalForwardOrigin: SAV_INTAKE_INTERNAL_FORWARD_REVISION } : {}),
     ...(savIntakeRoutingMode(env) !== "off" ? { routing: SAV_INTAKE_ROUTING_REVISION } : {}),
     // SAV-139: the safe-archive guideline changes the understanding prompt, only with routing on; off keeps the previous hash.
     ...(savIntakeRoutingMode(env) !== "off" && savIntakeSafeArchiveEnabled(env) ? { routingSafeArchive: safeArchive } : {}),
@@ -156,6 +161,9 @@ export type IntakeRuntimePayload = {
   other?: import("./other-routing").IntakeOtherQualification;
   /** SAV-92: the noise filter's verdict (codes and message id only), in observe and on. */
   noise?: import("./noise-filter").SavIntakeNoiseVerdict & { mode: "observe" | "on"; messageId: string; routed: boolean };
+  /** SAV-235: the relayed-customer outcome of a team sender's mail, closed codes only. */
+  internalForward?: { mode: "observe" | "on"; outcome: import("./to-validate-rules").SavIntakeInternalForwardOutcome; headerOutcome: "single" | "none" | "multiple" | "direct_recipient"; authenticated: boolean;
+    authCause?: import("../other-auth").SavRelayAuthenticationCause };
   /** V1 routing (23/11): the routing decision of this mail, in shadow and live (codes, class and team recipient only). `performed` stays false here:
    * the live effect's receipts are audit rows (`routing-store.ts`). */
   routing?: import("./routing-rules").SavIntakeRoutingDecision & { mode: "shadow" | "live"; performed: false };

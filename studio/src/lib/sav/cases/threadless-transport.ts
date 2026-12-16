@@ -26,7 +26,9 @@ export type NewThreadAck = z.infer<typeof gmailAck>;
 export type NewThreadReceipt = NewThreadAck & Readonly<{ sentAt: string }>;
 export type ThreadlessCrmAck = z.infer<typeof crmAck>;
 
-type Draft = Readonly<{ key: string; ticketId: string; recipient: string; subject: string; text: string }>;
+/** SAV-233 (16/12): a follow-up in a thread this mailbox started (the identification reminder): its Gmail thread and the Message-ID it answers. */
+export type NewThreadFollowUp = Readonly<{ gmailThreadId: string; inReplyTo: string }>;
+type Draft = Readonly<{ key: string; ticketId: string; recipient: string; subject: string; text: string; thread?: NewThreadFollowUp }>;
 export type NewThreadSendIntent = Draft & Readonly<{
   kind: "new_thread_send";
   permission: typeof THREADLESS_SEND_PERMISSION;
@@ -52,6 +54,9 @@ function mimeSubject(subject: string) {
   return words.join("\r\n ");
 }
 
+/** The stable Message-ID of a mail this transport sends for a ticket and key (a retry finds it; a follow-up answers it). */
+export const newThreadMessageId = (ticketId: string, key: string) => `<sav-case-new-${createHash("sha256").update(`${ticketId}\0${key}`).digest("hex")}@studio.limova.ai>`;
+
 export function buildNewThreadSendIntent(input: Draft): NewThreadSendIntent {
   const { key, ticketId, subject, text } = input;
   const recipient = input.recipient.trim().toLowerCase();
@@ -59,14 +64,18 @@ export function buildNewThreadSendIntent(input: Draft): NewThreadSendIntent {
     || !/^[\w.:+-]{10,420}$/.test(key)
     || !subject || subject !== subject.trim() || subject.length > 200 || /[\p{Cc}\p{Cs}\u2028\u2029]/u.test(subject)
     || /^(?:re|fw|fwd|tr)\s*:/i.test(subject)
+    || input.thread && (!gmailRef.safeParse(input.thread.gmailThreadId).success || !/^<[^\s<>]{3,400}>$/.test(input.thread.inReplyTo))
     || text.length > 50_000 || /[\0\p{Cs}]/u.test(text) || !readCaseReplyDisclosure(text)) throw Error("SAV_THREADLESS_INTENT_INVALID");
-  const rfcMessageId = `<sav-case-new-${createHash("sha256").update(`${ticketId}\0${key}`).digest("hex")}@studio.limova.ai>`;
+  const rfcMessageId = newThreadMessageId(ticketId, key);
+  const thread = input.thread ? { gmailThreadId: input.thread.gmailThreadId, inReplyTo: input.thread.inReplyTo } : undefined;
   const raw = [
-    `From: ${THREADLESS_MAILBOX}`, `To: ${recipient}`, `Subject: ${mimeSubject(subject)}`, `Message-ID: ${rfcMessageId}`,
+    `From: ${THREADLESS_MAILBOX}`, `To: ${recipient}`, `Subject: ${mimeSubject(thread ? `Re: ${subject}` : subject)}`, `Message-ID: ${rfcMessageId}`,
+    ...(thread ? [`In-Reply-To: ${thread.inReplyTo}`, `References: ${thread.inReplyTo}`] : []),
     "MIME-Version: 1.0", 'Content-Type: text/plain; charset="UTF-8"', "Content-Transfer-Encoding: base64", "",
     Buffer.from(text).toString("base64").replace(/.{76}(?=.)/g, "$&\r\n"),
   ].join("\r\n");
-  return { key, ticketId, recipient, subject, text, kind: "new_thread_send", permission: THREADLESS_SEND_PERMISSION, mailbox: THREADLESS_MAILBOX, rfcMessageId, raw };
+  return { key, ticketId, recipient, subject, text, ...(thread ? { thread } : {}), kind: "new_thread_send", permission: THREADLESS_SEND_PERMISSION, mailbox: THREADLESS_MAILBOX,
+    rfcMessageId, raw };
 }
 
 function assertSealedIntent(intent: NewThreadSendIntent) {
@@ -150,7 +159,7 @@ export function createThreadlessTransport(options: {
         testMode: current.SAV_TEST_MODE === "true", allowlist: current.SAV_TEST_OUTBOUND_ALLOWLIST ?? "",
       })) throw Error("SAV_TEST_OUTBOUND_RECIPIENT_BLOCKED");
       return gmailAck.parse(await gmail<unknown>(THREADLESS_MAILBOX, "messages/send", {
-        method: "POST", signal, body: JSON.stringify({ raw: Buffer.from(intent.raw).toString("base64url") }),
+        method: "POST", signal, body: JSON.stringify({ raw: Buffer.from(intent.raw).toString("base64url"), ...(intent.thread ? { threadId: intent.thread.gmailThreadId } : {}) }),
       }));
     },
     async verifySent(intent: NewThreadSendIntent, ack: NewThreadAck | null, dispatchedAt: Date, signal: AbortSignal): Promise<NewThreadReceipt | null> {
@@ -160,18 +169,19 @@ export function createThreadlessTransport(options: {
       const list = gmailList.parse(await gmail<unknown>(THREADLESS_MAILBOX, `messages?${query}`, { signal }));
       if (list.nextPageToken !== undefined || list.messages?.length !== 1) return null;
       const [found] = list.messages;
-      if (!found || ack && (ack.id !== found.id || ack.threadId !== found.threadId)) return null;
+      if (!found || ack && (ack.id !== found.id || ack.threadId !== found.threadId) || intent.thread && found.threadId !== intent.thread.gmailThreadId) return null;
       const message = gmailMessage.parse(await gmail<unknown>(THREADLESS_MAILBOX, `messages/${found.id}?format=full`, { signal }));
       const header = (name: string) => message.payload.headers.filter(item => item.name.toLowerCase() === name).map(item => item.value);
       const at = Number(message.internalDate);
       if (message.id !== found.id || message.threadId !== found.threadId || !message.labelIds.includes("SENT")
         || !Number.isSafeInteger(at) || at < dispatchedAt.getTime() - 60_000 || at > dispatchedAt.getTime() + 600_000
         || ["from", "to", "subject", "message-id"].some(name => header(name).length !== 1)
-        || ["in-reply-to", "references", "cc", "bcc"].some(name => header(name).length !== 0)
+        || (intent.thread ? ["cc", "bcc"] : ["in-reply-to", "references", "cc", "bcc"]).some(name => header(name).length !== 0)
+        || intent.thread && (header("in-reply-to").length !== 1 || header("in-reply-to")[0] !== intent.thread.inReplyTo)
         || oneAddress(header("from")[0]!) !== THREADLESS_MAILBOX || oneAddress(header("to")[0]!) !== intent.recipient
         || header("message-id")[0] !== intent.rfcMessageId) return null;
-      const observedSubject = header("subject")[0]!;
-      if (observedSubject !== intent.subject && observedSubject.replace(/\r?\n[ \t]+/g, " ") !== mimeSubject(intent.subject).replace(/\r\n /g, " ")) return null;
+      const observedSubject = header("subject")[0]!, sentSubject = intent.thread ? `Re: ${intent.subject}` : intent.subject;
+      if (observedSubject !== sentSubject && observedSubject.replace(/\r?\n[ \t]+/g, " ") !== mimeSubject(sentSubject).replace(/\r\n /g, " ")) return null;
       if (exactMimeText(message.payload) !== intent.text) return null;
       return { id: message.id, threadId: message.threadId, sentAt: new Date(at).toISOString() };
     },

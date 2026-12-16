@@ -3,7 +3,7 @@ import { intakeForwardNeedsOriginal } from "./message";
 import { decryptSavPayload } from "../crypto";
 import { releaseLegacyAiPauses } from "./legacy-pause";
 import { intakeOtherQualificationFresh } from "./other-routing";
-import { intakeQuotedReplyEvidence, qualifyRuntimeOther } from "./other-routing-runtime";
+import { intakeForwardedOriginEvidence, intakeQuotedReplyEvidence, qualifyRuntimeOther } from "./other-routing-runtime";
 import { assertSavIntakeCallPlan } from "./runtime-store";
 import { createIntakeModelDispatcher } from "./model-dispatch";
 import { prepareIntakeAttachments, intakeInputWithAttachments, finishIntakeAttachmentRead } from "./attachments";
@@ -19,7 +19,7 @@ import { intakeAutomationAdapters } from "./automated-message";
 import { SAV_INTAKE_NOISE_RESOURCE, savIntakeNoiseLogLine } from "./noise-filter";
 import { evaluateIntakeNoise } from "./noise-filter-runtime";
 import { decideIntakeRouting, intakeRoutingModelFromSemantics, intakeRoutingNatureFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingLogLine } from "./routing-rules";
-import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeInternalForwardLogLine, savIntakeInternalForwardOrigin, savIntakeInternalForwardOutcome, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
 import type { IntakeLease } from "./runtime-store";
 import { intakeCrmEvidenceFingerprint, recordIntakeCrmReads } from "./crm-evidence-fingerprint";
 import { intakeResumeHoldReason, intakeResumeProof, newIntakeResumeObservation, observeIntakeReads } from "./resume-progress";
@@ -61,7 +61,7 @@ export async function enqueueConfiguredSavIntake(messageId: string) {
   return !runId && launch ? launch : {runId};
 }
 async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: IntakeRuntimeConfig,
-  deps: { env?: () => Record<string, string | undefined>; network?: typeof fetch; downloadAttachments?: Parameters<typeof prepareIntakeAttachments>[3]; authenticateOther?: Parameters<typeof qualifyRuntimeOther>[3]; startReadRecovery?: (runId:string)=>Promise<unknown>; deadlineMs?: number;
+  deps: { env?: () => Record<string, string | undefined>; network?: typeof fetch; downloadAttachments?: Parameters<typeof prepareIntakeAttachments>[3]; authenticateOther?: Parameters<typeof qualifyRuntimeOther>[3]; authenticateRelay?: Parameters<typeof intakeForwardedOriginEvidence>[2]; startReadRecovery?: (runId:string)=>Promise<unknown>; deadlineMs?: number;
     /** V2 (11/11): when the caller (a wake step) must be done; a V2 reply queued on this mail may then be sent at once. Absent in the shared worker. */
     v2ImmediateDeadlineMs?: number;
     /** SAV-128: the acknowledgement-into-ticket fact (`ack-ticket-store.ts`); injectable for tests. */
@@ -175,6 +175,21 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     const quotedMailboxReply = quoted.mailbox, quotedTeamReply = quoted.team;
     if (quotedMailboxReply) traces.push({ phase: "support_thread_reply", quotedMailbox: true });
     if (quotedTeamReply) traces.push({ phase: "team_thread_reply", quotedTeam: true });
+    // SAV-235: off computes nothing; observe stores and logs the outcome only (closed codes, never an address); on gives the engine the
+    // customer a team member relayed, only when Gmail authenticated the team sender (dkim=pass and dmarc=pass), else main's path.
+    const forwardMode = savIntakeInternalForwardOrigin(env());
+    const relayed = forwardMode === "off" ? undefined
+      : await intakeForwardedOriginEvidence(lease, config.mailboxId, deps.authenticateRelay).catch(() => ({ state: "not_internal" as const, authenticated: false }));
+    if (forwardMode !== "off" && relayed && relayed.state !== "not_internal") {
+      const outcome = savIntakeInternalForwardOutcome(relayed);
+      const authCause = relayed.authenticated ? undefined : relayed.authCause ?? "unreadable";
+      payload.internalForward = { mode: forwardMode, outcome, headerOutcome: relayed.state, authenticated: relayed.authenticated, ...(authCause ? { authCause } : {}) };
+      traces.push({ phase: "internal_forward_origin", mode: forwardMode, outcome, headerOutcome: relayed.state, authenticated: relayed.authenticated, ...(authCause ? { authCause } : {}) });
+      console.info(savIntakeInternalForwardLogLine(forwardMode, lease.run.messageId, relayed));
+    }
+    const forwardedOrigin = forwardMode === "on" && relayed && relayed.state !== "not_internal" && relayed.authenticated
+      ? (relayed.state === "single" ? { state: relayed.state, address: relayed.address, relayedBy: relayed.relayedBy } : { state: relayed.state, relayedBy: relayed.relayedBy })
+      : undefined;
     await writeCheckpoint();
     const retryOrdinal = await intakeTransientRetries(lease.run.messageId);
     // SAV-92: the single-call reader (simple pipeline, never at_receipt) runs exactly as the comparison's simple side.
@@ -255,7 +270,7 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     const verifyAcknowledgementCase = toValidate?.threadV2Case && (toValidate.threadAlwaysLink || zeroToValidate)
       ? async (signal: AbortSignal) => (await import("./ack-ticket-store")).verifyIntakeAcknowledgementCase(lease.input.message, reads, signal) : undefined;
     payload.plan = await withSavAiBudget(() => planSavIntake(lease.input, { ...reads, ...semantic, verifyAcknowledgementCase }, { ...otherPolicy, ...(quotedMailboxReply ? { quotedMailboxReply: true as const } : {}), ...(quotedTeamReply ? { quotedTeamReply: true as const } : {}),
-      ...(acknowledgementTicket ? { acknowledgementTicket } : {}), ...(toValidate ? { toValidate } : {}) },
+      ...(forwardedOrigin ? { forwardedOrigin } : {}), ...(acknowledgementTicket ? { acknowledgementTicket } : {}), ...(toValidate ? { toValidate } : {}) },
       // SAV-92: CRM reads keep 10 s each; the model gets the whole shared AI allowance, exactly like the comparison campaign.
       { timeoutMs: 10_000, modelTimeoutMs: SAV_INTAKE_ANALYSIS_TIMING.modelMs }, () => new Date()));
     assertSavIntakeObservation(payload.plan);
