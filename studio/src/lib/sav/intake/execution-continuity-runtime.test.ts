@@ -56,6 +56,17 @@ describe("continuitySourceRuntime", () => {
     expect(oldHash).not.toBe(oldHashOf(now).oldHash);
     expect(continuitySourceRuntime(runtime, OLD, oldHash, now).configHash).toBe(oldHash);
   });
+  it.each([["on", false], ["off", false], ["on together with SAV-235", true]] as const)(
+    "SAV-239: an execution committed before SAV_INTAKE_ONE_OPEN_TICKET was switched %s is resumed", (label, withForward) => {
+    const base: Record<string, string> = env({ SAV_INTAKE_ZERO_TO_VALIDATE: "on" });
+    const switchedOn = label !== "off";
+    const before = { ...base, ...(switchedOn ? {} : { SAV_INTAKE_ONE_OPEN_TICKET: "on" }) };
+    const now = { ...base, ...(switchedOn ? { SAV_INTAKE_ONE_OPEN_TICKET: "on" } : {}), ...(withForward ? { SAV_INTAKE_INTERNAL_FORWARD_ORIGIN: "on" } : {}) };
+    const { oldHash } = oldHashOf(before);
+    const { runtime } = oldHashOf(now);
+    expect(oldHash).not.toBe(oldHashOf(now).oldHash);
+    expect(continuitySourceRuntime(runtime, OLD, oldHash, now).configHash).toBe(oldHash);
+  });
   it("still refuses a runtime whose configuration changed", () => {
     const environment = env({ SAV_INTAKE_ROUTING_MODE: "live" });
     const { runtime } = oldHashOf(environment);

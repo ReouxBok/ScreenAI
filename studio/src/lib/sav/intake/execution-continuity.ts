@@ -54,7 +54,9 @@ export function continuitySourceRuntime(runtime: IntakeRuntimeConfig, codeRevisi
   // prompt revisions above; every other pin stays identical.
   const safeArchive = [savIntakeSafeArchiveRevision(env), ...SAV_INTAKE_SAFE_ARCHIVE_REVISIONS.filter(revision => revision !== savIntakeSafeArchiveRevision(env))];
   // SAV-235: switching `SAV_INTAKE_INTERNAL_FORWARD_ORIGIN` on or off keeps in-flight work too (an execution carries its stored plan).
-  const forwardEnvs = [env, { ...env, SAV_INTAKE_INTERNAL_FORWARD_ORIGIN: env.SAV_INTAKE_INTERNAL_FORWARD_ORIGIN === "on" ? "off" : "on" }];
+  // SAV-239: likewise for `SAV_INTAKE_ONE_OPEN_TICKET`, alone or together with the SAV-235 switch.
+  const forwardEnvs = [env, { ...env, SAV_INTAKE_INTERNAL_FORWARD_ORIGIN: env.SAV_INTAKE_INTERNAL_FORWARD_ORIGIN === "on" ? "off" : "on" }]
+    .flatMap(variant => [variant, { ...variant, SAV_INTAKE_ONE_OPEN_TICKET: env.SAV_INTAKE_ONE_OPEN_TICKET === "on" ? "off" : "on" }]);
   const matches = (maxCalls: number) => prompts.some(revision => safeArchive.some(archive => forwardEnvs.some(variant =>
     intakeRuntimeConfigurationHash({ ...pins, maxCalls }, variant, revision, archive) === oldHash)));
   // Ugo 30/11: a daily call ceiling changed between deployments (500 -> 1500) keeps in-flight work. Only maxCalls may differ,

@@ -17,6 +17,11 @@ type Env = Partial<Record<string, string | undefined>>;
 const on = (env: Env, key: string) => env[key] === "on";
 export const savIntakeThreadAlwaysLinkEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_THREAD_ALWAYS_LINK");
 export const savIntakeZeroToValidateEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_ZERO_TO_VALIDATE");
+/** SAV-239 (Ugo 16/12): `SAV_INTAKE_ONE_OPEN_TICKET=on` (zero only): one interlocutor per customer (thread ticket, even created outside the Studio,
+ * else the customer's open ticket). Anything else: main's ticket choice exactly. */
+export const savIntakeOneOpenTicketEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_ONE_OPEN_TICKET");
+/** Bumped on every change of the SAV-239 rule: with the setting « on » it enters the launch configuration (off keeps main's). */
+export const SAV_INTAKE_ONE_OPEN_TICKET_REVISION = "sav-intake-one-open-ticket-2026-12-16.v1";
 export const savIntakeSafeArchiveEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_SAFE_ARCHIVE");
 /** SAV-222 (Ugo 10/12): `SAV_INTAKE_NOISE_ARCHIVE_ZERO`. « off » (absent, anything else): origin/main exactly (wording v1, same hash and routing key).
  * « observe »: the decision of main; the mails the SAV-222 rule WOULD archive are logged (ids and codes only), judged on today's analysis (wording v1).
@@ -114,6 +119,8 @@ export type SavIntakeToValidatePolicy = {
   autoReplyStrict?: true;
   /** `savIntakeAutoReplyMarker` on the stored headers and subject of this mail (absent: none). */
   autoReplyMarker?: true;
+  /** SAV-239: `SAV_INTAKE_ONE_OPEN_TICKET=on` (zero only). */
+  oneOpenTicket?: true;
   /** SAV-222: `SAV_INTAKE_NOISE_ARCHIVE_ZERO` when not off (absent: off, main's engine). */
   noiseArchive?: "observe" | "on";
 };
@@ -132,6 +139,7 @@ export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: st
     ...(zeroToValidate && env.SAV_INTAKE_ROUTING_MODE === "live" ? { liveRouting: true as const } : {}),
     ...(savIntakeIdentifyAndRouteEnabled(env) ? { identifyAndRoute: true as const } : {}),
     ...(savIntakeAutoReplyStrictEnabled(env) ? { autoReplyStrict: true as const, ...(facts.autoReplyMarker ? { autoReplyMarker: true as const } : {}) } : {}),
+    ...(savIntakeOneOpenTicketEnabled(env) ? { oneOpenTicket: true as const } : {}),
     ...(savIntakeNoiseArchiveZero(env) !== "off" ? { noiseArchive: savIntakeNoiseArchiveZero(env) as "observe" | "on" } : {}),
     ...(facts.deliveryReport ? { deliveryReport: true as const } : {}),
     ...(facts.sourceSubject ? { sourceSubject: facts.sourceSubject } : {}),

@@ -13,7 +13,7 @@ import { SAV_ACK_CLOSURE_REVISION } from "./ack-closure-guidelines";
 import { SAV_INTAKE_ROUTING_REVISION, savIntakeRoutingMode } from "./routing-rules";
 import { SAV_INTAKE_BOUNDED_CONVERSATION_REVISION, SAV_INTAKE_CITATION_REPAIR_REVISION, savIntakeSafeArchiveRevision, savIntakeBoundedConversationEnabled,
   savIntakeCitationRepairEnabled, savIntakeSafeArchiveEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled,
-  savIntakeInternalForwardOrigin, SAV_INTAKE_INTERNAL_FORWARD_REVISION } from "./to-validate-rules";
+  savIntakeInternalForwardOrigin, SAV_INTAKE_INTERNAL_FORWARD_REVISION, savIntakeOneOpenTicketEnabled, SAV_INTAKE_ONE_OPEN_TICKET_REVISION } from "./to-validate-rules";
 
 export const SAV_INTAKE_RUNTIME_REVISION = "sav-intake-runtime-2026-10-21.v1";
 export const intakeRuntimeHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -81,8 +81,9 @@ export const SAV_INTAKE_ROUTING_SETTINGS = ["SAV_INTAKE_SAFE_ARCHIVE", "SAV_INTA
 /** SAV-222: `SAV_INTAKE_NOISE_ARCHIVE_ZERO` is listed here so that off and observe keep main's key exactly (a new name in the routing settings would
  * move every key, even unset); its « on » moves the key through the `routingSafeArchive` part (wording v2) when the routing and the safe archive are on. */
 /** SAV-235: `SAV_INTAKE_INTERNAL_FORWARD_ORIGIN` likewise; its « on » moves the key through the `internalForwardOrigin` part. */
+/** SAV-239: `SAV_INTAKE_ONE_OPEN_TICKET` likewise; its « on » moves the key through the `oneOpenTicket` part. */
 export const SAV_INTAKE_NON_ROUTING_SETTINGS = ["SAV_INTAKE_RELEASE_BINDING", "SAV_INTAKE_EVENT_DISPATCH", "SAV_INTAKE_TICKET_SAFETY_NET", "SAV_INTAKE_NOISE_ARCHIVE_ZERO",
-  "SAV_INTAKE_INTERNAL_FORWARD_ORIGIN"];
+  "SAV_INTAKE_INTERNAL_FORWARD_ORIGIN", "SAV_INTAKE_ONE_OPEN_TICKET"];
 /** SAV-195 routing key: the configuration hash's own parts minus the non-routing ones (so the two can never drift), plus the
  * routing settings above. Equal keys mean the same mailbox, rules, approved resources, model and routing settings: only the
  * code, the authority or a key changed. */
@@ -110,6 +111,8 @@ function intakeRuntimeConfigurationParts(p: z.infer<typeof savIntakeRuntimePins>
     ...(savIntakeZeroToValidateEnabled(env) ? { zeroToValidate: true } : {}),
     // SAV-235: only « on » changes where a relayed mail goes (a new launch configuration); off and observe keep the previous hash.
     ...(savIntakeInternalForwardOrigin(env) === "on" ? { internalForwardOrigin: SAV_INTAKE_INTERNAL_FORWARD_REVISION } : {}),
+    // SAV-239: only « on » (with zero) changes which ticket a mail goes to; off keeps the previous hash.
+    ...(savIntakeOneOpenTicketEnabled(env) ? { oneOpenTicket: SAV_INTAKE_ONE_OPEN_TICKET_REVISION } : {}),
     ...(savIntakeRoutingMode(env) !== "off" ? { routing: SAV_INTAKE_ROUTING_REVISION } : {}),
     // SAV-139: the safe-archive guideline changes the understanding prompt, only with routing on; off keeps the previous hash.
     ...(savIntakeRoutingMode(env) !== "off" && savIntakeSafeArchiveEnabled(env) ? { routingSafeArchive: safeArchive } : {}),
