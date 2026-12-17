@@ -93,6 +93,11 @@ describe("SAV-241: the format of a judgement is never a refusal of the reply", (
     expect(smartJudgeFormatOnly([{ code: "jugement invalide : problems" }], { verdict: "non_conforme", problems: [] })).toBe(false);
     expect(smartJudgeFormatOnly([{ code: "jugement invalide : verdict" }], { verdict: " NON-conforme " })).toBe(false);
     expect(smartJudgeFormatOnly([{ code: "jugement invalide : verdict" }], { verdict: "valide" })).toBe(true);
+    expect(smartJudgeFormatOnly([{ code: "jugement invalide : verdict" }], { verdict: "valide", problems: [] })).toBe(true);
+    expect(smartJudgeFormatOnly([{ code: "jugement absent : verdict" }], { problems: [{ code: "promise", sentence: "x" }] })).toBe(false);
+    expect(smartJudgeFormatOnly([{ code: "jugement invalide : verdict" }, { code: "jugement invalide : problems" }], { verdict: "valide", problems: ["un conseil"] })).toBe(false);
+    expect(smartJudgeFormatOnly([{ code: "jugement invalide : problems" }], { verdict: "conforme", problems: "un conseil" })).toBe(false);
+    expect(smartJudgeFormatOnly([{ code: "jugement invalide : problems" }], { verdict: "conforme", problems: { code: "promise" } })).toBe(false);
   });
 });
 
@@ -131,6 +136,20 @@ describe("hand-over notice (« l'équipe reprend »): verdict outside the list",
     expect(on.refusal).toEqual({ codes: ["jugement invalide : problems"], stage: "avis_transfert" });
     expect(on.turn.reasons.some(reason => reason.includes("format_retry"))).toBe(false);
   });
+
+  for (const [name, listed] of [
+    ["no verdict, a problem listed", { problems: [{ code: "promise", sentence: "Notre équipe reprend votre demande." }], completeness: "complete" }],
+    ["a verdict outside the list with a problem written as a word", { verdict: "valide", problems: ["un conseil"], completeness: "complete" }],
+  ] as const) {
+    it(`on, ${name}: a judgement, never re-asked, refused as main`, async () => {
+      const on = await run(ON, script([{ output: listed }, { output: NOTICE_OK }], { output: listed }));
+      const off = await run(OFF, script({ output: listed }));
+      expect(kinds(on.calls)).toEqual(kinds(off.calls));
+      expect(on.proposal.reply).toBeUndefined();
+      expect(on.refusal).toEqual(off.refusal);
+      expect(on.turn.reasons.some(reason => reason.includes("format_retry"))).toBe(false);
+    });
+  }
 
   it("on, « Non conforme » written with a space and an empty list: still a judgement, never re-asked", async () => {
     const spaced = { verdict: "Non conforme", problems: [], completeness: "complete" };
@@ -219,6 +238,20 @@ describe("the reply's counter-read: missing fields or unreadable JSON", () => {
     expect(on.refusal).toEqual(off.refusal);
     expect(on.refusal).toEqual({ codes: ["jugement invalide : problems"], stage: "reponse" });
   });
+
+  for (const [name, listed] of [
+    ["no verdict, a problem listed", { completeness: "complete", announcedTransfers: [], asksForProvidedInformation: false, problems: [{ code: "promise", sentence: "Ouvrez Intégrations." }] }],
+    ["a verdict outside the list with a problem written as a word", { ...SMART_CONFORME, verdict: "valide", problems: ["un conseil"] }],
+  ] as const) {
+    it(`on, reply counter-read, ${name}: a judgement, never re-asked (verify and reverify), refused as main`, async () => {
+      const on = await run(ON, script([{ output: listed }, { output: SMART_CONFORME }], [{ output: listed }, { output: SMART_CONFORME }]));
+      const off = await run(OFF, script({ output: listed }, { output: listed }));
+      expect(kinds(on.calls)).toEqual(["understand", "decide", "verify", "correct", "reverify"]);
+      expect(on.calls).toEqual(off.calls);
+      expect(on.proposal.reply).toBeUndefined();
+      expect(on.refusal).toEqual(off.refusal);
+    });
+  }
 
   it("on: the same at the second counter-read (reverify): a readable « non_conforme » is never re-asked", async () => {
     const words = { ...SMART_CONFORME, verdict: "non_conforme", problems: ["phrase sans source"] };
