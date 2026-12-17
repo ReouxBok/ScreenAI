@@ -18,6 +18,7 @@ import { savIntakeRuntimeConfig, intakeRuntimeHash, type IntakeRuntimeConfig } f
 import { intakeRunBound } from "./run-binding";
 import { createIntakeExecutorAdapters, renderIntakeNote, savIntakeEmailVerifyReceiptEnabled } from "./execution-adapters";
 import { intakeTicketDescription, intakeUnreadAttachmentNotice } from "./ticket-description";
+import { savIntakeNoSilentEndEnabled } from "./to-validate-rules";
 import { savEffectiveReceivedAt } from "../message-order";
 import { assertOriginalExecutionCrm, assertExecutionCrmUnchanged, intakeIdentificationRecipient, IntakeCrmDeltaError, publicIntakeCrmDelta } from "./execution-context";
 import { publicCrmRecheck } from "./execution-diagnostic";
@@ -70,6 +71,8 @@ async function source(lease: ExecutionLease, sourceMessageId = lease.row.message
         }>(m.bodyCiphertext)
     };
 }
+/** The creation marker a reused ticket must carry; none for the thread's own ticket (SAV-242 last resort). */
+const senderFallbackMarker = (fallback: NonNullable<ExecutionPayload["senderFallback"]>) => fallback.threadTicket ? null : intakeRuntimeHash(`create:${fallback.sourceMessageId}`);
 /** A confirmed creation for this exact sender in the same occupied thread can be reused even
  * when the thread's latest ticket pointer was subsequently changed by another participant. */
 async function readSenderFallback(lease: ExecutionLease): Promise<ExecutionPayload["senderFallback"]> {
@@ -144,13 +147,19 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
         return null;
     if (d.kind === "sender_ticket" && options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on"
         && !effects.length && !lease.payload.senderFallback && !lease.payload.senderFallbackRejected) {
-        const fallback = await readSenderFallback(lease);
+        const threadTicket = plan.lastResortTicketId;
+        const fallback = threadTicket ? { ticketId: threadTicket, sourceMessageId: messageId, threadTicket: true as const } : await readSenderFallback(lease);
         if (fallback && options.adapters.verifySenderFallback) {
             const { message } = await source(lease);
-            const stage = await options.adapters.verifySenderFallback(fallback.ticketId, intakeRuntimeHash(`create:${fallback.sourceMessageId}`), message.receivedAt, options.signal);
+            const stage = await options.adapters.verifySenderFallback(fallback.ticketId, senderFallbackMarker(fallback), message.receivedAt, options.signal);
             if (stage) {
                 if (!options.policy.mutations.includes("link_ticket")) return fault("MUTATION_NOT_GRANTED");
-                lease.payload.senderFallback = { ...fallback, stageNew: stage === "reopen_or_link" };
+                // SAV-242 (Ugo 17/12): the thread's ticket held by Setup goes back to the team (« Nouveau », no owner) when the authority grants it;
+                // a person's ticket, or no such right: the stage only, as before.
+                const releaseSetupOwner = fallback.threadTicket && savIntakeNoSilentEndEnabled(options.env()) && options.adapters.setupOwnerOfTicket
+                    && options.policy.mutations.includes("release_setup_ticket_owner") && options.policy.mutations.includes("set_ticket_new")
+                    ? await options.adapters.setupOwnerOfTicket(fallback.ticketId, options.signal) : null;
+                lease.payload.senderFallback = { ...fallback, stageNew: stage === "reopen_or_link" || Boolean(releaseSetupOwner), ...(releaseSetupOwner ? { releaseSetupOwner } : {}) };
                 await saveExecutionPayload(lease);
             }
         }
@@ -259,7 +268,8 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
         // change by the team does not alter the choice (Ugo, 27/10): it no longer blocks.
         const t = Object.values(lease.payload.baseline?.tickets ?? {}).flat().find(t => t.id === ticketId);
         return {
-            kind: "stage_new", permission: "set_ticket_new", key: `stage-new:${messageId}:${ticketId}`, ticketId, sourceMessageId: messageId, expectedOwnerId: t?.ownerId ?? null
+            kind: "stage_new", permission: "set_ticket_new", key: `stage-new:${messageId}:${ticketId}`, ticketId, sourceMessageId: messageId, expectedOwnerId: t?.ownerId ?? null,
+            ...(d.kind === "sender_ticket" && lease.payload.senderFallback?.releaseSetupOwner ? { releaseSetupOwnerId: lease.payload.senderFallback.releaseSetupOwner } : {})
         };
     }
     // No automatic V2 owner (review R1, 31/10): HubSpot's PATCH has no conditional form (no
@@ -317,7 +327,8 @@ async function live(lease: ExecutionLease, options: ExecutionOptions, permission
     if (operation.kind === "ticket" && !policy.mutations.includes(operation.target.operation === "create" ? "create_ticket" : "link_ticket"))
         return fault("MUTATION_NOT_GRANTED");
     if (operation.kind === "sender_ticket" && lease.payload.senderFallback
-        && (!policy.mutations.includes("link_ticket") || lease.payload.senderFallback.stageNew && !policy.mutations.includes("set_ticket_new")))
+        && (!policy.mutations.includes("link_ticket") || lease.payload.senderFallback.stageNew && !policy.mutations.includes("set_ticket_new")
+            || lease.payload.senderFallback.releaseSetupOwner && !policy.mutations.includes("release_setup_ticket_owner")))
         return fault("MUTATION_NOT_GRANTED");
     await requireDb().transaction(tx => assertExecutionLocal(tx, lease));
     return policy;
@@ -336,7 +347,7 @@ async function preflight(lease: ExecutionLease, options: ExecutionOptions, inten
     const fallback = d.kind === "sender_ticket" ? lease.payload.senderFallback : undefined;
     if (fallback) {
         if (!options.adapters.verifySenderFallback) return fault("CRM_CHANGED");
-        const stage = await options.adapters.verifySenderFallback(fallback.ticketId, intakeRuntimeHash(`create:${fallback.sourceMessageId}`), s.message.receivedAt, options.signal);
+        const stage = await options.adapters.verifySenderFallback(fallback.ticketId, senderFallbackMarker(fallback), s.message.receivedAt, options.signal);
         if (!stage) {
             if (!await rejectUndispatchedSenderFallback(lease)) return fault("CRM_CHANGED");
             return retrySenderIntent;

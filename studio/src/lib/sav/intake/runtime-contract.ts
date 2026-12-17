@@ -82,8 +82,10 @@ export const SAV_INTAKE_ROUTING_SETTINGS = ["SAV_INTAKE_SAFE_ARCHIVE", "SAV_INTA
  * move every key, even unset); its « on » moves the key through the `routingSafeArchive` part (wording v2) when the routing and the safe archive are on. */
 /** SAV-235: `SAV_INTAKE_INTERNAL_FORWARD_ORIGIN` likewise; its « on » moves the key through the `internalForwardOrigin` part. */
 /** SAV-239: `SAV_INTAKE_ONE_OPEN_TICKET` likewise; its « on » moves the key through the `oneOpenTicket` part. */
+/** SAV-242: `SAV_INTAKE_NO_SILENT_END` is a safety net like SAV_INTAKE_TICKET_SAFETY_NET: it only replaces a dead end, never a concluded decision, and
+ * moves neither the key nor the hash (its activation must reach the blocked stock without re-analysing every open dossier). */
 export const SAV_INTAKE_NON_ROUTING_SETTINGS = ["SAV_INTAKE_RELEASE_BINDING", "SAV_INTAKE_EVENT_DISPATCH", "SAV_INTAKE_TICKET_SAFETY_NET", "SAV_INTAKE_NOISE_ARCHIVE_ZERO",
-  "SAV_INTAKE_INTERNAL_FORWARD_ORIGIN", "SAV_INTAKE_ONE_OPEN_TICKET"];
+  "SAV_INTAKE_INTERNAL_FORWARD_ORIGIN", "SAV_INTAKE_ONE_OPEN_TICKET", "SAV_INTAKE_NO_SILENT_END"];
 /** SAV-195 routing key: the configuration hash's own parts minus the non-routing ones (so the two can never drift), plus the
  * routing settings above. Equal keys mean the same mailbox, rules, approved resources, model and routing settings: only the
  * code, the authority or a key changed. */

@@ -1,4 +1,6 @@
 import "server-only";
+import { savIntakeNoSilentEndEnabled } from "@/lib/sav/intake/to-validate-rules";
+import { countIntakeWithoutHubspotAction } from "@/lib/sav/intake/no-silent-end";
 import { z } from "zod";
 import { studioMcpSavFlagsTool } from "./sav-flags";
 import { v2DailyReport, v2DailyReportInput } from "@/lib/sav/cases/v2-daily-report";
@@ -143,7 +145,9 @@ const v2DailyReportTool = { name: "v2_daily_report", title: "Mesures quotidienne
   input: v2DailyReportInput,
   async run(context: StudioMcpContext, input: z.infer<typeof v2DailyReportInput>) {
     if (context.staff.role !== "admin") return refused("SAV_V2_REPORT_FORBIDDEN", "Rapport V2 réservé aux administrateurs.");
-    return done(await v2DailyReport(input));
+    const report = await v2DailyReport(input);
+    // SAV-242 (on only): customer mails still without any HubSpot action 2 h after reception, ids only, read now.
+    return done(savIntakeNoSilentEndEnabled() ? { ...report, intakeWithoutHubspotAction: await countIntakeWithoutHubspotAction() } : report);
   } };
 const v2ShadowReportTool = { name: "v2_shadow_report", title: "Rapport du shadow de l’agent SAV", write: false,
   description: "Rapport administrateur du mode shadow de l’agent SAV, sans contenu client. from/until : jours UTC AAAA-MM-JJ inclus, 7 jours maximum. summary : agrégat existant (issues, motifs d’arrêt et de transfert, refus serveur et contre-lecture, corrections, thèmes sans fiche, outils par statut, passes de décision, coûts en micro-USD, révisions). cases : un mail par ligne, du plus récent au plus ancien, 50 maximum (outcome filtre la liste seulement ; casesTotal et casesTruncated indiquent le reste) : identifiants internes (messageId, threadId pour get_dossier), jour, issue, motifs (reasons), raison de transfert, raison et compteurs de la note équipe, codes de refus serveur et de contre-lecture, thèmes manquants, fiches (id, version), passes de décision, appels d’outils avec statut, appels modèle, coût, révision. Jamais le texte du mail, l’objet, la réponse proposée, le texte de la note, une adresse ou un nom. itemsWithoutResult compte les mails réservés sans résultat (pending, failed). Lecture seule, lignes conservées 30 jours.",

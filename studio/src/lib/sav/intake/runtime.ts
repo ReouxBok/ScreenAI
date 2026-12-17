@@ -15,11 +15,12 @@ import type { EngineInput, MessageAnalysis } from "./engine-types";
 import type { IntakeReadTrace } from "./hubspot-readers";
 import { SAV_INTAKE_MODEL_REVISION } from "./model-readers";
 import { planSavIntake } from "./engine";
+import { intakeLastResortNote } from "./no-silent-end";
 import { intakeAutomationAdapters } from "./automated-message";
 import { SAV_INTAKE_NOISE_RESOURCE, savIntakeNoiseLogLine } from "./noise-filter";
 import { evaluateIntakeNoise } from "./noise-filter-runtime";
 import { decideIntakeRouting, intakeRoutingModelFromSemantics, intakeRoutingNatureFromSemantics, intakeRoutingPlanFacts, savIntakeRoutingLogLine } from "./routing-rules";
-import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeInternalForwardLogLine, savIntakeInternalForwardOrigin, savIntakeInternalForwardOutcome, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeAutoReplyMarker, savIntakeBoundedConversationEnabled, savIntakeCitationRepairEnabled, savIntakeDeliveryReport, savIntakeIdentifyAndRouteEnabled, savIntakeInternalForwardLogLine, savIntakeInternalForwardOrigin, savIntakeInternalForwardOutcome, savIntakeNoiseArchiveZero, savIntakeSafeArchiveEnabled, savIntakeSafeArchiveFacts, savIntakeSameSenderThread, savIntakeThreadAlwaysLinkEnabled, savIntakeToValidatePolicy, savIntakeZeroToValidateEnabled, savIntakeNoSilentEndEnabled } from "./to-validate-rules";
 import type { IntakeLease } from "./runtime-store";
 import { intakeCrmEvidenceFingerprint, recordIntakeCrmReads } from "./crm-evidence-fingerprint";
 import { intakeResumeHoldReason, intakeResumeProof, newIntakeResumeObservation, observeIntakeReads } from "./resume-progress";
@@ -40,7 +41,7 @@ import { observeSavOther, readSavOtherConfiguration } from "../other-observation
 import { assertSavIntakeObservation, savIntakeRuntimeConfig, SAV_INTAKE_RUNTIME_REVISION,
   type IntakeRuntimeConfig, type IntakeRuntimePayload } from "./runtime-contract";
 import { assertSavIntakeLease, catchupSavIntake, checkpointSavIntakeRun, claimSavIntakeRun, enqueueSavIntakeMessage, failSavIntakeRun,
-  pendingSavIntakeRuns, readSavIntakeBudget, reconcileConfinedIntakeUsage, reserveSavIntakeCall, saveSavIntakeResult, intakeTransientRetries, intakeCrmTransientRetries, SAV_INTAKE_CRM_RETRY_DELAYS, scheduleSavIntakeTransientRetry } from "./runtime-store";
+  pendingSavIntakeRuns, pendingSavIntakeLastResortRuns, readSavIntakeBudget, reconcileConfinedIntakeUsage, reserveSavIntakeCall, saveSavIntakeResult, intakeTransientRetries, intakeCrmTransientRetries, SAV_INTAKE_CRM_RETRY_DELAYS, scheduleSavIntakeTransientRetry } from "./runtime-store";
 
 /** Enqueue only: ingestion never invokes CRM/model or marks a mail processed. */
 export async function enqueueConfiguredSavIntake(messageId: string) {
@@ -76,6 +77,7 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
   }
   const lease = await claimSavIntakeRun(runId, config, new Date(), {
     probe: (proof, check) => probeIntakeResumeForRun(proof, { env, network, check }), onHold: cause => { held.cause = cause; },
+    ...(savIntakeNoSilentEndEnabled(env()) ? { noSilentEnd: true } : {}),
   });
   if (!lease) return { skipped: held.cause ? intakeResumeHoldReason(held.cause) : "not_claimed" };
   const previous = decryptSavPayload<IntakeRuntimePayload>(lease.run.payloadCiphertext);
@@ -110,6 +112,20 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
   const checkpoint = () => { checkpoints = checkpoints.then(writeCheckpoint); checkpoints.catch(() => {}); };
   try {
     await live();
+    // SAV-242: the one last resort of a dead end: no model, no CRM read, a team ticket with the real reason (the V1 executor writes it, under the
+    // existing authority). No routing decision: nothing is forwarded or archived from it.
+    if (lease.lastResort) {
+      traces.push({ phase: "last_resort", modelCalled: false });
+      const toValidate = { ...savIntakeToValidatePolicy(env(), { threadTicketId: lease.threadTicketId }), lastResort: intakeLastResortNote(lease.lastResort, lease.threadTicketId) };
+      const plan = await planSavIntake(lease.input, intakeAutomationAdapters(lease.input.message.id), { ...config.policy, toValidate }, { timeoutMs: 10_000 }, () => new Date());
+      // One open ticket per client (Ugo 16/12): the thread's ticket takes the mail when the executor finds it usable; finance and cancellation: team ticket.
+      payload.plan = lease.threadTicketId && !lease.lastResortTeamOnly ? { ...plan, lastResortTicketId: lease.threadTicketId } : plan;
+      assertSavIntakeObservation(payload.plan);
+      payload.reason = "SAV_INTAKE_LAST_RESORT";
+      delete payload.readRecovery;
+      await saveSavIntakeResult(lease, config, payload, "observed");
+      return { runId, state: "observed" as const };
+    }
     // V1 cost filter, replay and resume included: an automation proven by the stored Gmail headers
     // never reaches a reservation, a CRM or Gmail read, or a model call. The disposition depends on the notice kind.
     const automation = lease.automation;
@@ -377,7 +393,14 @@ export async function reconcileSavIntakeRuntime(options: { deadlineMs?: number }
     result = next; analysed++;
     if (!catchUp) break;
   }
-  return { mode: "observe", queued, legacyPauses, result, ...(catchUp ? { catchUp: { candidates: runs.length, analysed } } : {}), budget: await readSavIntakeBudget(config) };
+  // SAV-242: dead ends the normal selection leaves out get their one last resort (2 per pass, after the normal work, within the deadline).
+  let lastResort = 0;
+  if (!paused && savIntakeNoSilentEndEnabled(process.env)) for (const run of await pendingSavIntakeLastResortRuns(config)) {
+    if (analysed + lastResort && (!options.deadlineMs || options.deadlineMs - Date.now() < SAV_INTAKE_ANALYSIS_TIMING.startMarginMs)) break;
+    const next = await analyseSavIntakeRuntime(run.id, config, { deadlineMs: options.deadlineMs });
+    if (!("skipped" in next)) { result ??= next; lastResort++; }
+  }
+  return { mode: "observe", queued, legacyPauses, result, ...(catchUp ? { catchUp: { candidates: runs.length, analysed } } : {}), ...(lastResort ? { lastResort } : {}), budget: await readSavIntakeBudget(config) };
 }
 
 /** V1 routing (23/11): the decision of this analysed mail, stored on the run and logged (codes, class and team recipient only). Pure apart from the log

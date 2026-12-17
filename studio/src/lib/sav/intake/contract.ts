@@ -95,6 +95,9 @@ export const savIntakeMutationSchema = z.enum([
   // SAV-233 (behind `SAV_APP_TICKETS_UNIFIED=on`): associate a HubSpot ticket with ONE existing contact found by the exact address the ticket carries; never a
   // contact created. Granted by no existing policy.
   "associate_case_ticket_contact",
+  // SAV-242 (behind `SAV_INTAKE_NO_SILENT_END=on`, Ugo 17/12): a last resort put on the thread's ticket owned by Setup (the Agent SAV) clears that owner with
+  // the « Nouveau » stage (hand-over to the team); a person's ticket is never written. Granted by no existing policy.
+  "release_setup_ticket_owner",
 ]);
 export type SavIntakeMutation = z.infer<typeof savIntakeMutationSchema>;
 

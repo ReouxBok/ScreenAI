@@ -3,7 +3,8 @@ import { collectTicketCreationHistory, ticketCreationAssociations, ticketCreatio
 import { z } from "zod";
 import { createSavHubspotTransport } from "../hubspot-transport";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
-import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeNoSilentEndEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { intakeCrmTransientFailure } from "./read-recovery";
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
 import { requestSavGmail, parseGmailMessage } from "../gmail";
 import { readSavGmailPermissions } from "../gmail-permissions";
@@ -270,8 +271,9 @@ export function createIntakeExecutorAdapters(options: {
                 if (error instanceof Error && error.message === "HUBSPOT_HTTP_404") return null;
                 throw error;
             });
+            // marker null (SAV-242): the thread's own ticket, known to the Studio; no creation marker, its contacts and owner stay as they are.
             if (!ticket || ticket.id !== ticketId || ticket.archived || ticket.properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId
-                || !ticket.properties.content?.includes(`[Studio intake: ${marker}]`)) return null;
+                || marker !== null && !ticket.properties.content?.includes(`[Studio intake: ${marker}]`)) return null;
             const { stages } = SAV_HUBSPOT_SUPPORT, stage = ticket.properties.hs_pipeline_stage;
             if (stage === stages.closed) {
                 const timestamp = (value: string) => /^\d{13}$/.test(value) ? Number(value) : Date.parse(value);
@@ -279,8 +281,15 @@ export function createIntakeExecutorAdapters(options: {
                 const createdAt = timestamp(ticket.properties.createdate || "");
                 if (!(closedAt >= createdAt && closedAt <= receivedAt.getTime() && receivedAt.getTime() - closedAt <= 15 * 86_400_000)) return null;
             } else if (stage !== stages.new && stage !== stages.awaitingContact && stage !== stages.awaitingTeam) return null;
-            if (!await ticketHasNoContacts(ticketId, signal)) return null;
+            if (marker !== null && !await ticketHasNoContacts(ticketId, signal)) return null;
             return stage === stages.new ? "new" : "reopen_or_link";
+        },
+        async setupOwnerOfTicket(ticketId, signal) {
+            const { v2HubspotOwnerId } = await import("../cases/intake-boundary");
+            const setup = v2HubspotOwnerId(env());
+            if (!setup) return null;
+            const ticket = await read("tickets", ticketId, signal);
+            return ticket.id === ticketId && ticket.properties.hubspot_owner_id === setup ? setup : null;
         },
         prepareTicketHistory: (contactId, signal) => collectTicketCreationHistory(id(contactId), (path, body) => hub(path, body === undefined ? "GET" : "POST", signal, body)),
         async v2OwnerAtCreation(input) {
@@ -309,15 +318,16 @@ export function createIntakeExecutorAdapters(options: {
           }}),
         readCrm: (plan, input, config, signal) => collectExecutionCrm(plan, input, config, createSavIntakeHubspotReaders({
             includeContactCreatedAt: savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()),
-            network: authNetwork,
+            network: authNetwork, includeFailureCode: savIntakeNoSilentEndEnabled(env()),
             onRead: trace => {
-                if (trace.status !== "complete") {
+                // SAV-242 (on): a definitively unreadable history is checked against the plan in collectExecutionCrm, never refused here.
+                if (trace.status !== "complete" && !(savIntakeNoSilentEndEnabled(env()) && trace.operation === "ticket_history" && trace.reason && !intakeCrmTransientFailure(trace.reason))) {
                     const reason = trace.reason && /^[a-z0-9_]+$/i.test(trace.reason) ? trace.reason.toUpperCase() : "UNAVAILABLE";
                     throw Object.assign(Error(`SAV_INTAKE_EXECUTION_CRM_READ_${reason}`), trace.transport?.retryAt ? { retryAt: trace.transport.retryAt } : {});
                 }
             },
         }), signal, (savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()))
-            && !plan.decision.evidence.some(evidence => evidence.id === "association-search")), scope: executionScopeKeys,
+            && !plan.decision.evidence.some(evidence => evidence.id === "association-search"), savIntakeNoSilentEndEnabled(env())), scope: executionScopeKeys,
         gmailPermissions: options.gmailPermissions ?? (async (mailbox) => {
             const p = await readSavGmailPermissions();
             if (!p.ok || p.mailboxEmail !== mailbox || p.sendScopeGranted !== true)
@@ -373,12 +383,16 @@ export function createIntakeExecutorAdapters(options: {
                 result = await hub("/crm/v3/objects/emails", "POST", signal, {
                     properties: intent.properties
                 });
-            else if (intent.kind === "stage_new")
+            else if (intent.kind === "stage_new") {
+                // SAV-242: the owner is cleared only if Setup still has the ticket, read just before the PATCH (a person who took it keeps it).
+                const release = intent.releaseSetupOwnerId
+                    && (await read("tickets", id(intent.ticketId), signal)).properties.hubspot_owner_id === intent.releaseSetupOwnerId;
                 result = await hub(`/crm/v3/objects/tickets/${id(intent.ticketId)}`, "PATCH", signal, {
                     properties: {
-                        hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new
+                        hs_pipeline_stage: SAV_HUBSPOT_SUPPORT.stages.new, ...(release ? { hubspot_owner_id: "" } : {})
                     }
                 });
+            }
             else if (intent.kind === "owner_assign")
                 // Refused before any call (review R1, 31/10): a re-read then a PATCH is not atomic and
                 // HubSpot offers no conditional write, so a human set in between would be overwritten.
@@ -450,9 +464,10 @@ export function createIntakeExecutorAdapters(options: {
                 };
             }
             if (intent.kind === "stage_new") {
-                // Stage only: the owner is whatever the team set, never ours to check (Ugo, 27/10).
+                // Stage only: the owner is whatever the team set, never ours to check (Ugo, 27/10). SAV-242 release: Setup no longer holds it.
                 const row = await read("tickets", id(intent.ticketId), signal);
-                const ok = row.id === intent.ticketId && row.properties.hs_pipeline === SAV_HUBSPOT_SUPPORT.pipelineId && row.properties.hs_pipeline_stage === SAV_HUBSPOT_SUPPORT.stages.new;
+                const ok = row.id === intent.ticketId && row.properties.hs_pipeline === SAV_HUBSPOT_SUPPORT.pipelineId && row.properties.hs_pipeline_stage === SAV_HUBSPOT_SUPPORT.stages.new
+                    && (!intent.releaseSetupOwnerId || row.properties.hubspot_owner_id !== intent.releaseSetupOwnerId);
                 return {
                     confirmed: ok, attributed: ok && Boolean(ack?.id === intent.ticketId), ack: {
                         id: row.id

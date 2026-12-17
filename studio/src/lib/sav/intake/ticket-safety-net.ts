@@ -8,6 +8,8 @@ import { listSavExternalCompletionMessageIds, readSavExternalCompletion } from "
 import { readSavAgentPause } from "./agent-pause";
 import { intakeActiveBlockSql, intakeAttemptBudget, intakeReleaseReanalysisSql, intakeRescueConsumedSql, intakeRunAnalysed, SAV_INTAKE_ATTEMPT_POLICY, SAV_INTAKE_BLOCKING_JOURNAL_KINDS, SAV_INTAKE_RESCUE_KINDS } from "./attempt-policy";
 import { savIntakeRuntimeConfig, type IntakeRuntimeConfig, type IntakeRuntimePayload } from "./runtime-contract";
+import { countIntakeWithoutHubspotAction } from "./no-silent-end";
+import { savIntakeNoSilentEndEnabled } from "./to-validate-rules";
 
 /**
  * SAV-88 ticket safety net (Ugo, 12/11): no client mail stays without a HubSpot ticket and without anyone knowing.
@@ -186,5 +188,7 @@ export async function readTicketSafetyNetBacklog(env: Record<string, string | un
   return { available: true as const, mode: safetyNetMode(env), withoutTicketOver24h: items.filter(i => i.over24h).length, manual: count("manual"),
     rescueEligible: count("rescue_eligible"), rescuePending: count("rescue_pending"), rescueRunning: count("rescue_running"), humanDecision: count("human_decision"),
     executionPending: count("execution_pending"), inProgress: count("in_progress"), oldestHours: items.reduce((max, i) => Math.max(max, i.ageHours), 0),
-    dossiers: items.filter(i => i.over24h || i.category === "manual").slice(0, 100).map(i => ({ messageId: i.messageId, threadId: i.threadId, ageHours: i.ageHours, category: i.category, cause: i.cause })) };
+    dossiers: items.filter(i => i.over24h || i.category === "manual").slice(0, 100).map(i => ({ messageId: i.messageId, threadId: i.threadId, ageHours: i.ageHours, category: i.category, cause: i.cause })),
+    // SAV-242 (setting on only): customer mails with no HubSpot action 2 h after reception, whatever their thread's ticket (ids and ages only).
+    ...(savIntakeNoSilentEndEnabled(env) ? { withoutHubspotActionOver2h: await countIntakeWithoutHubspotAction(requireDb(), now) } : {}) };
 }
