@@ -271,8 +271,9 @@ export function createIntakeExecutorAdapters(options: {
                 if (error instanceof Error && error.message === "HUBSPOT_HTTP_404") return null;
                 throw error;
             });
+            // marker null (SAV-242): the thread's own ticket, known to the Studio; no creation marker, its contacts and owner stay as they are.
             if (!ticket || ticket.id !== ticketId || ticket.archived || ticket.properties.hs_pipeline !== SAV_HUBSPOT_SUPPORT.pipelineId
-                || !ticket.properties.content?.includes(`[Studio intake: ${marker}]`)) return null;
+                || marker !== null && !ticket.properties.content?.includes(`[Studio intake: ${marker}]`)) return null;
             const { stages } = SAV_HUBSPOT_SUPPORT, stage = ticket.properties.hs_pipeline_stage;
             if (stage === stages.closed) {
                 const timestamp = (value: string) => /^\d{13}$/.test(value) ? Number(value) : Date.parse(value);
@@ -280,7 +281,7 @@ export function createIntakeExecutorAdapters(options: {
                 const createdAt = timestamp(ticket.properties.createdate || "");
                 if (!(closedAt >= createdAt && closedAt <= receivedAt.getTime() && receivedAt.getTime() - closedAt <= 15 * 86_400_000)) return null;
             } else if (stage !== stages.new && stage !== stages.awaitingContact && stage !== stages.awaitingTeam) return null;
-            if (!await ticketHasNoContacts(ticketId, signal)) return null;
+            if (marker !== null && !await ticketHasNoContacts(ticketId, signal)) return null;
             return stage === stages.new ? "new" : "reopen_or_link";
         },
         prepareTicketHistory: (contactId, signal) => collectTicketCreationHistory(id(contactId), (path, body) => hub(path, body === undefined ? "GET" : "POST", signal, body)),

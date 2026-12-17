@@ -117,7 +117,9 @@ async function analyseSavIntakeRuntimeWithinBudget(runId: string, config: Intake
     if (lease.lastResort) {
       traces.push({ phase: "last_resort", modelCalled: false });
       const toValidate = { ...savIntakeToValidatePolicy(env(), { threadTicketId: lease.threadTicketId }), lastResort: intakeLastResortNote(lease.lastResort, lease.threadTicketId) };
-      payload.plan = await planSavIntake(lease.input, intakeAutomationAdapters(lease.input.message.id), { ...config.policy, toValidate }, { timeoutMs: 10_000 }, () => new Date());
+      const plan = await planSavIntake(lease.input, intakeAutomationAdapters(lease.input.message.id), { ...config.policy, toValidate }, { timeoutMs: 10_000 }, () => new Date());
+      // One open ticket per client (Ugo 16/12): the thread's ticket takes the mail when the executor finds it usable; finance and cancellation: team ticket.
+      payload.plan = lease.threadTicketId && !lease.lastResortTeamOnly ? { ...plan, lastResortTicketId: lease.threadTicketId } : plan;
       assertSavIntakeObservation(payload.plan);
       payload.reason = "SAV_INTAKE_LAST_RESORT";
       delete payload.readRecovery;

@@ -70,6 +70,8 @@ async function source(lease: ExecutionLease, sourceMessageId = lease.row.message
         }>(m.bodyCiphertext)
     };
 }
+/** The creation marker a reused ticket must carry; none for the thread's own ticket (SAV-242 last resort). */
+const senderFallbackMarker = (fallback: NonNullable<ExecutionPayload["senderFallback"]>) => fallback.threadTicket ? null : intakeRuntimeHash(`create:${fallback.sourceMessageId}`);
 /** A confirmed creation for this exact sender in the same occupied thread can be reused even
  * when the thread's latest ticket pointer was subsequently changed by another participant. */
 async function readSenderFallback(lease: ExecutionLease): Promise<ExecutionPayload["senderFallback"]> {
@@ -144,10 +146,11 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
         return null;
     if (d.kind === "sender_ticket" && options.env().SAV_INTAKE_ZERO_TO_VALIDATE === "on"
         && !effects.length && !lease.payload.senderFallback && !lease.payload.senderFallbackRejected) {
-        const fallback = await readSenderFallback(lease);
+        const threadTicket = plan.lastResortTicketId;
+        const fallback = threadTicket ? { ticketId: threadTicket, sourceMessageId: messageId, threadTicket: true as const } : await readSenderFallback(lease);
         if (fallback && options.adapters.verifySenderFallback) {
             const { message } = await source(lease);
-            const stage = await options.adapters.verifySenderFallback(fallback.ticketId, intakeRuntimeHash(`create:${fallback.sourceMessageId}`), message.receivedAt, options.signal);
+            const stage = await options.adapters.verifySenderFallback(fallback.ticketId, senderFallbackMarker(fallback), message.receivedAt, options.signal);
             if (stage) {
                 if (!options.policy.mutations.includes("link_ticket")) return fault("MUTATION_NOT_GRANTED");
                 lease.payload.senderFallback = { ...fallback, stageNew: stage === "reopen_or_link" };
@@ -336,7 +339,7 @@ async function preflight(lease: ExecutionLease, options: ExecutionOptions, inten
     const fallback = d.kind === "sender_ticket" ? lease.payload.senderFallback : undefined;
     if (fallback) {
         if (!options.adapters.verifySenderFallback) return fault("CRM_CHANGED");
-        const stage = await options.adapters.verifySenderFallback(fallback.ticketId, intakeRuntimeHash(`create:${fallback.sourceMessageId}`), s.message.receivedAt, options.signal);
+        const stage = await options.adapters.verifySenderFallback(fallback.ticketId, senderFallbackMarker(fallback), s.message.receivedAt, options.signal);
         if (!stage) {
             if (!await rejectUndispatchedSenderFallback(lease)) return fault("CRM_CHANGED");
             return retrySenderIntent;

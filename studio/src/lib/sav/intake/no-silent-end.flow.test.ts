@@ -69,11 +69,11 @@ async function setup(kind: MessageAnalysis["requests"][number]["kind"]) {
   const runId = (await enqueueSavIntakeMessage(message.id, runtime))!, lease = (await claimSavIntakeRun(runId, runtime))!;
   const analysis: MessageAnalysis = { messageId: message.id, requests: [{ id: "r1", kind, currentMessageId: message.id }],
     ticketSummary: { title: "Agent téléphonique muet (fictif)", description: "L'agent téléphonique fictif ne répond plus.", requestIds: ["r1"] } };
-  const execute = async (lastResort?: string) => {
+  const execute = async (lastResort?: string, lastResortTicketId?: string) => {
     const toValidate = { ...savIntakeToValidatePolicy(environment, { threadTicketId: "201" }), ...(lastResort ? { lastResort } : {}) };
     const plan = await planSavIntake(lease.input, { ...createSavIntakeHubspotReaders({ network: p.network, includeContactCreatedAt: true, includeFailureCode: true }),
       analyseMessage: async () => structuredClone(analysis), assessIssues: async () => { throw Error("NO_COMPARISON_EXPECTED"); } },
-      { ...runtime.policy, toValidate }, {}, () => new Date());
+      { ...runtime.policy, toValidate }, {}, () => new Date()).then(plan => lastResortTicketId ? { ...plan, lastResortTicketId } : plan);
     await saveSavIntakeResult(lease, runtime, { revision: SAV_INTAKE_RUNTIME_REVISION, effects: "not_connected", plan, input: lease.input }, "observed");
     const row = (await admitIntakeExecution(runId, options))!;
     await executeIntakePass(row.id, options);
@@ -117,6 +117,32 @@ describe("SAV-242 complete path, setting on", () => {
     const created = Object.values(p.objects.tickets).find(t => t.id !== "201")!;
     expect(created.properties).toMatchObject({ hs_pipeline_stage: "1", hubspot_owner_id: null });
     expect(notes(p).some(text => text.includes("Dernier recours de l’agent de tri") && text.includes("Ticket du fil : #201"))).toBe(true);
+    expect(gmailSends(p)).toBe(0);
+  });
+});
+
+describe("SAV-242 last resort, one open ticket per client", () => {
+  it("the thread's open ticket takes the mail: back to « Nouveau », human owner kept, note, no new ticket, nothing sent", async () => {
+    const { p, execute } = await setup("support");
+    const { plan, effects } = await execute(intakeLastResortNote("analyse automatique impossible, tentatives épuisées", "201"), "201");
+    expect(plan.decision.disposition.kind).toBe("sender_ticket");
+    expect(effects).toEqual(expect.arrayContaining(["email_associate:confirmed", "stage_new:confirmed"]));
+    expect(effects.filter(e => !e.endsWith(":confirmed"))).toEqual([]);
+    expect(effects).not.toContain("ticket_create:confirmed");
+    expect(ticketPosts(p)).toBe(0);
+    expect(p.objects.tickets["201"].properties).toMatchObject({ hs_pipeline_stage: "1", hubspot_owner_id: HUMAN });
+    expect(p.links.get("tickets:201:notes")?.length).toBe(1);
+    expect(notes(p).some(text => text.includes("Dernier recours de l’agent de tri"))).toBe(true);
+    expect(gmailSends(p)).toBe(0);
+  });
+  it("the thread's ticket closed 20 days ago (over 15) is not usable: a team ticket instead, nothing sent", async () => {
+    const { p, execute } = await setup("support");
+    Object.assign(p.objects.tickets["201"].properties, { hs_pipeline_stage: "4", createdate: new Date(Date.now() - 30 * 86_400_000).toISOString(),
+      hs_last_closed_date: new Date(Date.now() - 20 * 86_400_000).toISOString() });
+    const { effects } = await execute(intakeLastResortNote("analyse automatique impossible, tentatives épuisées", "201"), "201");
+    expect(effects).toEqual(expect.arrayContaining(["ticket_create:confirmed", "email_associate:confirmed"]));
+    expect(ticketPosts(p)).toBe(1);
+    expect(p.objects.tickets["201"].properties.hs_pipeline_stage).toBe("4");
     expect(gmailSends(p)).toBe(0);
   });
 });

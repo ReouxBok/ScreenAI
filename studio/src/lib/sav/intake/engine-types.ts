@@ -167,6 +167,8 @@ export type IntakePlan = {
   /** SAV-128: what became of an acknowledgement given `acknowledgementTicket` (outside the fingerprint; shown by the console). */
   acknowledgementTicket?: import("./ack-ticket").SavAckTicketOutcome;
   acknowledgementV2?: import("./ack-ticket-store").IntakeAcknowledgementCase;
+  /** SAV-242: the thread's ticket a last resort attaches the mail to (outside the fingerprint); the executor checks it, else creates the team ticket. */
+  lastResortTicketId?: string;
   /** SAV-139: HubSpot answer for the sender, read only when V1 saw no classifiable request and a switch needs it (outside the fingerprint). */
   senderContact?: import("./to-validate-rules").SavIntakeSenderContact;
   /** SAV-235: the relayed customer's address the ticket's contact was searched with; bound by the `forwarded-origin` evidence hash. */
