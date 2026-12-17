@@ -52,9 +52,9 @@ const run = async (env: Readonly<Record<string, string>>, script: SmartScript, o
     coverage: [{ requestId: "r1", family: "other", status: "covered", knowledge: [{ knowledgeId: CARD.id, contentVersionId: CARD.contentVersionId }], limitations: [] }],
     customerContext: options.screenshot ? withScreenshot(context) : context, ...(options.refusalsUsed !== undefined ? { refusalsUsed: options.refusalsUsed } : {}),
   } satisfies CaseInvestigationModelRequest);
-  if (answer.result.status !== "ok") throw Error(`no proposal: ${JSON.stringify(answer.result)}`);
   const result = turn as SmartTurnResult | null;
   if (!result) throw Error("no turn observed");
+  if (answer.result.status !== "ok") throw Object.assign(Error("no proposal"), { result: answer.result, turn: result, calls: scripted.calls });
   return { proposal: caseDecisionProposalSchema.parse(answer.result.output), refusal: answer.result.handoffRefusal, turn: result, calls: scripted.calls };
 };
 
@@ -69,6 +69,12 @@ const NOTICE = { reply: "Bonjour,\n\nNotre équipe reprend votre demande." };
 const NOTICE_OK = { verdict: "conforme", problems: [], completeness: "complete" };
 /** A value outside the list (the notice judge was never told `conforme` / `non_conforme`). */
 const NOTICE_INVALID = { verdict: "valide", problems: [], completeness: "complete" };
+/** A turn that ends without a proposal (deadline: main replays it later): its result and turn, for the assertions. */
+const noProposal = async (pending: Promise<unknown>) => {
+  const error: unknown = await pending.then(() => null, (thrown: unknown) => thrown);
+  if (!(error instanceof Error) || !("turn" in error) || !("calls" in error) || !("result" in error)) throw Error("a proposal was made");
+  return { turn: error.turn as SmartTurnResult, calls: error.calls as ReadonlyArray<{ kind: string }>, result: error.result };
+};
 const kinds = (calls: ReadonlyArray<{ kind: string }>) => calls.map(call => call.kind);
 
 describe("SAV-241: the format of a judgement is never a refusal of the reply", () => {
@@ -84,6 +90,9 @@ describe("SAV-241: the format of a judgement is never a refusal of the reply", (
     expect(smartJudgeFormatOnly([{ code: "jugement absent : completeness" }, { code: "unlisted_claim" }])).toBe(false);
     expect(smartJudgeFormatOnly([{ code: "jugement absent : providedInformation" }])).toBe(false);
     expect(smartJudgeFormatOnly([{ code: "jugement absent : transferThanks" }])).toBe(false);
+    expect(smartJudgeFormatOnly([{ code: "jugement invalide : problems" }], { verdict: "non_conforme", problems: [] })).toBe(false);
+    expect(smartJudgeFormatOnly([{ code: "jugement invalide : verdict" }], { verdict: " NON-conforme " })).toBe(false);
+    expect(smartJudgeFormatOnly([{ code: "jugement invalide : verdict" }], { verdict: "valide" })).toBe(true);
   });
 });
 
@@ -112,10 +121,29 @@ describe("hand-over notice (« l'équipe reprend »): verdict outside the list",
     expect(refusal).toEqual({ codes: ["jugement invalide : verdict"], stage: "avis_transfert" });
   });
 
-  it("on, `problems` written as a list of words: asked once more as well", async () => {
-    const { proposal, refusal } = await run(ON, script([{ output: { verdict: "non_conforme", problems: ["un conseil"], completeness: "complete" } }, { output: NOTICE_OK }]));
-    expect(refusal).toBeUndefined();
-    expect(proposal.reply?.text).toContain("Notre équipe reprend votre demande.");
+  it("on, a readable « non_conforme » with `problems` written as words is a judgement: never re-asked, refused as main (Astra P1)", async () => {
+    const words = { verdict: "non_conforme", problems: ["un conseil"], completeness: "complete" };
+    const on = await run(ON, script([{ output: words }, { output: NOTICE_OK }], { output: words }));
+    const off = await run(OFF, script({ output: words }));
+    expect(kinds(on.calls)).toEqual(["understand", "correct", "verify", "correct", "reverify"]);
+    expect(on.proposal.reply).toBeUndefined();
+    expect(on.refusal).toEqual(off.refusal);
+    expect(on.refusal).toEqual({ codes: ["jugement invalide : problems"], stage: "avis_transfert" });
+    expect(on.turn.reasons.some(reason => reason.includes("format_retry"))).toBe(false);
+  });
+
+  it("on, « Non conforme » written with a space and an empty list: still a judgement, never re-asked", async () => {
+    const spaced = { verdict: "Non conforme", problems: [], completeness: "complete" };
+    const { proposal, calls } = await run(ON, script([{ output: spaced }, { output: NOTICE_OK }], { output: spaced }));
+    expect(kinds(calls)).toEqual(["understand", "correct", "verify", "correct", "reverify"]);
+    expect(proposal.reply).toBeUndefined();
+  });
+
+  it("on, the re-ask runs out of time: the turn ends on the deadline as main does, not on a refusal code (Astra P2)", async () => {
+    const { turn, calls } = await noProposal(run(ON, script([{ output: NOTICE_INVALID }, { deadline: true }])));
+    expect(kinds(calls)).toEqual(["understand", "correct", "verify", "verify"]);
+    expect(turn.outcome).toBe("failed");
+    expect(turn.reasons).toContain("verify:deadline");
   });
 
   it("on, still unreadable after the re-ask: refused as today (same codes), the reason says it, the call budget holds", async () => {
@@ -179,6 +207,35 @@ describe("the reply's counter-read: missing fields or unreadable JSON", () => {
     expect(kinds(calls)).toEqual(["understand", "decide", "verify", "verify", "correct", "reverify"]);
     expect(turn.verdicts.first?.problems.map(row => row.code)).toEqual(["unlisted_claim"]);
     expect(turn.corrected).toBe(true);
+  });
+
+  it("on: a readable « non_conforme » with an empty problem list is never re-asked: refused and rewritten as main (Astra P1)", async () => {
+    const empty = { ...SMART_CONFORME, verdict: "non_conforme", problems: [] };
+    const on = await run(ON, script([{ output: empty }, { output: SMART_CONFORME }], { output: empty }));
+    const off = await run(OFF, script({ output: empty }, { output: empty }));
+    expect(kinds(on.calls)).toEqual(["understand", "decide", "verify", "correct", "reverify"]);
+    expect(on.calls).toEqual(off.calls);
+    expect(on.proposal.reply).toBeUndefined();
+    expect(on.refusal).toEqual(off.refusal);
+    expect(on.refusal).toEqual({ codes: ["jugement invalide : problems"], stage: "reponse" });
+  });
+
+  it("on: the same at the second counter-read (reverify): a readable « non_conforme » is never re-asked", async () => {
+    const words = { ...SMART_CONFORME, verdict: "non_conforme", problems: ["phrase sans source"] };
+    const content = { ...SMART_CONFORME, verdict: "non_conforme", problems: [{ code: "unlisted_claim", sentence: "Ouvrez Intégrations." }] };
+    const { calls, proposal, refusal } = await run(ON, script({ output: content }, [{ output: words }, { output: SMART_CONFORME }]));
+    expect(kinds(calls)).toEqual(["understand", "decide", "verify", "correct", "reverify"]);
+    expect(proposal.reply).toBeUndefined();
+    expect(refusal).toEqual({ codes: ["jugement invalide : problems"], stage: "reponse" });
+  });
+
+  it("on: the re-ask of the reply's judge runs out of time: interrupted on verify:deadline as main, never a refusal (Astra P2)", async () => {
+    const { turn, calls, result } = await noProposal(run(ON, script([{ output: MINIMAL }, { deadline: true }])));
+    expect(result).toMatchObject({ status: "failed" });
+    expect(kinds(calls)).toEqual(["understand", "decide", "verify", "verify"]);
+    expect(turn.outcome).toBe("interrupted");
+    expect(turn.reasons).toContain("verify:deadline");
+    expect(turn.refusalsUsed).toBe(0);
   });
 
   it("on: a content problem mixed with missing fields is not re-asked (it is a refusal)", async () => {

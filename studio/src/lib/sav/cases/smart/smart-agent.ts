@@ -365,15 +365,19 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
         }
         let reviewed = verified.status === "ok" ? judgeFinalReply(verified.output, text) : null;
         // SAV-241: an unreadable notice judgement (invalid JSON, or only format problems) is asked once more, budget kept for a second notice.
-        const noticeUnreadable = formatRetry && (!reviewed || smartJudgeFormatOnly(reviewed.problems));
+        const noticeUnreadable = formatRetry && (!reviewed || smartJudgeFormatOnly(reviewed.problems, reviewed.fields));
         if (noticeUnreadable && calls.length + 1 + (refusalsUsed ? 0 : 2) > SAV_SMART_MAX_MODEL_CALLS) formatNotes.push("avis:format_retry_skipped");
         else if (noticeUnreadable) {
           const again = await call(noticeKind, noticeSystem + smartJudgeFormatReminder(SAV_SMART_NOTICE_JUDGE_FIELDS), { reply: text }, 0);
+          if (again.status === "failed" && again.problem === "deadline") {
+            decision = checked.data;
+            return end("failed", [...reasons, "verify:deadline"]);
+          }
           if (again.status === "ok" || again.problem.startsWith("output_json_invalid")) {
             verified = again;
             reviewed = again.status === "ok" ? judgeFinalReply(again.output, text) : null;
           }
-          formatNotes.push(!reviewed || smartJudgeFormatOnly(reviewed.problems) ? "avis:format_retry_failed" : "avis:format_retry");
+          formatNotes.push(!reviewed || smartJudgeFormatOnly(reviewed.problems, reviewed.fields) ? "avis:format_retry_failed" : "avis:format_retry");
         }
         problems = reviewed?.problems ?? [{ code: verified.status === "failed" ? verified.problem : "avis_non_verifie", sentence: reply }];
         if (!problems.length && reviewed?.verdict.ok && reviewed.verdict.value.verdict === "conforme") {
@@ -685,12 +689,14 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     if (read.status === "failed" && !(autonomy && read.problem.startsWith("output_json_invalid"))) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
     let judged = assessReview(read.status === "ok" ? read.output : undefined, current, reviewText ?? "");
     // SAV-241: only format problems and no server refusal: the same judge is asked once more (budget kept for the correction after a first read).
-    if (formatRetry && !server.codes.length && smartJudgeFormatOnly(judged.problems) && calls.length + 1 + (kind === "verify" ? 2 : 0) > SAV_SMART_MAX_MODEL_CALLS)
-      formatNotes.push(`${kind}:format_retry_skipped`);
-    else if (formatRetry && !server.codes.length && smartJudgeFormatOnly(judged.problems)) {
+    const formatOnly = formatRetry && !server.codes.length && smartJudgeFormatOnly(judged.problems, judged.fields);
+    if (formatOnly && calls.length + 1 + (kind === "verify" ? 2 : 0) > SAV_SMART_MAX_MODEL_CALLS) formatNotes.push(`${kind}:format_retry_skipped`);
+    else if (formatOnly) {
       const again = await call(kind, verifySystem + smartJudgeFormatReminder(smartReplyJudgeFields({ announcedTransfers: current.outcome !== "handoff", providedInformation: understandFiles })), verifyPayload, 0);
+      // Astra P2: the re-ask's deadline is main's deadline (interrupted, replayed), never a refusal code.
+      if (again.status === "failed" && again.problem === "deadline") return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: "deadline" };
       if (again.status === "ok" || again.problem.startsWith("output_json_invalid")) judged = assessReview(again.status === "ok" ? again.output : undefined, current, reviewText ?? "");
-      formatNotes.push(smartJudgeFormatOnly(judged.problems) ? `${kind}:format_retry_failed` : `${kind}:format_retry`);
+      formatNotes.push(smartJudgeFormatOnly(judged.problems, judged.fields) ? `${kind}:format_retry_failed` : `${kind}:format_retry`);
     }
     const { verdict, problems } = judged;
     if (autonomy) {

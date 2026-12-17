@@ -14,9 +14,18 @@ export const smartJudgeFormatRetryEnabled = (env: Readonly<Record<string, string
 const JUDGE_FIELDS = new Set(["verdict", "problems", "completeness", "announcedTransfers", "asksForProvidedInformation"]);
 const FORMAT_CODE = /^jugement (?:absent|invalide) : (.+)$/;
 
-/** True when every problem is a missing or unreadable field of the judge's output (and there is at least one): nobody judged the text bad. */
-export function smartJudgeFormatOnly(problems: ReadonlyArray<{ code: string }>): boolean {
-  return problems.length > 0 && problems.every(row => JUDGE_FIELDS.has(FORMAT_CODE.exec(row.code)?.[1] ?? ""));
+/** Astra P1: a verdict written « non_conforme » (any case, space or hyphen) is a judgement of the text, whatever its problems look like. */
+const refusesText = (fields: object) => {
+  const verdict = "verdict" in fields ? fields.verdict : undefined;
+  return typeof verdict === "string" && verdict.trim().toLowerCase().replace(/[\s-]+/g, "_") === "non_conforme";
+};
+
+/**
+ * True when every problem is a missing or unreadable field of the judge's output (and there is at least one) AND the judge did not write
+ * « non_conforme »: nobody judged the text bad. A readable « non_conforme » with empty or malformed problems stays main's refusal, never re-asked.
+ */
+export function smartJudgeFormatOnly(problems: ReadonlyArray<{ code: string }>, fields: object = {}): boolean {
+  return !refusesText(fields) && problems.length > 0 && problems.every(row => JUDGE_FIELDS.has(FORMAT_CODE.exec(row.code)?.[1] ?? ""));
 }
 
 /** Appended to the hand-over notice judge's prompt: the exact JSON it must write (main's prompt named the fields, never their values). */
