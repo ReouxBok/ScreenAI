@@ -72,6 +72,8 @@ export const SAV_SMART_SENSIBLE_FAMILIES = ["aucune", "resiliation", "remboursem
 export const smartSensibleSchema = z.object({ famille: looseEnum(SAV_SMART_SENSIBLE_FAMILIES), preuve: clippedOr(400, "") });
 export type SmartSensible = z.infer<typeof smartSensibleSchema>;
 
+/** What each customer file provides for the request (the reading, files seen). SAV-241: also read alone by its one re-ask. */
+export const smartProvidedInformationSchema = z.array(z.object({ id: text(20), information: clipped(300) })).max(6);
 const NO_FAMILY = new Set<string>(["", "aucune", "aucun", "none", "no", "non", "rien"]);
 const smartReadingBase = z.object({
   needs: z.array(smartNeedSchema).max(4),
@@ -82,7 +84,7 @@ const smartReadingBase = z.object({
   sensitiveFamilies: z.preprocess(value => value === null ? undefined : Array.isArray(value)
     ? value.map(item => typeof item === "string" ? item.trim().toLowerCase() : item).filter(item => !NO_FAMILY.has(item as string)) : value,
   z.array(z.enum(SAV_SMART_SENSITIVE_FAMILIES)).max(6).default([])),
-  providedInformation: z.array(z.object({ id: text(20), information: clipped(300) })).max(6).optional().catch(undefined),
+  providedInformation: smartProvidedInformationSchema.optional().catch(undefined),
   transferThanks: nullAsAbsent(z.boolean().optional()),
   closure: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("close"), quote: z.string().trim().min(1).max(300) }),
