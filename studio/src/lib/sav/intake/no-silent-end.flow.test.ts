@@ -25,7 +25,7 @@ import { intakeLastResortNote } from "./no-silent-end";
 import type { ExecutionOptions } from "./execution-types";
 import type { MessageAnalysis } from "./engine-types";
 
-const REV = "d".repeat(40), ADMIN = "admin@exemple.invalid", CUSTOMER = "client@exemple.invalid", SUPPORT = "support@exemple.invalid", HUMAN = "901";
+const SETUP = "777", REV = "d".repeat(40), ADMIN = "admin@exemple.invalid", CUSTOMER = "client@exemple.invalid", SUPPORT = "support@exemple.invalid", HUMAN = "901";
 const mutations: ExecutionPolicy["mutations"] = ["create_ticket", "link_ticket", "set_ticket_new", "append_ticket_note", "associate_email", "send_identity_template"];
 let f: Awaited<ReturnType<typeof createSavTestDb>>;
 vi.setConfig({ testTimeout: 30_000 });
@@ -33,7 +33,7 @@ beforeAll(async () => { f = await createSavTestDb(); state.db = f.db; }, 30_000)
 afterAll(async () => { await f?.client.close(); });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-async function setup(kind: MessageAnalysis["requests"][number]["kind"]) {
+async function setup(kind: MessageAnalysis["requests"][number]["kind"], o: { owner?: string; stage?: "open" | "new"; rights?: ExecutionPolicy["mutations"]; env?: Record<string, string> } = {}) {
   vi.spyOn(console, "info").mockImplementation(() => {});
   vi.stubGlobal("fetch", vi.fn(async () => { throw Error("NETWORK_FORBIDDEN"); }));
   vi.stubEnv("SAV_ENCRYPTION_KEY_V1", "synthetic-execution-encryption-key-32-characters");
@@ -48,19 +48,19 @@ async function setup(kind: MessageAnalysis["requests"][number]["kind"]) {
     bodyCiphertext: encryptSavPayload({ text: "Mon agent téléphonique fictif ne répond plus.", headers: { "message-id": "<entrant@exemple.invalid>" }, attachments: [] }) }).returning();
   const enginePolicy = { relationRevision: "relations-fictives", admittedRelations: [{ category: "HUBSPOT_DEFINED", typeId: 449 }], resources: {} };
   let environment: Record<string, string | undefined> = { SAV_INTAKE_ZERO_TO_VALIDATE: "on", SAV_INTAKE_NO_SILENT_END: "on", SAV_INTAKE_THREAD_ALWAYS_LINK: "on",
-    SAV_INTAKE_RUNTIME_MODE: "observe", SAV_CODE_REVISION: REV, SAV_AI_MODEL: "gemini-3.6-flash", SAV_GEMINI_API_KEY: "fake", HUBSPOT_ACCESS_TOKEN: "fake",
+    SAV_INTAKE_RUNTIME_MODE: "observe", ...o.env, SAV_CODE_REVISION: REV, SAV_AI_MODEL: "gemini-3.6-flash", SAV_GEMINI_API_KEY: "fake", HUBSPOT_ACCESS_TOKEN: "fake",
     SAV_ENCRYPTION_KEY_V1: process.env.SAV_ENCRYPTION_KEY_V1, SAV_INTAKE_RUNTIME_POLICY: JSON.stringify(enginePolicy), SAV_INTAKE_RUNTIME_RESOURCES: "[]",
     SAV_INTAKE_RUNTIME_CONFIG: JSON.stringify({ mailboxId, createdAfter: new Date(Date.now() - 10_000).toISOString(), receivedAfter: new Date(Date.now() - 3_600_000).toISOString(),
       expiresAt: new Date(Date.now() + 3_600_000).toISOString(), codeRevision: REV, policyHash: intakeRuntimeHash(enginePolicy), resourcesHash: intakeRuntimeHash([]), maxCalls: 30, maxNanoUsd: 3_000_000_000 }) };
   const runtime = savIntakeRuntimeConfig(environment)!;
   const policy: ExecutionPolicy = { revision: "sav-intake-execution-2026-10-21.v1", mailboxId, codeRevision: REV, enginePolicyHash: runtime.policyHash, resourcesHash: runtime.resourcesHash,
-    createdAfter: runtime.createdAfter, receivedAfter: runtime.receivedAfter, expiresAt: runtime.expiresAt, maxDossiers: 10, mutations, admission: { kind: "automatic" } };
+    createdAfter: runtime.createdAfter, receivedAfter: runtime.receivedAfter, expiresAt: runtime.expiresAt, maxDossiers: 10, mutations: [...mutations, ...o.rights ?? []], admission: { kind: "automatic" } };
   const grant = await approveIntakeExecutionPolicy(policy);
   environment = { ...environment, SAV_INTAKE_EXECUTION_MODE: "execute", SAV_INTAKE_EXECUTION_POLICY_ID: grant.id, SAV_INTAKE_EXECUTION_POLICY_SHA256: grant.policyHash };
   const p = executionProvider(CUSTOMER);
   p.setGmail(message.gmailMessageId!, "gmail-thread");
   // The thread's ticket, owned by a person, open; one email logged on it that HubSpot returns without any body (the 43 dossiers).
-  p.seedTicket({ id: "201", stage: "open", ownerId: HUMAN, createdAt: new Date(Date.now() - 5 * 86_400_000).toISOString() });
+  p.seedTicket({ id: "201", stage: o.stage ?? "open", ownerId: o.owner ?? HUMAN, createdAt: new Date(Date.now() - 5 * 86_400_000).toISOString() });
   p.objects.emails["301"] = { id: "301", properties: { hs_timestamp: new Date(Date.now() - 86_400_000).toISOString(), hs_email_text: null, hs_email_html: null,
     hs_email_subject: "Ancien échange fictif", hs_email_from_email: CUSTOMER, hs_email_to_email: SUPPORT, hs_email_direction: "INCOMING_EMAIL" } };
   p.links.set("tickets:201:emails", ["301"]);
@@ -79,7 +79,7 @@ async function setup(kind: MessageAnalysis["requests"][number]["kind"]) {
     await executeIntakePass(row.id, options);
     return { plan, effects: (await getExecutionEffects(row.id)).map(e => `${e.kind}:${e.state}`) };
   };
-  return { p, execute };
+  return { p, execute, options };
 }
 const gmailSends = (p: ReturnType<typeof executionProvider>) => p.calls.filter(c => c.path === "gmail/messages/send").length;
 const ticketPosts = (p: ReturnType<typeof executionProvider>) => p.calls.filter(c => c.method === "POST" && c.path === "/crm/v3/objects/tickets").length;
@@ -144,5 +144,66 @@ describe("SAV-242 last resort, one open ticket per client", () => {
     expect(ticketPosts(p)).toBe(1);
     expect(p.objects.tickets["201"].properties.hs_pipeline_stage).toBe("4");
     expect(gmailSends(p)).toBe(0);
+  });
+});
+
+describe("SAV-242 last resort on the thread's ticket held by Setup (Ugo 17/12)", () => {
+  const LAST = intakeLastResortNote("analyse automatique impossible, tentatives épuisées", "201");
+  const setupOn = { owner: SETUP, rights: ["release_setup_ticket_owner"] as ExecutionPolicy["mutations"], env: { SAV_V2_HUBSPOT_OWNER_ID: SETUP } };
+  const ownerPatches = (p: ReturnType<typeof executionProvider>) => p.calls.filter(c => c.method === "PATCH" && c.path === "/crm/v3/objects/tickets/201"
+    && Object.hasOwn((c.body as { properties?: object } | undefined)?.properties ?? {}, "hubspot_owner_id")).length;
+  it("Setup's ticket goes back to the team: « Nouveau », no owner, note, no new ticket, nothing sent", async () => {
+    const { p, execute } = await setup("support", setupOn);
+    const { effects } = await execute(LAST, "201");
+    expect(effects).toEqual(expect.arrayContaining(["email_associate:confirmed", "stage_new:confirmed"]));
+    expect(effects.filter(e => !e.endsWith(":confirmed"))).toEqual([]);
+    expect(p.objects.tickets["201"].properties.hs_pipeline_stage).toBe("1");
+    expect(p.objects.tickets["201"].properties.hubspot_owner_id).toBe("");
+    expect(ownerPatches(p)).toBe(1);
+    expect(notes(p).some(text => text.includes("Dernier recours de l’agent de tri"))).toBe(true);
+    expect(ticketPosts(p)).toBe(0);
+    expect(gmailSends(p)).toBe(0);
+  });
+  it("Setup's ticket already « Nouveau »: its owner is cleared too", async () => {
+    const { p, execute } = await setup("support", { ...setupOn, stage: "new" });
+    const { effects } = await execute(LAST, "201");
+    expect(effects).toContain("stage_new:confirmed");
+    expect(p.objects.tickets["201"].properties).toMatchObject({ hs_pipeline_stage: "1", hubspot_owner_id: "" });
+    expect(ticketPosts(p)).toBe(0);
+  });
+  it("a person's ticket keeps its owner, even with the right and Setup configured", async () => {
+    const { p, execute } = await setup("support", { ...setupOn, owner: HUMAN });
+    const { effects } = await execute(LAST, "201");
+    expect(effects).toContain("stage_new:confirmed");
+    expect(p.objects.tickets["201"].properties).toMatchObject({ hs_pipeline_stage: "1", hubspot_owner_id: HUMAN });
+    expect(ownerPatches(p)).toBe(0);
+  });
+  it("a person who takes Setup's ticket just before the PATCH keeps it (owner read again before writing)", async () => {
+    const { p, execute, options } = await setup("support", setupOn);
+    const read = options.adapters.setupOwnerOfTicket!;
+    options.adapters.setupOwnerOfTicket = async (ticketId, signal) => {
+      const owner = await read(ticketId, signal);
+      p.objects.tickets["201"].properties.hubspot_owner_id = HUMAN;
+      return owner;
+    };
+    const { effects } = await execute(LAST, "201");
+    expect(effects).toContain("stage_new:confirmed");
+    expect(effects.filter(e => !e.endsWith(":confirmed"))).toEqual([]);
+    expect(p.objects.tickets["201"].properties).toMatchObject({ hs_pipeline_stage: "1", hubspot_owner_id: HUMAN });
+    expect(ownerPatches(p)).toBe(0);
+  });
+  it("without the new right in the authority: Setup stays (the stage only, as before)", async () => {
+    const { p, execute } = await setup("support", { ...setupOn, rights: [] });
+    const { effects } = await execute(LAST, "201");
+    expect(effects).toContain("stage_new:confirmed");
+    expect(p.objects.tickets["201"].properties).toMatchObject({ hs_pipeline_stage: "1", hubspot_owner_id: SETUP });
+    expect(ownerPatches(p)).toBe(0);
+  });
+  it("setting off: the owner is never written (main)", async () => {
+    const { p, execute } = await setup("support", { ...setupOn, env: { ...setupOn.env, SAV_INTAKE_NO_SILENT_END: "off" } });
+    const { effects } = await execute(LAST, "201");
+    expect(effects.filter(e => !e.endsWith(":confirmed"))).toEqual([]);
+    expect(p.objects.tickets["201"].properties.hubspot_owner_id).toBe(SETUP);
+    expect(ownerPatches(p)).toBe(0);
   });
 });

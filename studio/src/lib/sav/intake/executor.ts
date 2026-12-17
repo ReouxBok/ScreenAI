@@ -18,6 +18,7 @@ import { savIntakeRuntimeConfig, intakeRuntimeHash, type IntakeRuntimeConfig } f
 import { intakeRunBound } from "./run-binding";
 import { createIntakeExecutorAdapters, renderIntakeNote, savIntakeEmailVerifyReceiptEnabled } from "./execution-adapters";
 import { intakeTicketDescription, intakeUnreadAttachmentNotice } from "./ticket-description";
+import { savIntakeNoSilentEndEnabled } from "./to-validate-rules";
 import { savEffectiveReceivedAt } from "../message-order";
 import { assertOriginalExecutionCrm, assertExecutionCrmUnchanged, intakeIdentificationRecipient, IntakeCrmDeltaError, publicIntakeCrmDelta } from "./execution-context";
 import { publicCrmRecheck } from "./execution-diagnostic";
@@ -153,7 +154,12 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
             const stage = await options.adapters.verifySenderFallback(fallback.ticketId, senderFallbackMarker(fallback), message.receivedAt, options.signal);
             if (stage) {
                 if (!options.policy.mutations.includes("link_ticket")) return fault("MUTATION_NOT_GRANTED");
-                lease.payload.senderFallback = { ...fallback, stageNew: stage === "reopen_or_link" };
+                // SAV-242 (Ugo 17/12): the thread's ticket held by Setup goes back to the team (« Nouveau », no owner) when the authority grants it;
+                // a person's ticket, or no such right: the stage only, as before.
+                const releaseSetupOwner = fallback.threadTicket && savIntakeNoSilentEndEnabled(options.env()) && options.adapters.setupOwnerOfTicket
+                    && options.policy.mutations.includes("release_setup_ticket_owner") && options.policy.mutations.includes("set_ticket_new")
+                    ? await options.adapters.setupOwnerOfTicket(fallback.ticketId, options.signal) : null;
+                lease.payload.senderFallback = { ...fallback, stageNew: stage === "reopen_or_link" || Boolean(releaseSetupOwner), ...(releaseSetupOwner ? { releaseSetupOwner } : {}) };
                 await saveExecutionPayload(lease);
             }
         }
@@ -262,7 +268,8 @@ async function nextIntent(lease: ExecutionLease, effects: Effect[], options: Exe
         // change by the team does not alter the choice (Ugo, 27/10): it no longer blocks.
         const t = Object.values(lease.payload.baseline?.tickets ?? {}).flat().find(t => t.id === ticketId);
         return {
-            kind: "stage_new", permission: "set_ticket_new", key: `stage-new:${messageId}:${ticketId}`, ticketId, sourceMessageId: messageId, expectedOwnerId: t?.ownerId ?? null
+            kind: "stage_new", permission: "set_ticket_new", key: `stage-new:${messageId}:${ticketId}`, ticketId, sourceMessageId: messageId, expectedOwnerId: t?.ownerId ?? null,
+            ...(d.kind === "sender_ticket" && lease.payload.senderFallback?.releaseSetupOwner ? { releaseSetupOwnerId: lease.payload.senderFallback.releaseSetupOwner } : {})
         };
     }
     // No automatic V2 owner (review R1, 31/10): HubSpot's PATCH has no conditional form (no
@@ -320,7 +327,8 @@ async function live(lease: ExecutionLease, options: ExecutionOptions, permission
     if (operation.kind === "ticket" && !policy.mutations.includes(operation.target.operation === "create" ? "create_ticket" : "link_ticket"))
         return fault("MUTATION_NOT_GRANTED");
     if (operation.kind === "sender_ticket" && lease.payload.senderFallback
-        && (!policy.mutations.includes("link_ticket") || lease.payload.senderFallback.stageNew && !policy.mutations.includes("set_ticket_new")))
+        && (!policy.mutations.includes("link_ticket") || lease.payload.senderFallback.stageNew && !policy.mutations.includes("set_ticket_new")
+            || lease.payload.senderFallback.releaseSetupOwner && !policy.mutations.includes("release_setup_ticket_owner")))
         return fault("MUTATION_NOT_GRANTED");
     await requireDb().transaction(tx => assertExecutionLocal(tx, lease));
     return policy;

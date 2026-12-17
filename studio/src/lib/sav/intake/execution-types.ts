@@ -40,7 +40,9 @@ export type ExecutionPayload = {
     lastRunId: string;
     acceptedFingerprint: string;
     originalRequestTicket?: { messageId: string; address: string };
-    senderFallback?: { ticketId: string; sourceMessageId: string; stageNew?: boolean; threadTicket?: true };
+    senderFallback?: { ticketId: string; sourceMessageId: string; stageNew?: boolean; threadTicket?: true;
+        /** SAV-242 (Ugo 17/12): the thread's ticket was Setup's (this owner id) when planned: « Nouveau » clears that owner, never a person's. */
+        releaseSetupOwner?: string };
     senderFallbackRejected?: true;
     effectsConfirmed?: boolean;
     concurrentHistoryHash?: string;
@@ -80,6 +82,8 @@ export type EffectIntent = {
     };
     ticketHistory?: import("../ticket-creation-history").TicketCreationHistory;
     expectedOwnerId?: string | null;
+    /** `stage_new` only (SAV-242 last resort): the Setup owner id cleared with the stage, if the ticket still has it just before the PATCH. */
+    releaseSetupOwnerId?: string;
     /** SAV-190 r6 (Ugo 04/12): a hand-back of an assignment the agent did not take writes « Nouveau » (+ note) only, never the priority. Absent: `main`. */
     keepPriority?: boolean;
     /** `handoff_notify` only: the Slack channel id the notice is posted to (injected configuration, never read by another kind). */
@@ -94,6 +98,8 @@ export type EffectAck = {
 };
 export type ExecutorAdapters = {
     verifySenderFallback?(ticketId: string, marker: string | null, receivedAt: Date, signal: AbortSignal): Promise<"new" | "reopen_or_link" | null>;
+    /** SAV-242: the configured Setup owner id when the ticket's CURRENT owner is Setup, else null (a person, no owner, Setup not configured). */
+    setupOwnerOfTicket?(ticketId: string, signal: AbortSignal): Promise<string | null>;
     prepareTicketHistory?(contactId: string, signal: AbortSignal): Promise<import("../ticket-creation-history").TicketCreationHistory>;
     qualifyAddedEmails?(baseline:CrmSnapshot,current:CrmSnapshot,source:import("./crm-continuation").ContinuationSourceEmail,signal:AbortSignal):Promise<import("./crm-continuation").QualifiedCrmEmail[]>;
     readCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, signal: AbortSignal): Promise<CrmSnapshot>;

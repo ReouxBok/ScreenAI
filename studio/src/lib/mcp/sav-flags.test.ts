@@ -14,7 +14,7 @@ describe("SAV-165 get_sav_flags", () => {
     });
     const flags = readSavFlags(env, "preview");
     expect(flags.map(flag => flag.name)).toEqual(reads);
-    expect(new Set(reads).size).toBe(75);
+    expect(new Set(reads).size).toBe(76);
     expect(flags.filter(flag => flag.value !== "off")).toEqual([
       { name: "SAV_INTAKE_TICKET_SAFETY_NET", value: "observe", lot: "Agent de tri" },
       { name: "SAV_INTAKE_PIPELINE", value: "autre valeur", lot: "Agent de tri" },
