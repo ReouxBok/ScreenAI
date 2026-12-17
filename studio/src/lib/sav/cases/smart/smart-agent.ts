@@ -5,7 +5,7 @@ import { savReplyFooter } from "../../reply-format";
 import { savRetrievalCardSizeFixOn, SAV_RETRIEVAL_TRUNCATION_MARKER, truncateSavRetrievalText } from "../../request-retrieval";
 import { smartRelevanceView, smartRepairFactSources, smartServerChecks, type SmartCheckResult, type SmartSource } from "./smart-checks";
 import {
-  parseSmartOutput, smartDecisionSchema, smartAutonomyDecisionSchema, smartReadingSchema, smartAutonomyReadingSchema, smartStepSchema, smartAutonomyStepSchema, smartUnwrapOutput, smartVerdictSchemaFor,
+  parseSmartOutput, smartProvidedInformationSchema, smartDecisionSchema, smartAutonomyDecisionSchema, smartReadingSchema, smartAutonomyReadingSchema, smartStepSchema, smartAutonomyStepSchema, smartUnwrapOutput, smartVerdictSchemaFor,
   type SmartCallKind, type SmartCheckCode, type SmartDecision, type SmartNeed, type SmartReading, type SmartTeamNote, type SmartTurnOutcome, type SmartVerdict,
 } from "./smart-contract";
 import { renderSmartTeamNote, smartCommercialNote, smartFallbackNote, smartSensitiveNote } from "./smart-handoff-note";
@@ -22,6 +22,7 @@ import {
   SAV_SMART_FILES_FACTS_NOTE, SAV_SMART_FILES_VERIFY_NOTE, SAV_SMART_INVENTORY_INSTRUCTION, smartAttachmentInventoryView, smartFilesFit, smartFilesTokens,
   type SmartAttachmentInventory, type SmartTurnAttachments,
 } from "./smart-attachments";
+import { SAV_SMART_NOTICE_JUDGE_FIELDS, SAV_SMART_NOTICE_VERDICT_FORMAT, SAV_SMART_PROVIDED_INFORMATION_RETRY, smartJudgeFormatOnly, smartJudgeFormatReminder, smartReplyJudgeFields } from "./smart-judge-format";
 import { smartNoRepeatContext, smartTurnPrompts, smartWithRepeatCheck, type SmartNoRepeat } from "./smart-no-repeat";
 import { SAV_SMART_RESOURCES } from "./smart-prompt";
 import { createSmartToolRunner, smartSearchWithRetry, smartToolCatalogue, SAV_SMART_TOOL_LIMITS, SAV_SMART_TOOL_RESULTS_NOTE, type SmartToolOutcome } from "./smart-tools";
@@ -115,6 +116,8 @@ export type SmartTurnPorts = Readonly<{
    * `inventory`: the files received (null: the reader did not read them). Absent, or without `autonomy`: the turn is exactly the previous one.
    */
   investigateFirst?: Readonly<{ customerReplied: boolean; inventory: SmartAttachmentInventory | null }>;
+  /** SAV-241 (`SAV_V2_JUDGE_FORMAT_RETRY=on`, read only with `autonomy`, `smart-judge-format.ts`): an unreadable judgement is asked once more. Absent: main's turn. */
+  judgeFormatRetry?: boolean;
 }>;
 export type SmartCallRecord = Readonly<{ kind: SmartCallKind; status: "ok" | "failed"; problem: string | null; inputBytes: number; uncertain: boolean; sent: boolean;
   usage: Readonly<{ inputTokens: number; outputTokens: number }> | null;
@@ -248,6 +251,9 @@ export async function runSmartTurn(input: SmartTurnInput, ports: SmartTurnPorts)
   // 25/11 (`SAV_V2_SMART_COMMERCIAL_SPLIT`): off, `promptSet` is empty (today's prompts) and `commercialAsks` stays empty.
   const autonomy = ports.autonomy === true;
   let refusalsUsed = ports.refusalsUsed ?? 0;
+  // SAV-241: off, `formatRetry` is false, `formatNotes` stays empty and no call, prompt or reason changes.
+  const formatRetry = autonomy && ports.judgeFormatRetry === true;
+  const formatNotes: string[] = [];
   const decisionSchema = autonomy ? smartAutonomyDecisionSchema : smartDecisionSchema;
   const stepSchema = autonomy ? smartAutonomyStepSchema : smartStepSchema;
   const promptSet = { ...(ports.commercialSplit ? { commercialSplit: true } : {}), ...(autonomy ? { autonomy: true } : {}) };
@@ -294,7 +300,7 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     return {
       ...(extra.replyWithFooter && reviewedTextHash ? { reviewedTextHash } : {}),
       ...(autonomy ? { refusalsUsed } : {}),
-      outcome, reasons: [...new Set(reasons)], sensitiveStop: extra.sensitiveStop ?? null, reading, decision, replyWithFooter: extra.replyWithFooter ?? null, checks, verdicts, corrected, calls,
+      outcome, reasons: [...new Set([...reasons, ...formatNotes])], sensitiveStop: extra.sensitiveStop ?? null, reading, decision, replyWithFooter: extra.replyWithFooter ?? null, checks, verdicts, corrected, calls,
       sources: sources.map(row => ({ cardId: row.cardId, version: row.version, needIds: row.needIds })), missing, steps,
       teamNote: note, teamNoteText: extra.noteText ?? (note ? renderSmartTeamNote(note) : null), memory: merged.memory, progressed: merged.progressed,
       ...(files ? { attachments: { sentWith: [...new Set(calls.filter(row => row.media).map(row => row.kind))], dropped: [...filesDropped] } } : {}),
@@ -349,14 +355,30 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
       } else {
         control = "contre_lecture";
         const text = finalReply(reply);
-        const verified = await call(problems.length ? "reverify" : "verify",
-          `Vérifie que cet avis indique uniquement le transfert sans conseil, fait, tarif, promesse ou délai. ${completenessInstruction} Rends verdict, problems et completeness.`,
-          { reply: text }, 0);
+        const noticeKind = problems.length ? "reverify" : "verify";
+        const noticeSystem = `Vérifie que cet avis indique uniquement le transfert sans conseil, fait, tarif, promesse ou délai. ${completenessInstruction} Rends verdict, problems et completeness.`
+          + (formatRetry ? SAV_SMART_NOTICE_VERDICT_FORMAT : "");
+        let verified = await call(noticeKind, noticeSystem, { reply: text }, 0);
         if (verified.status === "failed" && !verified.problem.startsWith("output_json_invalid")) {
           decision = checked.data;
           return end("failed", [...reasons, `verify:${verified.problem}`]);
         }
-        const reviewed = verified.status === "ok" ? judgeFinalReply(verified.output, text) : null;
+        let reviewed = verified.status === "ok" ? judgeFinalReply(verified.output, text) : null;
+        // SAV-241: an unreadable notice judgement (invalid JSON, or only format problems) is asked once more, budget kept for a second notice.
+        const noticeUnreadable = formatRetry && (!reviewed || smartJudgeFormatOnly(reviewed.problems, reviewed.fields));
+        if (noticeUnreadable && calls.length + 1 + (refusalsUsed ? 0 : 2) > SAV_SMART_MAX_MODEL_CALLS) formatNotes.push("avis:format_retry_skipped");
+        else if (noticeUnreadable) {
+          const again = await call(noticeKind, noticeSystem + smartJudgeFormatReminder(SAV_SMART_NOTICE_JUDGE_FIELDS), { reply: text }, 0);
+          if (again.status === "failed" && again.problem === "deadline") {
+            decision = checked.data;
+            return end("failed", [...reasons, "verify:deadline"]);
+          }
+          if (again.status === "ok" || again.problem.startsWith("output_json_invalid")) {
+            verified = again;
+            reviewed = again.status === "ok" ? judgeFinalReply(again.output, text) : null;
+          }
+          formatNotes.push(!reviewed || smartJudgeFormatOnly(reviewed.problems, reviewed.fields) ? "avis:format_retry_failed" : "avis:format_retry");
+        }
         problems = reviewed?.problems ?? [{ code: verified.status === "failed" ? verified.problem : "avis_non_verifie", sentence: reply }];
         if (!problems.length && reviewed?.verdict.ok && reviewed.verdict.value.verdict === "conforme") {
           reviewedTextHash = replyTextHash(text);
@@ -604,32 +626,10 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
     reasons.push("progress:no_progress");
   }
 
-  // 4. Verify: server and the independent counter-read (never on a handoff without customer text).
-  const review = async (current: SmartDecision, kind: "verify" | "reverify"): Promise<{ codes: SmartCheckCode[]; factProblems: SmartCheckResult["factProblems"]; verdict: SmartVerdict | null; failed: string | null }> => {
-    const checked = smartServerChecks({ decision: current, reading: reading!, customerText, sources, academy, memory: memoryBefore, ...(filesSent() ? { files: files!.files } : {}), ...(autonomy ? { autonomy: true } : {}),
-      ...(investigate ? { investigateFirst: true } : {}),
-      ...(autonomy && (investigate?.customerReplied || memoryBefore.questions.length) ? { customerAnswered: true } : {}),
-      ...(commercialIds.size ? { commercial: reading!.needs.filter(need => commercialIds.has(need.id)).map(need => ({ id: need.id, ask: need.ask })) } : {}) });
-    const server = noRepeat ? smartWithRepeatCheck(checked, current, noRepeat.sentTexts) : checked;
-    if (current.outcome === "handoff" && !current.reply?.trim()) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: null };
-    const transferInstruction = autonomy
-      ? "\nJuge si le brouillon contient une réponse complète et utilisable. Si des étapes sont vides ou que la réponse s’interrompt, signale texte_incomplet avec le passage concerné. Compare le transfert annoncé par le texte à l’action prévue pour chaque besoin (outcome, coverage et requiredTeamParts). Signale promise si le texte annonce un transfert sans action correspondante, ou need_forgotten si un transfert prévu est absent du texte. La transmission commerciale marquée silencieuse doit rester absente du texte. Toute formulation claire convient. Cite la phrase en cause. Pour les réponses et questions, liste dans announcedTransfers les id des besoins dont le TEXTE annonce le transfert. Pour les demandes de requiredTeamParts, utilise leurs requestIds. Liste vide si aucun, unknown si la part est impossible à identifier."
-      : "";
-    const reviewText = autonomy && current.reply ? finalReply(current.reply) : current.reply;
-    const read = await call(kind, filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + (autonomy ? completenessInstruction : "") + transferInstruction + (autonomy && understandFiles ? "\nCompare le renseignement demandé au mail et aux observations providedInformation. Rends asksForProvidedInformation (true ou false). Si le client a déjà donné cette information, signale question_repeated avec la phrase concernée. Une vue différente peut être nécessaire." : "") + (autonomy ? requiredFields([
-      '"completeness":"complete|incomplete"', ...(current.outcome !== "handoff" ? ['"announcedTransfers":["…"]'] : []), ...(understandFiles ? ['"asksForProvidedInformation":true|false'] : [])]) : ""), {
-      customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
-      ...filesSummary(), ...inventoryView(false), ...caseRequests,
-      ...(autonomy && understandFiles ? { providedInformation: (reading!.providedInformation ?? []).filter(row => files!.files.some(file => file.id === row.id)) } : {}),
-      ...(autonomy ? { silentCommercialForward: ports.commercialForward === true, outcome: current.outcome, requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
-      needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
-      // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.
-      reply: reviewText, facts: current.facts.map(fact => ({ type: fact.type, source: fact.cardId ?? fact.toolCallId ?? fact.sourceKind, excerpt: fact.excerpt,
-        ...(fact.sentence.trim() ? { sentence: fact.sentence } : {}) })),
-      ...(reading!.instructionText ? { injectedInstruction: reading!.instructionText } : {}), ...(noRepeat ? { alreadySent: noRepeat.view } : {}),
-    }, 0);
-    if (read.status === "failed" && !(autonomy && read.problem.startsWith("output_json_invalid"))) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
-    const { verdict, problems, problem, fields } = judgeFinalReply(read.status === "ok" ? read.output : undefined, reviewText ?? "");
+  /** The counter-read's judgement of one answer, with autonomy's field checks (announced transfers, the files' information). */
+  const assessReview = (output: unknown, current: SmartDecision, text: string) => {
+    const judged = judgeFinalReply(output, text);
+    const { verdict, problems, problem, fields } = judged;
     if (autonomy) {
       if (current.outcome !== "handoff") {
         const announced = verdict.ok ? verdict.value.announcedTransfers : undefined;
@@ -646,6 +646,60 @@ Lis aussi les demandes des mails précédents restées sans réponse. Ne propose
         if (!("asksForProvidedInformation" in fields) || fields.asksForProvidedInformation === undefined) problem("jugement absent : asksForProvidedInformation");
         else if (verdict.ok && verdict.value.asksForProvidedInformation && !problems.some(row => row.code === "question_repeated")) problem("question_repeated");
       }
+    }
+    return judged;
+  };
+  // 4. Verify: server and the independent counter-read (never on a handoff without customer text).
+  const review = async (current: SmartDecision, kind: "verify" | "reverify"): Promise<{ codes: SmartCheckCode[]; factProblems: SmartCheckResult["factProblems"]; verdict: SmartVerdict | null; failed: string | null }> => {
+    const checked = smartServerChecks({ decision: current, reading: reading!, customerText, sources, academy, memory: memoryBefore, ...(filesSent() ? { files: files!.files } : {}), ...(autonomy ? { autonomy: true } : {}),
+      ...(investigate ? { investigateFirst: true } : {}),
+      ...(autonomy && (investigate?.customerReplied || memoryBefore.questions.length) ? { customerAnswered: true } : {}),
+      ...(commercialIds.size ? { commercial: reading!.needs.filter(need => commercialIds.has(need.id)).map(need => ({ id: need.id, ask: need.ask })) } : {}) });
+    const server = noRepeat ? smartWithRepeatCheck(checked, current, noRepeat.sentTexts) : checked;
+    if (current.outcome === "handoff" && !current.reply?.trim()) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: null };
+    const transferInstruction = autonomy
+      ? "\nJuge si le brouillon contient une réponse complète et utilisable. Si des étapes sont vides ou que la réponse s’interrompt, signale texte_incomplet avec le passage concerné. Compare le transfert annoncé par le texte à l’action prévue pour chaque besoin (outcome, coverage et requiredTeamParts). Signale promise si le texte annonce un transfert sans action correspondante, ou need_forgotten si un transfert prévu est absent du texte. La transmission commerciale marquée silencieuse doit rester absente du texte. Toute formulation claire convient. Cite la phrase en cause. Pour les réponses et questions, liste dans announcedTransfers les id des besoins dont le TEXTE annonce le transfert. Pour les demandes de requiredTeamParts, utilise leurs requestIds. Liste vide si aucun, unknown si la part est impossible à identifier."
+      : "";
+    const reviewText = autonomy && current.reply ? finalReply(current.reply) : current.reply;
+    // SAV-241: the reading saw the files but wrote no `providedInformation` (no rewrite can fix it): asked once, files again, before the first
+    // counter-read, only when the files' reservation covers it and the rest of the turn (verify, correct, reverify) still fits the call budget.
+    if (formatRetry && kind === "verify" && understandFiles && !reading!.providedInformation) {
+      const payload = { customer: readingCustomer, ...filesView, ...inventoryView(true) };
+      const fits = filesFitBudget() && calls.length + 4 <= SAV_SMART_MAX_MODEL_CALLS && smartWireBytes(SAV_SMART_PROVIDED_INFORMATION_RETRY, payload) <= ports.maxInputBytes;
+      const asked = fits ? await call("understand", SAV_SMART_PROVIDED_INFORMATION_RETRY, payload, 0, true) : null;
+      const raw = asked?.status === "ok" ? smartUnwrapOutput(asked.output) : null;
+      const provided = smartProvidedInformationSchema.safeParse(raw && typeof raw === "object" && "providedInformation" in raw ? raw.providedInformation : undefined);
+      if (provided.success) reading = { ...reading!, providedInformation: provided.data };
+      formatNotes.push(!fits ? "understand:provided_information_retry_skipped" : provided.success ? "understand:provided_information_retry" : "understand:provided_information_retry_failed");
+    }
+    const verifySystem = filesNoted(prompts.verify, SAV_SMART_FILES_VERIFY_NOTE) + (autonomy ? completenessInstruction : "") + transferInstruction + (autonomy && understandFiles ? "\nCompare le renseignement demandé au mail et aux observations providedInformation. Rends asksForProvidedInformation (true ou false). Si le client a déjà donné cette information, signale question_repeated avec la phrase concernée. Une vue différente peut être nécessaire." : "") + (autonomy ? requiredFields([
+      '"completeness":"complete|incomplete"', ...(current.outcome !== "handoff" ? ['"announcedTransfers":["…"]'] : []), ...(understandFiles ? ['"asksForProvidedInformation":true|false'] : [])]) : "");
+    const verifyPayload = {
+      customer: { subject: customer.subject, mail: customer.mail, ...(autonomy && input.unansweredEarlier?.length ? { unansweredEarlier: input.unansweredEarlier } : {}) },
+      ...filesSummary(), ...inventoryView(false), ...caseRequests,
+      ...(autonomy && understandFiles ? { providedInformation: (reading!.providedInformation ?? []).filter(row => files!.files.some(file => file.id === row.id)) } : {}),
+      ...(autonomy ? { silentCommercialForward: ports.commercialForward === true, outcome: current.outcome, requiredTeamParts: ports.requiredTeamParts ?? [], coverage: current.coverage } : {}),
+      needs: reading!.needs.map(need => ({ id: need.id, ask: need.ask, alreadyDone: need.alreadyDone, ...(commercialIds.has(need.id) ? { commercial: true } : {}), ...(autonomy && need.sensitiveFamily ? { sensitiveFamily: need.sensitiveFamily } : {}) })),
+      // Each fact with its source and excerpt; its sentence is only a hint (SAV-122): the counter-read judges every claim against the excerpts.
+      reply: reviewText, facts: current.facts.map(fact => ({ type: fact.type, source: fact.cardId ?? fact.toolCallId ?? fact.sourceKind, excerpt: fact.excerpt,
+        ...(fact.sentence.trim() ? { sentence: fact.sentence } : {}) })),
+      ...(reading!.instructionText ? { injectedInstruction: reading!.instructionText } : {}), ...(noRepeat ? { alreadySent: noRepeat.view } : {}),
+    };
+    const read = await call(kind, verifySystem, verifyPayload, 0);
+    if (read.status === "failed" && !(autonomy && read.problem.startsWith("output_json_invalid"))) return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: read.problem === "deadline" ? "deadline" : `${kind}:${read.problem}` };
+    let judged = assessReview(read.status === "ok" ? read.output : undefined, current, reviewText ?? "");
+    // SAV-241: only format problems and no server refusal: the same judge is asked once more (budget kept for the correction after a first read).
+    const formatOnly = formatRetry && !server.codes.length && smartJudgeFormatOnly(judged.problems, judged.fields);
+    if (formatOnly && calls.length + 1 + (kind === "verify" ? 2 : 0) > SAV_SMART_MAX_MODEL_CALLS) formatNotes.push(`${kind}:format_retry_skipped`);
+    else if (formatOnly) {
+      const again = await call(kind, verifySystem + smartJudgeFormatReminder(smartReplyJudgeFields({ announcedTransfers: current.outcome !== "handoff", providedInformation: understandFiles })), verifyPayload, 0);
+      // Astra P2: the re-ask's deadline is main's deadline (interrupted, replayed), never a refusal code.
+      if (again.status === "failed" && again.problem === "deadline") return { codes: [...server.codes], factProblems: server.factProblems, verdict: null, failed: "deadline" };
+      if (again.status === "ok" || again.problem.startsWith("output_json_invalid")) judged = assessReview(again.status === "ok" ? again.output : undefined, current, reviewText ?? "");
+      formatNotes.push(smartJudgeFormatOnly(judged.problems, judged.fields) ? `${kind}:format_retry_failed` : `${kind}:format_retry`);
+    }
+    const { verdict, problems } = judged;
+    if (autonomy) {
       if (problems.length) return { codes: [...server.codes], factProblems: server.factProblems,
         verdict: { verdict: "non_conforme", problems }, failed: null };
       if (verdict.ok && verdict.value.verdict === "conforme" && reviewText && !server.codes.length)

@@ -8,6 +8,7 @@ import { caseCustomerCompleteGmailId, caseCustomerCurrentReply, caseCustomerEarl
   caseCustomerQuotedOverflow, SAV_CASE_QUOTED_HISTORY_MAX_CHARS, type CaseCustomerEarlierMail } from "../investigation-customer-context";
 import { SAV_SMART_MAIL_MAX_CHARS, smartMailChars, smartMask } from "./smart-net";
 import { smartAutonomyEnabled } from "./smart-autonomy";
+import { smartJudgeFormatRetryEnabled } from "./smart-judge-format";
 import { smartUnwrapOutput } from "./smart-contract";
 import { SAV_CASE_LEXICAL_RECALL } from "../investigation-knowledge";
 import type { CaseInvestigationModelRequest } from "../investigation-runner";
@@ -523,7 +524,7 @@ export function smartCaseDecisionProvider(deps: SmartCaseProviderDeps): CaseV2Mo
       today: deps.now().toISOString().slice(0, 10), recordOwn: true, ...(deps.academy ? { academy: deps.academy } : {}), ...(deps.maxExchanges ? { maxExchanges: deps.maxExchanges } : {}),
       ...(files?.turn ? { attachments: files.turn } : {}), ...smartCommercialSet(deps.env()),
       ...(smartCommercialForwardOn(deps.env()) ? { commercialForward: true } : {}),
-      ...(close ? { smartClose: true } : {}), ...investigateFirst,
+      ...(close ? { smartClose: true } : {}), ...investigateFirst, ...(autonomy && smartJudgeFormatRetryEnabled(deps.env()) ? { judgeFormatRetry: true } : {}),
       ...(autonomy ? { autonomy: true, requiredTeamParts: caseTeamPartRequests(request.snapshot).map(row => ({ requestIds: [row.id], need: caseRequestSearchText(row) || row.summary })), caseRequests: request.snapshot.body.openRequests.map(row => ({
         id: row.id, summary: caseRequestSearchText(row) || row.summary, family: row.family, status: row.status === "handed_off" && isSensitiveCaseFamily(row.family) ? "open" : row.status,
       })) } : {}),
