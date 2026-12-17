@@ -9,6 +9,8 @@ import { SAV_INTAKE_OPERATIONAL_PROFILE, intakeAdmissionUsage } from "./intake/b
 import { readIntakeOtherRules } from "./intake/other-routing";
 import { decryptSavPayload } from "./crypto";
 import { countLegacyHumanCommands, countLegacyStartedMails } from "./intake/legacy-started";
+import { countIntakeWithoutHubspotAction } from "./intake/no-silent-end";
+import { savIntakeNoSilentEndEnabled } from "./intake/to-validate-rules";
 import { intakeBlockedRunSql, intakeBlockedPause } from "./intake/console-store";
 import { readSavAgentPause, SAV_AGENT_PAUSE_CODES } from "./intake/agent-pause";
 import { SAV_SHARED_SPEND_CAPS } from "./shared-spend";
@@ -55,6 +57,7 @@ export async function collectSavMonitorSnapshot(): Promise<MonitorSnapshot> {
     runtimeMode: process.env.SAV_INTAKE_RUNTIME_MODE === "observe" ? "observe" : "off",
     executionMode: process.env.SAV_INTAKE_EXECUTION_MODE === "execute" ? "execute" : "off", issues, metrics };
   const add = (code: MonitorCode, count: number, severity: MonitorIssue["severity"] = "warning") => { if (count > 0) issues.push({ code, count, severity }); };
+  const noSilentEnd = savIntakeNoSilentEndEnabled(process.env);
   try {
     await requireDb().transaction(async tx => {
       await tx.execute(sql`set transaction isolation level repeatable read read only`);
@@ -150,7 +153,8 @@ export async function collectSavMonitorSnapshot(): Promise<MonitorSnapshot> {
           // A wait left by the pause itself counts from the resume, like analysis_delayed; real technical codes never do.
           if(pause.resumedAt && now.getTime()-Date.parse(pause.resumedAt) < 600000) continue;
         }
-        if(typeof value.reason==='string' && /^SAV_[A-Z_]+$/.test(value.reason) || !value.plan && row.attempts>=2) technicalWaiting++;
+        // SAV-242 (setting on): a reader's own code (history_body_unavailable, page_limit…) is a technical wait too, not only a SAV_ code.
+        if(typeof value.reason==='string' && (noSilentEnd ? /^[A-Za-z0-9_]+$/ : /^SAV_[A-Z_]+$/).test(value.reason) || !value.plan && row.attempts>=2) technicalWaiting++;
       }
       add("analysis_waiting",technicalWaiting,"critical");
       if(waiting.length===100) {snapshot.complete=false;add("collection_failed",1,"critical");}
@@ -179,6 +183,9 @@ export async function collectSavMonitorSnapshot(): Promise<MonitorSnapshot> {
         join sav.threads t on t.id=c.thread_id
         where not t.ai_paused and (c.epoch<>c.projected_epoch or c.view is null) and ${intakeBlockedRunSql(sql`c.thread_id`, pause)}`);
       add("intake_blocked", blocked[0]?.count ?? 0, "critical");
+      // SAV-242 (setting on): a customer mail with no HubSpot action 2 h after its reception is an incident from the first one.
+      if (noSilentEnd) { const silent = await countIntakeWithoutHubspotAction(tx, now); metrics.intakeWithoutHubspotAction = silent.count;
+        add("intake_without_hubspot_action", silent.count, "critical"); if (silent.truncated) snapshot.complete = false; }
       add("agent_paused", actionsPaused ? Math.max(1, pausedHeld) : 0);
       const effects = await queryRows<{ uncertain: number; failed: number }>(tx,sql`select count(*) filter(where state in ('uncertain','dispatched','acked') and confirmed_at is null)::int as uncertain,
         count(*) filter(where state='failed')::int as failed from sav.intake_effects`);

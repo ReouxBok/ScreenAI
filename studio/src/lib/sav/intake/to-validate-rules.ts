@@ -22,6 +22,10 @@ export const savIntakeZeroToValidateEnabled = (env: Env = process.env) => on(env
 export const savIntakeOneOpenTicketEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_ONE_OPEN_TICKET");
 /** Bumped on every change of the SAV-239 rule: with the setting « on » it enters the launch configuration (off keeps main's). */
 export const SAV_INTAKE_ONE_OPEN_TICKET_REVISION = "sav-intake-one-open-ticket-2026-12-16.v1";
+/** SAV-242 (Ugo 17/12, « impossible que ça se reproduise »): `SAV_INTAKE_NO_SILENT_END=on` (zero only): a V1 dossier never ends without a HubSpot
+ * effect. A definitive CRM read failure or a dead end (attempts exhausted, blocked) gets the last resort: the thread's or the customer's newest open
+ * ticket (« Nouveau », owner kept, note), else a team ticket without owner, with the real reason. Anything else: main exactly. */
+export const savIntakeNoSilentEndEnabled = (env: Env = process.env) => savIntakeZeroToValidateEnabled(env) && on(env, "SAV_INTAKE_NO_SILENT_END");
 export const savIntakeSafeArchiveEnabled = (env: Env = process.env) => on(env, "SAV_INTAKE_SAFE_ARCHIVE");
 /** SAV-222 (Ugo 10/12): `SAV_INTAKE_NOISE_ARCHIVE_ZERO`. « off » (absent, anything else): origin/main exactly (wording v1, same hash and routing key).
  * « observe »: the decision of main; the mails the SAV-222 rule WOULD archive are logged (ids and codes only), judged on today's analysis (wording v1).
@@ -123,6 +127,10 @@ export type SavIntakeToValidatePolicy = {
   oneOpenTicket?: true;
   /** SAV-222: `SAV_INTAKE_NOISE_ARCHIVE_ZERO` when not off (absent: off, main's engine). */
   noiseArchive?: "observe" | "on";
+  /** SAV-242: `SAV_INTAKE_NO_SILENT_END=on` (zero only). */
+  noSilentEnd?: true;
+  /** SAV-242: set by the runtime on the one last-resort claim of a mail (the reason, in French, for the team's note); never from the model. */
+  lastResort?: string;
 };
 export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: string | null; threadV2Case?: boolean; deliveryReport?: boolean; sourceSubject?: string; autoReplyMarker?: boolean } = {}): SavIntakeToValidatePolicy | undefined {
   const safeArchive = savIntakeSafeArchiveEnabled(env), supportDefault = on(env, "SAV_INTAKE_SUPPORT_DEFAULT");
@@ -140,6 +148,7 @@ export function savIntakeToValidatePolicy(env: Env, facts: { threadTicketId?: st
     ...(savIntakeIdentifyAndRouteEnabled(env) ? { identifyAndRoute: true as const } : {}),
     ...(savIntakeAutoReplyStrictEnabled(env) ? { autoReplyStrict: true as const, ...(facts.autoReplyMarker ? { autoReplyMarker: true as const } : {}) } : {}),
     ...(savIntakeOneOpenTicketEnabled(env) ? { oneOpenTicket: true as const } : {}),
+    ...(savIntakeNoSilentEndEnabled(env) ? { noSilentEnd: true as const } : {}),
     ...(savIntakeNoiseArchiveZero(env) !== "off" ? { noiseArchive: savIntakeNoiseArchiveZero(env) as "observe" | "on" } : {}),
     ...(facts.deliveryReport ? { deliveryReport: true as const } : {}),
     ...(facts.sourceSubject ? { sourceSubject: facts.sourceSubject } : {}),

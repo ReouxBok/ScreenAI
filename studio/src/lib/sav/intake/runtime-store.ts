@@ -28,6 +28,7 @@ import { savAttachmentInventorySchema } from "../attachment-contract";
 import { prepareSavIntakeMessage, intakeForwardNeedsOriginal } from "./message";
 import { invalidIntakeAddressMetadata, SAV_INTAKE_INVALID_SOURCE } from "./source-validation";
 import { intakeAttemptOutcome, SAV_INTAKE_ATTEMPT_OUTCOME_KIND } from "./attempt-outcome";
+import { SAV_INTAKE_LAST_RESORT_KIND, SAV_INTAKE_LAST_RESORT_REASONS } from "./no-silent-end";
 import { unbilledProviderStatus } from "./model-usage";
 import { intakeMaxCallReservation, intakeRequestReservation, storedIntakeReservation, type IntakeRequestSize } from "./request-reservation";
 import type { SavGeminiMetadata } from "../gemini-response";
@@ -43,7 +44,9 @@ export type IntakeLease = { run: Run; token: string; input: EngineInput; provena
   /** RFC Message-IDs of the support mails stored in the same bounded thread window. */
   supportMessageIds?: string[]; automation?: IntakeAutomation;
   /** The HubSpot ticket of the Gmail thread, read with the snapshot; its history is bounded last (SAV-92). */
-  threadTicketId?: string | null };
+  threadTicketId?: string | null;
+  /** SAV-242: the reason of the one last-resort claim of this mail (team ticket, no model, no CRM read). */
+  lastResort?: string };
 const fail = (): never => { throw Error("SAV_INTAKE_RUNTIME_CONTEXT_CHANGED"); };
 const budgetColumns={id:savIntakeModelCalls.id,messageKey:savIntakeModelCalls.messageKey,requestHash:savIntakeModelCalls.requestHash,state:savIntakeModelCalls.state,reservedNanoUsd:savIntakeModelCalls.reservedNanoUsd,chargedNanoUsd:savIntakeModelCalls.chargedNanoUsd,payloadCiphertext:savIntakeModelCalls.payloadCiphertext,createdAt:savIntakeModelCalls.createdAt,runId:savIntakeModelCalls.runId};
 /** A received unbilled rejection settled at zero with its explicit marker (see settleSavIntakeCall). */
@@ -125,6 +128,17 @@ const journal = async (tx: Tx, runId: string, kind: string, value: unknown) => {
 /** A blocking marker is final for its run: only a new version (or a person) can move the dossier. */
 const blockedRun = async (tx: Tx, runId: string, kinds: readonly string[] = SAV_INTAKE_BLOCKING_JOURNAL_KINDS) =>
   (await tx.select({ id: savIntakeRuns.id }).from(savIntakeRuns).where(and(eq(savIntakeRuns.id, runId), intakeActiveBlockSql(sql`${savIntakeRuns.id}`, kinds))).limit(1)).length > 0;
+/** SAV-242: the last resort was already claimed for this mail (any version). */
+const lastResortUsedSql = (messageId: SQL) => sql`exists(select 1 from sav.intake_journal lr join sav.intake_runs lrr on lrr.id = lr.run_id
+  where lrr.message_id = ${messageId} and lr.kind = ${SAV_INTAKE_LAST_RESORT_KIND})`;
+/** SAV-242: the reason of a dead end the last resort may lift (null: none, already used, a person's decision, or a marker it never lifts). */
+async function intakeLastResortReason(tx: Tx, run: Run, exhausted: boolean) {
+  if (run.humanChoiceCiphertext || await intakeHasHumanDecision(run.messageId, tx)) return null;
+  const [used] = await tx.select({ id: savIntakeRuns.id }).from(savIntakeRuns).where(and(eq(savIntakeRuns.id, run.id), lastResortUsedSql(sql`${savIntakeRuns.messageId}`))).limit(1);
+  if (used || await blockedRun(tx, run.id, SAV_INTAKE_BLOCKING_JOURNAL_KINDS.filter(kind => !Object.hasOwn(SAV_INTAKE_LAST_RESORT_REASONS, kind)))) return null;
+  for (const [kind, reason] of Object.entries(SAV_INTAKE_LAST_RESORT_REASONS)) if (await blockedRun(tx, run.id, [kind])) return reason;
+  return exhausted ? SAV_INTAKE_LAST_RESORT_REASONS.attempts_exhausted : null;
+}
 /** SAV-88: the rescue granted on this run, still unclaimed for the message (see attempt-policy.ts). */
 const rescueOpen = async (tx: Tx, run: Pick<Run, "id" | "messageId">) =>
   (await tx.select({ id: savIntakeRuns.id }).from(savIntakeRuns).where(and(eq(savIntakeRuns.id, run.id), intakeRescueOpenSql(sql`${savIntakeRuns.id}`, sql`${savIntakeRuns.messageId}`))).limit(1)).length > 0;
@@ -439,6 +453,8 @@ type ResumeReservation = { proof: IntakeResumeProof; token: string; pauseSetAt: 
 export type IntakeClaimOptions = {
   probe?: (proof: IntakeResumeProof, check: () => Promise<void>) => Promise<IntakeResumeProbe>;
   onHold?: (cause: Extract<IntakeResumeDecision, { kind: "hold" }>["cause"]) => void;
+  /** SAV-242: `SAV_INTAKE_NO_SILENT_END=on` (absent: main's claim exactly). A wait on CRM progress no longer holds, and a dead end takes the last resort once. */
+  noSilentEnd?: boolean;
 };
 export async function claimSavIntakeRun(id: string, config: IntakeRuntimeConfig, now = new Date(), options: IntakeClaimOptions = {}): Promise<IntakeLease | null> {
   const first = await claimOrReserve(id, config, now, options);
@@ -494,12 +510,14 @@ async function claimOrReserve(id: string, config: IntakeRuntimeConfig, now: Date
     // Evaluated identically on the fenced second pass after a resume probe, or a run holding a CRM proof could never take its rescue.
     const rescue = budget.exhausted !== "per_version" && run.attempts < SAV_INTAKE_ATTEMPT_POLICY.perVersion && await rescueOpen(tx, run)
       && !await blockedRun(tx, run.id, SAV_INTAKE_BLOCKING_JOURNAL_KINDS.filter(k => k !== "attempts_exhausted"));
-    if (!rescue && await blockedRun(tx, run.id)) return null;
+    // SAV-242: a dead end (exhausted, or blocked by a marker the last resort lifts) gets ONE last resort per mail, never a second one.
+    const lastResort = options.noSilentEnd && !rescue && !finished ? await intakeLastResortReason(tx, run, Boolean(budget.exhausted)) : null;
+    if (!rescue && !lastResort && await blockedRun(tx, run.id)) return null;
     const priorPayload = decryptSavPayload<IntakeRuntimePayload>(run.payloadCiphertext);
-    const retry = readRecoveryDue(priorPayload.readRecovery, config, now);
+    const retry = lastResort ? null : readRecoveryDue(priorPayload.readRecovery, config, now);
     const recoveringRead = Boolean(retry && priorPayload.input && priorPayload.semantics?.records.some(r => r.method === "analyseMessage"));
     if (finished && priorPayload.readRecovery) return null;
-    if (priorPayload.readRecovery && (!retry || ["exhausted", "invalidated", "complete"].includes(priorPayload.readRecovery.state))) return null;
+    if (!lastResort && priorPayload.readRecovery && (!retry || ["exhausted", "invalidated", "complete"].includes(priorPayload.readRecovery.state))) return null;
     if(recoveringRead&&retry){
       if(!await intakeConsoleInstalled(tx))return null;
       const [human]=await tx.select({id:savIntakeHumanEvents.id}).from(savIntakeHumanEvents).where(eq(savIntakeHumanEvents.messageId,run.messageId)).limit(1);
@@ -508,7 +526,7 @@ async function claimOrReserve(id: string, config: IntakeRuntimeConfig, now: Date
     }
     const pending = (await tx.select({ state: savIntakeModelCalls.state, createdAt: savIntakeModelCalls.createdAt }).from(savIntakeModelCalls).where(and(eq(savIntakeModelCalls.runId, id), inArray(savIntakeModelCalls.state, ["dispatched", "uncertain"]))))
       .filter(row => !operational || intakeCallBlocksDispatch(row, now));
-    const reason = pending.length ? "usage_uncertain" : thread.aiPaused ? "paused" : budget.exhausted && !recoveringRead && !rescue ? "attempts_exhausted" : null;
+    const reason = pending.length ? "usage_uncertain" : thread.aiPaused ? "paused" : budget.exhausted && !recoveringRead && !rescue && !lastResort ? "attempts_exhausted" : null;
     if (reason) {
       // A durable marker: the run leaves scheduling but stays visible as blocked.
       if (reason === "attempts_exhausted" && !await blockedRun(tx, id)) await journal(tx, id, await exhaustionKind(tx, id), { cause: budget.exhausted, failed: budget.failed, total: budget.total, policy: SAV_INTAKE_ATTEMPT_POLICY });
@@ -566,9 +584,10 @@ async function claimOrReserve(id: string, config: IntakeRuntimeConfig, now: Date
       await writeReadRecoveryMarker(tx,id,retry);
       await journal(tx,id,"read_retry_stopped",{reason:"SAV_INTAKE_READ_SOURCE_CHANGED",attemptsUnchanged:true}); return null;
     }
-    if (!recoveringRead) {
+    if (!recoveringRead && !lastResort) {
       // A wait that ended on an incomplete CRM read is resumed only on progress: otherwise no attempt, no model call, nothing written to the run.
-      const proof = parseIntakeResumeProof(priorPayload.resumeProof);
+      // SAV-242: with the setting on, no such wait is kept: the engine now ends a definitive CRM failure on a HubSpot effect.
+      const proof = options.noSilentEnd ? null : parseIntakeResumeProof(priorPayload.resumeProof);
       if (finished && (!proof || intakeResumeProofKey(proof) !== intakeResumeProofKey(finished.proof) ||
         config.configHash !== proof.configHash || data.sourceHash !== proof.sourceHash)) return null;
       const resume = intakeResumeDecision(proof, { configHash: config.configHash, sourceHash: data.sourceHash }, finished?.result ?? null);
@@ -589,13 +608,16 @@ async function claimOrReserve(id: string, config: IntakeRuntimeConfig, now: Date
     }
     const token = randomUUID();
     const [claimed] = await tx.update(savIntakeRuns).set({ state: "analysing", leaseToken: token, leaseUntil: new Date(now.getTime() + SAV_INTAKE_ANALYSIS_TIMING.leaseMs),
-      attempts: run.attempts + (recoveringRead ? 0 : 1), sourceHash: data.sourceHash, updatedAt: now,
+      attempts: run.attempts + (recoveringRead || lastResort ? 0 : 1), sourceHash: data.sourceHash, updatedAt: now,
       ...(recoveringRead ? { payloadCiphertext: encryptSavPayload(priorPayload) } : priorPayload.resumeProof ? { payloadCiphertext: encryptSavPayload(withoutIntakeResumeProof(priorPayload)) } : {}) }).where(eq(savIntakeRuns.id, id)).returning();
     await tx.update(savMessages).set({ analysisStatus: "intake_analysing" }).where(eq(savMessages.id, run.messageId));
     // SAV-88: the rescue is consumed by this very claim (same transaction, same locks): exactly one per message.
     if (rescue && budget.exhausted && !recoveringRead) await journal(tx, id, SAV_INTAKE_RESCUE_KINDS.claimed, { attempt: claimed.attempts, cause: budget.exhausted, failed: budget.failed, total: budget.total });
+    // SAV-242: the last resort is recorded by this very claim (same transaction, same locks): exactly one per mail. It takes no analysis attempt.
+    if (lastResort) await journal(tx, id, SAV_INTAKE_LAST_RESORT_KIND, { attempt: claimed.attempts, reason: lastResort });
     await journal(tx, id, recoveringRead ? "read_retry_claimed" : "claimed", { attempt: claimed.attempts, technicalAttempt: recoveringRead ? retry!.attempts : 0, sourceHash: data.sourceHash });
-    return { run: claimed, token, ...data, input: { ...data.input, ...(priorRequestReview ? { priorRequestReview } : {}) }, ...(automation ? { automation } : {}), ...(recoveringRead ? { recoveringRead: true as const } : {}) };
+    return { run: claimed, token, ...data, input: { ...data.input, ...(priorRequestReview ? { priorRequestReview } : {}) }, ...(automation ? { automation } : {}), ...(recoveringRead ? { recoveringRead: true as const } : {}),
+      ...(lastResort ? { lastResort } : {}) };
   });
 }
 async function assertLease(tx: Tx, lease: IntakeLease, config: IntakeRuntimeConfig, now: Date) {
@@ -737,6 +759,23 @@ export async function pendingSavIntakeRuns(config: IntakeRuntimeConfig, now = ne
   // One slot (when the stock has work) is always kept for the older stock: recent mail first, never only recent mail.
   const head = recovering ? fresh : fresh.slice(0, limit - Math.min(old.length, SAV_INTAKE_DISPATCH_LANES.oldStockSlots));
   return [...head, ...old].slice(0, limit).map(({id})=>({id}));
+}
+/** SAV-242 (`SAV_INTAKE_NO_SILENT_END=on`): the dead ends the normal selection leaves out (blocked by a marker the last resort lifts, out of attempts,
+ * or held on CRM progress), not yet given their last resort; the claim re-checks everything under its locks. Oldest examination first. */
+export async function pendingSavIntakeLastResortRuns(config: IntakeRuntimeConfig, now = new Date(), limit = 2) {
+  const completedIds = await listSavExternalCompletionMessageIds(requireDb(), false, config.mailboxId);
+  const notCompleted = completedIds.length ? sql`${savIntakeRuns.messageId} not in (${sql.join(completedIds.map(id => sql`${id}::uuid`), sql`, `)})` : undefined;
+  const noHuman = await intakeConsoleInstalled() ? sql`not exists(select 1 from sav.intake_human_events h where h.message_id=${savIntakeRuns.messageId})` : undefined;
+  const lifted = Object.keys(SAV_INTAKE_LAST_RESORT_REASONS), kept = SAV_INTAKE_BLOCKING_JOURNAL_KINDS.filter(kind => !lifted.includes(kind));
+  return requireDb().select({ id: savIntakeRuns.id }).from(savIntakeRuns).where(and(eq(savIntakeRuns.isCurrent, true), intakeRunBoundSql(sql`${savIntakeRuns.configHash}`, config),
+    sql`exists(select 1 from sav.messages m where m.id = ${savIntakeRuns.messageId} and not (${beforeSavRecoveryCutoffSql(sql`m.received_at`)}))`,
+    noHuman, notCompleted, isNull(savIntakeRuns.humanChoiceCiphertext), sql`not ${uncertainRecoveryThreadSql(savIntakeRuns.messageId)}`, noCommittedExecutionFor(sql`${savIntakeRuns.messageId}`),
+    sql`exists (select 1 from sav.threads t where t.id = ${savIntakeRuns.threadId} and not t.ai_paused)`,
+    inArray(savIntakeRuns.state, ["pending", "waiting"]), or(isNull(savIntakeRuns.leaseUntil), lte(savIntakeRuns.leaseUntil, now)),
+    sql`not ${lastResortUsedSql(sql`${savIntakeRuns.messageId}`)}`, sql`not ${intakeActiveBlockSql(sql`${savIntakeRuns.id}`, kept)}`,
+    or(intakeActiveBlockSql(sql`${savIntakeRuns.id}`, lifted), sql`${savIntakeRuns.attempts} >= ${SAV_INTAKE_ATTEMPT_POLICY.perVersion}`,
+      sql`${intakeCountedAttemptsSql(sql`${savIntakeRuns.messageId}`)} >= ${SAV_INTAKE_ATTEMPT_POLICY.totalPerMessage}`, sql`not ${noResumeHoldSql(sql`${savIntakeRuns.id}`, now)}`)))
+    .orderBy(savIntakeRuns.updatedAt, savIntakeRuns.id).limit(Math.max(1, Math.min(10, limit)));
 }
 /** Read-only preflight for a complete comparison batch. This is not a reservation:
  * each dispatch still acquires its normal lock and enforces the same limits. */

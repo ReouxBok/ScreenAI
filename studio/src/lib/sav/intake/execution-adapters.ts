@@ -3,7 +3,8 @@ import { collectTicketCreationHistory, ticketCreationAssociations, ticketCreatio
 import { z } from "zod";
 import { createSavHubspotTransport } from "../hubspot-transport";
 import { SAV_HUBSPOT_SUPPORT } from "../hubspot-mapping";
-import { savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { savIntakeNoSilentEndEnabled, savIntakeThreadAlwaysLinkEnabled, savIntakeZeroToValidateEnabled } from "./to-validate-rules";
+import { intakeCrmTransientFailure } from "./read-recovery";
 import { createSavIntakeHubspotReaders } from "./hubspot-readers";
 import { requestSavGmail, parseGmailMessage } from "../gmail";
 import { readSavGmailPermissions } from "../gmail-permissions";
@@ -309,15 +310,16 @@ export function createIntakeExecutorAdapters(options: {
           }}),
         readCrm: (plan, input, config, signal) => collectExecutionCrm(plan, input, config, createSavIntakeHubspotReaders({
             includeContactCreatedAt: savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()),
-            network: authNetwork,
+            network: authNetwork, includeFailureCode: savIntakeNoSilentEndEnabled(env()),
             onRead: trace => {
-                if (trace.status !== "complete") {
+                // SAV-242 (on): a definitively unreadable history is checked against the plan in collectExecutionCrm, never refused here.
+                if (trace.status !== "complete" && !(savIntakeNoSilentEndEnabled(env()) && trace.operation === "ticket_history" && trace.reason && !intakeCrmTransientFailure(trace.reason))) {
                     const reason = trace.reason && /^[a-z0-9_]+$/i.test(trace.reason) ? trace.reason.toUpperCase() : "UNAVAILABLE";
                     throw Object.assign(Error(`SAV_INTAKE_EXECUTION_CRM_READ_${reason}`), trace.transport?.retryAt ? { retryAt: trace.transport.retryAt } : {});
                 }
             },
         }), signal, (savIntakeZeroToValidateEnabled(env()) || savIntakeThreadAlwaysLinkEnabled(env()))
-            && !plan.decision.evidence.some(evidence => evidence.id === "association-search")), scope: executionScopeKeys,
+            && !plan.decision.evidence.some(evidence => evidence.id === "association-search"), savIntakeNoSilentEndEnabled(env())), scope: executionScopeKeys,
         gmailPermissions: options.gmailPermissions ?? (async (mailbox) => {
             const p = await readSavGmailPermissions();
             if (!p.ok || p.mailboxEmail !== mailbox || p.sendScopeGranted !== true)

@@ -21,7 +21,7 @@ describe("SAV-165 get_sav_flags", () => {
       { name: "SAV_V2_SMART_MAX_EXCHANGES", value: 5, lot: "Agent SAV, smart" },
     ]);
     expect(flags.reduce<Record<string, number>>((counts, { lot }) => ({ ...counts, [lot]: (counts[lot] ?? 0) + 1 }), {}))
-      .toEqual({ "Agent de tri": 27, "Agent SAV, socle et effets": 29, "Agent SAV, smart": 16, "Alertes": 3 });
+      .toEqual({ "Agent de tri": 28, "Agent SAV, socle et effets": 29, "Agent SAV, smart": 16, "Alertes": 3 });
     expect(flags).toContainEqual({ name: "SAV_V2_SMART_DIAGNOSIS_SKILL", value: "off", lot: "Agent SAV, smart" });
   });
 

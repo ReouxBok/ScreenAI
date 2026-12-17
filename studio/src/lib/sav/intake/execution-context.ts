@@ -4,6 +4,7 @@ import { savIntakeCanonicalEvidence, savIntakeEvidenceContentHash } from "./engi
 import type { CrmSnapshot, Effect, EffectIntent } from "./execution-types";
 import type { IntakePlan, IntakeAdapters, ReadResult } from "./engine-types";
 import { intakeTeamDomainAddress } from "./message";
+import { intakeCrmTransientFailure } from "./read-recovery";
 import type { IntakeRuntimeConfig } from "./runtime-contract";
 import { crmProjectionFields, executionEvidenceValue, projectCrmEvidence, type CrmEvidenceCategory, type CrmEvidenceFingerprint } from "./crm-evidence-fingerprint";
 // An incomplete read or an unproven address is not a CRM mutation: distinct codes.
@@ -67,7 +68,7 @@ export function intakeIdentificationRecipient(plan: IntakePlan, storedSender: st
     const domain = (email: string) => email.slice(email.lastIndexOf("@") + 1).trim().toLowerCase();
     return address && !intakeTeamDomainAddress(address, domain(mailboxEmail)) && !intakeTeamDomainAddress(address, domain(storedSender)) ? address : null;
 }
-export async function collectExecutionCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, readers: Pick<IntakeAdapters, "findContactsByEmail" | "directAssociations" | "getContact" | "ticketsForContact" | "ticketHistory">, signal: AbortSignal, senderOnly = false): Promise<CrmSnapshot> {
+export async function collectExecutionCrm(plan: IntakePlan, input: unknown, config: IntakeRuntimeConfig, readers: Pick<IntakeAdapters, "findContactsByEmail" | "directAssociations" | "getContact" | "ticketsForContact" | "ticketHistory">, signal: AbortSignal, senderOnly = false, noSilentEnd = false): Promise<CrmSnapshot> {
     const d = plan.decision.disposition;
     if (d.kind === "sender_ticket") {
         const address = z.email().parse((input as { message?: { fromEmail?: string } }).message?.fromEmail).toLowerCase();
@@ -93,8 +94,13 @@ export async function collectExecutionCrm(plan: IntakePlan, input: unknown, conf
         snap.contacts[id] = value(await readers.getContact(id, signal));
         snap.tickets[id] = value(await readers.ticketsForContact(id, signal));
         for (const ticket of snap.tickets[id])
-            if (!Object.hasOwn(snap.histories, ticket.id))
-                snap.histories[ticket.id] = value(await readers.ticketHistory(ticket.id, signal));
+            if (!Object.hasOwn(snap.histories, ticket.id)) {
+                const history = await readers.ticketHistory(ticket.id, signal);
+                // SAV-242 (on): a history the plan did not use because HubSpot could not give it (definitive code) stays unread here too.
+                if (noSilentEnd && history.status !== "complete" && history.failureCode && !intakeCrmTransientFailure(history.failureCode)
+                    && !plan.decision.evidence.some(e => e.id === `history-${ticket.id}`)) continue;
+                snap.histories[ticket.id] = value(history);
+            }
     }
     return snap;
 }

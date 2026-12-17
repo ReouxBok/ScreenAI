@@ -102,10 +102,13 @@ export function executionProvider(sender = "customer@example.invalid") {
                     properties.createdate = new Date().toISOString();
                     properties.hubspot_owner_id = body.properties.hubspot_owner_id ?? null;
                     ownerHistory.set(id, [{ value: properties.hubspot_owner_id ?? "", timestamp: properties.createdate }]);
-                    const cid = body.associations[0].to.id;
-                    links.set(`tickets:${id}:contacts`, [cid]);
-                    links.set(`contacts:${cid}:tickets`, [...(links.get(`contacts:${cid}:tickets`) ?? []), id]);
-                    for (const assoc of body.associations.slice(1)) {
+                    // A team ticket (sender_ticket) is created without any association.
+                    const cid = body.associations?.[0]?.to.id;
+                    if (cid) {
+                        links.set(`tickets:${id}:contacts`, [cid]);
+                        links.set(`contacts:${cid}:tickets`, [...(links.get(`contacts:${cid}:tickets`) ?? []), id]);
+                    }
+                    for (const assoc of (body.associations ?? []).slice(1)) {
                         const activity = historyTypes[assoc.types[0].associationTypeId - 1000];
                         if (!activity) throw Error("FAKE_ACTIVITY_ASSOCIATION_INVALID");
                         const key = `tickets:${id}:${activity}`;

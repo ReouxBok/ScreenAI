@@ -110,6 +110,10 @@ export function savIntakeUnreadAttachmentNotice(count: number) {
   return count === 1 ? "1 pièce jointe non lue par l'agent, à vérifier." : `${count} pièces jointes non lues par l'agent, à vérifier.`;
 }
 
+/** SAV-242: the team's note when HubSpot cannot give what the triage needs (reader code only, never customer text). */
+export function savIntakeCrmUnreadableNote(code: string) {
+  return `Lecture HubSpot impossible (${code}) : ticket créé pour l’équipe, client et ticket existant à vérifier.`;
+}
 /** Read and plan only. There is deliberately no write, model client, DB or dispatch dependency. */
 export async function planSavIntake(
   input: EngineInput, adapters: IntakeAdapters, policy: EnginePolicy, overrides: Partial<EngineLimits> = {},
@@ -175,6 +179,10 @@ export async function planSavIntake(
   const alwaysLink = toValidate?.threadAlwaysLink && !input.humanResolution && input.mode === "current";
   // 30/11 (SAV_INTAKE_IDENTIFY_AND_ROUTE, zero only): identification email for an unknown sender, model routing over V1's default support.
   const identifyAndRoute = Boolean(zero && toValidate?.identifyAndRoute);
+  // SAV-242 (`SAV_INTAKE_NO_SILENT_END=on`, zero only): a definitive CRM read failure ends on a HubSpot effect, never on a wait.
+  const noSilentEnd = Boolean(zero && toValidate?.noSilentEnd);
+  /** SAV-242: a CRM failure that a later attempt cannot lift (a reader code, not a provider outage). Absent code (a deadline): main's wait. */
+  const definitiveCrmFailure = (code: string | undefined): code is string => noSilentEnd && Boolean(code) && !intakeCrmTransientFailure(code);
   let modelTicketTitle: string | undefined;
   const ticketTitle = () => ticketTitlePrefix(modelTicketTitle, 80)
     || ticketTitlePrefix(input.sourceSubject ?? toValidate?.sourceSubject, 80)
@@ -330,6 +338,8 @@ export async function planSavIntake(
   }
   try {
     if (message.id !== input.latestInboundMessageId || message.direction !== "inbound") return context("history_incomplete");
+    // SAV-242: the one last-resort claim of a dead-end mail (runtime-store): no model, no CRM read, a team ticket with the real reason.
+    if (toValidate?.lastResort && !input.humanResolution) return senderTicket(toValidate.lastResort);
     if (input.priorRequestReview) {
       for (const id of input.priorRequestReview.messageIds) {
         const original = input.conversation.data.find(m => m.id === id && m.direction === "inbound" && m.threadId === message.threadId && m.id !== message.id);
@@ -672,7 +682,8 @@ export async function planSavIntake(
     }
     const lookup = await bounded(signal => adapters.findContactsByEmail(address, signal), "contact_lookup_failed");
     if (lookup.status === "failed") return zero && toValidate?.crmRetriesExhausted && intakeCrmTransientFailure(lookup.failureCode)
-      ? senderTicket("Recherche HubSpot indisponible après trois échecs.") : context("contact_lookup_failed");
+      ? senderTicket("Recherche HubSpot indisponible après trois échecs.")
+      : definitiveCrmFailure(lookup.failureCode) ? senderTicket(savIntakeCrmUnreadableNote(lookup.failureCode)) : context("contact_lookup_failed");
     let contacts = complete(lookup, z.array(intakeContactSchema).max(limits.contacts), "contact_lookup_incomplete", true);
     // An email search can return a different primary email. Require the full alias list.
     if (senderOnly || forwardedOrigin) contacts = contacts.filter(c => c.emails.some(e => normalizeEmail(e) === address));
@@ -852,12 +863,19 @@ export async function planSavIntake(
     }
     const candidateTickets = [...tickets.values()].sort((a, b) => a.id.localeCompare(b.id));
     const collected: { ticket: IntakeTicket; history: z.infer<typeof intakeHistorySchema> }[] = [];
+    /** SAV-242: tickets whose history HubSpot cannot give (definitive reader code): the mail is attached without comparison. */
+    const unreadableHistory: string[] = [];
     for (const ticket of candidateTickets) {
       addEvidence(`ticket-${ticket.id}`, "crm_ticket", ticket.id, ticket, ticketObservedAt.get(ticket.id)!);
       // SAV-128: an acknowledgement compares nothing: only its thread's ticket history is read.
       if (acknowledgementTicketId && ticket.id !== acknowledgementTicketId) continue;
-      const relevantHistory = await collectHistory(ticket.id);
-      collected.push({ ticket, history: relevantHistory });
+      const relevantHistory = await collectHistory(ticket.id).catch((error: unknown) => {
+        if (acknowledgementTicketId || !(error instanceof ContextFault) || !definitiveCrmFailure(error.failureCode)) throw error;
+        unreadableHistory.push(ticket.id);
+        triageNote.push(`Historique HubSpot du ticket #${ticket.id} illisible (${error.failureCode}) : rattachement sans comparaison, à vérifier.`);
+        return null;
+      });
+      if (relevantHistory) collected.push({ ticket, history: relevantHistory });
       for (const contactId of ticket.contactIds.filter(id => scopeContacts.some(c => c.contactId === id))) {
         const eid = `membership-${ticket.id}-${contactId}`;
         const hash = sha(canonical({ ticketId: ticket.id, contactId }));
@@ -957,7 +975,8 @@ export async function planSavIntake(
       if (historyThreads.length > 1) triageNote.push(`Autres tickets probablement du même fil : ${historyThreads.slice(1).map(t => "#" + t.id).join(", ")}.`);
     }
     const provenThread = studioThread ?? historyThreads[0];
-    const ticketProofs = (ticket: IntakeTicket) => [`ticket-${ticket.id}`, `history-${ticket.id}`];
+    // SAV-242: an unreadable history has no evidence to cite (main: every candidate's history was read, so this is main's list).
+    const ticketProofs = (ticket: IntakeTicket) => [`ticket-${ticket.id}`, ...(unreadableHistory.includes(ticket.id) ? [] : [`history-${ticket.id}`])];
     function resolveTicket(ticket: IntakeTicket): IntakePlan {
       if ((ticket.id === provenThread?.id || oneOpen) && requests.some(r => r.kind === "finance" || r.kind === "cancellation")) triageNote.push("Nouveau message sensible (facturation/résiliation) dans ce fil");
       const closedAt = ticket.closedAt ? Date.parse(ticket.closedAt) : NaN;
@@ -1024,6 +1043,7 @@ export async function planSavIntake(
       else triageNote.push("Comparaison des tickets à vérifier.");
       return buildTicket(undefined, undefined, []);
     }
+    if (unreadableHistory.length) return unresolvedComparison("historique HubSpot illisible");
     if (zero && triageNote.length) {
       if (!candidateTickets.length) return buildTicket(undefined, undefined, []);
       if (!parsedAnalysis?.success) return openContactTickets.length
@@ -1159,6 +1179,8 @@ export async function planSavIntake(
     if (error instanceof ContextFault) {
       if (zero && toValidate?.crmRetriesExhausted && intakeCrmTransientFailure(error.failureCode) && ["contact_lookup_failed", "contact_lookup_incomplete", "association_incomplete",
         "ticket_search_incomplete", "history_incomplete"].includes(error.reason)) return senderTicket("Lecture HubSpot indisponible après trois échecs.");
+      if (definitiveCrmFailure(error.failureCode) && ["contact_lookup_failed", "contact_lookup_incomplete", "association_incomplete", "ticket_search_incomplete",
+        "history_incomplete"].includes(error.reason)) return senderTicket(savIntakeCrmUnreadableNote(error.failureCode));
       return context(error.reason);
     }
     // Malformed injected data never becomes absence or a permission to create.
