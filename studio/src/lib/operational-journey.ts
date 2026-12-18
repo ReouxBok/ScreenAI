@@ -62,12 +62,6 @@ const GROUP_GUIDES: Record<string, GroupGuide> = {
     checkpoints: ["La campagne apparaît dans le bon onglet", "Son statut et ses compteurs correspondent à l’action demandée"],
     fallbacks: ["Ne jamais démarrer une campagne sans confirmation finale", "Conserver le brouillon si une source de prospects manque", "Actualiser les données avant d’annoncer un résultat"],
   },
-  "Agents autonomes et canaux": {
-    entry: "Ouvrir Agents dans l’espace actif, puis Brouillons, Actifs ou Archivés.",
-    prerequisites: ["Définir le rôle, le ton, les connaissances et le canal", "Vérifier les intégrations et numéros nécessaires", "Tester avant activation"],
-    checkpoints: ["L’agent apparaît dans le bon onglet", "Le canal ou widget affiche un état connecté", "Le test produit une réponse conforme"],
-    fallbacks: ["Laisser l’agent en brouillon si le test échoue", "Ne pas exposer le widget sur un domaine non autorisé", "Reconnecter le canal avant de recréer l’agent"],
-  },
   "Blocages et garde-fous": {
     entry: "Inspecter la page courante, le rôle, l’offre, le solde et l’état des connexions avant toute nouvelle action.",
     prerequisites: ["Conserver le contexte de la demande", "Ne pas contourner une permission ou une confirmation"],
